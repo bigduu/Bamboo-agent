@@ -5646,7 +5646,7 @@ impl App {
                     match event {
                         Some(AppEvent::Mouse(mouse))
                             if self.workspace_controls_enabled() && workspace.handle_mouse(mouse) => {}
-                        Some(event) => self.handle_event(event).await?,
+                        Some(event) => self.handle_event(event),
                         None => break,
                     }
                     true
@@ -6134,11 +6134,11 @@ impl App {
         }
     }
 
-    async fn handle_event_current(&mut self, event: AppEvent) -> Result<()> {
+    fn handle_event_current(&mut self, event: AppEvent) {
         if let AppEvent::Resize(width, height) = event {
             self.terminal_width = width;
             self.terminal_height = height;
-            return Ok(());
+            return;
         }
 
         let terminal_too_small = self.terminal_width < crate::ui::MIN_TERMINAL_WIDTH
@@ -6157,17 +6157,17 @@ impl App {
                     {
                         self.running = false;
                     }
-                    return Ok(());
+                    return;
                 }
                 AppEvent::Paste(_) | AppEvent::Mouse(_) | AppEvent::WorkspaceAction(_) => {
-                    return Ok(());
+                    return;
                 }
                 _ => {}
             }
         }
 
         match event {
-            AppEvent::Key(key) => self.handle_key(key).await?,
+            AppEvent::Key(key) => self.handle_key(key),
             AppEvent::Paste(text) => {
                 if self.active_action_contexts().first() == Some(&ActionContext::SchedulePrompt) {
                     self.pending_key_sequence = None;
@@ -6272,7 +6272,7 @@ impl App {
                     .as_mut()
                     .filter(|editor| editor.epoch == epoch)
                 else {
-                    return Ok(());
+                    return;
                 };
                 editor.submitting = false;
                 match result {
@@ -6458,7 +6458,7 @@ impl App {
                 if epoch != self.answer_epoch
                     || self.chat.session_id.as_deref() != Some(session_id.as_str())
                 {
-                    return Ok(());
+                    return;
                 }
                 match result {
                     Ok(pending) if pending.has_pending_question => {
@@ -6573,7 +6573,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
     /// Mouse wheel: on the two scrollable-text tabs (Chat/Config) it scrolls
@@ -7691,9 +7690,9 @@ impl App {
 
     /// Resolve and dispatch one key. Raw key semantics live only in the
     /// keymap normalizer and focused text-widget fallbacks below.
-    async fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
-            return Ok(());
+            return;
         }
         self.normalize_conversation_focus();
         let contexts = self.active_action_contexts();
@@ -7709,11 +7708,11 @@ impl App {
                 self.status_message = message;
             }
             KeyResolution::NoMatch => {
-                self.dispatch_context_key(primary, None, key).await?;
+                self.dispatch_context_key(primary, None, key);
             }
             KeyResolution::Action { context, action } => {
                 if key.kind == KeyEventKind::Repeat && !action.repeatable() {
-                    return Ok(());
+                    return;
                 }
                 let disabled_reason = self.action_disabled_reason(action).or_else(|| {
                     (context == ActionContext::Global)
@@ -7727,12 +7726,10 @@ impl App {
                 } else if context == ActionContext::Navigation {
                     self.handle_navigation_action(action);
                 } else {
-                    self.dispatch_context_key(context, Some(action), key)
-                        .await?;
+                    self.dispatch_context_key(context, Some(action), key);
                 }
             }
         }
-        Ok(())
     }
 
     fn handle_global_action(&mut self, action: ActionId) {
@@ -7919,12 +7916,12 @@ impl App {
         }
     }
 
-    async fn dispatch_context_key(
+    fn dispatch_context_key(
         &mut self,
         context: ActionContext,
         action: Option<ActionId>,
         key: KeyEvent,
-    ) -> Result<()> {
+    ) {
         self.routed_action = action.map(|action| (context, action));
         match context {
             ActionContext::Help => self.handle_help_key(key),
@@ -7933,8 +7930,8 @@ impl App {
             ActionContext::QuestionOptions
             | ActionContext::QuestionCustom
             | ActionContext::QuestionNumber
-            | ActionContext::QuestionInspect => self.handle_question_key(key).await?,
-            ActionContext::SessionDeleteConfirm => self.handle_delete_confirm_key(key).await?,
+            | ActionContext::QuestionInspect => self.handle_question_key(key),
+            ActionContext::SessionDeleteConfirm => self.handle_delete_confirm_key(key),
             ActionContext::ScheduleDeleteConfirm => self.handle_schedule_delete_confirm_key(key),
             ActionContext::PermissionDeleteConfirm => {
                 self.handle_permission_delete_confirm_key(key)
@@ -7945,8 +7942,8 @@ impl App {
             ActionContext::TaskPlan => self.handle_task_plan_key(key),
             ActionContext::SessionPickerBrowse
             | ActionContext::SessionPickerRename
-            | ActionContext::SessionPickerPinning => self.handle_session_picker_key(key).await?,
-            ActionContext::ModelPicker => self.handle_model_picker_key(key).await?,
+            | ActionContext::SessionPickerPinning => self.handle_session_picker_key(key),
+            ActionContext::ModelPicker => self.handle_model_picker_key(key),
             ActionContext::CommandPalette => self.handle_command_palette_key(key),
             ActionContext::ScheduleRename => self.handle_schedule_rename_key(key),
             ActionContext::ScheduleInterval => self.handle_schedule_cadence_key(key),
@@ -7957,22 +7954,19 @@ impl App {
             ActionContext::FenceCopyPicker => {
                 self.handle_fence_copy_picker_key(key, copy_via_osc52)
             }
-            ActionContext::ConfigEditor => self.handle_config_editor_key(key)?,
-            ActionContext::PermissionEditor => self.handle_permission_editor_key(key)?,
+            ActionContext::ConfigEditor => self.handle_config_editor_key(key),
+            ActionContext::PermissionEditor => self.handle_permission_editor_key(key),
             ActionContext::TerminalSettings => self.handle_terminal_settings_key(key),
-            ActionContext::Chat | ActionContext::ConversationBlock => {
-                self.handle_chat_key(key).await?
-            }
-            ActionContext::Sessions => self.handle_sessions_key(key).await?,
-            ActionContext::Mcp => self.handle_mcp_key(key).await?,
-            ActionContext::Schedules => self.handle_schedules_key(key).await?,
-            ActionContext::Skills => self.handle_skills_key(key).await?,
+            ActionContext::Chat | ActionContext::ConversationBlock => self.handle_chat_key(key),
+            ActionContext::Sessions => self.handle_sessions_key(key),
+            ActionContext::Mcp => self.handle_mcp_key(key),
+            ActionContext::Schedules => self.handle_schedules_key(key),
+            ActionContext::Skills => self.handle_skills_key(key),
             ActionContext::Config => self.handle_config_key(key),
             ActionContext::Permissions => self.handle_permissions_key(key),
             ActionContext::Global | ActionContext::Navigation => {}
         }
         self.routed_action = None;
-        Ok(())
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) {
@@ -8614,7 +8608,7 @@ impl App {
 
     /// Drive the pending-question modal. Returns an answer to submit (if the
     /// keystroke commits one) without holding a borrow across the async submit.
-    async fn handle_question_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_question_key(&mut self, key: KeyEvent) {
         enum QAction {
             None,
             Dismiss,
@@ -8633,29 +8627,29 @@ impl App {
         {
             Some(ActiveQuestionKind::Permission(_)) => {
                 self.handle_permission_question_action(key_action);
-                return Ok(());
+                return;
             }
             Some(ActiveQuestionKind::PermissionUnavailable { .. }) => {
                 self.handle_unavailable_permission_action(key_action);
-                return Ok(());
+                return;
             }
             Some(ActiveQuestionKind::ChildApproval(_)) => {
                 self.handle_child_approval_action(key_action);
-                return Ok(());
+                return;
             }
             _ => {}
         }
 
         let action = {
             let Some(q) = self.pending_question.as_mut() else {
-                return Ok(());
+                return;
             };
             if q.submitting {
                 // An answer POST is in flight: swallow every key. This both
                 // prevents a double-submit on repeated Enter and keeps the
                 // question from being dismissed/mutated out from under the
                 // request (Ctrl+C at the top of `handle_key` still preempts).
-                return Ok(());
+                return;
             }
 
             if q.inspecting {
@@ -8874,7 +8868,6 @@ impl App {
             QAction::Dismiss => self.dismiss_pending_question(),
             QAction::None => {}
         }
-        Ok(())
     }
 
     fn stash_question_drafts(&mut self) {
@@ -9403,13 +9396,13 @@ impl App {
     /// confirms and spawns the DELETE off the event loop (never `?` on the UI
     /// thread — a failed delete must surface via `notify`, not tear down the
     /// TUI); `n`/Esc cancels without calling the server.
-    async fn handle_delete_confirm_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_delete_confirm_key(&mut self, key: KeyEvent) {
         let Some((id, _title)) = self.pending_delete.clone() else {
-            return Ok(());
+            return;
         };
         let Some(action) = self.resolve_context_action(ActionContext::SessionDeleteConfirm, key)
         else {
-            return Ok(());
+            return;
         };
         match action {
             ActionId::Confirm => {
@@ -9419,21 +9412,21 @@ impl App {
                         NoticeLevel::Warn,
                         "Wait for the current session delete to finish",
                     );
-                    return Ok(());
+                    return;
                 }
                 if self.chat.streaming && self.chat.session_id.as_deref() == Some(id.as_str()) {
                     self.notify(
                         NoticeLevel::Warn,
                         "Stop the active run before deleting its session",
                     );
-                    return Ok(());
+                    return;
                 }
                 let Some(tx) = self.event_tx.clone() else {
                     self.notify(
                         NoticeLevel::Error,
                         "Session delete is not attached to an event loop",
                     );
-                    return Ok(());
+                    return;
                 };
                 self.deleting_session_id = Some(id.clone());
                 self.status_message = "Deleting session...".to_string();
@@ -9456,7 +9449,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
     /// Drive the schedule-delete confirmation. The server round-trip is
@@ -9672,7 +9664,7 @@ impl App {
         }
     }
 
-    async fn handle_chat_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_chat_key(&mut self, key: KeyEvent) {
         self.normalize_conversation_focus();
         let contexts: &[ActionContext] = if self.chat.focused_block.is_some() {
             &[
@@ -9686,7 +9678,7 @@ impl App {
         let resolved = self.resolve_action_in(contexts, key);
         if let Some((ActionContext::ConversationBlock, action)) = resolved {
             self.handle_conversation_block_action(action);
-            return Ok(());
+            return;
         }
 
         match resolved.map(|(_, action)| action) {
@@ -9735,7 +9727,6 @@ impl App {
             }
             Some(_) => {}
         }
-        Ok(())
     }
 
     fn submit_chat_draft(&mut self) {
@@ -11951,7 +11942,7 @@ impl App {
         });
     }
 
-    async fn handle_sessions_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_sessions_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::Sessions, key);
         match action {
             Some(ActionId::NavigateDown) if !self.sessions.sessions.is_empty() => {
@@ -11997,10 +11988,9 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
-    async fn handle_mcp_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_mcp_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::Mcp, key);
         match action {
             Some(ActionId::NavigateDown) if !self.mcp.servers.is_empty() => {
@@ -12058,10 +12048,9 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
-    async fn handle_schedules_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_schedules_key(&mut self, key: KeyEvent) {
         // Note: when `schedule_form` is open, `handle_key` routes every key
         // straight to `handle_schedule_form_key` before reaching here.
         let action = self.resolve_context_action(ActionContext::Schedules, key);
@@ -12105,12 +12094,12 @@ impl App {
                         NoticeLevel::Warn,
                         "Wait for the current schedule delete to finish",
                     );
-                    return Ok(());
+                    return;
                 }
                 if let Some(schedule) = self.schedules.schedules.get(self.schedules.selected) {
                     if self.schedule_edit_pending_for(&schedule.id) {
                         self.notify(NoticeLevel::Warn, "Wait for the schedule update to finish");
-                        return Ok(());
+                        return;
                     }
                     self.pending_schedule_delete = Some((
                         schedule.id.clone(),
@@ -12143,7 +12132,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
     fn schedule_edit_pending_for(&self, id: &str) -> bool {
@@ -13074,7 +13062,7 @@ impl App {
         }
     }
 
-    async fn handle_skills_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_skills_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::Skills, key);
         match action {
             Some(ActionId::NavigateDown) if !self.skills.skills.is_empty() => {
@@ -13101,7 +13089,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
     /// Record a notification in the scrollback log and mirror it to the
@@ -13237,12 +13224,12 @@ impl App {
     /// Drive the raw-JSON config editor modal. `Ctrl+S` validates the buffer as
     /// JSON and, if valid, PATCHes it to the server off the event loop; `Esc`
     /// cancels. Every other key edits the text buffer.
-    fn handle_config_editor_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_config_editor_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::ConfigEditor, key);
         if action == Some(ActionId::Cancel) {
             self.config_editor = None;
             self.status_message = "Edit cancelled".to_string();
-            return Ok(());
+            return;
         }
         if action == Some(ActionId::SaveConfig) {
             let text = self
@@ -13275,7 +13262,7 @@ impl App {
                     }
                 }
             }
-            return Ok(());
+            return;
         }
         if action.is_none() {
             if let Some(editor) = self.config_editor.as_mut() {
@@ -13285,7 +13272,6 @@ impl App {
                 }
             }
         }
-        Ok(())
     }
 
     fn open_permission_policy(&mut self) {
@@ -13432,23 +13418,23 @@ impl App {
         }
     }
 
-    fn handle_permission_editor_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_permission_editor_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::PermissionEditor, key);
         if self
             .permission_editor
             .as_ref()
             .is_some_and(|editor| editor.submitting)
         {
-            return Ok(());
+            return;
         }
         if action == Some(ActionId::Cancel) {
             self.permission_editor = None;
             self.status_message = "Permission edit cancelled".to_string();
-            return Ok(());
+            return;
         }
         if action == Some(ActionId::SavePermissionForm) {
             let Some(editor) = self.permission_editor.as_ref() else {
-                return Ok(());
+                return;
             };
             let text = editor.textarea.lines().join("\n");
             let epoch = editor.epoch;
@@ -13463,7 +13449,7 @@ impl App {
                                 editor.error =
                                     Some(format!("Invalid permission rule JSON: {error}"));
                             }
-                            return Ok(());
+                            return;
                         }
                     };
                     if let PermissionEditorMode::Edit { rule_id } = &mode {
@@ -13472,7 +13458,7 @@ impl App {
                                 editor.error =
                                     Some(format!("Rule id must remain '{rule_id}' while editing"));
                             }
-                            return Ok(());
+                            return;
                         }
                     }
                     if rule.effect == PermissionRuleEffect::Allow
@@ -13508,14 +13494,14 @@ impl App {
                                 editor.error =
                                     Some(format!("Invalid diagnosis request JSON: {error}"));
                             }
-                            return Ok(());
+                            return;
                         }
                     };
                     let Some(tx) = self.event_tx.clone() else {
                         if let Some(editor) = self.permission_editor.as_mut() {
                             editor.error = Some("TUI event loop is unavailable".to_string());
                         }
-                        return Ok(());
+                        return;
                     };
                     let client = self.client.clone();
                     if let Some(editor) = self.permission_editor.as_mut() {
@@ -13531,7 +13517,7 @@ impl App {
                     });
                 }
             }
-            return Ok(());
+            return;
         }
         if action.is_none() {
             if let Some(editor) = self.permission_editor.as_mut() {
@@ -13541,7 +13527,6 @@ impl App {
                 }
             }
         }
-        Ok(())
     }
 
     fn submit_permission_rule_request(
@@ -14263,7 +14248,7 @@ impl App {
         self.load_session_picker_page(epoch, offset);
     }
 
-    async fn handle_session_picker_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_session_picker_key(&mut self, key: KeyEvent) {
         let mode = self
             .session_picker
             .as_ref()
@@ -14278,7 +14263,6 @@ impl App {
             Some(2) => self.handle_session_picker_pinning_key(key),
             _ => {}
         }
-        Ok(())
     }
 
     fn handle_session_picker_browse_key(&mut self, key: KeyEvent) {
@@ -15024,10 +15008,10 @@ impl App {
         self.model_picker = None;
     }
 
-    async fn handle_model_picker_key(&mut self, key: KeyEvent) -> Result<()> {
+    fn handle_model_picker_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::ModelPicker, key);
         let Some(picker) = self.model_picker.as_mut().filter(|p| !p.applying) else {
-            return Ok(());
+            return;
         };
         if let Some(edit) = FilterEdit::from_key(action, key) {
             let preserve = picker.selected_model().map(model_key);
@@ -15051,7 +15035,6 @@ impl App {
                 _ => {}
             }
         }
-        Ok(())
     }
 
     /// Apply only after the server accepts the active-session PATCH. This

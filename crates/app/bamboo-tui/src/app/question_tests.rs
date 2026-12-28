@@ -2051,9 +2051,7 @@ async fn replayed_browser_eval_reused_id_hides_terminal_error_without_live_ident
                     is_running: true,
                     ..opened(vec![old, user, pending])
                 }),
-            })
-            .await
-            .unwrap();
+            });
             assert!(app.chat.current_tool_calls.is_empty());
             assert_eq!(app.chat.run_status.tools[0].name, "Read");
             assert!(app.chat.replay_tool_ids.contains("reused-id"));
@@ -2786,7 +2784,7 @@ async fn typed_permission_without_a_recoverable_contract_fails_closed() {
     assert!(question.options.is_empty());
     assert!(!question.allow_custom);
 
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(app.pending_question.is_some());
     assert!(!app.pending_question.as_ref().unwrap().submitting);
     assert!(app.status_message.contains("Retrying typed permission"));
@@ -2820,7 +2818,7 @@ async fn missing_interaction_discriminator_never_downgrades_to_legacy_response()
         app.pending_question.as_ref().map(|question| &question.kind),
         Some(ActiveQuestionKind::PermissionUnavailable { .. })
     ));
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(app.answer_task.is_none());
     assert!(!app.pending_question.as_ref().unwrap().submitting);
 }
@@ -2840,7 +2838,7 @@ async fn child_requested_signal_is_non_actionable_until_snapshot_hydrates_genera
     let ui_id = app.pending_question.as_ref().unwrap().ui_id.clone();
     assert!(app.pending_question.as_ref().unwrap().identity_syncing);
 
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(!app.pending_question.as_ref().unwrap().submitting);
     let epoch = app.child_approval_snapshot_epoch;
     app.handle_event(AppEvent::ChildApprovalSnapshotLoaded {
@@ -2857,9 +2855,7 @@ async fn child_requested_signal_is_non_actionable_until_snapshot_hydrates_genera
                 ChildApprovalState::Pending,
             )],
         )),
-    })
-    .await
-    .unwrap();
+    });
 
     let question = app.pending_question.as_ref().unwrap();
     assert_eq!(question.ui_id, ui_id);
@@ -2897,7 +2893,7 @@ async fn legacy_changed_zero_identity_is_non_actionable_until_snapshot_hydrates_
 
     let ui_id = app.pending_question.as_ref().unwrap().ui_id.clone();
     assert!(app.pending_question.as_ref().unwrap().identity_syncing);
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(app.answer_task.is_none());
     assert!(!app.pending_question.as_ref().unwrap().submitting);
 
@@ -2916,9 +2912,7 @@ async fn legacy_changed_zero_identity_is_non_actionable_until_snapshot_hydrates_
                 ChildApprovalState::Pending,
             )],
         )),
-    })
-    .await
-    .unwrap();
+    });
 
     let question = app.pending_question.as_ref().unwrap();
     assert_eq!(question.ui_id, ui_id);
@@ -2983,9 +2977,7 @@ async fn older_child_snapshot_revision_cannot_erase_newer_pending_state() {
                 ChildApprovalState::Pending,
             )],
         )),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_some());
 
     app.child_approval_snapshot_epoch = 5;
@@ -2993,9 +2985,7 @@ async fn older_child_snapshot_revision_cannot_erase_newer_pending_state() {
         epoch: 5,
         session_id: "parent-1".to_string(),
         result: Ok(child_snapshot(9, Vec::new())),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.child_approval_revision, 10);
     assert!(matches!(
         &app.pending_question.as_ref().unwrap().kind,
@@ -3101,9 +3091,7 @@ async fn parent_question_keeps_child_queued_until_parent_answer_completes() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "completed".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(matches!(
         &app.pending_question.as_ref().unwrap().kind,
         ActiveQuestionKind::ChildApproval(child) if child.child_session_id == "child-1"
@@ -3140,9 +3128,7 @@ async fn child_404_reconciles_snapshot_instead_of_retrying_a_stale_modal() {
             reqwest::StatusCode::NOT_FOUND,
             r#"{"delivered":false}"#.to_string(),
         )),
-    })
-    .await
-    .unwrap();
+    });
     let question = app.pending_question.as_ref().unwrap();
     assert!(!question.submitting);
     assert!(question.error.as_deref().unwrap().contains("refreshing"));
@@ -3152,9 +3138,7 @@ async fn child_404_reconciles_snapshot_instead_of_retrying_a_stale_modal() {
         epoch: snapshot_epoch,
         session_id: "parent-1".to_string(),
         result: Ok(child_snapshot(9, Vec::new())),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     assert!(app.pending_child_approvals.is_empty());
 }
@@ -3192,9 +3176,7 @@ async fn reconnect_reconciles_a_generic_event_into_the_exact_typed_request() {
             proposed_file_change: None,
             tool_arguments_truncated: false,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let question = app.pending_question.as_ref().unwrap();
     assert_eq!(
@@ -3231,9 +3213,7 @@ async fn child_approval_from_an_old_parent_cannot_cross_a_session_switch() {
         session_id: "parent-new".to_string(),
         epoch: 0,
         result: Ok(opened(Vec::new())),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("parent-new"));
     assert!(app.pending_question.is_none());
 
@@ -3242,9 +3222,7 @@ async fn child_approval_from_an_old_parent_cannot_cross_a_session_switch() {
         identity: old_identity,
         answer: "Approve child action".to_string(),
         result: Ok(AnswerSubmissionOutcome::ChildApproval),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_sse_event(AgentEvent::ChildApprovalChanged {
         parent_session_id: "parent-old".to_string(),
         child_session_id: "child-old".to_string(),
@@ -3284,8 +3262,7 @@ async fn global_allow_create_and_edit_require_independent_exact_confirmation() {
         PermissionEditorMode::Create,
         serde_json::to_string_pretty(&created).unwrap(),
     );
-    app.handle_permission_editor_key(key(KeyCode::F(2)))
-        .unwrap();
+    app.handle_permission_editor_key(key(KeyCode::F(2)));
     assert!(app.permission_rule_confirm.is_some());
     assert!(!app.permission_editor.as_ref().unwrap().submitting);
     let confirm = app.permission_rule_confirm.as_ref().unwrap();
@@ -3340,9 +3317,7 @@ async fn global_allow_create_and_edit_require_independent_exact_confirmation() {
         },
         serde_json::to_string_pretty(&edited).unwrap(),
     );
-    edit_app
-        .handle_permission_editor_key(key(KeyCode::F(2)))
-        .unwrap();
+    edit_app.handle_permission_editor_key(key(KeyCode::F(2)));
     assert!(edit_app.permission_rule_confirm.is_some());
     assert!(!edit_app.permission_editor.as_ref().unwrap().submitting);
 }
@@ -3378,9 +3353,7 @@ async fn permission_policy_409_preserves_draft_and_session_412_requires_reconfir
     app.handle_event(AppEvent::PermissionRuleSaved {
         epoch: 12,
         result: Err(crate::api::PermissionMutationFailure::test_conflict()),
-    })
-    .await
-    .unwrap();
+    });
     let editor = app.permission_editor.as_ref().expect("draft remains open");
     assert_eq!(editor.textarea.lines().join("\n"), draft);
     assert!(!editor.submitting);
@@ -3405,9 +3378,7 @@ async fn permission_policy_409_preserves_draft_and_session_412_requires_reconfir
         epoch: 21,
         session_id: "permission-session".to_string(),
         result: Err(crate::api::SessionMutationFailure::test_conflict(8)),
-    })
-    .await
-    .unwrap();
+    });
     let confirm = app
         .permission_mode_confirm
         .as_ref()
@@ -3448,9 +3419,7 @@ async fn permission_policy_loads_are_epoch_guarded_and_revision_monotonic() {
                 "/stale",
             )],
         )),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(
         app.config.permissions.selected_rule().unwrap().id,
         "current"
@@ -3467,9 +3436,7 @@ async fn permission_policy_loads_are_epoch_guarded_and_revision_monotonic() {
                 "/stale",
             )],
         )),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(
         app.config.permissions.snapshot.as_ref().unwrap().revision,
         10
@@ -3486,9 +3453,7 @@ async fn permission_policy_loads_are_epoch_guarded_and_revision_monotonic() {
                 "/workspace/new",
             )],
         )),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(
         app.config.permissions.snapshot.as_ref().unwrap().revision,
         11
@@ -3519,9 +3484,7 @@ async fn delete_conflict_closes_confirmation_and_reopen_uses_full_current_rule()
     app.handle_event(AppEvent::PermissionRuleDeleted {
         rule_id: "rule-1".to_string(),
         result: Err(crate::api::PermissionMutationFailure::test_conflict()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.permission_delete.is_none());
 
     let current = permission_rule(
@@ -3576,9 +3539,7 @@ async fn permission_mode_confirmation_is_invalidated_on_session_switch_and_new_s
         session_id: "new-session".to_string(),
         epoch: 0,
         result: Ok(opened(Vec::new())),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("new-session"));
     assert!(app.permission_mode_confirm.is_none());
     assert_ne!(app.permission_mode_epoch, 12);
@@ -3606,36 +3567,28 @@ async fn option_navigation_and_custom_toggle() {
     let mut app = app_with_question(vec!["Approve", "Deny"]);
 
     // Down moves the selection, clamped; Up moves back, clamped at 0.
-    app.handle_question_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Down));
     assert_eq!(app.pending_question.as_ref().unwrap().selected, 1);
-    app.handle_question_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Down));
     assert_eq!(app.pending_question.as_ref().unwrap().selected, 1); // clamped
-    app.handle_question_key(key(KeyCode::Up)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Up));
     assert_eq!(app.pending_question.as_ref().unwrap().selected, 0);
 
     // `c` switches to free-text; typing fills the buffer; Esc returns to options.
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     assert!(app.pending_question.as_ref().unwrap().custom.is_some());
-    app.handle_question_key(key(KeyCode::Char('h')))
-        .await
-        .unwrap();
-    app.handle_question_key(key(KeyCode::Char('i')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('h')));
+    app.handle_question_key(key(KeyCode::Char('i')));
     assert_eq!(
         app.pending_question.as_ref().unwrap().custom.as_deref(),
         Some("hi")
     );
-    app.handle_question_key(key(KeyCode::Backspace))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Backspace));
     assert_eq!(
         app.pending_question.as_ref().unwrap().custom.as_deref(),
         Some("h")
     );
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Esc));
     assert!(app.pending_question.as_ref().unwrap().custom.is_none());
 }
 
@@ -3646,7 +3599,7 @@ async fn submitting_without_matching_session_keeps_the_question() {
     let mut app = app_with_question(vec!["Approve", "Deny"]);
     app.chat.session_id = None;
     assert!(app.chat.session_id.is_none());
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(app.pending_question.is_some());
     assert!(!app.pending_question.as_ref().unwrap().submitting);
     assert!(app
@@ -3660,9 +3613,7 @@ async fn closed_questions_never_expose_custom_input() {
     let mut app = app_with_question(vec!["One"]);
     app.pending_question.as_mut().unwrap().allow_custom = false;
 
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
 
     assert!(app.pending_question.as_ref().unwrap().custom.is_none());
 
@@ -3767,21 +3718,15 @@ async fn numeric_jump_reaches_and_submits_option_beyond_nine() {
         "",
     ));
 
-    app.handle_question_key(key(KeyCode::Char('g')))
-        .await
-        .unwrap();
-    app.handle_question_key(key(KeyCode::Char('1')))
-        .await
-        .unwrap();
-    app.handle_question_key(key(KeyCode::Char('2')))
-        .await
-        .unwrap();
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Char('g')));
+    app.handle_question_key(key(KeyCode::Char('1')));
+    app.handle_question_key(key(KeyCode::Char('2')));
+    app.handle_question_key(key(KeyCode::Enter));
     assert_eq!(app.pending_question.as_ref().unwrap().selected, 11);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     let event = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
         .await
         .unwrap()
@@ -3803,13 +3748,9 @@ async fn numeric_jump_reaches_and_submits_option_beyond_nine() {
 #[tokio::test]
 async fn duplicate_labels_remain_distinct_ordered_choices() {
     let mut app = app_with_question(vec!["Same", "Same", "Other"]);
-    app.handle_question_key(key(KeyCode::Char('g')))
-        .await
-        .unwrap();
-    app.handle_question_key(key(KeyCode::Char('2')))
-        .await
-        .unwrap();
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Char('g')));
+    app.handle_question_key(key(KeyCode::Char('2')));
+    app.handle_question_key(key(KeyCode::Enter));
 
     let question = app.pending_question.as_ref().unwrap();
     assert_eq!(question.options.len(), 3);
@@ -3911,7 +3852,7 @@ async fn inspector_scroll_normalizes_after_terminal_width_increases() {
         .get();
     assert!(wide_max < narrow_max);
 
-    app.handle_question_key(key(KeyCode::Up)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Up));
     assert_eq!(
         app.pending_question.as_ref().unwrap().inspect_scroll,
         wide_max.saturating_sub(1)
@@ -3921,16 +3862,12 @@ async fn inspector_scroll_normalizes_after_terminal_width_increases() {
 #[tokio::test]
 async fn replay_preserves_draft_selection_and_submission_state() {
     let mut app = app_with_question(vec!["A", "B"]);
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     for ch in "draft".chars() {
-        app.handle_question_key(key(KeyCode::Char(ch)))
-            .await
-            .unwrap();
+        app.handle_question_key(key(KeyCode::Char(ch)));
     }
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
-    app.handle_question_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Esc));
+    app.handle_question_key(key(KeyCode::Down));
     app.pending_question.as_mut().unwrap().submitting = true;
     let epoch = app.answer_epoch;
 
@@ -4002,7 +3939,7 @@ fn question_ui_identity_survives_protocol_identity_hydration() {
 #[tokio::test]
 async fn replay_of_a_dismissed_question_keeps_it_dismissed() {
     let mut app = app_with_question(vec!["A", "B"]);
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Esc));
     assert!(app.pending_question.is_none());
 
     app.handle_sse_event(AgentEvent::NeedClarification {
@@ -4024,7 +3961,7 @@ async fn replay_of_a_dismissed_question_keeps_it_dismissed() {
 #[tokio::test]
 async fn a_new_question_discards_the_old_dismissed_cache() {
     let mut app = app_with_question(vec!["Old"]);
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Esc));
 
     app.handle_sse_event(AgentEvent::NeedClarification {
         question: "New question".to_string(),
@@ -4045,9 +3982,7 @@ async fn a_new_question_discards_the_old_dismissed_cache() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "started".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     assert!(app.dismissed_question.is_none());
 
@@ -4079,9 +4014,7 @@ async fn reopen_question(app: &mut App, second_option: &str, tool_call_id: &str)
             truncated: false,
             total_message_count: 0,
         }),
-    })
-    .await
-    .unwrap();
+    });
     app.opening_session_id = Some("sess-1".to_string());
     app.handle_event(AppEvent::SessionOpened {
         session_id: "sess-1".to_string(),
@@ -4112,21 +4045,15 @@ async fn reopen_question(app: &mut App, second_option: &str, tool_call_id: &str)
             truncated: false,
             total_message_count: 0,
         }),
-    })
-    .await
-    .unwrap();
+    });
 }
 
 #[tokio::test]
 async fn custom_draft_survives_session_switch_and_reconnect() {
     let mut app = app_with_question(vec!["A", "B"]);
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     for ch in "keep me".chars() {
-        app.handle_question_key(key(KeyCode::Char(ch)))
-            .await
-            .unwrap();
+        app.handle_question_key(key(KeyCode::Char(ch)));
     }
 
     reopen_question(&mut app, "B", "tool-1").await;
@@ -4135,9 +4062,7 @@ async fn custom_draft_survives_session_switch_and_reconnect() {
         app.pending_question.as_ref().unwrap().custom_draft,
         "keep me"
     );
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     assert_eq!(
         app.pending_question.as_ref().unwrap().custom.as_deref(),
         Some("keep me")
@@ -4150,13 +4075,9 @@ async fn legacy_custom_draft_migrates_after_exact_pending_identity_arrives() {
     let legacy = app.pending_question.as_mut().unwrap();
     legacy.tool_call_id = None;
     legacy.identity_syncing = true;
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     for ch in "保留这个答案".chars() {
-        app.handle_question_key(key(KeyCode::Char(ch)))
-            .await
-            .unwrap();
+        app.handle_question_key(key(KeyCode::Char(ch)));
     }
 
     reopen_question(&mut app, "B", "tool-1").await;
@@ -4228,9 +4149,7 @@ async fn stale_pending_fetch_cannot_replace_another_session_question() {
             interaction_kind: Some(PendingInteractionKind::Clarification),
             ..Default::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.pending_question.as_ref().unwrap().identity(), original);
 }
@@ -4474,7 +4393,7 @@ async fn sse_clarification_stays_visible_and_owns_input_over_config_editor() {
 
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.pending_question.as_ref().unwrap().submitting);
     assert!(app.pending_question.as_ref().unwrap().identity_syncing);
     assert!(app.config_editor.is_some(), "editor draft stays suspended");
@@ -4494,7 +4413,7 @@ async fn submit_dispatches_async_and_sets_in_flight() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
 
     // The modal stays open, marked in flight — NOT cleared synchronously
     // (the old inline-await path cleared it only after the server reply).
@@ -4504,10 +4423,10 @@ async fn submit_dispatches_async_and_sets_in_flight() {
 
     // While in flight, every key is swallowed: navigation is frozen, a
     // repeated Enter is a no-op, and Esc cannot dismiss the modal.
-    app.handle_question_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Down));
     assert_eq!(app.pending_question.as_ref().unwrap().selected, 0);
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
+    app.handle_question_key(key(KeyCode::Esc));
     assert!(
         app.pending_question.is_some(),
         "Esc is disabled while submitting"
@@ -4547,7 +4466,7 @@ async fn stale_epoch_answer_response_is_discarded() {
     app.event_tx = Some(tx);
 
     // Submit → the in-flight POST carries this epoch.
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     let stale_epoch = app.answer_epoch;
     let stale_identity = question_identity(&app);
 
@@ -4571,9 +4490,7 @@ async fn stale_epoch_answer_response_is_discarded() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "started".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let q = app.pending_question.as_ref().expect("new question stays");
     assert_eq!(q.question, "Second question?");
@@ -4584,7 +4501,7 @@ async fn stale_epoch_answer_response_is_discarded() {
     );
 
     // Session switch / run finalization also supersede an in-flight answer.
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     let stale_epoch = app.answer_epoch;
     let stale_identity = question_identity(&app);
     app.finalize_streaming();
@@ -4596,9 +4513,7 @@ async fn stale_epoch_answer_response_is_discarded() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "started".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(!app.chat.streaming, "answer for a finalized run discarded");
 }
 
@@ -4650,9 +4565,7 @@ async fn reused_permission_request_id_isolated_by_generation() {
                 auto_resume_status: None,
             },
         )),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(question_identity(&app), current_identity);
     assert!(app.pending_question.is_some());
@@ -4668,7 +4581,7 @@ async fn failed_submit_restores_question_and_notifies() {
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(app.pending_question.as_ref().unwrap().submitting);
     let identity = question_identity(&app);
 
@@ -4677,9 +4590,7 @@ async fn failed_submit_restores_question_and_notifies() {
         identity,
         answer: "Approve".to_string(),
         result: Err(crate::api::RespondFailure::unavailable("boom")),
-    })
-    .await
-    .unwrap();
+    });
 
     let q = app
         .pending_question
@@ -4692,7 +4603,7 @@ async fn failed_submit_restores_question_and_notifies() {
     assert!(last.text.contains("boom"));
 
     // And a retry dispatches again.
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     assert!(app.pending_question.as_ref().unwrap().submitting);
 }
 
@@ -4712,9 +4623,7 @@ async fn stale_answer_rejection_refreshes_the_authoritative_question() {
             reqwest::StatusCode::CONFLICT,
             "pending question changed".to_string(),
         )),
-    })
-    .await
-    .unwrap();
+    });
     let refresh_epoch = app.answer_epoch;
     assert!(app.pending_question.as_ref().unwrap().submitting);
 
@@ -4733,9 +4642,7 @@ async fn stale_answer_rejection_refreshes_the_authoritative_question() {
             interaction_kind: Some(PendingInteractionKind::Clarification),
             ..PendingQuestion::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let question = app.pending_question.as_ref().unwrap();
     assert_eq!(question.tool_call_id.as_deref(), Some("tool-2"));
@@ -4759,9 +4666,7 @@ async fn consumed_answer_rejection_closes_the_stale_modal() {
             reqwest::StatusCode::BAD_REQUEST,
             "no pending question".to_string(),
         )),
-    })
-    .await
-    .unwrap();
+    });
     let refresh_epoch = app.answer_epoch;
 
     app.handle_event(AppEvent::PendingQuestionRefreshed {
@@ -4769,9 +4674,7 @@ async fn consumed_answer_rejection_closes_the_stale_modal() {
         epoch: refresh_epoch,
         identity,
         result: Ok(PendingQuestion::default()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.pending_question.is_none());
     assert!(app.status_message.contains("no longer exists"));
@@ -4788,7 +4691,7 @@ async fn successful_submit_applies_auto_resume_gate() {
     app.chat.session_id = Some("sess-1".to_string());
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     let identity = question_identity(&app);
     app.handle_event(AppEvent::AnswerSubmitted {
         epoch: app.answer_epoch,
@@ -4797,9 +4700,7 @@ async fn successful_submit_applies_auto_resume_gate() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "started".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none(), "modal clears on success");
     assert!(app.chat.streaming, "resuming run keeps the spinner on");
     assert!(app.status_message.contains("resuming"));
@@ -4810,7 +4711,7 @@ async fn successful_submit_applies_auto_resume_gate() {
     app.chat.session_id = Some("sess-1".to_string());
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     let identity = question_identity(&app);
     app.handle_event(AppEvent::AnswerSubmitted {
         epoch: app.answer_epoch,
@@ -4819,9 +4720,7 @@ async fn successful_submit_applies_auto_resume_gate() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "completed".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     assert!(!app.chat.streaming, "non-resuming status must not spin");
 }
@@ -4855,9 +4754,7 @@ async fn connected_reconciliation_cannot_erase_in_flight_completed_answer() {
         epoch,
         reconcile_epoch: 9,
         result: Ok(PendingQuestion::default()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_some());
     assert_eq!(app.answer_epoch, epoch);
 
@@ -4868,9 +4765,7 @@ async fn connected_reconciliation_cannot_erase_in_flight_completed_answer() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "completed".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     assert!(!app.chat.streaming);
     assert_eq!(app.status_message, "Answered: Approve (completed)");
@@ -4928,16 +4823,12 @@ async fn legacy_question_cannot_submit_until_exact_identity_is_reconciled() {
     .unwrap();
     assert!(app.pending_question.as_ref().unwrap().identity_syncing);
 
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     for character in "草稿🙂".chars() {
-        app.handle_question_key(key(KeyCode::Char(character)))
-            .await
-            .unwrap();
+        app.handle_question_key(key(KeyCode::Char(character)));
     }
 
-    app.handle_question_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Enter));
     let unresolved = app.pending_question.as_ref().unwrap();
     assert!(!unresolved.submitting);
     assert_eq!(unresolved.custom.as_deref(), Some("草稿🙂"));
@@ -4969,9 +4860,7 @@ async fn legacy_question_cannot_submit_until_exact_identity_is_reconciled() {
             interaction_kind: Some(PendingInteractionKind::Clarification),
             ..PendingQuestion::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let resolved = app.pending_question.as_ref().unwrap();
     assert_eq!(resolved.tool_call_id.as_deref(), Some("call-exact"));
@@ -4985,7 +4874,7 @@ async fn legacy_question_cannot_submit_until_exact_identity_is_reconciled() {
         .await
         .expect("answer result must return")
         .expect("event channel must stay open");
-    app.handle_event(submitted).await.unwrap();
+    app.handle_event(submitted);
     assert!(app.pending_question.is_none());
     server.await.unwrap();
 }
@@ -5062,7 +4951,7 @@ async fn stopping_aborts_answer_waiting_for_sse_before_it_can_post() {
             ..
         } if session_id == "sess-1"
     ));
-    app.handle_event(stop_finished).await.unwrap();
+    app.handle_event(stop_finished);
     assert!(!app.chat.streaming);
     assert!(app.pending_question.is_none());
     server.await.unwrap();
@@ -5244,7 +5133,7 @@ async fn finish_selected_loop_get(app: &mut App, rx: &mut mpsc::UnboundedReceive
         event,
         AppEvent::SelectedSessionLoopStatusLoaded { .. }
     ));
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
 }
 
 #[tokio::test]
@@ -5292,7 +5181,7 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
     let initially = render(&app, 60);
     assert!(initially.contains("l loop status"), "{initially}");
     assert!(!initially.contains("Checking loop status"));
-    app.handle_key(key(KeyCode::Char('l'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('l')));
     let mut first = expect_selected_loop_get(&listener, "project%2Freview").await;
     for width in [60, 80, 120] {
         assert!(render(&app, width).contains("Checking loop status…"));
@@ -5306,9 +5195,7 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
             KeyCode::Char('l'),
             KeyModifiers::empty(),
             kind,
-        ))
-        .await
-        .unwrap();
+        ));
     }
     respond_test_http(
             &mut first,
@@ -5337,7 +5224,7 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
         }
     }
 
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
     assert!(app.selected_session_loop_status().is_none());
     app.set_keymap(
             Keymap::from_json(
@@ -5347,9 +5234,9 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
             None,
         );
     assert!(render(&app, 60).contains("F8 loop status"));
-    app.handle_key(key(KeyCode::Char('l'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('l')));
     assert!(app.selected_session_loop_status().is_none());
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
+    app.handle_key(key(KeyCode::F(8)));
     let mut second = expect_selected_loop_get(&listener, "build").await;
     respond_test_http(
             &mut second,
@@ -5366,7 +5253,7 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
         assert!(!frame.contains("Iteration 12"));
     }
 
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
+    app.handle_key(key(KeyCode::F(8)));
     let mut legacy = expect_selected_loop_get(&listener, "build").await;
     respond_test_http(
         &mut legacy,
@@ -5379,7 +5266,7 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
     assert!(frame.contains("Selected · Loop paused"));
     assert!(!frame.contains("Adaptive") && !frame.contains("Iteration"));
 
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
+    app.handle_key(key(KeyCode::F(8)));
     let mut absent = expect_selected_loop_get(&listener, "build").await;
     respond_test_http(
         &mut absent,
@@ -5390,7 +5277,7 @@ async fn selected_session_loop_status_key_queries_only_selected_row_and_renders(
     finish_selected_loop_get(&mut app, &mut rx).await;
     assert!(render(&app, 60).contains("No session loop"));
 
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
+    app.handle_key(key(KeyCode::F(8)));
     let mut third = expect_selected_loop_get(&listener, "build").await;
     let body = "fixture error must remain hidden";
     third
@@ -5441,9 +5328,9 @@ async fn selected_session_loop_status_discards_out_of_order_same_row_after_navig
     app.sessions.page_limit = 2;
     app.sessions.next_offset = Some(2);
 
-    app.handle_key(key(KeyCode::Char('l'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('l')));
     let mut stale = expect_selected_loop_get(&listener, "first").await;
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
     assert_eq!(app.sessions.selected_id(), Some("second"));
     assert!(app.selected_session_loop_status().is_none());
     app.handle_mouse(MouseEvent {
@@ -5455,7 +5342,7 @@ async fn selected_session_loop_status_discards_out_of_order_same_row_after_navig
     assert_eq!(app.sessions.selected_id(), Some("first"));
     assert!(app.selected_session_loop_status().is_none());
 
-    app.handle_key(key(KeyCode::Char('l'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('l')));
     let mut fresh = expect_selected_loop_get(&listener, "first").await;
     respond_test_http(
             &mut stale,
@@ -5475,7 +5362,7 @@ async fn selected_session_loop_status_discards_out_of_order_same_row_after_navig
         )
         .await;
     finish_selected_loop_get(&mut app, &mut rx).await;
-    app.handle_key(key(KeyCode::Up)).await.unwrap();
+    app.handle_key(key(KeyCode::Up));
     let confirmed = app.sessions.loop_lookup.take().unwrap();
     assert!(matches!(
         confirmed.status,
@@ -5495,7 +5382,7 @@ async fn selected_session_loop_status_discards_out_of_order_same_row_after_navig
             status: SessionListLoopStatus::Available(None),
         });
         assert!(app.selected_session_loop_status().is_some());
-        app.handle_key(key(code)).await.unwrap();
+        app.handle_key(key(code));
         assert!(
             app.sessions.loop_lookup.is_none(),
             "lookup survived {code:?}"
@@ -5518,9 +5405,7 @@ async fn loaded_event_applies_to_state_and_clears_loading() {
             offset: 0,
             next_offset: None,
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(!app.sessions.loading, "loading flag must clear");
     assert_eq!(app.sessions.sessions.len(), 1);
     assert_eq!(app.sessions.total, 1);
@@ -5533,9 +5418,7 @@ async fn loaded_event_applies_to_state_and_clears_loading() {
     app.handle_event(AppEvent::SessionsLoaded {
         observation_epoch: 2,
         result: Err("boom".into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(!app.sessions.loading);
     assert_eq!(app.sessions.error.as_deref(), Some("boom"));
 }
@@ -5555,9 +5438,7 @@ async fn sessions_list_drops_an_older_response_that_finishes_last() {
             offset: 0,
             next_offset: None,
         }),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_event(AppEvent::SessionsLoaded {
         observation_epoch: 1,
         result: Ok(ListSessionsEnvelope {
@@ -5567,9 +5448,7 @@ async fn sessions_list_drops_an_older_response_that_finishes_last() {
             offset: 0,
             next_offset: None,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.sessions.sessions.len(), 1);
     assert_eq!(app.sessions.sessions[0].id, "new");
@@ -5593,33 +5472,25 @@ async fn sessions_paging_keys_respect_next_offset_and_clamp() {
 
     // No event_tx wired (tests construct App directly), so `load_tab_data`
     // is a no-op past the state mutation — enough to assert the key logic.
-    app.handle_sessions_key(k(KeyCode::Char(']')))
-        .await
-        .unwrap();
+    app.handle_sessions_key(k(KeyCode::Char(']')));
     assert_eq!(app.sessions.offset, 2, "] advances by the reported page");
     assert_eq!(app.sessions.selected, 0, "selection resets on page change");
 
     // On the last page (`next_offset` is `None`), `]` is a no-op.
     app.sessions.next_offset = None;
     app.sessions.selected = 1;
-    app.handle_sessions_key(k(KeyCode::Char(']')))
-        .await
-        .unwrap();
+    app.handle_sessions_key(k(KeyCode::Char(']')));
     assert_eq!(app.sessions.offset, 2, "] does nothing past the last page");
     assert_eq!(app.sessions.selected, 1, "no page change, no reset");
 
     // `[` steps back by a full page.
-    app.handle_sessions_key(k(KeyCode::Char('[')))
-        .await
-        .unwrap();
+    app.handle_sessions_key(k(KeyCode::Char('[')));
     assert_eq!(app.sessions.offset, 0);
     assert_eq!(app.sessions.selected, 0);
 
     // Already at offset 0: `[` clamps and does not go negative (saturating).
     app.sessions.selected = 1;
-    app.handle_sessions_key(k(KeyCode::Char('[')))
-        .await
-        .unwrap();
+    app.handle_sessions_key(k(KeyCode::Char('[')));
     assert_eq!(app.sessions.offset, 0);
     assert_eq!(
         app.sessions.selected, 1,
@@ -5637,18 +5508,18 @@ async fn sessions_delete_opens_confirm_modal_and_cancel_clears_it() {
     app.sessions.sessions = vec![bare_session("s1")];
     app.sessions.selected = 0;
 
-    app.handle_key(k(KeyCode::Char('d'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('d')));
     assert_eq!(
         app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
         Some("s1")
     );
 
     // While the modal is open, keys route to it — not tab switching.
-    app.handle_key(k(KeyCode::Char('1'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('1')));
     assert_eq!(app.tab, Tab::Sessions, "digit must not switch tabs");
     assert!(app.pending_delete.is_some());
 
-    app.handle_key(k(KeyCode::Esc)).await.unwrap();
+    app.handle_key(k(KeyCode::Esc));
     assert!(app.pending_delete.is_none(), "Esc cancels");
 }
 
@@ -5660,7 +5531,7 @@ async fn sessions_delete_confirm_clears_modal() {
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.pending_delete = Some(("s1".to_string(), "My session".to_string()));
-    app.handle_key(k(KeyCode::Char('y'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('y')));
     assert!(app.pending_delete.is_none());
 }
 
@@ -5690,9 +5561,7 @@ async fn successful_delete_of_active_session_resets_server_backed_chat_state() {
         session_id: "active".to_string(),
         result: Ok(()),
         session_picker_epoch: None,
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.deleting_session_id.is_none());
     assert!(app.chat.session_id.is_none());
@@ -5730,9 +5599,7 @@ async fn successful_delete_of_opening_non_active_session_preserves_current_chat(
         session_id: "delete-me".to_string(),
         result: Ok(()),
         session_picker_epoch: None,
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.deleting_session_id.is_none());
     assert!(app.opening_session_id.is_none());
@@ -5743,9 +5610,7 @@ async fn successful_delete_of_opening_non_active_session_preserves_current_chat(
         session_id: "delete-me".to_string(),
         epoch: 0,
         result: Ok(opened(vec![asst_msg("must stay stale")])),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("active"));
     assert_eq!(app.chat.messages[0].content, "keep transcript");
 }
@@ -5759,9 +5624,7 @@ async fn active_session_delete_is_blocked_while_chat_is_streaming() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     app.event_tx = Some(event_tx);
 
-    app.handle_delete_confirm_key(key(KeyCode::Enter))
-        .await
-        .unwrap();
+    app.handle_delete_confirm_key(key(KeyCode::Enter));
 
     assert!(app.pending_delete.is_none());
     assert!(app.deleting_session_id.is_none());
@@ -5778,7 +5641,7 @@ async fn enter_keeps_draft_while_active_session_delete_is_in_flight() {
         app.chat.textarea.input(key(KeyCode::Char(character)));
     }
 
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
 
     assert_eq!(app.chat.textarea.lines().join("\n"), "keep me");
     assert!(app.chat.messages.is_empty());
@@ -5796,15 +5659,11 @@ async fn help_is_suppressed_but_full_log_opens_over_a_modal() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.pending_delete = Some(("s1".to_string(), "My session".to_string()));
 
-    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()));
     assert!(!app.help_visible, "F1 must not open help over a modal");
     assert!(app.pending_delete.is_some(), "the modal must stay open");
 
-    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
     assert!(
         app.notifications_visible,
         "Ctrl+L must expose full clipped values over a modal"
@@ -5831,9 +5690,7 @@ async fn help_is_suppressed_but_full_log_opens_over_a_modal() {
         app.key_hint(ActionContext::Notifications, ActionId::Cancel)
     )));
 
-    app.handle_event(AppEvent::Key(key(KeyCode::Esc)))
-        .await
-        .unwrap();
+    app.handle_event(AppEvent::Key(key(KeyCode::Esc)));
     assert!(!app.notifications_visible);
     assert!(app.pending_delete.is_some());
     terminal
@@ -5858,9 +5715,7 @@ async fn ctrl_c_preempts_help_and_full_log() {
         app.handle_event(AppEvent::Key(KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
-        )))
-        .await
-        .unwrap();
+        )));
         assert!(!app.running, "overlay must not trap Ctrl+C");
     }
 }
@@ -5870,21 +5725,17 @@ async fn too_small_screen_ctrl_c_quits_once_even_with_hidden_streaming_overlay()
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.chat.streaming = true;
     app.help_visible = true;
-    app.handle_event(AppEvent::Resize(50, 15)).await.unwrap();
+    app.handle_event(AppEvent::Resize(50, 15));
     app.handle_event(AppEvent::Key(KeyEvent::new_with_kind(
         KeyCode::Char('c'),
         KeyModifiers::CONTROL,
         KeyEventKind::Repeat,
-    )))
-    .await
-    .unwrap();
+    )));
     assert!(app.running, "held-key repeat must not quit the TUI");
     app.handle_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('c'),
         KeyModifiers::CONTROL,
-    )))
-    .await
-    .unwrap();
+    )));
     assert!(!app.running);
 }
 
@@ -5932,11 +5783,9 @@ fn mouse_wheel_scrolls_chat() {
 async fn below_minimum_size_blocks_input_but_keeps_background_state_live() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
-    app.handle_event(AppEvent::Resize(50, 15)).await.unwrap();
+    app.handle_event(AppEvent::Resize(50, 15));
 
-    app.handle_event(AppEvent::Key(key(KeyCode::Char('3'))))
-        .await
-        .unwrap();
+    app.handle_event(AppEvent::Key(key(KeyCode::Char('3'))));
     assert_eq!(app.tab, Tab::Chat);
     assert_eq!(app.chat.textarea.lines().join("\n"), "");
 
@@ -5944,9 +5793,7 @@ async fn below_minimum_size_blocks_input_but_keeps_background_state_live() {
         outcome: Err("background failure remains visible".to_string()),
         reload_tab: false,
         session_picker_epoch: None,
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.status_message, "background failure remains visible");
     assert_eq!(app.notifications.len(), 1);
 }
@@ -6032,16 +5879,16 @@ async fn schedule_form_captures_keys_through_handle_key() {
 
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Schedules;
-    app.handle_key(k(KeyCode::Char('n'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('n')));
     assert!(app.schedule_form.is_some(), "`n` opens the form");
 
     // A digit must be typed into the focused field, not switch to tab N.
-    app.handle_key(k(KeyCode::Char('1'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('1')));
     assert_eq!(app.tab, Tab::Schedules, "digit must not switch tabs");
     assert_eq!(app.schedule_form.as_ref().unwrap().name, "1");
 
     // Tab must advance the form field, not switch app tab.
-    app.handle_key(k(KeyCode::Tab)).await.unwrap();
+    app.handle_key(k(KeyCode::Tab));
     assert_eq!(app.tab, Tab::Schedules, "Tab must not switch tabs");
     assert_eq!(app.schedule_form.as_ref().unwrap().field, 1);
 }
@@ -6080,12 +5927,12 @@ async fn schedule_run_now_shows_an_unconfirmed_outcome_without_resubmitting() {
     app.schedules.schedules.push(Schedule::from_view(
         serde_json::from_value(serde_json::json!({"id":"review","name":"Review"})).unwrap(),
     ));
-    app.handle_key(key(KeyCode::Char('r'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('r')));
     let outcome = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(outcome).await.unwrap();
+    app.handle_event(outcome);
     assert_eq!(
         app.status_message,
         "Could not confirm Run Now. Check Recent runs before trying again."
@@ -6129,21 +5976,21 @@ async fn schedule_form_posts_weekly_schedule_from_keyboard_input() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
     app.tab = Tab::Schedules;
-    app.handle_key(key(KeyCode::Char('n'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('n')));
     for character in "Study".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
-    app.handle_key(key(KeyCode::Tab)).await.unwrap();
+    app.handle_key(key(KeyCode::Tab));
     for _ in 0..4 {
-        app.handle_key(key(KeyCode::Right)).await.unwrap();
+        app.handle_key(key(KeyCode::Right));
     }
     for input in ["08:30", "Mon,Fri", "Check the log"] {
-        app.handle_key(key(KeyCode::Tab)).await.unwrap();
+        app.handle_key(key(KeyCode::Tab));
         for character in input.chars() {
-            app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+            app.handle_key(key(KeyCode::Char(character)));
         }
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
 
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -6172,7 +6019,7 @@ async fn schedule_form_previews_and_posts_the_same_once_utc_instant() {
 
     async fn type_field(app: &mut App, text: &str) {
         for character in text.chars() {
-            app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+            app.handle_key(key(KeyCode::Char(character)));
         }
     }
 
@@ -6192,18 +6039,18 @@ async fn schedule_form_previews_and_posts_the_same_once_utc_instant() {
     selected.project_id = Some(PROJECT_ID.into());
     app.sessions.sessions.push(selected);
 
-    app.handle_key(key(KeyCode::Char('n'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('n')));
     let cron = schedule_editor_preview_at_width(&app, "ONCE_CREATE", "CRON", 60);
     assert!(!cron.contains("UTC trigger"));
     assert!(!cron.contains(LATE_PICKUP));
     type_field(&mut app, NAME).await;
-    app.handle_key(key(KeyCode::Tab)).await.unwrap();
-    app.handle_key(key(KeyCode::Right)).await.unwrap();
-    app.handle_key(key(KeyCode::Tab)).await.unwrap();
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Tab));
     type_field(&mut app, &past).await;
-    app.handle_key(key(KeyCode::Tab)).await.unwrap();
+    app.handle_key(key(KeyCode::Tab));
     type_field(&mut app, PROMPT).await;
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert_eq!(
         app.schedule_form.as_ref().unwrap().error.as_deref(),
         Some("Once must be scheduled for a future time")
@@ -6211,11 +6058,9 @@ async fn schedule_form_previews_and_posts_the_same_once_utc_instant() {
     let expired = schedule_editor_preview_at_width(&app, "ONCE_CREATE", "PAST", 60);
     assert!(!expired.contains("UTC trigger"));
     assert!(expired.contains(LATE_PICKUP));
-    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
     for _ in past.chars() {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     type_field(&mut app, &local).await;
     for width in [60, 120] {
@@ -6236,11 +6081,11 @@ async fn schedule_form_previews_and_posts_the_same_once_utc_instant() {
     }
 
     // Invalid typed input hides a previously visible preview immediately.
-    app.handle_key(key(KeyCode::Char('x'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('x')));
     let invalid = schedule_editor_preview_at_width(&app, "ONCE_CREATE", "INVALID", 60);
     assert!(!invalid.contains("UTC trigger"));
     assert!(invalid.contains(LATE_PICKUP));
-    app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+    app.handle_key(key(KeyCode::Backspace));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), listener.accept())
             .await
@@ -6248,7 +6093,7 @@ async fn schedule_form_previews_and_posts_the_same_once_utc_instant() {
         "preview and invalid/past input should send no request"
     );
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
@@ -6395,41 +6240,39 @@ async fn schedule_rename_uses_the_dedicated_keyboard_path_and_fences_catalogs() 
             .unwrap()
             .unwrap()
     }
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_event(event(&mut rx).await);
     let next_run = app.schedules.schedules[0].next_run;
-    app.handle_key(key(KeyCode::Char('e'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('e')));
     assert!(app.schedule_rename.is_none());
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
     tokio::time::timeout(budget, old_started)
         .await
         .unwrap()
         .unwrap();
 
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     assert_eq!(app.schedule_rename.as_ref().unwrap().draft, "Weekly review");
     for _ in 0.."review".len() {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "plan  ".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
     let before = schedule_rename_preview(&app, "EDITING");
     assert!(before.contains("Rename schedule") && before.contains("Name: Weekly plan"));
     assert!(before.contains("Enter save") && before.contains("Esc cancel"));
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     tokio::time::timeout(budget, rename_started)
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     app.handle_event(AppEvent::ScheduleRenameFinished {
         generation: app.rename_update.generation,
         schedule_id: "other".into(),
         result: Ok("Weekly plan".into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.schedule_rename_is_saving());
     assert_eq!(
         app.schedules.schedules[0].name.as_deref(),
@@ -6438,7 +6281,7 @@ async fn schedule_rename_uses_the_dedicated_keyboard_path_and_fences_catalogs() 
     assert!(schedule_rename_preview(&app, "PENDING").contains("Saving…"));
 
     allow_rename.send(()).unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert!(app.schedule_rename.is_none());
     let assert_saved = |app: &App| {
         let selected = &app.schedules.schedules[app.schedules.selected];
@@ -6453,10 +6296,10 @@ async fn schedule_rename_uses_the_dedicated_keyboard_path_and_fences_catalogs() 
         );
     };
     assert_saved(&app);
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     allow_fresh.send(()).unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     assert!(schedule_rename_preview(&app, "SAVED").contains("Weekly plan"));
     server.await.unwrap();
@@ -6492,23 +6335,23 @@ async fn schedule_rename_keeps_the_draft_on_an_older_host() {
     app.tab = Tab::Schedules;
     let view = serde_json::from_str(r#"{"id":"selected","name":"Original"}"#).unwrap();
     app.schedules.schedules = vec![Schedule::from_view(view)];
-    app.handle_key(key(KeyCode::Char('e'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('e')));
     for _ in 0.."Original".len() {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let rename = app.schedule_rename.as_ref().unwrap();
     assert_eq!(rename.error.as_deref(), Some("Enter a schedule name"));
     assert!(!app.schedule_rename_is_saving());
     for character in "New title".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
     let rename = app.schedule_rename.as_ref().unwrap();
     assert_eq!(rename.draft, "New title");
     assert_eq!(
@@ -6520,7 +6363,7 @@ async fn schedule_rename_keeps_the_draft_on_an_older_host() {
     assert!(visible.contains("Name: New title"));
     assert!(visible.contains("Renaming requires a newer Host"));
     assert_eq!(app.schedules.schedules[0].name.as_deref(), Some("Original"));
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_rename.is_none());
     server.await.unwrap();
 }
@@ -6530,7 +6373,7 @@ async fn schedule_rename_closes_on_a_session_switch_and_reconciles_an_inflight_s
     let client = BambooClient::new("http://127.0.0.1:0");
     for submitted in [false, true] {
         let mut app = schedule_run_session_test_app(client.clone());
-        app.handle_key(key(KeyCode::Char('e'))).await.unwrap();
+        app.handle_key(key(KeyCode::Char('e')));
         assert!(app.schedule_rename.is_some());
         let schedule_id = app.schedules.schedules[0].id.clone();
         if submitted {
@@ -6544,9 +6387,7 @@ async fn schedule_rename_closes_on_a_session_switch_and_reconciles_an_inflight_s
             session_id: "current-session".into(),
             result: Ok(()),
             session_picker_epoch: None,
-        })
-        .await
-        .unwrap();
+        });
         assert_eq!(app.tab, Tab::Chat);
         assert!(app.schedule_rename.is_none());
         assert_eq!(app.schedule_rename_is_saving(), submitted);
@@ -6556,9 +6397,7 @@ async fn schedule_rename_closes_on_a_session_switch_and_reconciles_an_inflight_s
                 generation,
                 schedule_id: schedule_id.clone(),
                 result: Ok(title.into()),
-            })
-            .await
-            .unwrap();
+            });
         }
         assert_eq!(
             app.schedules.schedules[0].name.as_deref() == Some("Saved after switching"),
@@ -6644,14 +6483,14 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
     app.event_tx = Some(tx.clone());
     app.tab = Tab::Schedules;
     app.load_schedule_catalog(client.clone(), tx.clone());
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert!(schedule_editor_preview(&app, "PROMPT", "READY").contains("p edit prompt"));
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('p'))).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('p')));
     assert!(app.schedule_prompt.is_none());
     assert!(!schedule_editor_preview(&app, "PROMPT", "WORKFLOW").contains("edit prompt"));
-    app.handle_key(key(KeyCode::Up)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('p'))).await.unwrap();
+    app.handle_key(key(KeyCode::Up));
+    app.handle_key(key(KeyCode::Char('p')));
     let preview = schedule_editor_preview(&app, "PROMPT", "EDITING");
     assert!(preview.contains("Edit task prompt") && preview.contains("F2 save"));
     assert_eq!(
@@ -6663,10 +6502,8 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
             .join("\n"),
         SAVED
     );
-    app.handle_event(AppEvent::Paste("下一步 🧪".into()))
-        .await
-        .unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_event(AppEvent::Paste("下一步 🧪".into()));
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.schedule_prompt_is_saving());
     assert_eq!(
         app.schedule_prompt
@@ -6684,7 +6521,7 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::F(2))).await.unwrap();
+    app.handle_key(key(KeyCode::F(2)));
     tokio::time::timeout(budget, patch_started)
         .await
         .unwrap()
@@ -6693,15 +6530,13 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
         generation: app.prompt_update.generation,
         schedule_id: "workflow".into(),
         result: Ok(EDITED.into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.schedule_prompt_is_saving());
     assert!(schedule_editor_preview(&app, "PROMPT", "PENDING").contains("Saving…"));
     assert_eq!(app.schedules.schedules[0].prompt.as_deref(), Some(SAVED));
 
     allow_patch.send(()).unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert!(app.schedule_prompt.is_none());
     let assert_saved = |app: &App| {
         let selected = &app.schedules.schedules[app.schedules.selected];
@@ -6713,10 +6548,10 @@ async fn schedule_prompt_editor_saves_exact_multiline_text_and_fences_catalogs()
         assert_eq!(app.schedules.schedules[1].prompt, None);
     };
     assert_saved(&app);
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     allow_fresh.send(()).unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     server.await.unwrap();
 }
@@ -6731,16 +6566,16 @@ async fn schedule_prompt_editor_keeps_blank_input_local_and_escape_preserves_the
     }))
     .unwrap();
     app.schedules.schedules.push(Schedule::from_view(view));
-    app.handle_key(key(KeyCode::Char('p'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('p')));
     let edit = app.schedule_prompt.as_mut().unwrap();
     edit.textarea = TextArea::new(vec!["  ".into(), " ".into()]);
-    app.handle_key(key(KeyCode::F(2))).await.unwrap();
+    app.handle_key(key(KeyCode::F(2)));
     assert!(!app.schedule_prompt_is_saving());
     assert_eq!(
         app.schedule_prompt.as_ref().unwrap().error.as_deref(),
         Some("Enter a task prompt")
     );
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_prompt.is_none());
     assert_eq!(
         app.schedules.schedules[0].prompt.as_deref(),
@@ -6840,23 +6675,23 @@ async fn schedule_daily_time_edits_the_selected_clock_and_preserves_a_refused_dr
         );
     app.schedules.schedules = vec![original.clone(), interval];
 
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('c'))).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('c')));
     assert!(app.schedule_cadence.is_none());
     assert!(!schedule_editor_preview(&app, "DAILY", "OTHER").contains("edit daily time"));
-    app.handle_key(key(KeyCode::Up)).await.unwrap();
+    app.handle_key(key(KeyCode::Up));
     assert!(schedule_editor_preview(&app, "DAILY", "READY").contains("c edit daily time"));
-    app.handle_key(key(KeyCode::Char('c'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('c')));
     let opened = schedule_editor_preview(&app, "DAILY", "EDITING");
     assert!(opened.contains("Edit daily time") && opened.contains("Time: 09:15"));
     assert!(opened.contains("Time zone  Asia/Shanghai"));
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "25:00".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.schedule_cadence_is_saving());
     assert_eq!(
         app.schedule_cadence.as_ref().unwrap().error.as_deref(),
@@ -6864,10 +6699,10 @@ async fn schedule_daily_time_edits_the_selected_clock_and_preserves_a_refused_dr
     );
 
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "16:30:45".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
     let budget = Duration::from_secs(5);
     app.load_schedule_catalog(app.client.clone(), tx);
@@ -6875,12 +6710,12 @@ async fn schedule_daily_time_edits_the_selected_clock_and_preserves_a_refused_dr
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let refused = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(refused).await.unwrap();
+    app.handle_event(refused);
     let edit = app.schedule_cadence.as_ref().unwrap();
     assert_eq!(edit.draft, "16:30:45");
     assert_eq!(
@@ -6889,7 +6724,7 @@ async fn schedule_daily_time_edits_the_selected_clock_and_preserves_a_refused_dr
     );
     assert_eq!(app.schedules.schedules[0].daily_time, original.daily_time);
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     tokio::time::timeout(budget, request_seen)
         .await
         .unwrap()
@@ -6899,16 +6734,14 @@ async fn schedule_daily_time_edits_the_selected_clock_and_preserves_a_refused_dr
         generation: app.cadence_update.generation,
         schedule_id: "interval".into(),
         result: Err("Unrelated reply".into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.schedule_cadence_is_saving());
     allow.send(()).unwrap();
     let saved = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(saved).await.unwrap();
+    app.handle_event(saved);
     assert!(app.schedule_cadence.is_none());
     let row = &app.schedules.schedules[0];
     assert_eq!(row.daily_time, Some(time));
@@ -6923,7 +6756,7 @@ async fn schedule_daily_time_edits_the_selected_clock_and_preserves_a_refused_dr
             .await
             .unwrap()
             .unwrap();
-        app.handle_event(catalog).await.unwrap();
+        app.handle_event(catalog);
         assert_eq!(app.schedules.schedules[0].daily_time, Some(time));
         assert_eq!(app.schedules.schedules[1].interval_seconds, Some(60));
     }
@@ -7009,14 +6842,14 @@ async fn schedule_weekly_time_uses_the_confirmed_clock_and_retains_a_refused_dra
     app.tab = Tab::Schedules;
     let project = |value| Schedule::from_view(serde_json::from_value(value).unwrap());
     app.schedules.schedules = vec![project(original), project(workflow)];
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('w'))).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('w')));
     assert!(app.schedule_cadence.is_none());
-    app.handle_key(key(KeyCode::Up)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('c'))).await.unwrap();
+    app.handle_key(key(KeyCode::Up));
+    app.handle_key(key(KeyCode::Char('c')));
     assert!(app.schedule_cadence.is_none());
     assert!(schedule_editor_preview(&app, "WEEKLY", "READY").contains("w edit weekly time"));
-    app.handle_key(key(KeyCode::Char('w'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('w')));
     for width in [60, 120] {
         let opened = schedule_editor_preview_at_width(&app, "WEEKLY", "EDITING", width);
         assert!(opened.contains("Edit weekly time"));
@@ -7025,22 +6858,22 @@ async fn schedule_weekly_time_uses_the_confirmed_clock_and_retains_a_refused_dra
         assert!(opened.contains(&format!("Time zone  {ZONE}")));
     }
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "24:00".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.schedule_cadence_is_saving());
     assert_eq!(
         app.schedule_cadence.as_ref().unwrap().error.as_deref(),
         Some(SCHEDULE_CLOCK_INPUT_ERROR)
     );
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "16:30:45".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
     let budget = Duration::from_secs(5);
     async fn next_event(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> AppEvent {
@@ -7049,8 +6882,8 @@ async fn schedule_weekly_time_uses_the_confirmed_clock_and_retains_a_refused_dra
             .unwrap()
             .unwrap()
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_event(next_event(&mut rx).await);
     let edit = app.schedule_cadence.as_ref().unwrap();
     assert_eq!(edit.draft, "16:30:45");
     assert_eq!(
@@ -7066,7 +6899,7 @@ async fn schedule_weekly_time_uses_the_confirmed_clock_and_retains_a_refused_dra
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     tokio::time::timeout(budget, patch_started)
         .await
         .unwrap()
@@ -7075,13 +6908,11 @@ async fn schedule_weekly_time_uses_the_confirmed_clock_and_retains_a_refused_dra
         generation: app.cadence_update.generation.wrapping_sub(1),
         schedule_id: ID.into(),
         result: Err("Stale result".into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.schedule_cadence_is_saving());
     assert!(schedule_editor_preview(&app, "WEEKLY", "PENDING").contains("Saving…"));
     allow_save.send(()).unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_event(next_event(&mut rx).await);
     assert!(app.schedule_cadence.is_none());
     assert_eq!(app.status_message, "Weekly schedule time saved");
     let assert_saved = |app: &App| {
@@ -7114,7 +6945,7 @@ async fn schedule_weekly_time_uses_the_confirmed_clock_and_retains_a_refused_dra
         assert!(!saved.contains("Edit weekly time"));
     }
     for _ in 0..2 {
-        app.handle_event(next_event(&mut rx).await).await.unwrap();
+        app.handle_event(next_event(&mut rx).await);
         assert_saved(&app);
     }
     server.await.unwrap();
@@ -7174,10 +7005,10 @@ async fn schedule_monthly_time_shows_all_saved_days_and_retains_a_refused_draft(
     app.schedules.schedules = vec![Schedule::from_view(
         serde_json::from_value(original).unwrap(),
     )];
-    app.handle_key(key(KeyCode::Char('w'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('w')));
     assert!(app.schedule_cadence.is_none());
     assert!(schedule_editor_preview(&app, "MONTHLY", "READY").contains("m edit monthly time"));
-    app.handle_key(key(KeyCode::Char('m'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('m')));
     let expected_days = "Days of month  1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31";
     for width in [60, 120] {
         let opened = schedule_editor_preview_at_width(&app, "MONTHLY", "EDITING", width);
@@ -7201,30 +7032,30 @@ async fn schedule_monthly_time_shows_all_saved_days_and_retains_a_refused_draft(
         assert!(opened.contains("Enter save") && opened.contains("Esc cancel"));
     }
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "24:00".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.schedule_cadence_is_saving());
     assert_eq!(
         app.schedule_cadence.as_ref().unwrap().error.as_deref(),
         Some(SCHEDULE_CLOCK_INPUT_ERROR)
     );
     for _ in 0..5 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in "18:42:17".chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
     let budget = Duration::from_secs(5);
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let refused = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(refused).await.unwrap();
+    app.handle_event(refused);
     let edit = app.schedule_cadence.as_ref().unwrap();
     assert_eq!(edit.draft, "18:42:17");
     assert_eq!(
@@ -7235,12 +7066,12 @@ async fn schedule_monthly_time_shows_all_saved_days_and_retains_a_refused_draft(
         app.schedules.schedules[0].clock_time(ScheduleClockKind::Monthly),
         ScheduleClockTime::new(9, 15, 0)
     );
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let saved = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(saved).await.unwrap();
+    app.handle_event(saved);
     assert!(app.schedule_cadence.is_none());
     assert_eq!(app.status_message, "Monthly schedule time saved");
     let row = &app.schedules.schedules[0];
@@ -7324,11 +7155,11 @@ async fn schedule_once_time_edits_only_pending_tasks_and_keeps_the_refused_draft
         .collect();
 
     assert!(!schedule_editor_preview(&app, "ONCE", "CONSUMED").contains("o edit once time"));
-    app.handle_key(key(KeyCode::Char('o'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('o')));
     assert!(app.schedule_cadence.is_none());
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
     assert!(schedule_editor_preview(&app, "ONCE", "READY").contains("o edit once time"));
-    app.handle_key(key(KeyCode::Char('o'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('o')));
     assert_eq!(app.schedule_cadence.as_ref().unwrap().draft, old_at);
     for width in [60, 120] {
         let opened = schedule_editor_preview_at_width(&app, "ONCE", "EDITING", width);
@@ -7338,32 +7169,32 @@ async fn schedule_once_time_edits_only_pending_tasks_and_keeps_the_refused_draft
     }
 
     for _ in 0..old_at.len() {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     let without_offset = format!("{year}-04-30T18:42:17");
     for character in without_offset.chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.schedule_cadence_is_saving());
     assert_eq!(
         app.schedule_cadence.as_ref().unwrap().error.as_deref(),
         Some(SCHEDULE_ONCE_AT_INPUT_ERROR)
     );
     for _ in 0..without_offset.len() {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for character in entered.chars() {
-        app.handle_key(key(KeyCode::Char(character))).await.unwrap();
+        app.handle_key(key(KeyCode::Char(character)));
     }
 
     let budget = Duration::from_secs(5);
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let refused = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(refused).await.unwrap();
+    app.handle_event(refused);
     let editor = app.schedule_cadence.as_ref().unwrap();
     assert_eq!(editor.draft, entered);
     assert_eq!(
@@ -7380,12 +7211,12 @@ async fn schedule_once_time_edits_only_pending_tasks_and_keeps_the_refused_draft
         Some(old_at.parse().unwrap())
     );
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let saved = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(saved).await.unwrap();
+    app.handle_event(saved);
     assert!(app.schedule_cadence.is_none());
     assert_eq!(app.status_message, "Once schedule time saved");
     assert!(app.schedules.schedules[0].once_at.is_none());
@@ -7479,12 +7310,12 @@ async fn schedule_cron_expression_edits_only_ordinary_tasks_and_keeps_the_refuse
             .contains(hint)
     };
     assert!(!shows_hint(&app, "WORKFLOW", "x edit Cron expression"));
-    app.handle_key(key(KeyCode::Char('x'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('x')));
     assert!(app.schedule_cadence.is_none());
     assert!(!app.wants_bracketed_paste());
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
     assert!(shows_hint(&app, "READY", "x edit Cron expression"));
-    app.handle_key(key(KeyCode::Char('x'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('x')));
     assert_eq!(app.schedule_cadence.as_ref().unwrap().draft, SAVED);
     assert!(app.wants_bracketed_paste());
     for width in [60, 120] {
@@ -7501,29 +7332,25 @@ async fn schedule_cron_expression_edits_only_ordinary_tasks_and_keeps_the_refuse
             assert!(opened.contains(expected), "{expected:?}\n{opened}");
         }
     }
-    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Enter));
     assert!(!app.schedule_cadence_is_saving());
     assert_eq!(
         app.schedule_cadence.as_ref().unwrap().error.as_deref(),
         Some(SCHEDULE_CRON_INPUT_ERROR)
     );
-    app.handle_key(key(KeyCode::Char('7'))).await.unwrap();
-    app.handle_event(AppEvent::Paste("\t45\n9 * * MON-FRI".into()))
-        .await
-        .unwrap();
+    app.handle_key(key(KeyCode::Char('7')));
+    app.handle_event(AppEvent::Paste("\t45\n9 * * MON-FRI".into()));
     assert_eq!(app.schedule_cadence.as_ref().unwrap().draft, ENTERED);
     assert!(!app.schedule_cadence_is_saving());
     for refuse in [true, false] {
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert!(matches!(event, AppEvent::ScheduleCadenceFinished { .. }));
-        app.handle_event(event).await.unwrap();
+        app.handle_event(event);
         if refuse {
             let editor = app.schedule_cadence.as_ref().unwrap();
             assert_eq!(editor.draft, ENTERED);
@@ -7569,9 +7396,9 @@ async fn schedule_cron_expression_edits_only_ordinary_tasks_and_keeps_the_refuse
             None,
         );
     assert!(shows_hint(&app, "REMAPPED", "F8 edit Cron expression"));
-    app.handle_key(key(KeyCode::Char('x'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('x')));
     assert!(app.schedule_cadence.is_none());
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
+    app.handle_key(key(KeyCode::F(8)));
     assert_eq!(app.schedule_cadence.as_ref().unwrap().draft, ENTERED);
     server.await.unwrap();
 }
@@ -7654,14 +7481,14 @@ async fn schedule_interval_updates_one_row_through_the_host_and_fences_catalogs(
             None,
         );
     app.load_schedule_catalog(client.clone(), tx.clone());
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert!(schedule_editor_preview(&app, "INTERVAL", "READY").contains("/ edit interval"));
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('/')));
     assert!(app.schedule_cadence.is_none());
     assert!(!schedule_editor_preview(&app, "INTERVAL", "UNKNOWN").contains("edit interval"));
-    app.handle_key(key(KeyCode::Up)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('i'))).await.unwrap();
+    app.handle_key(key(KeyCode::Up));
+    app.handle_key(key(KeyCode::Char('i')));
     assert!(app.schedule_cadence.is_none());
 
     app.load_schedule_catalog(client, tx);
@@ -7670,7 +7497,7 @@ async fn schedule_interval_updates_one_row_through_the_host_and_fences_catalogs(
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     let edit = schedule_editor_preview(&app, "INTERVAL", "EDITING");
     assert!(edit.contains("Edit interval") && edit.contains("Every (seconds): 90"));
     assert!(edit.contains("Enter save") && edit.contains("Esc cancel"));
@@ -7682,26 +7509,24 @@ async fn schedule_interval_updates_one_row_through_the_host_and_fences_catalogs(
         KeyCode::Char('0'),
         KeyCode::Enter,
     ] {
-        app.handle_key(key(code)).await.unwrap();
+        app.handle_key(key(code));
     }
     tokio::time::timeout(budget, edit_started)
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     app.handle_event(AppEvent::ScheduleCadenceFinished {
         generation: app.cadence_update.generation,
         schedule_id: "other".into(),
         result: Err("Stale acknowledgement".into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.schedule_cadence_is_saving());
     assert_eq!(app.schedules.schedules[0].interval_seconds, Some(90));
     assert!(schedule_editor_preview(&app, "INTERVAL", "PENDING").contains("Saving…"));
 
     allow_edit.send(()).unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert!(app.schedule_cadence.is_none());
     let assert_saved = |app: &App| {
         let selected = &app.schedules.schedules[app.schedules.selected];
@@ -7724,10 +7549,10 @@ async fn schedule_interval_updates_one_row_through_the_host_and_fences_catalogs(
         );
     };
     assert_saved(&app);
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     allow_fresh.send(()).unwrap();
-    app.handle_event(event(&mut rx).await).await.unwrap();
+    app.handle_event(event(&mut rx).await);
     assert_saved(&app);
     assert!(schedule_editor_preview(&app, "INTERVAL", "SAVED").contains("Every 120 seconds"));
     server.await.unwrap();
@@ -7788,35 +7613,35 @@ async fn schedule_interval_keeps_draft_after_refusal_and_on_an_older_host() {
         KeyCode::Char('0'),
         KeyCode::Enter,
     ] {
-        app.handle_key(key(code)).await.unwrap();
+        app.handle_key(key(code));
     }
     let invalid = schedule_editor_preview(&app, "INTERVAL", "INVALID");
     assert!(invalid.contains("Enter a positive whole number of seconds"));
     assert!(!app.schedule_cadence_is_saving());
-    app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+    app.handle_key(key(KeyCode::Backspace));
     for _ in 0..21 {
-        app.handle_key(key(KeyCode::Char('9'))).await.unwrap();
+        app.handle_key(key(KeyCode::Char('9')));
     }
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let draft = app.schedule_cadence.as_ref().unwrap();
     assert_eq!(draft.draft.len(), 20);
     assert_eq!(draft.error.as_deref(), Some("Interval is too large"));
     for _ in 0..20 {
-        app.handle_key(key(KeyCode::Backspace)).await.unwrap();
+        app.handle_key(key(KeyCode::Backspace));
     }
     for code in [KeyCode::Char('6'), KeyCode::Char('0')] {
-        app.handle_key(key(code)).await.unwrap();
+        app.handle_key(key(code));
     }
     for (phase, error) in [
         ("REFUSED", "Schedule has no future occurrence"),
         ("UNSUPPORTED", "Editing the interval requires a newer Host"),
     ] {
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        app.handle_event(event).await.unwrap();
+        app.handle_event(event);
         let edit = app.schedule_cadence.as_ref().unwrap();
         assert_eq!(edit.draft, "60");
         assert_eq!(edit.error.as_deref(), Some(error));
@@ -7826,7 +7651,7 @@ async fn schedule_interval_keeps_draft_after_refusal_and_on_an_older_host() {
         assert!(visible.contains("Every (seconds): 60") && visible.contains(error));
         assert!(!visible.contains("internal details"));
     }
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_cadence.is_none());
     assert_eq!(
         app.schedules.schedules[app.schedules.selected].id,
@@ -7843,7 +7668,7 @@ async fn schedule_interval_closes_on_chat_departure_and_reconciles_the_exact_pen
     )
     .unwrap();
     app.schedules.schedules[0] = Schedule::from_view(view);
-    app.handle_key(key(KeyCode::Char('i'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('i')));
     assert!(app.schedule_cadence.is_some());
     app.cadence_update = ScheduleUpdate {
         generation: 2,
@@ -7854,9 +7679,7 @@ async fn schedule_interval_closes_on_chat_departure_and_reconciles_the_exact_pen
         session_id: "current-session".into(),
         result: Ok(()),
         session_picker_epoch: None,
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.tab, Tab::Chat);
     assert!(app.schedule_cadence.is_none());
     assert!(app.schedule_cadence_is_saving());
@@ -7869,9 +7692,7 @@ async fn schedule_interval_closes_on_chat_departure_and_reconciles_the_exact_pen
             generation,
             schedule_id: "schedule".into(),
             result: Ok(confirmed.clone()),
-        })
-        .await
-        .unwrap();
+        });
         assert_eq!(app.schedule_cadence_is_saving(), generation == 1);
     }
     assert_eq!(app.schedules.schedules[0].interval_seconds, Some(120));
@@ -8049,31 +7870,31 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
             .unwrap()
     }
 
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_event(next_event(&mut rx).await);
     assert_eq!(app.tab, Tab::Schedules);
     assert!(app.schedules.schedules.is_empty());
     assert_eq!(app.schedules.error.as_deref(), Some(LIST_ERROR));
     let cold = preview(&app, "COLD CATALOG FAILURE");
     assert!(shows_catalog_error(&cold), "{cold}");
     assert!(!cold.contains("RAW_COLD_CATALOG"), "{cold}");
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_event(next_event(&mut rx).await);
     assert!(app.schedules.error.is_none());
-    app.handle_key(key(KeyCode::Char('t'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('t')));
     assert!(!app.schedules.has_pending_toggle());
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
     tokio::time::timeout(budget, old_get_started)
         .await
         .unwrap()
         .unwrap();
 
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     tokio::time::timeout(budget, patch_started)
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     assert!(app.schedules.toggle_pending_for("first"));
     assert_eq!(app.schedules.schedules[0].enabled, Some(true));
     let pending = preview(&app, "PENDING");
@@ -8083,8 +7904,8 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
         "{pending}"
     );
 
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('/')));
     assert!(!app.schedules.toggle_pending_for("second"));
     assert_eq!(app.schedules.selected, 1);
     let busy = preview(&app, "OTHER ROW");
@@ -8094,7 +7915,7 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
     assert!(
         matches!(&saved, AppEvent::ScheduleToggleFinished { schedule_id, .. } if schedule_id == "first")
     );
-    app.handle_event(saved).await.unwrap();
+    app.handle_event(saved);
     assert!(!app.schedules.has_pending_toggle());
     assert!(app.schedules.loading);
     assert_eq!(app.schedules.selected, 1);
@@ -8105,24 +7926,24 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
     );
     assert_eq!(app.schedules.schedules[1].enabled, Some(true));
 
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_event(next_event(&mut rx).await);
     assert!(app.schedules.loading);
     assert_eq!(app.schedules.schedules[0].enabled, Some(false));
     allow_refresh.send(()).unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_event(next_event(&mut rx).await);
     assert!(!app.schedules.loading);
     assert_eq!(app.schedules.selected, 0);
     assert_eq!(app.schedules.schedules[0].id, "second");
     assert_eq!(app.schedules.schedules[1].id, "first");
 
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
     let settled = preview(&app, "SETTLED");
     assert!(
         settled.contains("/ Enable") && settled.contains("Every 90 seconds"),
         "{settled}"
     );
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
+    app.handle_event(next_event(&mut rx).await);
     assert!(!app.schedules.has_pending_toggle());
     assert!(!app.schedules.loading);
     assert_eq!(app.schedules.schedules[1].enabled, Some(false));
@@ -8138,9 +7959,9 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
     );
     assert!(!refusal.contains("RAW_SCHEDULE_ERROR"), "{refusal}");
 
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
     assert!(app.schedules.loading);
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_event(next_event(&mut rx).await);
     assert!(!app.schedules.loading);
     assert_eq!(app.schedules.error.as_deref(), Some(LIST_ERROR));
     let selected = &app.schedules.schedules[app.schedules.selected];
@@ -8158,16 +7979,16 @@ async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() 
     }
     assert!(!cached.contains("RAW_REFRESH_DIAGNOSTIC"), "{cached}");
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_event(next_event(&mut rx).await);
     let runs = app.schedule_runs.as_ref().unwrap();
     assert_eq!(runs.schedule_id, "first");
     assert!(matches!(&runs.content, ScheduleRunsContent::Loaded(rows) if rows.is_empty()));
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_runs.is_none());
 
-    app.handle_key(key(KeyCode::Char('4'))).await.unwrap();
-    app.handle_event(next_event(&mut rx).await).await.unwrap();
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_event(next_event(&mut rx).await);
     assert!(app.schedules.error.is_none());
     assert_eq!(
         app.schedules.selected, 0,
@@ -8208,9 +8029,7 @@ async fn schedule_toggle_ignores_unmatched_events_and_does_not_reinsert_a_missin
             generation,
             schedule_id,
             result: Ok(saved.clone()),
-        })
-        .await
-        .unwrap();
+        });
         assert!(app.schedules.toggle_pending_for(&id));
         assert_eq!(app.schedules.schedules[0].enabled, Some(true));
     }
@@ -8218,9 +8037,7 @@ async fn schedule_toggle_ignores_unmatched_events_and_does_not_reinsert_a_missin
         generation: 2,
         schedule_id: id.clone(),
         result: Ok(previous),
-    })
-    .await
-    .unwrap();
+    });
     assert!(!app.schedules.has_pending_toggle());
     assert_eq!(app.schedules.schedules[0].enabled, Some(true));
     assert_eq!(
@@ -8237,9 +8054,7 @@ async fn schedule_toggle_ignores_unmatched_events_and_does_not_reinsert_a_missin
         generation: 3,
         schedule_id: id.clone(),
         result: Ok(saved),
-    })
-    .await
-    .unwrap();
+    });
     assert!(!app.schedules.has_pending_toggle());
     assert!(app.schedules.schedules.is_empty());
     assert_eq!(app.schedules.toggle_error_for(&id), None);
@@ -8320,34 +8135,34 @@ async fn schedule_sessions_opens_a_retained_session_without_running_the_schedule
     app.cache_context(cached);
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let budget = Duration::from_secs(5);
     let result = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(result).await.unwrap();
+    app.handle_event(result);
     assert_eq!(
         app.schedule_runs.as_ref().unwrap().selected_session_id(),
         None
     );
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('x'))).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('x')));
     assert!(app.opening_session_id.is_none());
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
 
-    app.handle_key(key(KeyCode::Char('s'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('s')));
     assert!(matches!(
         app.schedule_sessions.as_ref().unwrap().content,
         ScheduleSessionsContent::Loading
     ));
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.opening_session_id.is_none());
     let result = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(result).await.unwrap();
+    app.handle_event(result);
     assert_eq!(
         app.schedule_sessions
             .as_ref()
@@ -8357,7 +8172,7 @@ async fn schedule_sessions_opens_a_retained_session_without_running_the_schedule
             .id,
         "newer-session"
     );
-    app.handle_key(key(KeyCode::PageDown)).await.unwrap();
+    app.handle_key(key(KeyCode::PageDown));
     assert_eq!(
         app.schedule_sessions
             .as_ref()
@@ -8367,10 +8182,10 @@ async fn schedule_sessions_opens_a_retained_session_without_running_the_schedule
             .id,
         "retained-session"
     );
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.schedule_session_is_opening());
     let opening_epoch = app.opening_session_epoch;
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.opening_session_epoch, opening_epoch);
     assert_eq!(app.chat.session_id.as_deref(), Some("current-session"));
 
@@ -8378,7 +8193,7 @@ async fn schedule_sessions_opens_a_retained_session_without_running_the_schedule
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(result).await.unwrap();
+    app.handle_event(result);
     assert!(app.schedule_sessions.is_none());
     assert!(app.schedule_runs.is_none());
     assert!(!app.schedule_session_is_opening());
@@ -8445,18 +8260,18 @@ async fn schedule_sessions_ignores_queued_replies_after_close_and_reselection() 
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
     let budget = Duration::from_secs(5);
-    app.handle_key(key(KeyCode::Char('s'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('s')));
     assert!(app.schedule_sessions.is_none());
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
+    app.handle_key(key(KeyCode::F(8)));
     let late = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_sessions.is_none());
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::F(8))).await.unwrap();
-    app.handle_event(late).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::F(8)));
+    app.handle_event(late);
     let pane = app.schedule_sessions.as_ref().unwrap();
     assert_eq!(pane.name, "Second schedule");
     assert!(matches!(pane.content, ScheduleSessionsContent::Loading));
@@ -8465,25 +8280,25 @@ async fn schedule_sessions_ignores_queued_replies_after_close_and_reselection() 
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(result).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_event(result);
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.schedule_session_is_opening());
     let late = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_event(late).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_event(late);
     assert!(!app.schedule_session_is_opening());
     assert_eq!(app.chat.session_id.as_deref(), Some("current-session"));
     assert!(app.chat.messages.is_empty());
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let refused = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(refused).await.unwrap();
+    app.handle_event(refused);
     let pane = app.schedule_sessions.as_ref().unwrap();
     assert_eq!(pane.selected_session().unwrap().id, "gone-session");
     assert_eq!(pane.session_open_error, Some("Could not open this session"));
@@ -8525,14 +8340,14 @@ async fn schedule_sessions_rejects_history_without_a_session_id() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
     let budget = Duration::from_secs(5);
-    app.handle_key(key(KeyCode::Char('s'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('s')));
     let list = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(list).await.unwrap();
+    app.handle_event(list);
     for _ in 0..2 {
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let refusal = tokio::time::timeout(budget, rx.recv())
             .await
             .unwrap()
@@ -8541,7 +8356,7 @@ async fn schedule_sessions_rejects_history_without_a_session_id() {
             matches!(&refusal, AppEvent::SessionOpened { result: Err(error), .. }
                 if error == "session response did not match the selected session")
         );
-        app.handle_event(refusal).await.unwrap();
+        app.handle_event(refusal);
         let pane = app.schedule_sessions.as_ref().unwrap();
         assert_eq!(pane.selected_session().unwrap().id, "row");
         assert_eq!(pane.session_open_error, Some("Could not open this session"));
@@ -8576,13 +8391,13 @@ async fn deleting_active_chat_closes_schedule_sessions_and_discards_queued_open(
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
     let budget = Duration::from_secs(5);
-    app.handle_key(key(KeyCode::Char('s'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('s')));
     let list = tokio::time::timeout(budget, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(list).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_event(list);
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.schedule_session_is_opening());
     let late = tokio::time::timeout(budget, rx.recv())
         .await
@@ -8597,13 +8412,11 @@ async fn deleting_active_chat_closes_schedule_sessions_and_discards_queued_open(
         session_id: "current-session".into(),
         result: Ok(()),
         session_picker_epoch: None,
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.schedule_sessions.is_none());
     assert!(app.opening_session_task.is_none());
     assert!(app.opening_session_id.is_none());
-    app.handle_event(late).await.unwrap();
+    app.handle_event(late);
     assert_eq!(app.tab, Tab::Chat);
     assert!(app.chat.session_id.is_none());
     assert!(app.chat.messages.is_empty());
@@ -8670,7 +8483,7 @@ async fn schedule_runs_opens_selected_history_and_ignores_late_previous_reply() 
             next_run: None,
         })
         .collect();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(matches!(
         app.schedule_runs.as_ref().unwrap().content,
         ScheduleRunsContent::Loading
@@ -8679,23 +8492,23 @@ async fn schedule_runs_opens_selected_history_and_ignores_late_previous_reply() 
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_runs.is_none());
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
 
     let current = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(current).await.unwrap();
-    app.handle_key(key(KeyCode::PageDown)).await.unwrap();
+    app.handle_event(current);
+    app.handle_key(key(KeyCode::PageDown));
     release_old_reply.send(()).unwrap();
     let late = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(late).await.unwrap();
+    app.handle_event(late);
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(pane.name, "second schedule");
     assert_eq!(pane.selected, 1);
@@ -8708,7 +8521,7 @@ async fn schedule_runs_opens_selected_history_and_ignores_late_previous_reply() 
             .collect::<Vec<_>>(),
         ["newer", "older"]
     );
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.schedule_runs.is_none());
     assert_eq!(app.schedules.selected, 1);
     server.await.unwrap();
@@ -8726,9 +8539,7 @@ async fn schedule_runs_ignores_a_prior_request_for_the_same_schedule() {
         request_id: 1,
         schedule_id: "schedule".into(),
         result: Ok(Vec::new()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(matches!(
         app.schedule_runs.as_ref().unwrap().content,
         ScheduleRunsContent::Loading
@@ -8737,9 +8548,7 @@ async fn schedule_runs_ignores_a_prior_request_for_the_same_schedule() {
         request_id: 2,
         schedule_id: "schedule".into(),
         result: Err("Could not fetch schedule runs".into()),
-    })
-    .await
-    .unwrap();
+    });
     assert!(matches!(
         app.schedule_runs.as_ref().unwrap().content,
         ScheduleRunsContent::Failed(_)
@@ -8854,31 +8663,31 @@ async fn schedule_run_cancel_key_requests_exact_run_and_refreshes_in_place() {
     app.set_keymap(keymap, None);
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let initial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(initial).await.unwrap();
-    app.handle_key(key(KeyCode::Char('x'))).await.unwrap();
+    app.handle_event(initial);
+    app.handle_key(key(KeyCode::Char('x')));
     let pane = app.schedule_runs.as_ref().unwrap();
     assert!(pane.selected_run_can_request_cancel());
     assert!(pane.selected_cancel_state().is_none());
 
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     tokio::time::timeout(Duration::from_secs(5), posted)
         .await
         .unwrap()
         .unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(
         pane.selected_cancel_state(),
         Some(&ScheduleRunCancelState::Sending)
     );
     assert_eq!(pane.selected_run().unwrap().status, "running");
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Char('/')));
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(pane.selected_run().unwrap().run_id, "workflow");
     assert!(pane.selected_cancel_state().is_none());
@@ -8889,15 +8698,15 @@ async fn schedule_run_cancel_key_requests_exact_run_and_refreshes_in_place() {
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(ack).await.unwrap();
+    app.handle_event(ack);
     assert!(app
         .schedule_runs
         .as_ref()
         .unwrap()
         .selected_cancel_state()
         .is_none());
-    app.handle_key(key(KeyCode::Up)).await.unwrap();
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Up));
+    app.handle_key(key(KeyCode::Char('/')));
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(
         pane.selected_cancel_state(),
@@ -8907,13 +8716,13 @@ async fn schedule_run_cancel_key_requests_exact_run_and_refreshes_in_place() {
     assert_eq!(pane.selected_session_id(), Some("linked-session"));
     let request_id = pane.request_id;
 
-    app.handle_key(key(KeyCode::Char('r'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('r')));
     assert!(app.schedule_runs.as_ref().unwrap().refreshing);
     let refreshed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(refreshed).await.unwrap();
+    app.handle_event(refreshed);
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(pane.request_id, request_id);
     assert_eq!(pane.selected, 1);
@@ -8944,16 +8753,12 @@ async fn terminal_schedule_cancel_receipt_survives_an_older_run_history_refresh(
         schedule_id: "schedule".into(),
         run_id: "run-1".into(),
         result: Ok(CancelScheduleRunOutcome::Terminal(terminal)),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_event(AppEvent::ScheduleRunsLoaded {
         request_id: 1,
         schedule_id: "schedule".into(),
         result: Ok(vec![running]),
-    })
-    .await
-    .unwrap();
+    });
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(pane.selected_run().unwrap().status, "cancelled");
     assert!(pane.selected_cancel_state().is_none());
@@ -8966,9 +8771,7 @@ async fn terminal_schedule_cancel_receipt_survives_an_older_run_history_refresh(
         request_id: 1,
         schedule_id: "schedule".into(),
         result: Ok(vec![current]),
-    })
-    .await
-    .unwrap();
+    });
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(pane.selected_run().unwrap().status, "cancelled");
     assert_eq!(pane.selected_session_id(), Some("recorded-session"));
@@ -8996,15 +8799,13 @@ async fn schedule_cancel_replies_are_scoped_to_the_exact_open_pane_and_run() {
         result(1, "different-schedule", "run-1"),
         result(1, "schedule", "run-2"),
     ] {
-        app.handle_event(wrong).await.unwrap();
+        app.handle_event(wrong);
         assert_eq!(
             app.schedule_runs.as_ref().unwrap().selected_cancel_state(),
             Some(&ScheduleRunCancelState::Sending)
         );
     }
-    app.handle_event(result(1, "schedule", "run-1"))
-        .await
-        .unwrap();
+    app.handle_event(result(1, "schedule", "run-1"));
     let pane = app.schedule_runs.as_ref().unwrap();
     assert_eq!(
         pane.selected_cancel_state(),
@@ -9013,10 +8814,8 @@ async fn schedule_cancel_replies_are_scoped_to_the_exact_open_pane_and_run() {
         ))
     );
     assert_eq!(pane.selected_run().unwrap().status, "running");
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
-    app.handle_event(result(1, "schedule", "run-1"))
-        .await
-        .unwrap();
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_event(result(1, "schedule", "run-1"));
     assert!(app.schedule_runs.is_none());
 
     let mut pane = linked_test_schedule_runs();
@@ -9024,9 +8823,7 @@ async fn schedule_cancel_replies_are_scoped_to_the_exact_open_pane_and_run() {
     pane.cancellations
         .insert("run-1".into(), ScheduleRunCancelState::Sending);
     app.schedule_runs = Some(pane);
-    app.handle_event(result(1, "schedule", "run-1"))
-        .await
-        .unwrap();
+    app.handle_event(result(1, "schedule", "run-1"));
     assert_eq!(
         app.schedule_runs.as_ref().unwrap().selected_cancel_state(),
         Some(&ScheduleRunCancelState::Sending)
@@ -9037,12 +8834,8 @@ async fn schedule_cancel_replies_are_scoped_to_the_exact_open_pane_and_run() {
         request_id: 2,
         schedule_id: "schedule".into(),
         result: Ok(vec![]),
-    })
-    .await
-    .unwrap();
-    app.handle_event(result(2, "schedule", "run-1"))
-        .await
-        .unwrap();
+    });
+    app.handle_event(result(2, "schedule", "run-1"));
     let pane = app.schedule_runs.as_ref().unwrap();
     assert!(pane.selected_run().is_none());
     assert!(pane.cancellations.is_empty());
@@ -9089,22 +8882,22 @@ async fn selected_schedule_run_opens_authoritative_session_after_an_observation_
     app.cache_context(cached);
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     let runs = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(runs).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_event(runs);
+    app.handle_key(key(KeyCode::Enter));
     assert!(
         app.opening_session_id.is_none(),
         "the first run has no session"
     );
 
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
     let first_epoch = app.opening_session_epoch;
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.opening_session_epoch, first_epoch);
     assert!(app.schedule_run_session_is_opening());
     assert_eq!(app.tab, Tab::Schedules);
@@ -9134,7 +8927,7 @@ async fn selected_schedule_run_opens_authoritative_session_after_an_observation_
         .unwrap()
         .chat
         .latest_summary_observation_epoch = newer_summary;
-    app.handle_event(first).await.unwrap();
+    app.handle_event(first);
     assert!(app.schedule_run_session_is_opening());
     assert!(app.opening_session_epoch > newer_summary);
     assert_eq!(app.schedule_runs.as_ref().unwrap().selected, 1);
@@ -9144,7 +8937,7 @@ async fn selected_schedule_run_opens_authoritative_session_after_an_observation_
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(retry).await.unwrap();
+    app.handle_event(retry);
     assert!(app.schedule_runs.is_none());
     assert!(!app.schedule_run_session_is_opening());
     assert_eq!(app.tab, Tab::Chat);
@@ -9183,7 +8976,7 @@ async fn missing_schedule_run_session_keeps_the_pane_and_current_chat() {
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
-    app.handle_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('/')));
     let missing = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
@@ -9192,7 +8985,7 @@ async fn missing_schedule_run_session_keeps_the_pane_and_current_chat() {
         &missing,
         AppEvent::SessionOpened { result: Err(error), .. } if error.contains("404")
     ));
-    app.handle_event(missing).await.unwrap();
+    app.handle_event(missing);
     let pane = app.schedule_runs.as_ref().unwrap();
     assert!(!app.schedule_run_session_is_opening());
     assert_eq!(pane.selected, 0);
@@ -9236,7 +9029,7 @@ async fn schedule_run_open_rejects_mismatched_summary_or_history_ids() {
         app.schedule_runs = Some(linked_test_schedule_runs());
         let (tx, mut rx) = mpsc::unbounded_channel();
         app.event_tx = Some(tx);
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let mismatch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -9246,7 +9039,7 @@ async fn schedule_run_open_rejects_mismatched_summary_or_history_ids() {
             AppEvent::SessionOpened { result: Err(error), .. }
                 if error == "session response did not match the selected run"
         ));
-        app.handle_event(mismatch).await.unwrap();
+        app.handle_event(mismatch);
         let pane = app.schedule_runs.as_ref().unwrap();
         assert_eq!(pane.selected_session_id(), Some("linked-session"));
         assert!(pane.session_open_error.is_some());
@@ -9263,7 +9056,7 @@ async fn changing_schedule_run_origin_ignores_a_queued_session_response() {
         app.schedule_runs_request_id = 1;
         let (tx, _rx) = mpsc::unbounded_channel();
         app.event_tx = Some(tx);
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         assert!(app.schedule_run_session_is_opening());
         let late = AppEvent::SessionOpened {
             session_id: "linked-session".to_owned(),
@@ -9271,10 +9064,10 @@ async fn changing_schedule_run_origin_ignores_a_queued_session_response() {
             result: Ok(opened(vec![asst_msg("late history")])),
         };
         match action {
-            Some(code) => app.handle_key(key(code)).await.unwrap(),
+            Some(code) => app.handle_key(key(code)),
             None => app.open_schedule_runs(),
         }
-        app.handle_event(late).await.unwrap();
+        app.handle_event(late);
         assert!(!app.schedule_run_session_is_opening());
         assert!(app.opening_session_task.is_none());
         assert_eq!(app.tab, Tab::Schedules);
@@ -9315,7 +9108,7 @@ async fn schedule_delete_requires_confirmation_owns_mouse_and_guards_in_flight()
     app.schedules.schedules = (0..6).map(schedule).collect();
     app.schedules.selected = 2;
 
-    app.handle_key(key(KeyCode::Char('d'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('d')));
     assert_eq!(
         app.pending_schedule_delete
             .as_ref()
@@ -9329,11 +9122,11 @@ async fn schedule_delete_requires_confirmation_owns_mouse_and_guards_in_flight()
         modifiers: KeyModifiers::empty(),
     });
     assert_eq!(app.schedules.selected, 2, "confirmation must own the wheel");
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.pending_schedule_delete.is_none());
 
     app.deleting_schedule_id = Some("schedule-1".to_string());
-    app.handle_key(key(KeyCode::Char('d'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('d')));
     assert!(app.pending_schedule_delete.is_none());
     assert!(app.status_message.contains("Wait for the current"));
 }
@@ -9448,17 +9241,17 @@ async fn config_editor_opens_validates_and_cancels() {
     app.tab = Tab::Config;
 
     // `e` with no config loaded just posts a status, opens nothing.
-    app.handle_key(plain(KeyCode::Char('e'))).await.unwrap();
+    app.handle_key(plain(KeyCode::Char('e')));
     assert!(app.config_editor.is_none());
 
     // With a config, `e` opens the editor prefilled.
     app.config.config = Some(serde_json::json!({ "a": 1 }));
-    app.handle_key(plain(KeyCode::Char('e'))).await.unwrap();
+    app.handle_key(plain(KeyCode::Char('e')));
     assert!(app.config_editor.is_some());
 
     // Corrupt the buffer (prepend a stray char) → Ctrl+S must NOT close it.
-    app.handle_key(plain(KeyCode::Char('x'))).await.unwrap();
-    app.handle_key(ctrl_s).await.unwrap();
+    app.handle_key(plain(KeyCode::Char('x')));
+    app.handle_key(ctrl_s);
     assert!(
         app.config_editor.is_some(),
         "invalid JSON must keep the editor open"
@@ -9472,13 +9265,13 @@ async fn config_editor_opens_validates_and_cancels() {
     );
 
     // Esc cancels.
-    app.handle_key(plain(KeyCode::Esc)).await.unwrap();
+    app.handle_key(plain(KeyCode::Esc));
     assert!(app.config_editor.is_none());
 
     // A clean open + immediate Ctrl+S (buffer is valid) closes the editor.
-    app.handle_key(plain(KeyCode::Char('e'))).await.unwrap();
+    app.handle_key(plain(KeyCode::Char('e')));
     assert!(app.config_editor.is_some());
-    app.handle_key(ctrl_s).await.unwrap();
+    app.handle_key(ctrl_s);
     assert!(app.config_editor.is_none(), "valid JSON saves and closes");
 }
 
@@ -9499,9 +9292,7 @@ async fn notifications_log_and_badge() {
     assert_eq!(app.notifications.len(), 2);
 
     // Ctrl+L opens the log and clears the badge.
-    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
     assert!(app.notifications_visible);
     assert_eq!(app.unseen_alerts, 0);
 
@@ -9509,9 +9300,7 @@ async fn notifications_log_and_badge() {
     app.handle_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('q'),
         KeyModifiers::empty(),
-    )))
-    .await
-    .unwrap();
+    )));
     assert!(!app.notifications_visible);
 }
 
@@ -9676,11 +9465,9 @@ async fn parent_completion_opens_composer_while_late_child_watcher_isolated_from
     assert_eq!(app.chat.messages.last().unwrap().content, "parent answer");
 
     for character in "next".chars() {
-        app.handle_chat_key(key(KeyCode::Char(character)))
-            .await
-            .unwrap();
+        app.handle_chat_key(key(KeyCode::Char(character)));
     }
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
     assert!(app.chat.streaming, "the next turn starts immediately");
     assert!(!app.chat.parent_terminal_pending);
     assert!(
@@ -10874,11 +10661,9 @@ async fn streaming_composer_draft_survives_terminal_modal_tab_picker_and_reconne
     app.chat.session_id = Some("parent".to_string());
     app.chat.streaming = true;
     for character in ['j', 'k', 'g', 'G', ' ', '草', '稿'] {
-        app.handle_chat_key(key(KeyCode::Char(character)))
-            .await
-            .unwrap();
+        app.handle_chat_key(key(KeyCode::Char(character)));
     }
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
     let exact = "jkgG 草稿";
     assert_eq!(app.chat.textarea.lines().join("\n"), exact);
     assert!(app.chat.messages.is_empty(), "Enter must not steer mid-run");
@@ -10893,11 +10678,11 @@ async fn streaming_composer_draft_survives_terminal_modal_tab_picker_and_reconne
         source: Some("approval".into()),
     })
     .unwrap();
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Esc));
     assert_eq!(app.chat.textarea.lines().join("\n"), exact);
 
-    app.handle_key(key(KeyCode::Tab)).await.unwrap();
-    app.handle_key(key(KeyCode::BackTab)).await.unwrap();
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::BackTab));
     assert_eq!(app.tab, Tab::Chat);
     assert_eq!(app.chat.textarea.lines().join("\n"), exact);
 
@@ -11017,9 +10802,7 @@ async fn detached_scroll_accumulates_unseen_until_one_action_jump() {
     assert_eq!(app.chat.scroll_offset, 11);
     assert_eq!(app.chat.unseen_updates, 2);
     app.chat.focused_block = Some("any-focused-block".to_string());
-    app.handle_chat_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_chat_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
     assert!(app.chat.auto_scroll);
     assert_eq!(app.chat.unseen_updates, 0);
     assert_eq!(app.chat.scroll_offset, 40);
@@ -11031,7 +10814,7 @@ async fn stale_block_focus_does_not_consume_the_next_composer_key() {
     app.chat.streaming = true;
     app.chat.focused_block = Some("removed:question".to_string());
 
-    app.handle_chat_key(key(KeyCode::Char('草'))).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Char('草')));
 
     assert!(app.chat.focused_block.is_none());
     assert_eq!(app.chat.textarea.lines(), &["草"]);
@@ -11114,7 +10897,7 @@ async fn queued_input_waits_for_its_answer_without_adopting_a_previous_terminal_
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
     assert!(!app.chat.streaming);
     assert_eq!(app.chat.messages.len(), 2);
     assert_eq!(app.chat.messages[1].content, "queued answer");
@@ -11152,7 +10935,7 @@ async fn queued_input_reopens_its_own_pending_question() {
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
     assert!(app.chat.streaming);
     assert!(app.chat.queued_chat_input.is_none());
     assert!(app.sse_task.is_some());
@@ -11214,7 +10997,7 @@ async fn receipt_only_chat_reads_its_own_history_without_opening_a_live_stream()
             .await
             .unwrap()
             .unwrap();
-        app.handle_event(history).await.unwrap();
+        app.handle_event(history);
         assert_eq!(app.chat.run_status.phase, phase);
         assert_eq!(
             app.chat.messages.last().unwrap().content,
@@ -11232,9 +11015,7 @@ async fn accepted_input_retains_its_session_and_reports_start_failure() {
         context_id: app.chat.context_id,
         turn_id,
         result: Ok(test_chat_start("s1", "start_failed")),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(!app.chat.streaming);
     assert_eq!(app.chat.session_id.as_deref(), Some("s1"));
@@ -11259,8 +11040,8 @@ async fn rejected_loop_command_preserves_the_exact_composer_draft() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
+    app.handle_chat_key(key(KeyCode::Enter));
     assert!(original.still_matches(&app.chat));
     assert_eq!(
         app.status_message,
@@ -11275,7 +11056,7 @@ async fn rejected_loop_command_preserves_the_exact_composer_draft() {
         &result,
         AppEvent::LoopChatFinished { result: Err(_), .. }
     ));
-    app.handle_event(result).await.unwrap();
+    app.handle_event(result);
 
     assert!(original.still_matches(&app.chat));
     assert!(app.chat.pending_loop_composer.is_none());
@@ -11314,9 +11095,7 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
         message: "/loop".to_string(),
         result: Ok(response(state)),
     };
-    app.handle_event(acknowledgment(&app, "scheduled"))
-        .await
-        .unwrap();
+    app.handle_event(acknowledgment(&app, "scheduled"));
     app.install_command_draft("A newer draft".to_string());
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -11436,7 +11215,7 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
             &event,
             AppEvent::SessionLoopObserved { result: Ok(_), .. }
         ));
-        app.handle_event(event).await.unwrap();
+        app.handle_event(event);
     }
     assert_eq!(app.chat.messages[0].content, "First scheduled reply");
     assert!(app.chat.streaming);
@@ -11451,7 +11230,7 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
             .await
             .unwrap()
             .unwrap();
-        app.handle_event(event).await.unwrap();
+        app.handle_event(event);
     }
     assert!(app.pending_question.is_none());
     app.handle_sse_event(AgentEvent::ToolApprovalRequested {
@@ -11464,13 +11243,13 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(failed).await.unwrap();
+    app.handle_event(failed);
     app.poll_active_loop_watch();
     let retry = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(retry).await.unwrap();
+    app.handle_event(retry);
     let question = app
         .pending_question
         .as_ref()
@@ -11482,9 +11261,7 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
     assert_eq!(app.chat.textarea.lines(), ["A newer draft"]);
 
     app.chat.pending_loop_composer = Some(ComposerSnapshot::capture(&app.chat));
-    app.handle_event(acknowledgment(&app, "stopped"))
-        .await
-        .unwrap();
+    app.handle_event(acknowledgment(&app, "stopped"));
     assert!(app
         .chat
         .loop_watch
@@ -11505,7 +11282,7 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
         .await
         .unwrap()
         .unwrap();
-    app.handle_event(history).await.unwrap();
+    app.handle_event(history);
     assert!(app.chat.loop_watch.is_none());
     assert_eq!(app.chat.messages.len(), 2);
     assert_eq!(
@@ -11547,9 +11324,7 @@ async fn acknowledged_loop_command_preserves_the_current_turn() {
             session_id: app.chat.session_id.clone(),
             message: "/loop stop".to_string(),
             result: Ok(serde_json::from_value(reply.clone()).unwrap()),
-        })
-        .await
-        .unwrap();
+        });
         assert_eq!(app.chat.textarea.lines(), [newer_draft.unwrap_or_default()]);
     }
 
@@ -11572,9 +11347,7 @@ async fn chat_start_failure_preserves_a_terminal_block_for_the_optimistic_turn()
         context_id,
         turn_id: "live:assistant:7".to_string(),
         result: Err("server unavailable".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(!app.chat.streaming);
     assert!(app.chat.current_turn_id.is_none());
@@ -11601,16 +11374,12 @@ async fn stale_chat_receipts_cannot_mutate_a_newer_turn() {
         context_id,
         turn_id: "old-turn".to_string(),
         result: Ok(test_chat_start("stale-session", "started")),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_event(AppEvent::ChatStarted {
         context_id,
         turn_id: "old-turn".to_string(),
         result: Err("old chat failed".into()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.session_id.as_deref(), Some("current-session"));
     assert_eq!(app.chat.current_turn_id.as_deref(), Some("new-turn"));
@@ -11641,9 +11410,7 @@ async fn stop_requested_before_chat_response_cancels_only_the_acknowledged_run()
         context_id: app.chat.context_id,
         turn_id,
         result: Ok(test_chat_start("new-session", "started")),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.sse_task.is_none());
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
@@ -11661,9 +11428,7 @@ async fn stop_requested_before_chat_response_cancels_only_the_acknowledged_run()
         r#"{"success":true,"session_id":"new-session","run_id":"specific-run"}"#,
     )
     .await;
-    app.handle_event(event_rx.recv().await.unwrap())
-        .await
-        .unwrap();
+    app.handle_event(event_rx.recv().await.unwrap());
     assert!(!app.chat.streaming);
 }
 
@@ -11684,9 +11449,7 @@ async fn stop_failure_still_finalizes_and_keeps_app_running() {
         turn_id: "turn-1".to_string(),
         stream_epoch,
         result: Err("server unreachable".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(
         !app.chat.streaming,
@@ -11710,9 +11473,7 @@ async fn stop_success_finalizes_with_stopped_status() {
         turn_id: "turn-1".to_string(),
         stream_epoch,
         result: Ok(()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(!app.chat.streaming);
     assert_eq!(app.status_message, "Stopped");
@@ -11743,9 +11504,7 @@ async fn stale_stop_response_cannot_finalize_a_newer_turn() {
         turn_id: "live:assistant:stop".to_string(),
         stream_epoch: app.sse_epoch,
         result: Ok(()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(
         app.chat.messages.len(),
@@ -11821,9 +11580,7 @@ async fn resumed_browser_eval_pending_status_uses_projected_question() {
                 pending: Some(pending),
                 ..opened(Vec::new())
             }),
-        })
-        .await
-        .unwrap();
+        });
         assert_eq!(
             app.status_message,
             "Question: Allow browser page JavaScript? (answer in the dialog)"
@@ -11864,7 +11621,7 @@ async fn focused_reply_opens_fence_picker_and_copies_the_selected_exact_body() {
     let focused = "fenced-reply:assistant".to_string();
     app.chat.focused_block = Some(focused.clone());
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert_eq!(
         app.active_action_contexts()[0],
         ActionContext::FenceCopyPicker
@@ -11875,8 +11632,8 @@ async fn focused_reply_opens_fence_picker_and_copies_the_selected_exact_body() {
     assert_eq!(picker.entries[0].source, code);
     assert_eq!(picker.entries[1].language.as_deref(), Some("mermaid"));
     assert_eq!(picker.selected, 0);
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Down));
     assert_eq!(app.fence_copy_picker.as_ref().unwrap().selected, 1);
 
     let mut copied = Vec::new();
@@ -11886,7 +11643,7 @@ async fn focused_reply_opens_fence_picker_and_copies_the_selected_exact_body() {
     });
     assert_eq!(copied, diagram.as_bytes());
     assert_eq!(app.status_message, "Copied code fence");
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.fence_copy_picker.is_none());
     assert_eq!(app.chat.focused_block.as_ref(), Some(&focused));
     assert_eq!(app.conversation_blocks()[0].copy_text(), reply);
@@ -11906,8 +11663,8 @@ async fn fence_source_view_routes_scrolling_and_returns_to_the_same_selection() 
     });
     app.chat.focused_block = Some("source-reply:assistant".into());
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter));
     let preview = app
         .fence_copy_picker
         .as_ref()
@@ -11918,8 +11675,8 @@ async fn fence_source_view_routes_scrolling_and_returns_to_the_same_selection() 
     assert_eq!(preview.line_count, 90);
     preview.set_viewport(5, 24);
 
-    app.handle_key(key(KeyCode::PageDown)).await.unwrap();
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
+    app.handle_key(key(KeyCode::PageDown));
+    app.handle_key(key(KeyCode::Down));
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::ScrollDown,
         column: 1,
@@ -11927,7 +11684,7 @@ async fn fence_source_view_routes_scrolling_and_returns_to_the_same_selection() 
         modifiers: crossterm::event::KeyModifiers::NONE,
     });
     for key_code in [KeyCode::Right, KeyCode::Right, KeyCode::Left] {
-        app.handle_key(key(key_code)).await.unwrap();
+        app.handle_key(key(key_code));
     }
     let picker = app.fence_copy_picker.as_ref().unwrap();
     assert_eq!(picker.selected, 0);
@@ -11951,20 +11708,20 @@ async fn fence_source_view_routes_scrolling_and_returns_to_the_same_selection() 
     preview.set_viewport(5, 24);
     assert_eq!((preview.first_line(), preview.first_column()), (0, 0));
 
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     let picker = app.fence_copy_picker.as_ref().unwrap();
     assert_eq!(picker.selected, 0);
     assert!(picker.preview.is_none());
-    app.handle_key(key(KeyCode::Down)).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
     let picker = app.fence_copy_picker.as_ref().unwrap();
     assert_eq!(picker.selected, 1);
     let preview = picker.preview.as_ref().unwrap();
     assert_eq!(preview.line_count, 1);
     assert_eq!((preview.first_line(), preview.first_column()), (0, 0));
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.fence_copy_picker.as_ref().unwrap().selected, 1);
-    app.handle_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_key(key(KeyCode::Esc));
     assert!(app.fence_copy_picker.is_none());
     assert_eq!(
         app.chat.focused_block.as_deref(),
@@ -11992,8 +11749,8 @@ async fn fence_picker_rejects_replaced_source_and_closes_on_session_switch() {
         ..asst_msg("```rust\nfirst\n```")
     });
     app.chat.focused_block = Some("reply:assistant".into());
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Enter));
     assert!(app
         .fence_copy_picker
         .as_ref()
@@ -12005,7 +11762,7 @@ async fn fence_picker_rejects_replaced_source_and_closes_on_session_switch() {
     });
     assert!(app.fence_copy_picker.is_none());
 
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.fence_copy_picker.is_some());
     app.new_session();
     assert!(app.fence_copy_picker.is_none());
@@ -12031,7 +11788,7 @@ async fn loop_history_for_another_context_preserves_the_fence_picker() {
         ..asst_msg("```rust\nlet value = 1;\n```")
     });
     app.chat.focused_block = Some("reply:assistant".into());
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.fence_copy_picker.is_some());
 
     let background_context = app.allocate_context_id();
@@ -12055,9 +11812,7 @@ async fn loop_history_for_another_context_preserves_the_fence_picker() {
                 last_run_status: Some("completed".into()),
                 draining: false,
             }),
-        })
-        .await
-        .unwrap();
+        });
         assert_eq!(app.chat.session_id.as_deref(), Some("visible"));
         assert_eq!(app.fence_copy_picker.is_some(), keeps_picker);
     }
@@ -12081,7 +11836,7 @@ async fn streaming_reply_does_not_open_the_fence_picker() {
                 }
             )
     }));
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     assert!(app.fence_copy_picker.is_none());
 }
 
@@ -12228,9 +11983,7 @@ async fn session_opened_installs_state_and_switches_tab() {
         session_id: "s1".to_string(),
         epoch: 0,
         result: Ok(opened(vec![asst_msg("hello again")])),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.session_id.as_deref(), Some("s1"));
     assert_eq!(app.chat.model, "claude-sonnet-5");
@@ -12257,7 +12010,7 @@ async fn chat_enter_during_session_resume_preserves_draft_and_does_not_send() {
         app.chat.textarea.input(key(KeyCode::Char(character)));
     }
 
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
 
     assert_eq!(app.chat.session_id.as_deref(), Some("session-a"));
     assert_eq!(app.opening_session_id.as_deref(), Some("session-b"));
@@ -12280,9 +12033,7 @@ async fn out_of_order_session_open_result_is_ignored() {
         session_id: "older".to_string(),
         epoch: 0,
         result: Ok(opened(vec![asst_msg("stale")])),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("current"));
     assert_eq!(app.opening_session_id.as_deref(), Some("newest"));
 
@@ -12290,9 +12041,7 @@ async fn out_of_order_session_open_result_is_ignored() {
         session_id: "newest".to_string(),
         epoch: 0,
         result: Ok(opened(vec![asst_msg("fresh")])),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("newest"));
     assert_eq!(app.chat.messages[0].content, "fresh");
     assert!(app.opening_session_id.is_none());
@@ -12309,9 +12058,7 @@ async fn older_success_for_the_same_session_cannot_satisfy_a_newer_open() {
         session_id: "target".to_string(),
         epoch: 1,
         result: Ok(opened(vec![asst_msg("stale")])),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("current"));
     assert_eq!(app.opening_session_id.as_deref(), Some("target"));
     assert_eq!(app.opening_session_epoch, 2);
@@ -12320,9 +12067,7 @@ async fn older_success_for_the_same_session_cannot_satisfy_a_newer_open() {
         session_id: "target".to_string(),
         epoch: 2,
         result: Ok(opened(vec![asst_msg("fresh")])),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("target"));
     assert_eq!(app.chat.messages[0].content, "fresh");
     assert!(app.opening_session_id.is_none());
@@ -12339,9 +12084,7 @@ async fn older_failure_for_the_same_session_cannot_cancel_a_newer_open() {
         session_id: "target".to_string(),
         epoch: 1,
         result: Err("stale failure".to_string()),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.opening_session_id.as_deref(), Some("target"));
     assert!(app.notifications.is_empty());
 
@@ -12349,9 +12092,7 @@ async fn older_failure_for_the_same_session_cannot_cancel_a_newer_open() {
         session_id: "target".to_string(),
         epoch: 2,
         result: Ok(opened(vec![asst_msg("fresh")])),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("target"));
     assert_eq!(app.chat.messages[0].content, "fresh");
     assert!(app.opening_session_id.is_none());
@@ -12423,9 +12164,7 @@ async fn opening_another_session_keeps_the_previous_stream_in_background() {
         session_id: "new".to_string(),
         epoch: 0,
         result: Ok(opened(vec![])),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.sse_tx.is_none(), "new stopped session has no stream");
     assert!(app.sse_rx.is_none(), "new stopped session has no receiver");
@@ -12474,13 +12213,9 @@ async fn transport_failure_preserves_question_draft_and_answer_reattaches_stream
     let mut app = app_with_question(vec!["Approve", "Deny"]);
     app.chat.streaming = true;
     app.connected = true;
-    app.handle_question_key(key(KeyCode::Char('c')))
-        .await
-        .unwrap();
+    app.handle_question_key(key(KeyCode::Char('c')));
     for ch in "keep this draft".chars() {
-        app.handle_question_key(key(KeyCode::Char(ch)))
-            .await
-            .unwrap();
+        app.handle_question_key(key(KeyCode::Char(ch)));
     }
     let identity = question_identity(&app);
     let epoch = app.answer_epoch;
@@ -12514,9 +12249,7 @@ async fn transport_failure_preserves_question_draft_and_answer_reattaches_stream
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "started".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     assert!(app.chat.streaming);
     assert!(app.sse_task.is_some(), "successful answer reattaches SSE");
@@ -12558,7 +12291,7 @@ async fn transport_failure_keeps_unknown_active_run_input_blocked_and_partial_ou
         message: "network gone".to_string(),
     })
     .unwrap();
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
 
     assert!(app.chat.streaming);
     assert!(app.stream_disconnected);
@@ -12702,9 +12435,7 @@ async fn non_resuming_answer_status_is_not_overwritten_by_ready() {
         result: Ok(AnswerSubmissionOutcome::Clarification {
             auto_resume_status: "error: session not found".to_string(),
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.status_message, "Answered: A (error: session not found)");
 }
@@ -12753,12 +12484,12 @@ async fn single_chat_recovers_a_completed_turn_when_subscription_misses_the_text
             }
         }
     });
-    app.handle_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_key(key(KeyCode::Enter));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             app.poll_sse();
             if let Ok(event) = rx.try_recv() {
-                app.handle_event(event).await.unwrap();
+                app.handle_event(event);
             }
             if app.chat.messages.iter().any(|m| m.content == "完整回复") {
                 break;
@@ -12981,7 +12712,7 @@ async fn reconnect_recovers_a_clarification_created_during_the_sse_gap() {
                     | AppEvent::ChildApprovalSnapshotLoaded { session_id, .. }
                     if session_id == "sess-gap"
             ));
-            app.handle_event(reconciled).await.unwrap();
+            app.handle_event(reconciled);
         }
     })
     .await
@@ -13029,9 +12760,7 @@ async fn older_reconciliation_response_cannot_supersede_newer_request() {
             interaction_kind: Some(PendingInteractionKind::Clarification),
             ..PendingQuestion::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     assert_eq!(app.answer_epoch, answer_epoch);
 
@@ -13050,9 +12779,7 @@ async fn older_reconciliation_response_cannot_supersede_newer_request() {
             interaction_kind: Some(PendingInteractionKind::Clarification),
             ..PendingQuestion::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let question = app.pending_question.as_ref().expect("newest result wins");
     assert_eq!(question.question, "Current question B");
@@ -13136,7 +12863,7 @@ async fn initial_sse_handshake_recovers_a_question_created_before_subscription()
                     | AppEvent::ChildApprovalSnapshotLoaded { session_id, .. }
                     if session_id == "sess-initial-gap"
             ));
-            app.handle_event(reconciled).await.unwrap();
+            app.handle_event(reconciled);
         }
     })
     .await
@@ -13175,9 +12902,7 @@ async fn session_opened_reattaches_when_running() {
             is_running: true,
             ..opened(vec![])
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.chat.streaming, "is_running: true must reattach");
     assert_eq!(app.status_message, "Reattached — streaming");
@@ -13199,9 +12924,7 @@ async fn session_opened_reattaches_for_running_children_without_locking_composer
             last_run_status: Some("completed".to_string()),
             ..opened(vec![])
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.chat.parent_terminal_pending);
     assert!(
@@ -13234,9 +12957,7 @@ async fn session_opened_truncated_notifies() {
             total_message_count: 5000,
             ..opened(vec![asst_msg("a"), asst_msg("b")])
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let last = app.notifications.last().expect("truncation notified");
     assert!(last.text.contains("Showing last 2 of 5000 messages"));
@@ -13264,9 +12985,7 @@ async fn session_opened_with_pending_question_opens_modal() {
             }),
             ..opened(vec![])
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let q = app.pending_question.as_ref().expect("modal opened");
     assert_eq!(q.question, "Proceed?");
@@ -13288,9 +13007,7 @@ async fn session_opened_failure_notifies_and_leaves_chat_untouched() {
         session_id: "s1".to_string(),
         epoch: 0,
         result: Err("not found".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(
         app.chat.session_id.as_deref(),
@@ -13306,7 +13023,7 @@ async fn session_opened_failure_notifies_and_leaves_chat_untouched() {
     assert_eq!(last.level, NoticeLevel::Error);
     assert!(app.status_message.contains("Failed to open session"));
 
-    app.handle_chat_key(key(KeyCode::Enter)).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Enter));
     assert!(app.chat.streaming, "the retained draft can now be sent");
     assert_eq!(app.chat.messages.last().unwrap().content, "d");
     assert!(app.chat.textarea.lines().join("\n").is_empty());
@@ -13378,7 +13095,7 @@ async fn pending_question_detail_failure_aborts_session_open() {
             ..
         } if session_id == "s1" && error.contains("pending question")
     ));
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
 
     assert_eq!(app.chat.session_id.as_deref(), Some("old"));
     assert!(app.pending_question.is_none());
@@ -13434,7 +13151,7 @@ async fn resume_retries_when_completion_lands_between_history_and_summary() {
             .collect::<Vec<_>>(),
         vec!["prompt", "final answer"]
     );
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
     assert_eq!(app.chat.messages.len(), 2);
     assert_eq!(app.chat.messages[1].content, "final answer");
     assert!(!app.active_needs_history_refresh);
@@ -13626,7 +13343,7 @@ async fn chat_sends_launch_workspace_only_when_creating_a_session() {
             app.chat.session_id = session_id.map(str::to_string);
         }
         app.chat.textarea.insert_str("test workspace selection");
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap();
@@ -13691,7 +13408,7 @@ async fn launch_workspace_never_retries_into_a_reported_project() {
         app.insert_composer_text("/tmp/test/report.txt");
         app.chat.textarea.insert_str("hello from the worktree");
         let original = ComposerSnapshot::capture(&app.chat);
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -13700,7 +13417,7 @@ async fn launch_workspace_never_retries_into_a_reported_project() {
             matches!(&started, AppEvent::ChatStarted { result: Err(message), .. }
                 if message.contains("registered-project") && message.contains("second") == body.contains("second"))
         );
-        app.handle_event(started).await.unwrap();
+        app.handle_event(started);
         assert!(original.still_matches(&app.chat));
         assert!(app.chat.session_id.is_none());
         assert!(app.chat.project_id.is_none());
@@ -13724,14 +13441,12 @@ async fn ctrl_v_and_forwarded_cmd_v_attach_in_the_composer() {
     app.event_tx = Some(tx);
     for modifier in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
         app.next_clipboard_contents = Some(screenshot_contents());
-        app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('v'), modifier)))
-            .await
-            .unwrap();
+        app.handle_event(AppEvent::Key(KeyEvent::new(KeyCode::Char('v'), modifier)));
         assert!(app.chat.reading_clipboard);
         let event = rx
             .try_recv()
             .expect("clipboard completion from the routed key");
-        app.handle_event(event).await.unwrap();
+        app.handle_event(event);
         assert!(!app.chat.reading_clipboard);
     }
     assert_eq!(app.chat.composer_attachments.len(), 2);
@@ -13741,9 +13456,7 @@ async fn ctrl_v_and_forwarded_cmd_v_attach_in_the_composer() {
     app.handle_event(AppEvent::Key(KeyEvent::new(
         KeyCode::Char('v'),
         KeyModifiers::SUPER,
-    )))
-    .await
-    .unwrap();
+    )));
     assert!(app.next_clipboard_contents.is_some());
     assert!(rx.try_recv().is_err());
 }
@@ -13790,7 +13503,7 @@ async fn image_only_chat_sends_pixels_and_rejection_keeps_the_draft() {
     app.finish_clipboard_paste(Ok(screenshot_contents()));
     assert!(app.chat.has_composer_draft());
     for accepted in [false, true] {
-        app.handle_key(key(KeyCode::Enter)).await.unwrap();
+        app.handle_key(key(KeyCode::Enter));
         let result = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -13799,7 +13512,7 @@ async fn image_only_chat_sends_pixels_and_rejection_keeps_the_draft() {
             matches!(&result, AppEvent::ChatStarted { result, .. } if result.is_ok() == accepted)
         );
         assert!(app.chat.has_composer_draft());
-        app.handle_event(result).await.unwrap();
+        app.handle_event(result);
         assert_eq!(app.chat.has_composer_draft(), !accepted);
     }
     assert_eq!(
@@ -13880,9 +13593,7 @@ async fn ctrl_n_clears_session_but_keeps_model() {
         "",
     ));
 
-    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
 
     assert!(app.chat.session_id.is_none());
     assert!(app.chat.messages.is_empty());
@@ -13918,9 +13629,7 @@ async fn ctrl_n_parks_streaming_session_and_opens_fresh_context() {
     app.chat.scroll_offset = 7;
     let old_context_id = app.chat.context_id;
 
-    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
 
     assert!(app.chat.session_id.is_none());
     assert!(!app.chat.streaming);
@@ -13948,7 +13657,7 @@ async fn dismiss_status_and_reopen_use_resolved_global_bindings() {
     );
     app.chat.session_id = Some("s1".to_string());
 
-    app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+    app.handle_question_key(key(KeyCode::Esc));
     assert!(app.pending_question.is_none());
     assert!(app.dismissed_question.is_some());
     assert!(app.status_message.contains("F7 reopens"));
@@ -13956,9 +13665,7 @@ async fn dismiss_status_and_reopen_use_resolved_global_bindings() {
     assert!(!app.status_message.contains("Ctrl+Q"));
     assert!(!app.status_message.contains("Ctrl+C"));
 
-    app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()));
 
     let q = app.pending_question.as_ref().expect("question restored");
     assert_eq!(q.question, "Run this command?");
@@ -13971,9 +13678,7 @@ async fn dismiss_status_and_reopen_use_resolved_global_bindings() {
 #[tokio::test]
 async fn ctrl_q_with_nothing_cached_and_no_session_notifies() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
-    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
     assert!(app.pending_question.is_none());
     let last = app.notifications.last().expect("notified");
     assert!(last.text.contains("No pending question"));
@@ -13995,9 +13700,7 @@ async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
             interaction_kind: Some(PendingInteractionKind::Clarification),
             ..Default::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(
         app.pending_question.as_ref().map(|q| q.question.as_str()),
         Some("Still there?")
@@ -14008,9 +13711,7 @@ async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     app.event_tx = Some(event_tx);
 
-    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
     assert!(app.running, "Ctrl+C must not quit while the run is paused");
     assert_eq!(app.status_message, "Stopping...");
@@ -14027,9 +13728,7 @@ async fn pending_question_checked_notifies_when_absent() {
             has_pending_question: false,
             ..Default::default()
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.pending_question.is_none());
     let last = app.notifications.last().expect("notified");
     assert!(last.text.contains("No pending question"));
@@ -14046,7 +13745,7 @@ async fn digit_on_chat_tab_types_into_textarea_not_tab_switch() {
 
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
-    app.handle_key(k(KeyCode::Char('3'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('3')));
     assert_eq!(
         app.tab,
         Tab::Chat,
@@ -14063,7 +13762,7 @@ async fn digit_on_sessions_tab_still_switches_tab() {
 
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Sessions;
-    app.handle_key(k(KeyCode::Char('3'))).await.unwrap();
+    app.handle_key(k(KeyCode::Char('3')));
     assert_eq!(
         app.tab,
         Tab::Mcp,
@@ -14079,17 +13778,11 @@ async fn alt_enter_inserts_newline_without_sending() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
 
-    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::empty()))
-        .await
-        .unwrap();
-    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::empty()))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::empty()));
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::empty()));
     assert_eq!(app.chat.textarea.lines().len(), 1);
 
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
     assert_eq!(
         app.chat.textarea.lines().len(),
         2,
@@ -14109,12 +13802,12 @@ async fn question_mark_opens_help_except_on_chat() {
 
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Sessions;
-    app.handle_key(k()).await.unwrap();
+    app.handle_key(k());
     assert!(app.help_visible, "'?' opens help on non-Chat tabs");
 
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
-    app.handle_key(k()).await.unwrap();
+    app.handle_key(k());
     assert!(
         !app.help_visible,
         "'?' must type into the chat textarea, not open help"
@@ -14128,9 +13821,7 @@ async fn f1_opens_help_on_chat_tab() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
-    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()));
     assert!(app.help_visible);
     assert!(
         app.chat.textarea.lines().join("\n").is_empty(),
@@ -14196,19 +13887,13 @@ async fn ctrl_p_opens_contextual_picker_and_escape_preserves_chat_draft() {
     app.chat.scroll_offset = 11;
     app.status_message = "Keep this exact status".to_string();
     app.tab = Tab::Sessions;
-    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
     assert!(app.session_picker.is_none(), "Ctrl+P is Chat-tab only");
 
     app.tab = Tab::Chat;
-    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
     assert!(app.session_picker.is_some());
-    app.handle_session_picker_key(key(KeyCode::Esc))
-        .await
-        .unwrap();
+    app.handle_session_picker_key(key(KeyCode::Esc));
     assert!(app.session_picker.is_none());
     assert_eq!(app.chat.textarea.lines().join("\n"), "dr");
     assert_eq!(app.chat.scroll_offset, 11);
@@ -14223,9 +13908,7 @@ async fn ctrl_p_opens_session_switcher_while_streaming() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
     app.chat.streaming = true;
-    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
     assert!(app.session_picker.is_some());
 }
 
@@ -14242,23 +13925,17 @@ async fn session_picker_filters_title_model_id_and_status() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.session_picker = Some(contextual_session_picker(vec![title_match, model_match]));
     for character in "gpt".chars() {
-        app.handle_session_picker_key(key(KeyCode::Char(character)))
-            .await
-            .unwrap();
+        app.handle_session_picker_key(key(KeyCode::Char(character)));
     }
     let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(picker.visible.len(), 1);
     assert_eq!(picker.selected_session().unwrap().id, "beta-87654321");
 
     for _ in 0..3 {
-        app.handle_session_picker_key(key(KeyCode::Backspace))
-            .await
-            .unwrap();
+        app.handle_session_picker_key(key(KeyCode::Backspace));
     }
     for character in "running".chars() {
-        app.handle_session_picker_key(key(KeyCode::Char(character)))
-            .await
-            .unwrap();
+        app.handle_session_picker_key(key(KeyCode::Char(character)));
     }
     assert_eq!(
         app.session_picker
@@ -14286,9 +13963,7 @@ async fn session_picker_pages_append_deduplicate_and_drop_stale_epochs() {
             offset: 0,
             next_offset: Some(2),
         }),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_event(AppEvent::SessionPickerPageLoaded {
         epoch: 7,
         offset: 2,
@@ -14300,9 +13975,7 @@ async fn session_picker_pages_append_deduplicate_and_drop_stale_epochs() {
             offset: 2,
             next_offset: None,
         }),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_event(AppEvent::SessionPickerPageLoaded {
         epoch: 6,
         offset: 0,
@@ -14314,9 +13987,7 @@ async fn session_picker_pages_append_deduplicate_and_drop_stale_epochs() {
             offset: 0,
             next_offset: None,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(
@@ -14344,9 +14015,7 @@ async fn session_picker_page_failure_stops_until_explicit_retry() {
         offset: 1,
         observation_epoch: 1,
         result: Err("offline".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(picker.next_offset, Some(1), "retry offset stays available");
@@ -14377,9 +14046,7 @@ async fn active_session_becomes_selected_when_a_later_page_arrives() {
                 offset,
                 next_offset,
             }),
-        })
-        .await
-        .unwrap();
+        });
     }
 
     assert_eq!(
@@ -14413,9 +14080,7 @@ async fn lazy_page_preserves_operator_selection_after_navigation() {
             offset: 2,
             next_offset: None,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(
         app.session_picker
@@ -14455,9 +14120,7 @@ async fn fresh_version_rebases_an_untouched_rename_draft() {
             summary: fresh,
             metadata_version: 2,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let SessionPickerMode::Rename {
         draft,
@@ -14502,9 +14165,7 @@ async fn fresh_changed_title_does_not_authorize_a_dirty_stale_draft() {
             summary: fresh,
             metadata_version: 2,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let SessionPickerMode::Rename {
         draft,
@@ -14541,9 +14202,7 @@ async fn rename_conflict_preserves_draft_and_exposes_retry() {
         session_id: "s1".to_string(),
         intent: SessionPickerIntent::Rename,
         result: Err(crate::api::SessionMutationFailure::test_conflict(2)),
-    })
-    .await
-    .unwrap();
+    });
 
     let SessionPickerMode::Rename {
         draft,
@@ -14582,9 +14241,7 @@ async fn successful_pin_updates_row_without_closing_picker() {
             summary: updated,
             metadata_version: 2,
         }),
-    })
-    .await
-    .unwrap();
+    });
     let picker = app.session_picker.as_ref().unwrap();
     assert!(matches!(picker.mode, SessionPickerMode::Browse));
     assert!(picker.sessions[0].pinned);
@@ -14615,9 +14272,7 @@ async fn stale_mutation_response_cannot_satisfy_a_reopened_editor() {
             summary: bare_session("s1"),
             metadata_version: 99,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let SessionPickerMode::Rename {
         draft,
@@ -14646,9 +14301,7 @@ async fn contextual_delete_confirmation_owns_input_then_returns_to_picker() {
         bare_session("s3"),
         bare_session("s4"),
     ]));
-    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
     assert_eq!(app.pending_delete.as_ref().unwrap().0, "s1");
 
     app.handle_mouse(MouseEvent {
@@ -14663,7 +14316,7 @@ async fn contextual_delete_confirmation_owns_input_then_returns_to_picker() {
         "delete confirmation must consume the wheel"
     );
 
-    app.handle_key(key(KeyCode::Char('n'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('n')));
     assert!(app.pending_delete.is_none());
     assert!(app.session_picker.is_some());
     assert!(app.session_picker.as_ref().unwrap().query.is_empty());
@@ -14688,9 +14341,7 @@ async fn late_action_completion_cannot_erase_a_newer_rename_editor() {
         outcome: Ok("older delete completed".to_string()),
         reload_tab: true,
         session_picker_epoch: Some(7),
-    })
-    .await
-    .unwrap();
+    });
 
     let SessionPickerMode::Rename { draft, .. } = &app.session_picker.as_ref().unwrap().mode else {
         panic!("late generic completion erased the editor");
@@ -14957,17 +14608,13 @@ fn model_picker(models: Vec<CatalogModel>) -> ModelPicker {
 async fn ctrl_o_opens_model_picker_on_chat_tab_only() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Sessions;
-    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     assert!(app.model_picker.is_none(), "Ctrl+O is Chat-tab only");
 
     app.tab = Tab::Chat;
     let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
     app.event_tx = Some(event_tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let picker = app.model_picker.as_ref().expect("Ctrl+O opens on Chat");
     assert!(picker.loading, "opens immediately with loading: true");
     assert!(picker.models.is_empty());
@@ -14978,9 +14625,7 @@ async fn ctrl_o_targets_visible_session_while_streaming() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.tab = Tab::Chat;
     app.chat.streaming = true;
-    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     assert!(app.model_picker.is_some());
 }
 
@@ -15012,9 +14657,7 @@ async fn model_picker_filters_150_grouped_entries_with_stable_selection() {
     app.model_picker.as_mut().unwrap().selected = target_index;
 
     for character in "alpha-unique".chars() {
-        app.handle_model_picker_key(key(KeyCode::Char(character)))
-            .await
-            .unwrap();
+        app.handle_model_picker_key(key(KeyCode::Char(character)));
     }
 
     let picker = app.model_picker.as_ref().unwrap();
@@ -15062,9 +14705,7 @@ async fn model_patch_failure_preserves_query_selection_and_underlying_chat() {
         ),
         reasoning_effort: None,
         result: Err(crate::api::SessionMutationFailure::protocol("offline")),
-    })
-    .await
-    .unwrap();
+    });
 
     let picker = app.model_picker.as_ref().unwrap();
     assert_eq!(picker.query, "claude");
@@ -15100,9 +14741,7 @@ async fn model_patch_conflict_preserves_full_draft_and_requires_refresh() {
         model: selected,
         reasoning_effort: Some(ReasoningEffort::Max),
         result: Err(crate::api::SessionMutationFailure::test_conflict(8)),
-    })
-    .await
-    .unwrap();
+    });
 
     let picker = app.model_picker.as_ref().expect("conflict is recoverable");
     assert_eq!(picker.query, "reason");
@@ -15147,9 +14786,7 @@ async fn successful_profile_patch_commits_only_the_exact_server_profile() {
             summary,
             metadata_version: 4,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.model_picker.is_none());
     assert_eq!(app.chat.model, "reasoner");
@@ -15184,9 +14821,7 @@ async fn session_switch_invalidates_an_in_flight_model_patch() {
             reasoning_effort: Some(ReasoningEffort::Xhigh),
             ..opened(vec![])
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.model_picker.is_none());
 
     app.handle_event(AppEvent::ModelPatched {
@@ -15203,9 +14838,7 @@ async fn session_switch_invalidates_an_in_flight_model_patch() {
             summary: bare_session("session-a"),
             metadata_version: 2,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.session_id.as_deref(), Some("session-b"));
     assert_eq!(app.chat.model, "model-b");
@@ -15293,27 +14926,19 @@ async fn model_picker_navigation_and_enter_applies() {
         ),
     ]));
 
-    app.handle_model_picker_key(key(KeyCode::Down))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Down));
     assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
-    app.handle_model_picker_key(key(KeyCode::Down))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Down));
     assert_eq!(
         app.model_picker.as_ref().unwrap().selected,
         1,
         "clamped at the last index"
     );
-    app.handle_model_picker_key(key(KeyCode::Up)).await.unwrap();
+    app.handle_model_picker_key(key(KeyCode::Up));
     assert_eq!(app.model_picker.as_ref().unwrap().selected, 0);
 
-    app.handle_model_picker_key(key(KeyCode::Down))
-        .await
-        .unwrap();
-    app.handle_model_picker_key(key(KeyCode::Enter))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Down));
+    app.handle_model_picker_key(key(KeyCode::Enter));
 
     assert!(app.model_picker.is_none(), "Enter closes the picker");
     assert_eq!(
@@ -15343,16 +14968,12 @@ async fn reasoning_selector_visits_every_canonical_effort_and_clamps() {
         Some(ReasoningEffort::Max),
     ];
     for effort in expected {
-        app.handle_model_picker_key(key(KeyCode::Right))
-            .await
-            .unwrap();
+        app.handle_model_picker_key(key(KeyCode::Right));
         let picker = app.model_picker.as_ref().unwrap();
         assert_eq!(picker.reasoning_effort, effort);
         assert!(picker.reasoning_touched);
     }
-    app.handle_model_picker_key(key(KeyCode::Right))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Right));
     assert_eq!(
         app.model_picker.as_ref().unwrap().reasoning_effort,
         Some(ReasoningEffort::Max),
@@ -15366,9 +14987,7 @@ async fn reasoning_selector_visits_every_canonical_effort_and_clamps() {
         Some(ReasoningEffort::Disabled),
         None,
     ] {
-        app.handle_model_picker_key(key(KeyCode::Left))
-            .await
-            .unwrap();
+        app.handle_model_picker_key(key(KeyCode::Left));
         assert_eq!(app.model_picker.as_ref().unwrap().reasoning_effort, effort);
     }
 }
@@ -15390,9 +15009,7 @@ async fn unsupported_model_requires_explicit_default_before_apply() {
         picker.reasoning_effort = Some(ReasoningEffort::High);
     }
 
-    app.handle_model_picker_key(key(KeyCode::Enter))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Enter));
     let picker = app
         .model_picker
         .as_ref()
@@ -15405,15 +15022,11 @@ async fn unsupported_model_requires_explicit_default_before_apply() {
         .contains("does not support"));
     assert_eq!(app.chat.model, "reasoner");
 
-    app.handle_model_picker_key(key(KeyCode::Left))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Left));
     let picker = app.model_picker.as_ref().unwrap();
     assert_eq!(picker.reasoning_effort, None);
     assert!(picker.reasoning_touched, "default resolution is explicit");
-    app.handle_model_picker_key(key(KeyCode::Enter))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Enter));
     assert!(app.model_picker.is_none());
     assert_eq!(app.chat.model, "plain-model");
     assert_eq!(app.chat.provider.as_deref(), Some("local"));
@@ -15427,9 +15040,7 @@ async fn model_picker_enter_while_loading_is_noop() {
     let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
     app.model_picker = Some(model_picker(vec![]));
     app.model_picker.as_mut().unwrap().loading = true;
-    app.handle_model_picker_key(key(KeyCode::Enter))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Enter));
     assert!(
         app.model_picker.is_some(),
         "no models to apply yet — picker stays open"
@@ -15450,9 +15061,7 @@ async fn model_picker_ctrl_r_refreshes_a_nonempty_catalog_with_no_matches() {
         assert!(picker.visible.is_empty());
     }
 
-    app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
 
     let picker = app.model_picker.as_ref().unwrap();
     assert_eq!(picker.epoch, 2, "Ctrl+R must dispatch a catalog reload");
@@ -15513,9 +15122,7 @@ async fn model_picker_esc_leaves_model_unchanged() {
     )]));
     app.model_picker.as_mut().unwrap().reasoning_effort = Some(ReasoningEffort::Max);
 
-    app.handle_model_picker_key(key(KeyCode::Esc))
-        .await
-        .unwrap();
+    app.handle_model_picker_key(key(KeyCode::Esc));
 
     assert!(app.model_picker.is_none());
     assert_eq!(app.chat.model, "old-model", "Esc must not change the model");
@@ -15541,9 +15148,7 @@ async fn catalog_loaded_err_stays_open_with_retry() {
         session_id: None,
         result: Err("connection refused".to_string()),
         session: None,
-    })
-    .await
-    .unwrap();
+    });
 
     let picker = app.model_picker.as_ref().expect("recoverable picker");
     assert!(!picker.loading);
@@ -15566,9 +15171,7 @@ async fn catalog_loaded_empty_stays_open_with_retry() {
         session_id: None,
         result: Ok(ProviderCatalog { models: vec![] }),
         session: None,
-    })
-    .await
-    .unwrap();
+    });
 
     let picker = app.model_picker.as_ref().expect("recoverable picker");
     assert!(picker.models.is_empty());
@@ -15600,9 +15203,7 @@ async fn catalog_reload_installs_the_versioned_stored_profile() {
             summary,
             metadata_version: 11,
         })),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.model, "reasoner");
     assert_eq!(app.chat.provider.as_deref(), Some("openai"));
@@ -15639,9 +15240,7 @@ async fn stale_catalog_epoch_cannot_overwrite_the_visible_session_profile() {
             summary: stale,
             metadata_version: 99,
         })),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.model, "current");
     assert_eq!(app.chat.provider.as_deref(), Some("current-provider"));
@@ -15663,9 +15262,7 @@ async fn catalog_loaded_dropped_if_picker_already_closed() {
             models: vec![catalog_model("openai", "gpt-4.1", "GPT-4.1", "OpenAI")],
         }),
         session: None,
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(
         app.model_picker.is_none(),
@@ -16098,9 +15695,7 @@ async fn background_delete_and_late_chat_failure_never_mutate_visible_session() 
         context_id: context_a,
         turn_id: "turn-a".to_string(),
         result: Err("late failure".to_string()),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(app.chat.session_id.as_deref(), Some("visible-b"));
     assert_eq!(app.chat.messages[0].content, "B stays");
 
@@ -16112,9 +15707,7 @@ async fn background_delete_and_late_chat_failure_never_mutate_visible_session() 
         session_id: "visible-b".to_string(),
         result: Ok(()),
         session_picker_epoch: None,
-    })
-    .await
-    .unwrap();
+    });
     assert!(!app.session_views.contains_key("visible-b"));
     assert_eq!(app.chat.session_id.as_deref(), Some("visible-c"));
 }
@@ -16134,9 +15727,7 @@ async fn failed_background_first_chat_can_be_reopened_from_its_notification() {
         context_id: origin_context_id,
         turn_id: "turn-local".to_string(),
         result: Err("creation failed".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.session_id.as_deref(), Some("visible-session"));
     let notification = app.notifications.last().expect("failure notification");
@@ -16179,9 +15770,7 @@ async fn late_stop_result_finalizes_only_the_origin_session() {
         turn_id: "turn-a".to_string(),
         stream_epoch: 41,
         result: Ok(()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.session_id.as_deref(), Some("run-b"));
     assert!(app.chat.streaming);
@@ -16229,9 +15818,7 @@ async fn stale_subscription_revisit_replaces_history_without_duplicates() {
         session_id: "stale-a".to_string(),
         epoch: 0,
         result: Ok(opened(vec![asst_msg("authoritative once")])),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.session_id.as_deref(), Some("stale-a"));
     assert_eq!(app.chat.messages.len(), 1);
@@ -16550,7 +16137,7 @@ async fn evicted_status_refresh_uses_one_in_flight_coordinator() {
         .await
         .expect("status poll should finish")
         .expect("event loop should stay open");
-    app.handle_event(event).await.unwrap();
+    app.handle_event(event);
     assert!(app.background_status_poll_task.is_none());
     assert_eq!(
         app.session_activity("polled").unwrap().status,

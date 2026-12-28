@@ -187,7 +187,7 @@ async fn serve_offer_captures_digits_instead_of_switching_tabs() {
     let mut app = app_with_offer();
     let starting_tab = app.tab;
 
-    app.handle_key(key(KeyCode::Char('3'))).await.unwrap();
+    app.handle_key(key(KeyCode::Char('3')));
 
     assert_eq!(app.tab, starting_tab);
     assert!(app.serve_offer.is_some());
@@ -240,9 +240,7 @@ async fn local_server_ready_ok_connects_and_resumes_pending_session() {
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
-    app.handle_event(AppEvent::LocalServerReady(Ok(4242)))
-        .await
-        .unwrap();
+    app.handle_event(AppEvent::LocalServerReady(Ok(4242)));
 
     assert!(app.connected);
     // `resume_session` sets this status immediately (its fetch itself is
@@ -268,9 +266,7 @@ async fn local_server_ready_ok_does_not_resume_when_messages_already_present() {
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
-    app.handle_event(AppEvent::LocalServerReady(Ok(1)))
-        .await
-        .unwrap();
+    app.handle_event(AppEvent::LocalServerReady(Ok(1)));
 
     assert!(app.connected);
     assert_ne!(app.status_message, "Resuming session...");
@@ -282,9 +278,7 @@ async fn local_server_ready_err_notifies_and_stays_disconnected() {
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
-    app.handle_event(AppEvent::LocalServerReady(Err("boom".to_string())))
-        .await
-        .unwrap();
+    app.handle_event(AppEvent::LocalServerReady(Err("boom".to_string())));
 
     assert!(!app.connected);
     assert!(app.spawned_server.is_none());

@@ -36,17 +36,13 @@ async fn cold_snapshot_is_bound_to_the_exact_session_and_refresh_epoch() {
         session_id: "child".to_string(),
         plan_revision: 0,
         result: Ok((snapshot(TaskItemStatus::Blocked, 6), None)),
-    })
-    .await
-    .unwrap();
+    });
     app.handle_event(AppEvent::TaskPlanSnapshotLoaded {
         epoch: 4,
         session_id: "other".to_string(),
         plan_revision: 0,
         result: Ok((snapshot(TaskItemStatus::Blocked, 6), None)),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app.chat.task_progress.task_list.is_none());
 
     app.handle_event(AppEvent::TaskPlanSnapshotLoaded {
@@ -62,9 +58,7 @@ async fn cold_snapshot_is_bound_to_the_exact_session_and_refresh_epoch() {
                 status: PlanModeStatus::Reviewing,
             }),
         )),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(
         app.chat.task_progress.owner_session_id.as_deref(),
         Some("root")
@@ -105,9 +99,7 @@ async fn late_http_plan_snapshot_cannot_reopen_a_plan_closed_by_live_event() {
                 status: PlanModeStatus::Reviewing,
             }),
         )),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(!app.chat.run_status.plan.active);
     assert_eq!(

@@ -494,17 +494,11 @@ async fn terminal_settings_switch_mermaid_glyphs_in_the_transcript() {
 
         app.handle_global_action(ActionId::OpenTerminalSettings);
         for _ in 0..3 {
-            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()))
-                .await
-                .unwrap();
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
         }
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()))
-            .await
-            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
         assert_eq!(app.mermaid_glyphs, MermaidGlyphs::Ascii);
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
-            .await
-            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
         assert_focused_assistant_copy_source(&mut app, SOURCE);
         terminal
             .draw(|frame| crate::ui::render(frame, &app))
@@ -565,9 +559,7 @@ async fn terminal_settings_switch_mermaid_glyphs_in_the_transcript() {
             });
         }
         assert_eq!(app.mermaid_glyphs, MermaidGlyphs::Unicode);
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()))
-            .await
-            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
         terminal
             .draw(|frame| crate::ui::render(frame, &app))
             .unwrap();
@@ -1102,9 +1094,7 @@ async fn stop_failure_becomes_a_durable_failed_phase() {
         turn_id,
         stream_epoch: app.sse_epoch,
         result: Err("server unreachable".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(app.chat.run_status.phase, RunPhase::Failed);
     assert_eq!(

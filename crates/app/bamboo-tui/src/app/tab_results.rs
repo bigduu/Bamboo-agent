@@ -201,17 +201,13 @@ mod tests {
         app.config.loading = true;
         let old = serde_json::json!({"theme":"old"});
         app.config.config = Some(old.clone());
-        app.handle_event(AppEvent::Resize(12, 5)).await.unwrap();
-        app.handle_event(AppEvent::ConfigLoaded(Err("unavailable".into())))
-            .await
-            .unwrap();
+        app.handle_event(AppEvent::Resize(12, 5));
+        app.handle_event(AppEvent::ConfigLoaded(Err("unavailable".into())));
         assert_eq!(app.config.config, Some(old));
         assert_eq!(app.config.error.as_deref(), Some("unavailable"));
         assert!(!app.config.loading);
         let next = serde_json::json!({"theme":"new"});
-        app.handle_event(AppEvent::ConfigLoaded(Ok(next.clone())))
-            .await
-            .unwrap();
+        app.handle_event(AppEvent::ConfigLoaded(Ok(next.clone())));
         assert_eq!(app.config.config, Some(next));
         assert!(app.config.error.is_none());
     }
@@ -256,7 +252,7 @@ mod tests {
                         session_picker_epoch,
                     }
                 };
-                app.handle_event(event).await.unwrap();
+                app.handle_event(event);
                 let picker = app.session_picker.as_ref().unwrap();
                 assert_eq!(picker.epoch != epoch, refresh);
                 assert_eq!(

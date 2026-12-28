@@ -107,15 +107,16 @@ impl App {
         }
     }
 
-    pub(super) async fn handle_event(&mut self, event: AppEvent) -> Result<()> {
+    pub(super) fn handle_event(&mut self, event: AppEvent) {
         let Some(context_id) = self.event_context_target(&event) else {
-            return Ok(());
+            return;
         };
         if context_id == self.chat.context_id {
-            return self.handle_event_current(event).await;
+            self.handle_event_current(event);
+            return;
         }
         let Some(background) = self.take_cached_context_id(context_id) else {
-            return Ok(());
+            return;
         };
         let key = background.cache_key();
         let foreground = self.enter_background(background, key);
@@ -125,12 +126,11 @@ impl App {
                 | AppEvent::SessionLoopDiscovered { .. }
                 | AppEvent::SessionLoopObserved { .. }
         );
-        let result = self.handle_event_current(event).await;
+        self.handle_event_current(event);
         if mark_unread {
             self.chat.background_unread = self.chat.background_unread.saturating_add(1);
         }
         self.restore_foreground(foreground);
-        result
     }
 
     fn question_identity(&self) -> Option<QuestionIdentity> {
@@ -338,9 +338,7 @@ mod tests {
                     image: None,
                     text: Some("!".into()),
                 }),
-            })
-            .await
-            .unwrap();
+            });
         }
         assert_eq!(app.chat.textarea.lines().join(""), "foreground");
         assert_eq!(app.status_message, "still here");

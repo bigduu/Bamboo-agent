@@ -56,7 +56,7 @@ async fn leading_slash_opens_palette_and_escape_preserves_exact_composer() {
     app.chat.textarea.move_cursor(CursorMove::Jump(0, 0));
     let before = ComposerSnapshot::capture(&app.chat);
 
-    app.handle_chat_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Char('/')));
     assert_eq!(
         app.command_palette.as_ref().map(|palette| palette.trigger),
         Some(CommandPaletteTrigger::Slash)
@@ -71,7 +71,7 @@ async fn leading_slash_opens_palette_and_escape_preserves_exact_composer() {
     assert!(before.still_matches(&app.chat));
 
     app.chat.textarea.move_cursor(CursorMove::End);
-    app.handle_chat_key(key(KeyCode::Char('/'))).await.unwrap();
+    app.handle_chat_key(key(KeyCode::Char('/')));
     assert!(app.command_palette.is_none());
     assert_eq!(app.chat.textarea.lines(), ["draft text/"]);
 }
@@ -149,9 +149,7 @@ async fn ctrl_k_is_global_and_stop_remains_available_while_streaming() {
     app.tab = Tab::Config;
     app.chat.streaming = true;
 
-    app.handle_key(modified_key(KeyCode::Char('k'), KeyModifiers::CONTROL))
-        .await
-        .unwrap();
+    app.handle_key(modified_key(KeyCode::Char('k'), KeyModifiers::CONTROL));
     let palette = app.command_palette.as_mut().unwrap();
     let stop = palette
         .visible
@@ -200,9 +198,7 @@ async fn catalog_failure_and_stale_epoch_leave_composer_and_palette_interactive(
         epoch,
         session_id: Some("session-1".to_string()),
         result: Err("offline".to_string()),
-    })
-    .await
-    .unwrap();
+    });
     let palette = app.command_palette.as_ref().unwrap();
     assert!(!palette.loading);
     assert!(palette
@@ -221,9 +217,7 @@ async fn catalog_failure_and_stale_epoch_leave_composer_and_palette_interactive(
             commands: vec![command("stale", "prompt", "global")],
             total: 1,
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert!(app
         .command_palette
         .as_ref()
@@ -255,9 +249,7 @@ async fn catalog_result_requires_the_same_active_session() {
             commands: vec![command("wrong-session", "prompt", "workspace")],
             total: 1,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let palette = app.command_palette.as_ref().unwrap();
     assert!(palette.loading);
@@ -304,9 +296,7 @@ async fn catalog_refresh_preserves_selection_and_exposes_mcp_server_source() {
             commands: vec![mcp],
             total: 1,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     let palette = app.command_palette.as_ref().unwrap();
     assert_eq!(palette.selected_entry().unwrap().key(), selected_key);
@@ -368,9 +358,7 @@ async fn ctrl_r_refresh_preserves_a_server_command_selection() {
             ],
             total: 2,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert_eq!(
         app.command_palette
@@ -441,9 +429,7 @@ async fn workflow_resolution_populates_preview_and_never_auto_sends() {
             command_type: "workflow".to_string(),
             metadata: serde_json::Value::Null,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(app.command_palette.is_none());
     assert_eq!(
@@ -486,9 +472,7 @@ async fn stale_resolution_cannot_replace_draft() {
             command_type: "prompt".to_string(),
             metadata: serde_json::Value::Null,
         }),
-    })
-    .await
-    .unwrap();
+    });
 
     assert!(before.still_matches(&app.chat));
     assert!(app.command_palette.is_some());
@@ -519,9 +503,7 @@ async fn resolution_failure_keeps_exact_draft_and_returns_to_editing() {
         session_id: Some("session-1".to_string()),
         command_key: entry.key(),
         result: Err("server unavailable".to_string()),
-    })
-    .await
-    .unwrap();
+    });
 
     let palette = app.command_palette.as_ref().unwrap();
     assert!(!palette.resolving);
@@ -633,9 +615,7 @@ async fn catalog_change_between_mouse_down_and_up_cancels_activation() {
             commands: vec![command("review", "prompt", "workspace")],
             total: 1,
         }),
-    })
-    .await
-    .unwrap();
+    });
     assert_eq!(
         app.command_palette.as_ref().unwrap().mouse_pressed_item,
         None
