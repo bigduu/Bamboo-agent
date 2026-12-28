@@ -1171,26 +1171,13 @@ async fn run_schedule_job_with_owners(
     resolved.workspace_path = final_workspace
         .as_deref()
         .map(bamboo_config::paths::path_to_display_string);
-    let binding_status = match (
+    let workspace = crate::project_context::execution_workspace(
+        &ctx.project_store,
         job.run_config.project_id.as_ref(),
         final_workspace.as_deref(),
-    ) {
-        (Some(project_id), Some(workspace)) => {
-            let workspace = bamboo_config::paths::path_to_display_string(workspace);
-            if ctx
-                .project_store
-                .workspace_owner_for_project(&workspace, Some(project_id))
-                .map_err(|error| format!("resolve schedule workspace owner: {error}"))?
-                .is_some_and(|owner| owner.id == *project_id)
-            {
-                bamboo_engine::project_context::WorkspaceBindingStatus::Registered
-            } else {
-                bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered
-            }
-        }
-        _ => bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered,
-    };
-    let workspace_source = schedule_workspace_source(&job.run_config);
+        schedule_workspace_source(&job.run_config),
+    )
+    .map_err(|error| format!("resolve schedule workspace owner: {error}"))?;
     // Primary model is required for a schedule run; the roster stores it as
     // `Option<String>`, so recover the owned String once for the checks/logging
     // below (an absent primary is treated as the old empty-string skip).
@@ -1233,13 +1220,6 @@ async fn run_schedule_job_with_owners(
     } else {
         None
     };
-    let workspace = final_workspace.as_deref().map(|path| {
-        bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
-            path,
-            source: workspace_source,
-            binding_status,
-        }
-    });
     use super::store::ChatTarget;
     let target = ctx
         .schedule_store

@@ -9,6 +9,7 @@ use bamboo_domain::{ProjectId, Session, SessionKind};
 use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
 };
+use bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace;
 use bamboo_orchestration::session_capabilities::ManagerScope;
 use bamboo_projects::{ProjectStore, ProjectStoreError};
 
@@ -359,6 +360,38 @@ pub fn validate_workspace_assignment_with_resolver(
         |workspace| workspace_resolver.preview_workspace_path(workspace),
         false,
     )
+}
+
+/// Mark an explicit or default path registered only for its exact owner.
+/// Recheck at launch, after resolving the path against this Host's root.
+pub(crate) fn execution_workspace<'a>(
+    store: &ProjectStore,
+    project_id: Option<&ProjectId>,
+    path: Option<&'a std::path::Path>,
+    source: bamboo_engine::project_context::WorkspaceSource,
+) -> Result<Option<ResolvedExecutionWorkspace<'a>>, ProjectStoreError> {
+    use bamboo_engine::project_context::WorkspaceBindingStatus;
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let registered = if let Some(project_id) = project_id {
+        let display = bamboo_config::paths::path_to_display_string(path);
+        store
+            .workspace_owner_for_project(&display, Some(project_id))?
+            .is_some_and(|owner| owner.id == *project_id)
+    } else {
+        false
+    };
+    let binding_status = if registered {
+        WorkspaceBindingStatus::Registered
+    } else {
+        WorkspaceBindingStatus::Unregistered
+    };
+    Ok(Some(ResolvedExecutionWorkspace {
+        path,
+        source,
+        binding_status,
+    }))
 }
 
 /// Validate an explicit session Workspace switch.

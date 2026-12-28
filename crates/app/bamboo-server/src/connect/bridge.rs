@@ -857,7 +857,7 @@ impl ConnectBridge {
         key: &str,
         resolved: &ResolvedConnectRunConfig,
     ) -> Result<Session, String> {
-        let model = resolved.model_roster.model.clone().unwrap_or_default();
+        let model = resolved.model_roster.model.as_deref().unwrap_or_default();
         let platform = key.split(':').next().unwrap_or_default();
         let project_id = self.ctx.project_ids_by_platform.get(platform);
         if let Some(project_id) = project_id {
@@ -887,40 +887,24 @@ impl ConnectBridge {
         .map_err(|error| {
             format!("Connect workspace is unavailable; no session was created: {error}")
         })?;
-        let binding_status = match (project_id, final_workspace.as_deref()) {
-            (Some(project_id), Some(workspace)) => {
-                let workspace = bamboo_config::paths::path_to_display_string(workspace);
-                if self
-                    .ctx
-                    .project_store
-                    .workspace_owner_for_project(&workspace, Some(project_id))
-                    .map_err(|error| format!("resolve Connect workspace owner: {error}"))?
-                    .is_some_and(|owner| owner.id == *project_id)
-                {
-                    bamboo_engine::project_context::WorkspaceBindingStatus::Registered
-                } else {
-                    bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered
-                }
-            }
-            _ => bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered,
-        };
         let workspace_source = if project_id.is_some() {
             bamboo_engine::project_context::WorkspaceSource::ProjectDefault
         } else {
             bamboo_engine::project_context::WorkspaceSource::Session
         };
-        let session = create_connect_session(
+        let workspace = crate::project_context::execution_workspace(
+            &self.ctx.project_store,
+            project_id,
+            final_workspace.as_deref(),
+            workspace_source,
+        )
+        .map_err(|error| format!("resolve Connect workspace owner: {error}"))?;
+        let mut session = create_connect_session(
             key,
-            &model,
+            model,
             &resolved.system_prompt,
             &resolved.base_system_prompt,
-            final_workspace.as_deref().map(|path| {
-                bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
-                    path,
-                    source: workspace_source,
-                    binding_status,
-                }
-            }),
+            workspace,
             project_id,
             resolved.reasoning_effort,
             self.ctx
@@ -932,7 +916,6 @@ impl ConnectBridge {
         );
         // Root activation validates durable birth before owning the first User
         // turn. Publish the inert identity before registering its chat mapping.
-        let mut session = session;
         bind_connect_session_to_run(&mut session, resolved)?;
         self.ctx
             .session_repo
