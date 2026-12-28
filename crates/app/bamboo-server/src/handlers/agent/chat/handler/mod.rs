@@ -570,51 +570,15 @@ async fn handle_chat(
                 &state.workspace_resolver,
             )
             .map_err(|error| {
-                Box::new(match error {
-                    crate::project_context::ProjectWorkspaceValidationError::Invalid {
-                        code,
-                        workspace,
-                        message,
-                    } => {
-                        let mut response = if code.starts_with("project_path_") {
-                            HttpResponse::Conflict()
-                        } else {
-                            HttpResponse::BadRequest()
-                        };
-                        response.json(serde_json::json!({
-                            "error": {
-                                "type": "api_error",
-                                "code": code,
-                                "message": message
-                            },
-                            "workspace": workspace,
-                        }))
-                    }
-                    crate::project_context::ProjectWorkspaceValidationError::Conflict {
-                        workspace,
-                        owner_project_id,
-                        session_project_id,
-                    } => HttpResponse::Conflict().json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_workspace_conflict",
-                            "message": "Workspace belongs to another Project"
-                        },
-                        "workspace": workspace,
-                        "owner_project_id": owner_project_id,
-                        "session_project_id": session_project_id,
-                    })),
-                    crate::project_context::ProjectWorkspaceValidationError::Store(
-                        bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-                    ) => crate::project_context::workspace_ambiguity_response(error),
-                    crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
+                crate::project_context::project_workspace_error_response(error)
+                    .unwrap_or_else(|error| {
                         tracing::error!(%error, "failed to validate workspace Project ownership");
                         crate::error::json_error(
                             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                             "Failed to validate workspace Project ownership",
                         )
-                    }
-                })
+                    })
+                    .into()
             })
         };
     let final_workspace = match workspace_validation {

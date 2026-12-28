@@ -89,6 +89,42 @@ fn workspace_conflict_response(
     }))
 }
 
+/// Render assignment rejections, leaving store failures to each caller's error policy.
+pub(crate) fn project_workspace_error_response(
+    error: ProjectWorkspaceValidationError,
+) -> Result<actix_web::HttpResponse, ProjectStoreError> {
+    match error {
+        ProjectWorkspaceValidationError::Invalid {
+            code,
+            workspace,
+            message,
+        } => {
+            let mut response = if code.starts_with("project_path_") {
+                actix_web::HttpResponse::Conflict()
+            } else {
+                actix_web::HttpResponse::BadRequest()
+            };
+            Ok(response.json(serde_json::json!({
+                "error": { "type": "api_error", "code": code, "message": message },
+                "workspace": workspace,
+            })))
+        }
+        ProjectWorkspaceValidationError::Conflict {
+            workspace,
+            owner_project_id,
+            session_project_id,
+        } => Ok(workspace_conflict_response(
+            &workspace,
+            &owner_project_id,
+            &session_project_id,
+        )),
+        ProjectWorkspaceValidationError::Store(ProjectStoreError::AmbiguousWorkspace(error)) => {
+            Ok(workspace_ambiguity_response(error))
+        }
+        ProjectWorkspaceValidationError::Store(error) => Err(error),
+    }
+}
+
 pub(crate) fn session_workspace_error_response(
     error: SessionWorkspaceValidationError,
 ) -> actix_web::HttpResponse {
