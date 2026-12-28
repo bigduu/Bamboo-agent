@@ -27,6 +27,7 @@ pub mod acp;
 mod artifacts;
 mod originals;
 mod routing;
+mod setup;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
 #[cfg(test)]
 use routing::resolve_model_selection;
@@ -481,136 +482,12 @@ async fn run_session(
     terminal: &mut StreamResult,
     control: &RunControl,
 ) -> Result<(), String> {
-    // Admit explicit CLI intent before creating/changing a session. A selected
-    // provider without a default model is an error, not parent inheritance.
-    terminal.enter(RunStage::ModelResolution);
-    let config_snapshot = state.config.read().await.clone();
-    let mut model_selection = ModelSelection::resolve(
-        &config_snapshot,
-        &state.provider_registry,
-        &args.model,
-        &args.provider,
-    )?;
-    terminal.enter(RunStage::SessionSetup);
-    let requested_project = match args.project_id.as_deref() {
-        Some(raw) => {
-            let value = raw.trim();
-            Some(
-                value
-                    .parse::<bamboo_domain::ProjectId>()
-                    .map_err(|_| format!("invalid --project-id '{raw}'"))?,
-            )
-        }
-        None => None,
-    };
-    if let Some(project_id) = requested_project.as_ref() {
-        let project = state
-            .project_store
-            .get(project_id)
-            .map_err(|error| format!("validate --project-id: {error}"))?;
-        if project.status != bamboo_domain::ProjectStatus::Active {
-            return Err(format!("Project '{project_id}' is archived"));
-        }
-    }
-
-    // Headless has no interactive approver, so the default ask-on-high-risk
-    // posture strands a tool-using run at the first gated tool. An explicit
-    // `--permission-mode` lets `bamboo -p` proceed (e.g. `bypass`). The mode rides
-    // on the shared PermissionConfig and is read per check, so it applies to the
-    // whole run (and any child actors built from the same checker).
-    let requested_permission_mode = args
-        .permission_mode
-        .as_deref()
-        .map(parse_permission_mode)
-        .transpose()?;
-    if let Some(mode) = requested_permission_mode {
-        state.permission_checker.set_permission_mode(mode);
-        eprintln!(
-            "• permission mode: {}",
-            args.permission_mode.as_deref().unwrap_or_default()
-        );
-    }
-
-    // ---- session: continue or create ----
-    let session_id = match &args.session {
-        Some(id) => {
-            let existing = state
-                .storage
-                .load_session(id)
-                .await
-                .map_err(|e| format!("load session {id}: {e}"))?
-                .ok_or_else(|| format!("session '{id}' not found"))?;
-            if existing.kind != SessionKind::Root {
-                return Err(format!("session '{id}' is not a root session"));
-            }
-            if let Some(project_id) = requested_project.as_ref() {
-                let current = match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(&existing) {
-                    bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => Some(project_id),
-                    bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-                    bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message } => {
-                        return Err(format!(
-                            "session '{id}' carries an invalid Project identity '{raw}': {message}"
-                        ));
-                    }
-                };
-                if current.as_ref() != Some(project_id) {
-                    return Err(format!(
-                        "session '{id}' belongs to Project {}; --project-id cannot reassign it",
-                        current
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| "Unassigned".to_string())
-                    ));
-                }
-            }
-            model_selection.inherit(&config_snapshot, &state.provider_registry, &existing)?;
-            id.clone()
-        }
-        None => {
-            let workspace = args
-                .workspace
-                .clone()
-                .or_else(|| std::env::current_dir().ok());
-            let workspace_display = workspace
-                .as_deref()
-                .map(bamboo_config::paths::path_to_display_string);
-            let workspace = bamboo_server::project_context::validate_workspace_assignment(
-                &state.project_store,
-                requested_project.as_ref(),
-                workspace_display.as_deref(),
-            )
-            .map_err(|error| format!("validate headless workspace: {error}"))?;
-            let mut title: String = args.prompt.chars().take(48).collect();
-            if title.len() < args.prompt.len() {
-                title.push('…');
-            }
-            let mut session = Session::new(uuid::Uuid::new_v4().to_string(), String::new());
-            session.title = title;
-            session.title_generated = true;
-            if let Some(project_id) = requested_project.as_ref() {
-                session.set_project_id_meta(project_id.to_string());
-            }
-            // Skill selection precedes the first prompt refresh. Pin it in
-            // the same validated workspace that load_skill will resolve.
-            if let Some(path) = workspace.as_deref() {
-                let display = bamboo_config::paths::path_to_display_string(path);
-                session.set_workspace_path_meta(display.clone());
-                session.workspace = Some(display);
-            }
-            let id = session.id.clone();
-            state
-                .storage
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("save session: {e}"))?;
-            state
-                .session_store
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("index session: {e}"))?;
-            id
-        }
-    };
+    let setup::SessionSetup {
+        id: session_id,
+        config: config_snapshot,
+        models: model_selection,
+        permission: requested_permission_mode,
+    } = setup::open(&state, &args, terminal).await?;
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
     // A protected prompt spends its run budget on inventory and capture too.
