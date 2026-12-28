@@ -29,9 +29,18 @@ use crate::{
     CredentialStore, ProviderConfigs,
 };
 
+mod consumers;
 mod legacy;
 pub mod share_transaction;
 mod staging;
+#[cfg(test)]
+use consumers::notification_document_has_other_consumer;
+use consumers::{
+    contains_credential_reference, ensure_access_ref_exclusive, ensure_broker_ref_exclusive,
+    ensure_cluster_refs_are_safe, ensure_connect_ref_exclusive, ensure_env_ref_exclusive,
+    ensure_legacy_env_extractions_are_safe, ensure_legacy_notification_extractions_are_safe,
+    ensure_no_durable_non_proxy_consumers, ensure_notification_ref_exclusive,
+};
 use legacy::ExistingCredentials;
 use staging::Staging;
 
@@ -5176,105 +5185,6 @@ fn migrate_inner_with_root_builtins_locked(
     })
 }
 
-fn ensure_legacy_env_extractions_are_safe(
-    data_dir: &Path,
-    extracted: &[ExtractedSecret],
-    prospective_documents: &[(&[u8], bool)],
-) -> ConfigStoreResult<()> {
-    for secret in extracted {
-        let ExtractedSecretKind::EnvVar(owner) = &secret.kind else {
-            continue;
-        };
-        ensure_env_ref_exclusive(data_dir, secret.credential_ref.as_str(), owner)?;
-        for (bytes, _) in prospective_documents {
-            let value: Value = serde_json::from_slice(bytes)?;
-            if contains_other_env_credential_consumer(&value, secret.credential_ref.as_str(), owner)
-            {
-                return Err(ConfigStoreError::Validation(
-                    "env credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_legacy_notification_extractions_are_safe(
-    data_dir: &Path,
-    extracted: &[ExtractedSecret],
-    prospective_documents: &[(&[u8], bool)],
-) -> ConfigStoreResult<()> {
-    for secret in extracted {
-        let ExtractedSecretKind::Notification(channel) = secret.kind else {
-            continue;
-        };
-        for name in [PROVIDERS_FILE, MCP_FILE, CONFIG_FILE] {
-            let bytes = read_target_or_empty(&data_dir.join(name))?;
-            if notification_document_has_other_consumer(
-                &bytes,
-                secret.credential_ref.as_str(),
-                channel,
-                name == CONFIG_FILE,
-            )? {
-                return Err(ConfigStoreError::Validation(
-                    "notification credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-        for (bytes, config_root) in prospective_documents {
-            if notification_document_has_other_consumer(
-                bytes,
-                secret.credential_ref.as_str(),
-                channel,
-                *config_root,
-            )? {
-                return Err(ConfigStoreError::Validation(
-                    "notification credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_broker_ref_exclusive(
-    data_dir: &Path,
-    reference: &CredentialRef,
-) -> ConfigStoreResult<()> {
-    for name in [PROVIDERS_FILE, MCP_FILE, CONFIG_FILE] {
-        for suffix in ["", ".bak", ".bak.1", ".bak.2"] {
-            let path = data_dir.join(format!("{name}{suffix}"));
-            let bytes = read_target_or_empty(&path)?;
-            if bytes.is_empty() {
-                continue;
-            }
-            let value: Value = match serde_json::from_slice(&bytes) {
-                Ok(value) => value,
-                Err(_) if !suffix.is_empty() => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if contains_credential_reference(&value, reference.as_str()) {
-                return Err(ConfigStoreError::Validation(
-                    "broker credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-    }
-    let broker_bytes = read_target_or_empty(&data_dir.join(BROKER_FILE))?;
-    if !broker_bytes.is_empty() {
-        let mut broker: Value = serde_json::from_slice(&broker_bytes)?;
-        if let Some(object) = broker.as_object_mut() {
-            object.remove("credential_ref");
-        }
-        if contains_credential_reference(&broker, reference.as_str()) {
-            return Err(ConfigStoreError::Validation(
-                "broker credential reference is shared inside broker configuration".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn ensure_broker_backup_ownership(
     data_dir: &Path,
     preferred_ref: &CredentialRef,
@@ -5296,311 +5206,6 @@ fn ensure_broker_backup_ownership(
         }
     }
     Ok(())
-}
-
-fn contains_credential_reference(value: &Value, expected: &str) -> bool {
-    match value {
-        Value::Object(object) => object.iter().any(|(key, child)| {
-            ((key == "credential_ref" || key.ends_with("_credential_ref"))
-                && child.as_str() == Some(expected))
-                || (key.ends_with("_credential_refs") && contains_string_value(child, expected))
-                || contains_credential_reference(child, expected)
-        }),
-        Value::Array(values) => values
-            .iter()
-            .any(|child| contains_credential_reference(child, expected)),
-        _ => false,
-    }
-}
-
-fn notification_document_has_other_consumer(
-    bytes: &[u8],
-    reference: &str,
-    channel: &str,
-    config_root: bool,
-) -> ConfigStoreResult<bool> {
-    if bytes.is_empty() {
-        return Ok(false);
-    }
-    let mut value: Value = serde_json::from_slice(bytes)?;
-    if config_root {
-        let owner = if value.get("notifications").is_some() {
-            Some(&mut value)
-        } else {
-            value.get_mut("data")
-        };
-        if let Some(config) = owner
-            .and_then(|owner| owner.get_mut("notifications"))
-            .and_then(Value::as_object_mut)
-            .and_then(|notifications| notifications.get_mut(channel))
-            .and_then(Value::as_object_mut)
-        {
-            if config.get("credential_ref").and_then(Value::as_str) == Some(reference) {
-                config.remove("credential_ref");
-            }
-        }
-    }
-    Ok(contains_notification_credential_reference(
-        &value, reference,
-    ))
-}
-
-fn contains_notification_credential_reference(value: &Value, expected: &str) -> bool {
-    match value {
-        Value::Array(values) => values
-            .iter()
-            .any(|value| contains_notification_credential_reference(value, expected)),
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            let credential_field = key == "credential_ref"
-                || key.ends_with("_credential_ref")
-                || key.ends_with("_credential_refs");
-            (credential_field && contains_string_value(value, expected))
-                || contains_notification_credential_reference(value, expected)
-        }),
-        _ => false,
-    }
-}
-
-fn ensure_connect_ref_exclusive(
-    data_dir: &Path,
-    reference: &str,
-    platform_id: &str,
-    secret_field: &str,
-) -> ConfigStoreResult<()> {
-    for name in [
-        PROVIDERS_FILE,
-        MCP_FILE,
-        BROKER_FILE,
-        CONFIG_FILE,
-        CONNECT_FILE,
-    ] {
-        for suffix in ["", ".bak", ".bak.1", ".bak.2"] {
-            let path = data_dir.join(format!("{name}{suffix}"));
-            let bytes = read_target_or_empty(&path)?;
-            if bytes.is_empty() {
-                continue;
-            }
-            let mut value: Value = match serde_json::from_slice(&bytes) {
-                Ok(value) => value,
-                Err(_) if !suffix.is_empty() => continue,
-                Err(error) if name == CONFIG_FILE || name == CONNECT_FILE => {
-                    return Err(error.into());
-                }
-                Err(_) => continue,
-            };
-            strip_connect_owned_reference(&mut value, reference, platform_id, secret_field);
-            if contains_credential_reference(&value, reference) {
-                return Err(ConfigStoreError::Validation(
-                    "connect credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-    }
-    for descriptor in crate::SECTION_DESCRIPTORS.iter().filter(|descriptor| {
-        descriptor.id != crate::SectionId::Credentials
-            && !matches!(
-                descriptor.file_name,
-                PROVIDERS_FILE | MCP_FILE | CONNECT_FILE
-            )
-    }) {
-        let bytes = read_target_or_empty(&data_dir.join(descriptor.file_name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(&bytes)?;
-        if contains_credential_reference(&value, reference) {
-            return Err(ConfigStoreError::Validation(
-                "connect credential reference is shared by another consumer".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn ensure_access_ref_exclusive(
-    data_dir: &Path,
-    reference: &str,
-    owner: Option<&str>,
-) -> ConfigStoreResult<()> {
-    for name in [
-        PROVIDERS_FILE,
-        MCP_FILE,
-        BROKER_FILE,
-        CONFIG_FILE,
-        ACCESS_CONTROL_FILE,
-    ] {
-        for suffix in ["", ".bak", ".bak.1", ".bak.2"] {
-            let bytes = read_target_or_empty(&data_dir.join(format!("{name}{suffix}")))?;
-            if bytes.is_empty() {
-                continue;
-            }
-            let mut value: Value = match serde_json::from_slice(&bytes) {
-                Ok(value) => value,
-                Err(_) if !suffix.is_empty() => continue,
-                Err(error) if name == CONFIG_FILE || name == ACCESS_CONTROL_FILE => {
-                    return Err(error.into());
-                }
-                Err(_) => continue,
-            };
-            strip_access_owned_reference(&mut value, reference, owner);
-            if contains_credential_reference(&value, reference) {
-                return Err(ConfigStoreError::Validation(
-                    "access-control credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-    }
-    for descriptor in crate::SECTION_DESCRIPTORS.iter().filter(|descriptor| {
-        descriptor.id != crate::SectionId::Credentials
-            && !matches!(
-                descriptor.file_name,
-                PROVIDERS_FILE | MCP_FILE | ACCESS_CONTROL_FILE
-            )
-    }) {
-        let bytes = read_target_or_empty(&data_dir.join(descriptor.file_name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        let mut value: Value = serde_json::from_slice(&bytes)?;
-        strip_access_owned_reference(&mut value, reference, owner);
-        if contains_credential_reference(&value, reference) {
-            return Err(ConfigStoreError::Validation(
-                "access-control credential reference is shared by another consumer".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn strip_access_owned_reference(value: &mut Value, reference: &str, owner: Option<&str>) {
-    match value {
-        Value::Object(object) => {
-            if owner.is_none()
-                && object.contains_key("password_enabled")
-                && object
-                    .get("password_credential_ref")
-                    .and_then(Value::as_str)
-                    == Some(reference)
-            {
-                object.remove("password_credential_ref");
-            }
-            if owner.is_some()
-                && object.get("device_id").and_then(Value::as_str) == owner
-                && object.get("token_credential_ref").and_then(Value::as_str) == Some(reference)
-            {
-                object.remove("token_credential_ref");
-            }
-            for child in object.values_mut() {
-                strip_access_owned_reference(child, reference, owner);
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                strip_access_owned_reference(child, reference, owner);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn strip_connect_owned_reference(
-    value: &mut Value,
-    reference: &str,
-    platform_id: &str,
-    secret_field: &str,
-) {
-    match value {
-        Value::Object(object) => {
-            if let Some(platforms) = object.get_mut("platforms").and_then(Value::as_array_mut) {
-                let reference_key = format!("{secret_field}_credential_ref");
-                for platform in platforms.iter_mut().filter_map(Value::as_object_mut) {
-                    if platform.get("id").and_then(Value::as_str) == Some(platform_id)
-                        && platform.get(&reference_key).and_then(Value::as_str) == Some(reference)
-                    {
-                        platform.remove(&reference_key);
-                    }
-                }
-            }
-            for child in object.values_mut() {
-                strip_connect_owned_reference(child, reference, platform_id, secret_field);
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                strip_connect_owned_reference(child, reference, platform_id, secret_field);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn ensure_env_ref_exclusive(
-    data_dir: &Path,
-    reference: &str,
-    owner: &str,
-) -> ConfigStoreResult<()> {
-    for name in [
-        CONFIG_FILE,
-        PROVIDERS_FILE,
-        MCP_FILE,
-        "config.json.bak",
-        "config.json.bak.1",
-        "config.json.bak.2",
-    ] {
-        let bytes = read_target_or_empty(&data_dir.join(name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        let value: Value = match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(_) if name.starts_with("config.json.bak") => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if contains_other_env_credential_consumer(&value, reference, owner) {
-            return Err(ConfigStoreError::Validation(
-                "env credential reference is shared by another consumer".to_string(),
-            ));
-        }
-    }
-    for descriptor in crate::SECTION_DESCRIPTORS.iter().filter(|descriptor| {
-        descriptor.id != crate::SectionId::Credentials
-            && !matches!(descriptor.file_name, PROVIDERS_FILE | MCP_FILE)
-    }) {
-        let bytes = read_target_or_empty(&data_dir.join(descriptor.file_name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(&bytes)?;
-        if contains_other_env_credential_consumer(&value, reference, owner) {
-            return Err(ConfigStoreError::Validation(
-                "env credential reference is shared by another consumer".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn contains_other_env_credential_consumer(value: &Value, reference: &str, owner: &str) -> bool {
-    match value {
-        Value::Object(object) => {
-            let owned_env_entry = object.get("name").and_then(Value::as_str) == Some(owner)
-                && object.contains_key("secret");
-            object.iter().any(|(key, child)| {
-                if owned_env_entry && key == "credential_ref" {
-                    return false;
-                }
-                ((key == "credential_ref" || key.ends_with("_credential_ref"))
-                    && child.as_str() == Some(reference))
-                    || (key.ends_with("_credential_refs")
-                        && contains_string_value(child, reference))
-                    || contains_other_env_credential_consumer(child, reference, owner)
-            })
-        }
-        Value::Array(values) => values
-            .iter()
-            .any(|child| contains_other_env_credential_consumer(child, reference, owner)),
-        _ => false,
-    }
 }
 
 fn scrub_authoritative_or_tombstoned_proxy_auth(
@@ -6372,78 +5977,6 @@ fn cluster_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<Creden
         }
     }
     Ok(refs)
-}
-
-fn strip_cluster_credential_metadata(value: &mut Value) {
-    if let Some(cluster) = value
-        .get_mut("cluster_fabric")
-        .and_then(Value::as_object_mut)
-    {
-        cluster.remove("credential_refs");
-    }
-}
-
-fn ensure_cluster_refs_are_safe(
-    data_dir: &Path,
-    refs: &BTreeSet<CredentialRef>,
-    prospective_documents: &[(&[u8], bool)],
-) -> ConfigStoreResult<()> {
-    for reference in refs {
-        for name in [PROVIDERS_FILE, MCP_FILE, BROKER_FILE, CONFIG_FILE] {
-            for suffix in ["", ".bak", ".bak.1", ".bak.2"] {
-                let bytes = read_target_or_empty(&data_dir.join(format!("{name}{suffix}")))?;
-                if bytes.is_empty() {
-                    continue;
-                }
-                let mut value: Value = match serde_json::from_slice(&bytes) {
-                    Ok(value) => value,
-                    Err(_) if !suffix.is_empty() => continue,
-                    Err(error) if name == CONFIG_FILE => return Err(error.into()),
-                    Err(_) => continue,
-                };
-                if name == CONFIG_FILE {
-                    strip_cluster_credential_metadata(&mut value);
-                }
-                if contains_credential_reference(&value, reference.as_str()) {
-                    return Err(ConfigStoreError::Validation(
-                        "cluster credential reference is shared by another consumer".to_string(),
-                    ));
-                }
-            }
-        }
-        for (bytes, config_root) in prospective_documents {
-            let mut value: Value = serde_json::from_slice(bytes)?;
-            if *config_root {
-                strip_cluster_credential_metadata(&mut value);
-            }
-            if contains_credential_reference(&value, reference.as_str()) {
-                return Err(ConfigStoreError::Validation(
-                    "cluster credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-        for descriptor in crate::SECTION_DESCRIPTORS.iter().filter(|descriptor| {
-            descriptor.id != crate::SectionId::Credentials
-                && !matches!(descriptor.file_name, PROVIDERS_FILE | MCP_FILE)
-        }) {
-            let bytes = read_target_or_empty(&data_dir.join(descriptor.file_name))?;
-            if bytes.is_empty() {
-                continue;
-            }
-            let mut value: Value = serde_json::from_slice(&bytes)?;
-            if descriptor.file_name == CLUSTER_FABRIC_FILE {
-                if let Some(cluster) = section_data_mut(&mut value)?.0.as_object_mut() {
-                    cluster.remove("credential_refs");
-                }
-            }
-            if contains_credential_reference(&value, reference.as_str()) {
-                return Err(ConfigStoreError::Validation(
-                    "cluster credential reference is shared by another consumer".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn ensure_cluster_extractions_are_safe(
@@ -9662,46 +9195,6 @@ fn ensure_proxy_consumers_or_abort(
     Ok(())
 }
 
-fn ensure_notification_ref_exclusive(
-    data_dir: &Path,
-    reference: &str,
-    channel: &str,
-) -> ConfigStoreResult<()> {
-    for name in [PROVIDERS_FILE, MCP_FILE, CONFIG_FILE] {
-        let bytes = read_target_or_empty(&data_dir.join(name))?;
-        if notification_document_has_other_consumer(
-            &bytes,
-            reference,
-            channel,
-            name == CONFIG_FILE,
-        )? {
-            return Err(ConfigStoreError::Validation(
-                "notification credential reference is shared by another consumer".to_string(),
-            ));
-        }
-    }
-    for descriptor in crate::SECTION_DESCRIPTORS.iter().filter(|descriptor| {
-        descriptor.id != crate::SectionId::Credentials
-            && !matches!(descriptor.file_name, PROVIDERS_FILE | MCP_FILE)
-    }) {
-        let bytes = read_target_or_empty(&data_dir.join(descriptor.file_name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        if notification_document_has_other_consumer(
-            &bytes,
-            reference,
-            channel,
-            descriptor.file_name == NOTIFICATIONS_FILE,
-        )? {
-            return Err(ConfigStoreError::Validation(
-                "notification credential reference is shared by another consumer".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn ensure_notification_consumers_or_abort(
     data_dir: &Path,
     manifest: &MigrationManifest,
@@ -11661,40 +11154,6 @@ fn ensure_proxy_ref_has_no_durable_non_proxy_consumers(
     ensure_no_durable_non_proxy_consumers(data_dir, touched_ref)
 }
 
-fn ensure_no_durable_non_proxy_consumers(
-    data_dir: &Path,
-    touched_ref: &str,
-) -> ConfigStoreResult<()> {
-    for name in [CONFIG_FILE, PROVIDERS_FILE, MCP_FILE] {
-        let bytes = read_target_or_empty(&data_dir.join(name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        ensure_no_non_proxy_consumers_in_document(&bytes, touched_ref, name == CONFIG_FILE, name)?;
-    }
-    for descriptor in crate::SECTION_DESCRIPTORS.iter().filter(|descriptor| {
-        descriptor.id != crate::SectionId::Credentials
-            && !matches!(descriptor.file_name, PROVIDERS_FILE | MCP_FILE)
-    }) {
-        let bytes = read_target_or_empty(&data_dir.join(descriptor.file_name))?;
-        if bytes.is_empty() {
-            continue;
-        }
-        let mut document: Value = serde_json::from_slice(&bytes)?;
-        if descriptor.file_name == CORE_FILE {
-            if let Some(core) = section_data_mut(&mut document)?.0.as_object_mut() {
-                core.remove("proxy_auth_credential_ref");
-            }
-        }
-        if contains_non_proxy_credential_reference(&document, touched_ref, false) {
-            return Err(ConfigStoreError::Validation(
-                "proxy auth credential reference has a durable non-proxy consumer".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn ensure_no_non_proxy_consumers_in_document(
     bytes: &[u8],
     touched_ref: &str,
@@ -12860,13 +12319,18 @@ const BACKUP_GENERATIONS: [&str; 3] = ["bak", "bak.1", "bak.2"];
 /// failure takes precedence over a later I/O error. Only missing files vanish.
 fn rotating_backups<'a>(
     data_dir: &'a Path,
-    file: &'static str,
+    file: &'a str,
 ) -> impl Iterator<Item = ConfigStoreResult<(PathBuf, Vec<u8>)>> + 'a {
-    BACKUP_GENERATIONS.into_iter().filter_map(move |suffix| {
-        let path = data_dir.join(format!("{file}.{suffix}"));
+    backup_paths(data_dir, file).filter_map(move |path| {
         let bytes = read_optional_target(&path).transpose()?;
         Some(bytes.map(|bytes| (path, bytes)))
     })
+}
+
+fn backup_paths<'a>(data_dir: &'a Path, file: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    BACKUP_GENERATIONS
+        .into_iter()
+        .map(move |suffix| data_dir.join(format!("{file}.{suffix}")))
 }
 
 fn read_target_or_empty(path: &Path) -> ConfigStoreResult<Vec<u8>> {
