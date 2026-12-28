@@ -1148,12 +1148,7 @@ async fn run_schedule_job_with_owners(
     if let Some(error) = resolved.model_error.as_ref() {
         return Err(format!("Configured schedule model is unavailable: {error}"));
     }
-    let explicit_workspace = job
-        .run_config
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|workspace| !workspace.is_empty());
+    let explicit_workspace = schedule_override(job.run_config.workspace_path.as_deref());
     let requested_workspace = explicit_workspace.or_else(|| {
         job.run_config
             .project_id
@@ -1178,12 +1173,8 @@ async fn run_schedule_job_with_owners(
         schedule_workspace_source(&job.run_config),
     )
     .map_err(|error| format!("resolve schedule workspace owner: {error}"))?;
-    // Primary model is required for a schedule run; the roster stores it as
-    // `Option<String>`, so recover the owned String once for the checks/logging
-    // below (an absent primary is treated as the old empty-string skip).
-    let resolved_model = resolved.model_roster.model.clone().unwrap_or_default();
-
-    // If the adapter resolved an empty model, skip the run.
+    // Validate the primary once. Keep its exact spelling for identity and routing.
+    let resolved_model = resolved.model_roster.model.as_deref().unwrap_or_default();
     if resolved_model.trim().is_empty() {
         if job.run_config.workflow_target.is_some() {
             return Err("scheduled Workflow session model is unavailable".to_string());
@@ -1197,15 +1188,6 @@ async fn run_schedule_job_with_owners(
         ));
     }
 
-    let requested_model = job
-        .run_config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string());
-    let requested_reasoning_effort = job.run_config.reasoning_effort;
-
     let model_ref = if resolved.model_provider.is_some() && !resolved.model_is_injected {
         let provider = resolved
             .model_roster
@@ -1215,7 +1197,7 @@ async fn run_schedule_job_with_owners(
             .ok_or_else(|| "Configured schedule provider is unavailable".to_string())?;
         Some(bamboo_domain::ProviderModelRef::new(
             provider,
-            &resolved_model,
+            resolved_model,
         ))
     } else {
         None
@@ -1244,7 +1226,7 @@ async fn run_schedule_job_with_owners(
                     prior,
                     &job,
                     expected_workspace.as_deref(),
-                    &resolved_model,
+                    resolved_model,
                     model_ref.as_ref(),
                     resolved.reasoning_effort,
                 )
@@ -1273,7 +1255,7 @@ async fn run_schedule_job_with_owners(
     } else {
         let mut session = super::session_factory::create_schedule_session(
             &job,
-            &resolved_model,
+            resolved_model,
             &resolved.system_prompt,
             &resolved.base_system_prompt,
             workspace,
@@ -1463,13 +1445,13 @@ async fn run_schedule_job_with_owners(
         session_id,
         job.run_config.auto_execute,
         resolved_model,
-        if requested_model.is_some() {
+        if schedule_override(job.run_config.model.as_deref()).is_some() {
             "schedule.run_config.model"
         } else {
             "resolved"
         },
         resolved.reasoning_effort.map(|value| value.as_str()).unwrap_or("none"),
-        if requested_reasoning_effort.is_some() {
+        if job.run_config.reasoning_effort.is_some() {
             "schedule.run_config.reasoning_effort"
         } else {
             "resolved"
@@ -1482,14 +1464,6 @@ async fn run_schedule_job_with_owners(
         return Ok(ScheduleRunLifecycleResult::Terminal(
             ScheduleRunStatus::Success,
         ));
-    }
-
-    // Model is required by the provider trait; if resolution failed we'd have returned earlier.
-    if resolved_model.trim().is_empty() {
-        let msg = "resolved model is empty".to_string();
-        session.add_message(Message::assistant(format!("❌ {msg}"), None));
-        let _ = ctx.persistence.merge_save_runtime(&mut session).await;
-        return Err(msg);
     }
 
     let session_tx = get_or_create_event_sender(&ctx.session_event_senders, &session_id).await;
@@ -1932,14 +1906,14 @@ async fn dispatch_scheduled_workflow(
     Ok(ScheduleRunLifecycleResult::BackgroundExecutionInProgress)
 }
 
+fn schedule_override(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 fn schedule_workspace_source(
     run_config: &ScheduleRunConfig,
 ) -> bamboo_engine::project_context::WorkspaceSource {
-    if run_config
-        .workspace_path
-        .as_deref()
-        .is_some_and(|workspace| !workspace.trim().is_empty())
-    {
+    if schedule_override(run_config.workspace_path.as_deref()).is_some() {
         bamboo_engine::project_context::WorkspaceSource::Explicit
     } else if run_config.project_id.is_some() {
         bamboo_engine::project_context::WorkspaceSource::ProjectDefault
@@ -2077,14 +2051,7 @@ fn resolve_run_config_from_config(
         ),
     };
 
-    let requested_model = job
-        .run_config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string());
-
+    let requested_model = schedule_override(job.run_config.model.as_deref());
     let has_requested_model = requested_model.is_some();
     let mut target = requested_model
         .map(|model| {
@@ -2209,44 +2176,30 @@ fn resolve_run_config_from_config(
         provider_registry,
     );
 
-    let requested_reasoning_effort = job.run_config.reasoning_effort;
-    let reasoning_effort = requested_reasoning_effort.or_else(|| match target.as_ref() {
-        Some(target) => target
-            .reasoning_effort
-            .or_else(|| config_snapshot.reasoning_effort_for_key(&target.provider)),
-        None => config_snapshot.get_reasoning_effort(),
-    });
+    let reasoning_effort = job
+        .run_config
+        .reasoning_effort
+        .or_else(|| match target.as_ref() {
+            Some(target) => target
+                .reasoning_effort
+                .or_else(|| config_snapshot.reasoning_effort_for_key(&target.provider)),
+            None => config_snapshot.get_reasoning_effort(),
+        });
 
     let global_default_prompt =
         bamboo_engine::prompt_defaults::read_global_default_system_prompt_template();
-    let base_system_prompt = job
-        .run_config
-        .system_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(global_default_prompt.as_str());
+    let base_system_prompt = schedule_override(job.run_config.system_prompt.as_deref())
+        .unwrap_or(&global_default_prompt);
 
-    let workspace_path = job
-        .run_config
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
+    let workspace_path = schedule_override(job.run_config.workspace_path.as_deref())
+        .map(str::to_owned)
         .or_else(|| {
             config_snapshot
                 .get_default_work_area_path()
                 .map(|path| bamboo_config::paths::path_to_display_string(&path))
         });
 
-    let enhance_prompt = job
-        .run_config
-        .enhance_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-
+    let enhance_prompt = schedule_override(job.run_config.enhance_prompt.as_deref());
     let system_prompt = bamboo_engine::context::assemble_system_prompt(
         base_system_prompt,
         enhance_prompt,
