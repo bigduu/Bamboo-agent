@@ -1,4 +1,4 @@
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
+use actix_web::{web, HttpRequest, Responder};
 use serde::Deserialize;
 
 use super::stream::{live_stream_response, terminal_response};
