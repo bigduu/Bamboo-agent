@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub mod acp;
 mod artifacts;
 mod originals;
+mod prompt;
 mod routing;
 mod setup;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
@@ -482,13 +483,8 @@ async fn run_session(
     terminal: &mut StreamResult,
     control: &RunControl,
 ) -> Result<(), String> {
-    let setup::SessionSetup {
-        id: session_id,
-        config: config_snapshot,
-        models: model_selection,
-        permission: requested_permission_mode,
-    } = setup::open(&state, &args, terminal).await?;
-    terminal.session_id = Some(session_id.clone());
+    let session = setup::open(&state, &args, terminal).await?;
+    terminal.session_id = Some(session.id.clone());
     terminal.enter(RunStage::PromptAdmission);
     // A protected prompt spends its run budget on inventory and capture too.
     // Reuse this clock for inbox delivery, execution and every resume.
@@ -496,7 +492,7 @@ async fn run_session(
         let deadline = RunDeadline::new(Duration::from_secs(args.timeout_secs?));
         let binding = state
             .child_completion_coordinator
-            .bind_headless_run_deadline(session_id.clone(), deadline);
+            .bind_headless_run_deadline(session.id.clone(), deadline);
         Some((deadline, binding))
     };
     let admission_clock = args
@@ -504,151 +500,14 @@ async fn run_session(
         .as_ref()
         .and_then(|_| bind_clock());
     let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
-    if let Some(directory) = args.recovery_dir.clone() {
-        let roots = args.recovery_roots.clone();
-        let data = args.data_dir.clone();
-        let artifacts = control
-            .artifact_root
-            .clone()
-            .or_else(|| args.artifacts_dir.clone());
-        let workspace = args.protect_workspace_originals.clone();
-        let owner = session_id.clone();
-        // Inventory the operator's roots before any tool runs, off the ACP event loop.
-        let prepared = tokio::task::spawn_blocking(move || {
-            let mut excluded = vec![data.as_path()];
-            if let Some(root) = artifacts.as_deref() {
-                excluded.push(root);
-            }
-            bamboo_tools::tools::exec_command::OutputRecovery::begin(
-                &directory,
-                &roots,
-                &excluded,
-                workspace.as_deref(),
-                &owner,
-            )
-        })
-        .await
-        .map_err(|error| format!("prepare local recovery worker: {error}"))?
-        .map_err(|error| format!("prepare local recovery: {error}"))?;
-        terminal.recovery = Some(prepared);
-    }
 
-    // Capture before inbox admission. A resumed live actor can react to the
-    // message before handle_execute returns. Keep the scratch guard through
-    // the entire invocation, including resumed interactions.
-    let originals;
-
-    // Append the prompt as the driving user message (execute runs the session's
-    // last user turn — same contract as the HTTP API).
-    //
-    // #74: the `no_human_approver` posture is no longer set here. It rides on the
-    // `ExecuteRequest` below (`no_human_approver: true`) and is re-derived +
-    // OVERWRITTEN per execute by the handler, so a session first run headlessly
-    // and later reopened interactively correctly resets to the human-present
-    // posture instead of staying sticky-true.
-    {
-        let mut session = state
-            .storage
-            .load_session(&session_id)
-            .await
-            .map_err(|e| format!("load session: {e}"))?
-            .ok_or_else(|| "session vanished".to_string())?;
-        originals = originals::prepare(
-            &args,
-            &session,
-            &control.cancellation,
-            admission_deadline,
-            terminal,
-        )
+    // Keep the snapshot guard alive through execution, approval resumes, and drain.
+    let originals = session
+        .admit_prompt(&state, &args, output, control, admission_deadline, terminal)
         .await?;
-        if let Some(snapshot) = &originals {
-            eprintln!("Workspace originals: {}", snapshot.receipt());
-        }
-        // A live Actor owns the transcript after the first ACP turn. Admit
-        // subsequent user messages through the same Root inbox as the server.
-        let via_inbox = matches!(output, OutputMode::Protocol) && args.session.is_some();
-        let prompt = if via_inbox {
-            let envelope =
-                bamboo_domain::SessionMessageEnvelope::user_input(&session_id, &args.prompt);
-            let prompt = envelope
-                .to_provider_message()
-                .map_err(|error| format!("prepare ACP prompt: {error}"))?;
-            let expected = bamboo_domain::RootChatModePrecondition {
-                birth_token: session.root_mode_birth_token(),
-                epoch: session.root_mode_transition_epoch,
-                tool_authority_revision: session.root_tool_authority_revision,
-            };
-            state
-                .session_messenger
-                .admit_with_root_chat_mode(
-                    envelope,
-                    bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
-                    &expected,
-                )
-                .await
-                .map_err(|error| format!("admit ACP prompt: {error}"))?;
-            prompt
-        } else {
-            Message::user(args.prompt.clone())
-        };
-        let message_id = prompt.id.clone();
-        session.add_message(prompt);
-        if !via_inbox {
-            if let Some(mode) = requested_permission_mode {
-                let session_mode = match mode {
-                    PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
-                    PermissionMode::BypassPermissions => {
-                        bamboo_domain::SessionPermissionMode::Bypass
-                    }
-                    _ => bamboo_domain::SessionPermissionMode::Default,
-                };
-                session
-                    .agent_runtime_state
-                    .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
-                    .set_permission_mode(session_mode);
-            }
-            // Pin the chosen model onto the SESSION, not just the request. The server
-            // has two model cascades gated on `features.provider_model_ref`; the
-            // legacy one (the default) ranks the request's model BELOW the provider's
-            // configured default model, so a request-only pin is silently outranked
-            // whenever that default is set. `session.model`/`model_ref` is the
-            // highest-priority source in BOTH cascades, so persisting it here is what
-            // actually makes `-m`/`--provider` win — via the engine's own persist
-            // helper (the same call the execute handler makes) so there is no forked
-            // model write.
-            if let Some(model_ref) = &model_selection.model_ref {
-                bamboo_engine::session_app::provider_model::persist_model_ref(
-                    &mut session,
-                    model_ref,
-                );
-            }
-            state
-                .storage
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("save session: {e}"))?;
-            let _ = state.session_store.save_session(&session).await;
-        }
-        if let Some(artifacts) = terminal.artifacts.as_mut() {
-            let permission_mode = state
-                .permission_checker
-                .permission_config()
-                .map(|checker| checker.mode());
-            artifacts
-                .admit_prompt(
-                    &session,
-                    message_id,
-                    &args,
-                    &config_snapshot,
-                    permission_mode,
-                    originals.as_ref(),
-                )
-                .map_err(|error| format!("checkpoint run prompt: {error}"))?;
-        }
-    }
 
     // Subscribe to the session's event stream BEFORE starting execution.
-    let sender = state.get_session_event_sender(&session_id).await;
+    let sender = state.get_session_event_sender(&session.id).await;
     let mut events = sender.subscribe();
 
     // Parse the optional reasoning-effort override once (applies to the initial
@@ -680,11 +539,11 @@ async fn run_session(
             "{}",
             serde_json::json!({
                 "type": "session_started",
-                "session_id": session_id,
+                "session_id": session.id,
                 "resumed": args.session.is_some(),
             })
         ),
-        OutputMode::Text => eprintln!("▶ session {session_id}"),
+        OutputMode::Text => eprintln!("▶ session {}", session.id),
         OutputMode::Json | OutputMode::Protocol => {}
     }
     // Only an admitted, started session can initiate the default metadata check.
@@ -697,6 +556,12 @@ async fn run_session(
 
     // Without input protection keep the ordinary execution-admission clock.
     let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
+    let setup::SessionSetup {
+        id: session_id,
+        config: config_snapshot,
+        models: model_selection,
+        ..
+    } = session;
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());
