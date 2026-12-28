@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 mod actions;
 mod conditions;
 mod followups;
+pub(super) mod goal_dispatch;
 mod links;
 pub(crate) mod native_run;
 mod prepare;
@@ -162,6 +163,14 @@ pub(crate) fn manager_matches(project: &ProjectManifest, session: &Session) -> b
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ManagerRequest {
+    Goal {},
+    ProposeGoal {
+        objective: String,
+        acceptance: String,
+        #[serde(default)]
+        ticket_ids: Vec<String>,
+        operation_id: uuid::Uuid,
+    },
     List {
         cursor: Option<ReadCursor>,
         fixed_commit: Option<String>,
@@ -227,6 +236,18 @@ pub(crate) struct ManagerSessionCursor {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SupervisorProjectRequest {
+    ProjectReports {},
+    Goal {
+        project_id: ProjectId,
+    },
+    ProposeGoal {
+        project_id: ProjectId,
+        objective: String,
+        acceptance: String,
+        #[serde(default)]
+        ticket_ids: Vec<String>,
+        operation_id: uuid::Uuid,
+    },
     PrepareWorktree {
         project_id: ProjectId,
         work_id: String,
@@ -323,22 +344,59 @@ impl TicketApplication {
                 .supervisor_incarnation_id()
                 .ok_or_else(|| Error::ScopeDenied("Verified Supervisor required".into()))?,
         };
-        let (service, authority) = self
-            .authority(Principal::Supervisor {
-                session_id: current.id,
+        let work_scope = || {
+            self.authority(Principal::Supervisor {
+                session_id: supervisor.session_id.clone(),
             })
-            .await?;
+        };
         match request {
+            SupervisorProjectRequest::ProjectReports {} => {
+                self.reports_for_supervisor(caller).await
+            }
+            SupervisorProjectRequest::Goal { project_id } => {
+                self.goal_for_tool(caller, &project_id, None).await
+            }
+            SupervisorProjectRequest::ProposeGoal {
+                project_id,
+                objective,
+                acceptance,
+                ticket_ids,
+                operation_id,
+            } => {
+                self.goal_for_tool(
+                    caller,
+                    &project_id,
+                    Some((
+                        operation_id,
+                        project_goals::Objective {
+                            objective,
+                            acceptance,
+                            ticket_ids,
+                        },
+                    )),
+                )
+                .await
+            }
             SupervisorProjectRequest::PrepareWorktree {
                 project_id,
                 work_id,
                 repo,
                 worktree,
             } => {
+                work_scope().await?;
                 self.prepare_worktree(caller, project_id, work_id, repo, worktree)
                     .await
             }
             SupervisorProjectRequest::Projects { query, offset } => {
+                if self.service.get().is_some() {
+                    work_scope().await?;
+                } else {
+                    // Personal Bot can identify a Project for a proposal on
+                    // a fresh Host, without opening or granting Ticket scope.
+                    self.verify_personal_bot(&current)
+                        .await
+                        .map_err(|_| Error::ScopeDenied("Current Personal Bot required".into()))?;
+                }
                 let projects = host
                     .creator
                     .projects
@@ -372,6 +430,7 @@ impl TicketApplication {
                 cursor,
                 fixed_commit,
             } => {
+                let (service, authority) = work_scope().await?;
                 let project = active_project(&host.creator.projects, &project_id)?;
                 if let Some(id) = work_id {
                     if cursor.is_some() || fixed_commit.is_some() {
@@ -408,6 +467,7 @@ impl TicketApplication {
                 message,
                 operation_id,
             } => {
+                work_scope().await?;
                 let key = operation_key(
                     "supervisor-project-manager-v1",
                     caller,
@@ -486,6 +546,27 @@ impl TicketApplication {
     ) -> Result<Value> {
         let project = self.verify_project_manager(caller).await?;
         match request {
+            ManagerRequest::Goal {} => self.goal_for_tool(caller, &project.id, None).await,
+            ManagerRequest::ProposeGoal {
+                objective,
+                acceptance,
+                ticket_ids,
+                operation_id,
+            } => {
+                self.goal_for_tool(
+                    caller,
+                    &project.id,
+                    Some((
+                        operation_id,
+                        project_goals::Objective {
+                            objective,
+                            acceptance,
+                            ticket_ids,
+                        },
+                    )),
+                )
+                .await
+            }
             ManagerRequest::List {
                 cursor,
                 fixed_commit,

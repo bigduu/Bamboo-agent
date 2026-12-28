@@ -231,8 +231,14 @@ pub async fn run_with_tls(
     let listeners = build_desktop_listeners(port)?;
     let addresses = bound_addresses(&listeners)?;
 
-    let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    let server = build_h1_server(
+        app_factory,
+        listeners,
+        workers,
+        rustls_cfg.clone(),
+        Some(app_state_for_shutdown.proactive_shutdown.clone()),
+    )
+    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
     log_running_server(scheme, "127.0.0.1", port, &addresses);
 
@@ -503,8 +509,14 @@ async fn serve(
         app
     };
 
-    let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    let server = build_h1_server(
+        app_factory,
+        listeners,
+        workers,
+        rustls_cfg.clone(),
+        Some(app_state_for_shutdown.proactive_shutdown.clone()),
+    )
+    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
     log_running_server(scheme, bind, port, &addresses);
     let native_channel = if native_scope {
@@ -545,7 +557,7 @@ async fn serve(
         }
         _ => server.await,
     };
-    app_state_for_shutdown.personal_followups.stop();
+    app_state_for_shutdown.proactive_shutdown.cancel();
     if let Some(reconcile) = reconcile {
         reconcile.abort();
         let _ = reconcile.await;

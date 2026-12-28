@@ -325,6 +325,29 @@ fn supervisor_history_route_tracks_the_available_search_after_compression() {
 }
 
 #[test]
+fn project_reports_are_only_suggested_for_an_available_supervisor_action() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    for action in ["project_reports", "inspect"] {
+        let tools = [schema("work_project_manager", &[action])];
+        let view = guidance(
+            &session,
+            &config(2),
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let _ = facts(&view);
+        assert_eq!(
+            view.routes.unwrap().content.contains("project_reports"),
+            action == "project_reports"
+        );
+    }
+}
+
+#[test]
 fn ticket_navigation_requires_both_supervisor_inspection_routes() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
@@ -401,7 +424,15 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         .set_permission_mode(SessionPermissionMode::Auto);
     let tools = [schema(
         "project_manager_work",
-        &["list", "start", "create_session", "manage", "replan"],
+        &[
+            "list",
+            "start",
+            "create_session",
+            "manage",
+            "replan",
+            "goal",
+            "propose_goal",
+        ],
     )];
     let view = |config: &AgentLoopConfig| {
         guidance(
@@ -461,6 +492,7 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     );
     let tips = current.project.unwrap().content;
     assert!(tips.contains("action=create_session"));
+    assert!(tips.contains("action=goal") && tips.contains("propose_goal"));
     assert!(!tips.contains("followup_sessions"));
     config.permission_mode = Some(PermissionMode::Plan);
     let plan = view(&config);

@@ -9,6 +9,7 @@ use bamboo_engine::session_activation::{
 };
 use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::ticket_application::TicketUpdatePreparation;
 use super::update_admission::{DispatchHold, TrackedUpdateHold, UntrackedUpdateAdmission};
@@ -60,6 +61,7 @@ enum HostUpdatePhase {
 
 pub(crate) struct HostUpdatePreparation {
     immediate: bool,
+    proactive_shutdown: CancellationToken,
     child: Arc<dyn ExternalChildRunner>,
     browser: Arc<BrowserManager>,
     memory: MemoryMaintenanceAdmission,
@@ -150,6 +152,7 @@ impl AppState {
             .ok_or_else(|| busy("Workflow admission is already held for a planned update"))?;
         Ok(HostUpdatePreparation {
             immediate,
+            proactive_shutdown: self.proactive_shutdown.clone(),
             admission,
             child: self.external_child_runner.clone(),
             browser: self.browser.clone(),
@@ -292,6 +295,9 @@ impl HostUpdatePreparation {
             .await;
         let ready = ready.take().expect("observed ready Host owners");
         committed?;
+        // The durable handoff is irreversible. Stop inference even if the
+        // desktop never polls again while owned executions are draining.
+        self.proactive_shutdown.cancel();
         let ReadyHosts {
             root,
             child,
@@ -475,6 +481,7 @@ mod tests {
         ));
         drop(preparation);
 
+        assert!(!state.proactive_shutdown.is_cancelled());
         assert!(state
             .external_child_runner
             .try_hold_native_children_for_update()
@@ -489,6 +496,7 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(state.proactive_shutdown.is_cancelled());
         wait_until_ready(&mut preparation, true).await;
         drop(preparation);
         assert!(state.begin_planned_update().await.is_err());
@@ -500,6 +508,23 @@ mod tests {
             .record_dispatch()
             .await
             .is_err());
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_keeps_proactive_checks_available_after_abort() {
+        let profile = tempfile::tempdir().unwrap();
+        let state = start_managed_host(&profile).await;
+        let mut preparation = state.begin_update(true).await.unwrap();
+        wait_until_ready(&mut preparation, false).await;
+        assert!(!state.proactive_shutdown.is_cancelled());
+        let error = preparation
+            .commit(|_| Err(io::Error::other("handoff write failed")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "handoff write failed");
+        drop(preparation);
+        assert!(!state.proactive_shutdown.is_cancelled());
         state.shutdown().await;
     }
 

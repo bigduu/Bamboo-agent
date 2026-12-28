@@ -45,6 +45,8 @@ pub struct TicketApplication {
     unavailable: Option<String>,
     adapter: OnceLock<Arc<ChildSessionAdapter>>,
     managed_work_host: OnceLock<managed_work::ManagedWorkHost>,
+    project_admission: project_scan::ProjectAdmission,
+    project_goals: project_goals::Service,
     project_scan_lock: tokio::sync::Mutex<()>,
     project_scan_wake: Arc<tokio::sync::Notify>,
     worker_events: tokio::sync::broadcast::Sender<String>,
@@ -82,6 +84,7 @@ mod managed_work;
 pub use managed_work::BindWorkSession;
 mod memory_sources;
 mod native_result_diagnostics;
+pub(crate) mod project_goals;
 pub(crate) mod project_manager;
 pub(crate) mod project_scan;
 pub use initialization::{ScopeInitialization, ScopeInitializationError};
@@ -165,6 +168,8 @@ impl TicketApplication {
             adapter: OnceLock::new(),
             managed_work_host: OnceLock::new(),
             worker_events: tokio::sync::broadcast::channel(128).0,
+            project_admission: Default::default(),
+            project_goals: project_goals::Service::new(root),
             project_scan_lock: Default::default(),
             project_scan_wake,
             ticket_changes,

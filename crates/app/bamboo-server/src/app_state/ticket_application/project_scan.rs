@@ -4,9 +4,10 @@ use super::*;
 use crate::handlers::agent::worktrees::dispatch_worktrees;
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
-    ProjectId, ProjectManifest, ProviderModelRef, Role, Session, SessionActivationPolicy,
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction, TokenUsage,
+    ProjectId, ProjectManagerBinding, ProjectManifest, ProviderModelRef, Role, Session,
+    SessionActivationPolicy, SessionActivationPort, SessionInboxPort, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
+    SessionMessageSource, SessionRuntimeInstruction, TokenUsage,
 };
 use bamboo_llm::work_text::{self, WorkTextClient, WorkTextReply};
 use bamboo_orchestration::{project_scan as policy, scheduling};
@@ -32,6 +33,363 @@ const START_WINDOW: Duration = Duration::minutes(5);
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const MAX_SCANS_PER_PASS: usize = 4;
 const MAX_PENDING_REPORTS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ProjectActivity {
+    pub(crate) paused: bool,
+    pub(crate) needs_resume: bool,
+    /// The durable standalone scan switch, independent of Goal dispatch.
+    pub(crate) scan_enabled: bool,
+}
+
+/// A durable switch is never a grant to a new Host. Keep the two grants
+/// separate so that resuming a scan cannot release a Manager's old Inbox.
+pub(super) struct ProjectAdmission {
+    started_at: DateTime<Utc>,
+    state: parking_lot::Mutex<AdmissionState>,
+    shutdown: OnceLock<CancellationToken>,
+}
+
+impl Default for ProjectAdmission {
+    fn default() -> Self {
+        Self {
+            started_at: Utc::now(),
+            state: Default::default(),
+            shutdown: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    inventoried: bool,
+    managers: BTreeMap<ProjectId, ManagerGate>,
+    held: BTreeMap<ProjectId, tokio::sync::watch::Sender<()>>,
+    scans: BTreeMap<ProjectId, Uuid>,
+}
+
+enum ManagerGate {
+    Inspect(ProjectManagerBinding),
+    Cold,
+    Paused,
+    Active(Option<ProjectManagerBinding>),
+}
+
+impl AdmissionState {
+    fn release_waits(&mut self, project: &ProjectId) {
+        if let Some(signal) = self.held.remove(project) {
+            signal.send_replace(());
+        }
+    }
+
+    fn manager_allowed(&self, project: &ProjectId) -> bool {
+        match self.managers.get(project) {
+            Some(ManagerGate::Active(_)) => true,
+            None => self.inventoried,
+            _ => false,
+        }
+    }
+
+    fn scan_allowed(&self, project: &ProjectId, entry: &Entry) -> bool {
+        entry.mode == Mode::Enabled
+            && !entry.activity_paused
+            && self.scans.get(project) == Some(&entry.epoch)
+    }
+
+    fn set_scan(&mut self, project: &ProjectId, entry: &Entry) {
+        if entry.mode == Mode::Enabled && !entry.activity_paused {
+            self.scans.insert(project.clone(), entry.epoch);
+        } else {
+            self.scans.remove(project);
+        }
+    }
+}
+
+impl ProjectAdmission {
+    fn stopping(&self) -> bool {
+        self.shutdown
+            .get()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    fn scan_allowed(&self, project: &ProjectId, entry: &Entry) -> bool {
+        !self.stopping() && self.state.lock().scan_allowed(project, entry)
+    }
+
+    pub(super) fn manager_allowed(&self, session: &Session) -> bool {
+        self.hold(session).is_none()
+    }
+
+    pub(super) fn hold(&self, session: &Session) -> Option<tokio::sync::watch::Receiver<()>> {
+        if !session.is_project_manager_session() {
+            return None;
+        }
+        let Some(project) = session
+            .project_id_meta()
+            .and_then(|id| ProjectId::parse(id).ok())
+        else {
+            return Some(tokio::sync::watch::channel(()).1);
+        };
+        let mut state = self.state.lock();
+        if self.stopping() {
+            return Some(tokio::sync::watch::channel(()).1);
+        }
+        if !state.manager_allowed(&project) {
+            // Subscribe under the decision lock. Unrelated Projects must not
+            // wake this saved wait or make it scan its control plane again.
+            return Some(
+                state
+                    .held
+                    .entry(project)
+                    .or_insert_with(|| tokio::sync::watch::channel(()).0)
+                    .subscribe(),
+            );
+        }
+        // A missing or repaired manifest can omit a previous Root from the
+        // index. Never release an orphan just because its Project ID is new.
+        if session.created_at < self.started_at
+            && !matches!(state.managers.get(&project), Some(ManagerGate::Active(Some(binding)))
+                if binding.created_at == session.created_at && binding.session_id.to_string() == session.id)
+        {
+            return Some(tokio::sync::watch::channel(()).1);
+        }
+        None
+    }
+}
+
+// The control plane omits messages. A suspended Root may already have
+// cleared its typed wait and persisted only a hidden resume message. An
+// accepted permission can similarly leave a pending execution handoff.
+fn has_unfinished_manager_turn(manager: &Session) -> bool {
+    use bamboo_engine::session_app::respond::{
+        PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY,
+    };
+    use bamboo_orchestration::managed_session::project_worker::progress::pending_input;
+
+    manager.has_runtime_wait()
+        || manager.is_parked_for_planned_update()
+        || matches!(
+            manager.last_run_status().as_deref(),
+            Some("running" | "pending" | "suspended" | "awaiting_response")
+        )
+        || pending_input(manager).is_some()
+        || [
+            bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
+            PERMISSION_REEXECUTE_METADATA_KEY,
+            PERMISSION_REEXECUTE_GENERATION_METADATA_KEY,
+        ]
+        .iter()
+        .any(|key| manager.metadata.contains_key(*key))
+}
+
+impl TicketApplication {
+    /// Install closed gates before attaching any activation spawner. Read
+    /// saved scan and goal grants once. Inspect Manager control planes only
+    /// on demand for projects that have no previous grant to renew.
+    pub(in crate::app_state) async fn initialize_project_activity(&self) {
+        let Ok(host) = self.project_work_host() else {
+            return;
+        };
+        let projects = host.creator.projects.clone();
+        let root = self.root.clone();
+        let held_for_goal = self.project_goals.startup_holds().await.ok();
+        if held_for_goal.is_none() {
+            tracing::warn!("Could not verify prior Project goals; existing Managers remain paused");
+        }
+        let inventory = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut managers = BTreeMap::new();
+            // ProjectStore::list skips unavailable manifests. A missing proof
+            // must not make a previous Manager look like a new Project.
+            let index = projects
+                .index()
+                .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+            for id in index.projects.into_keys() {
+                let gate = match projects.get_read_only(&id) {
+                    Ok(project)
+                        if project.status != bamboo_domain::ProjectStatus::Active
+                            || held_for_goal.as_ref().is_none_or(|held| held(&project)) =>
+                    {
+                        ManagerGate::Cold
+                    }
+                    Ok(project) => match project.project_manager {
+                        Some(binding) => ManagerGate::Inspect(binding),
+                        None => continue,
+                    },
+                    Err(_) => ManagerGate::Cold,
+                };
+                managers.insert(id, gate);
+            }
+            for (project, entry) in Saved::load(&ScanFile::path(&root))?.projects {
+                if entry.activity_paused {
+                    managers.insert(project, ManagerGate::Paused);
+                } else if entry.mode == Mode::Enabled {
+                    // A stand-alone scan resume updates only the scan grant.
+                    // An idle Manager still needs a separate activity resume.
+                    managers.insert(project, ManagerGate::Cold);
+                }
+            }
+            Ok(managers)
+        })
+        .await;
+        match inventory {
+            Ok(Ok(managers)) => {
+                let mut state = self.project_admission.state.lock();
+                state.managers = managers;
+                state.inventoried = true;
+            }
+            _ => tracing::warn!(
+                "Could not inventory Project activity; automatic Managers remain paused"
+            ),
+        }
+    }
+
+    /// No previous Manager is allowed to trigger a turn until its original
+    /// lifetime is proved idle. Any missing proof requires an owner resume.
+    pub(super) async fn inspect_project_manager(
+        &self,
+        project: &ProjectId,
+        known: Option<&Session>,
+    ) {
+        let binding = {
+            let state = self.project_admission.state.lock();
+            let Some(ManagerGate::Inspect(binding)) = state.managers.get(project) else {
+                return;
+            };
+            binding.clone()
+        };
+        let id = binding.session_id.to_string();
+        let loaded;
+        let manager = if let Some(manager) = known {
+            Some(manager)
+        } else {
+            loaded = self
+                .storage
+                .load_runtime_control_plane(&id)
+                .await
+                .ok()
+                .flatten();
+            loaded.as_ref()
+        };
+        let idle = manager.is_some_and(|manager| {
+            manager.id == id
+                && manager.created_at == binding.created_at
+                && manager.project_id_meta().as_deref() == Some(project.as_str())
+                && !has_unfinished_manager_turn(manager)
+                && bamboo_orchestration::delivery_targets::pending(manager).is_empty()
+                && bamboo_orchestration::managed_session::project_worker::watch::current(manager)
+                    .iter()
+                    .all(|w| w.finished(manager))
+        }) && match self.project_work_host() {
+            Ok(host) => host
+                .inbox
+                .inspect(&id)
+                .await
+                .is_ok_and(|b| b.oldest_generation.is_none()),
+            Err(_) => false,
+        };
+        let mut state = self.project_admission.state.lock();
+        if matches!(state.managers.get(project), Some(ManagerGate::Inspect(old)) if old == &binding)
+        {
+            state.managers.insert(
+                project.clone(),
+                if idle {
+                    ManagerGate::Active(Some(binding))
+                } else {
+                    ManagerGate::Cold
+                },
+            );
+            if idle {
+                state.release_waits(project);
+            }
+        }
+    }
+
+    pub(crate) async fn project_activity(&self, project: &ProjectId) -> Result<ProjectActivity> {
+        let host = self.project_work_host()?;
+        project_manager::active_project(&host.creator.projects, project)?;
+        self.inspect_project_manager(project, None).await;
+        let _guard = self.project_scan_lock.lock().await;
+        let saved = Saved::load(&ScanFile::path(&self.root))?;
+        let absent = Entry::default();
+        let entry = saved.projects.get(project).unwrap_or(&absent);
+        let state = self.project_admission.state.lock();
+        let scan_enabled = entry.mode == Mode::Enabled;
+        let paused = entry.activity_paused
+            || !state.manager_allowed(project)
+            || (scan_enabled && !state.scan_allowed(project, entry));
+        Ok(ProjectActivity {
+            paused,
+            needs_resume: paused && !entry.activity_paused,
+            scan_enabled,
+        })
+    }
+
+    pub(crate) async fn pause_project_activity(&self, project: &ProjectManifest) -> Result<()> {
+        self.set_project_activity(project, true).await
+    }
+
+    pub(crate) async fn resume_project_activity(&self, project: &ProjectManifest) -> Result<()> {
+        self.set_project_activity(project, false).await
+    }
+
+    async fn set_project_activity(&self, expected: &ProjectManifest, paused: bool) -> Result<()> {
+        let host = self.project_work_host()?;
+        let project = &expected.id;
+        {
+            let _guard = self.project_scan_lock.lock().await;
+            // The owner approved a particular Project and Manager lifetime.
+            // Retain the existing nonblocking admission fence from this
+            // post-lock comparison through publication of both permissions.
+            let lease = host
+                .creator
+                .projects
+                .retain_for_manager_admission(project)
+                .map_err(|_| Error::RevisionConflict)?;
+            if lease.manifest.status != bamboo_domain::ProjectStatus::Active
+                || &lease.manifest != expected
+            {
+                return Err(Error::RevisionConflict);
+            }
+            let mut file = ScanFile::open(&self.root)?;
+            let entry = file.saved.projects.entry(project.clone()).or_default();
+            entry.activity_paused = paused;
+            file.save()?;
+            let mut state = self.project_admission.state.lock();
+            state.set_scan(project, &file.saved.projects[project]);
+            state.managers.insert(
+                project.clone(),
+                if paused {
+                    ManagerGate::Paused
+                } else {
+                    ManagerGate::Active(expected.project_manager.clone())
+                },
+            );
+            if !paused {
+                state.release_waits(project);
+            }
+        }
+        if !paused {
+            self.project_scan_wake.notify_one();
+            if let Some(binding) = &expected.project_manager {
+                let id = binding.session_id.to_string();
+                let _ = self.worker_events.send(id.clone());
+                if let (Some(runs), Ok(backlog)) = (host.runs.get(), host.inbox.inspect(&id).await)
+                {
+                    if backlog.activation_pending() {
+                        if let Err(error) = runs
+                            .router
+                            .request_activation(&id, backlog.activation_generation)
+                            .await
+                        {
+                            tracing::warn!(%error, "Manager activation will be reconciled by the Inbox");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,6 +564,8 @@ struct Report {
 #[derive(Default, Deserialize, Serialize)]
 struct Entry {
     mode: Mode,
+    #[serde(default)]
+    activity_paused: bool,
     epoch: Uuid,
     next_at: Option<DateTime<Utc>>,
     call: Option<Claim>,
@@ -530,7 +890,7 @@ async fn select_work<'a>(
     Ok((None, first_blocked))
 }
 
-fn scan_section(
+pub(super) fn scan_section(
     snapshot: &Snapshot,
     project: &ProjectManifest,
     work: &Ticket,
@@ -564,12 +924,12 @@ fn scan_section(
     }
 }
 
-struct Workspaces {
+pub(super) struct Workspaces {
     checkouts: Vec<ExecutionWorkspace>,
     incomplete: bool,
 }
 
-async fn scan_workspaces(
+pub(super) async fn scan_workspaces(
     projects: Arc<bamboo_projects::ProjectStore>,
     project: ProjectManifest,
 ) -> Result<Workspaces> {
@@ -590,7 +950,7 @@ async fn scan_workspaces(
     .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
 }
 
-async fn scan_workspace(
+pub(super) async fn scan_workspace(
     service: &Arc<TicketService>,
     snapshot: &Snapshot,
     work: &Ticket,
@@ -821,6 +1181,16 @@ impl TicketApplication {
             if !enabled {
                 return Err(Error::ResourceBlocked("Enable Work dispatch".into()));
             }
+            if Saved::load(&ScanFile::path(&self.root))?
+                .projects
+                .get(project_id)
+                .is_some_and(|entry| entry.activity_paused)
+            {
+                return Err(Error::ResourceBlocked(
+                    "Resume Project activity first".into(),
+                ));
+            }
+            self.inspect_project_manager(project_id, None).await;
             project_manager::ensure_manager(
                 &host.creator.projects,
                 &host.persistence,
@@ -838,12 +1208,18 @@ impl TicketApplication {
         project_manager::active_project(&host.creator.projects, project_id)?;
         let saved = if let Some(action) = action {
             let mut file = ScanFile::open(&self.root)?;
-            file.saved
-                .projects
-                .entry(project_id.clone())
-                .or_default()
-                .controls(action)?;
+            let entry = file.saved.projects.entry(project_id.clone()).or_default();
+            if entry.activity_paused && matches!(action, Action::Enable | Action::Resume) {
+                return Err(Error::ResourceBlocked(
+                    "Resume Project activity first".into(),
+                ));
+            }
+            entry.controls(action)?;
             file.save()?;
+            self.project_admission
+                .state
+                .lock()
+                .set_scan(project_id, &file.saved.projects[project_id]);
             file.saved
         } else {
             // Writers publish a complete file with an atomic rename.
@@ -851,14 +1227,21 @@ impl TicketApplication {
         };
         let absent = Entry::default();
         let entry = saved.projects.get(project_id).unwrap_or(&absent);
-        if action.is_some() && entry.mode == Mode::Enabled {
+        let running = self.project_admission.scan_allowed(project_id, entry);
+        let mode = if entry.mode == Mode::Enabled && !running {
+            Mode::Paused
+        } else {
+            entry.mode
+        };
+        if action.is_some() && running {
             self.project_scan_wake.notify_one();
         }
         Ok(json!({
             "project_id": project_id, "model": model, "model_required": false, "available": enabled,
-            "mode": entry.mode, "last_result": entry.outcome, "next_at": entry.next_at,
+            "mode": mode, "activity_paused": entry.activity_paused, "last_result": entry.outcome,
+            "next_at": if running { entry.next_at } else { None },
             "last_check": entry.last_check, "last_dispatch": entry.last_dispatch,
-            "in_flight": entry.call.as_ref().is_some_and(|call| call.expires_at > Utc::now()),
+            "in_flight": running && entry.call.as_ref().is_some_and(|call| call.expires_at > Utc::now()),
             "usage": entry.usage,
         }))
     }
@@ -874,7 +1257,11 @@ impl TicketApplication {
             .saved
             .projects
             .get(&start.permit().project_id)
-            .is_some_and(|entry| entry.allows_start(start, Utc::now()))
+            .is_some_and(|entry| {
+                self.project_admission
+                    .scan_allowed(&start.permit().project_id, entry)
+                    && entry.allows_start(start, Utc::now())
+            })
         {
             return Err(Error::ScopeDenied(
                 "Project scan is paused, off, expired, or superseded".into(),
@@ -886,6 +1273,7 @@ impl TicketApplication {
     }
 
     pub(in crate::app_state) fn spawn_project_scans(self: &Arc<Self>, shutdown: CancellationToken) {
+        let _ = self.project_admission.shutdown.set(shutdown.clone());
         let reporter = self.clone();
         let report_shutdown = shutdown.clone();
         tokio::spawn(async move {
@@ -906,6 +1294,7 @@ impl TicketApplication {
                     }
                 }
             }
+            reporter.project_admission.state.lock().held.clear();
         });
         let tickets = self.clone();
         tokio::spawn(async move {
@@ -966,7 +1355,7 @@ impl TicketApplication {
             .saved
             .projects
             .iter()
-            .filter(|(_, entry)| entry.mode == Mode::Enabled)
+            .filter(|(id, entry)| self.project_admission.scan_allowed(id, entry))
             .map(|(id, _)| id.clone())
             .collect();
         if enabled.is_empty() {
@@ -1015,7 +1404,7 @@ impl TicketApplication {
             .saved
             .projects
             .iter()
-            .filter(|(_, entry)| entry.mode == Mode::Enabled)
+            .filter(|(id, entry)| self.project_admission.scan_allowed(id, entry))
             .filter_map(|(project, entry)| {
                 let at = entry.next_due()?;
                 (at <= now).then_some((at, project, entry.handoff.is_some()))
@@ -1109,13 +1498,15 @@ impl TicketApplication {
     ) -> Result<()> {
         let pending = {
             let (_guard, file) = self.open_scheduled_scan_file().await?;
-            file.saved.projects.get(&project_id).and_then(|entry| {
-                if let Some(Handoff::Selected(selection)) = &entry.handoff {
-                    Some(selection.clone())
-                } else {
-                    None
-                }
-            })
+            let Some(entry) = file.saved.projects.get(&project_id).filter(|entry| {
+                self.project_admission.scan_allowed(&project_id, entry) && entry.epoch == epoch
+            }) else {
+                return Ok(());
+            };
+            match &entry.handoff {
+                Some(Handoff::Selected(selection)) => Some(selection.clone()),
+                _ => None,
+            }
         };
         if let Some(selection) = pending {
             self.start_selection(&selection).await?;
@@ -1173,7 +1564,9 @@ impl TicketApplication {
         let (work, selection) = {
             let (_guard, mut file) = self.open_scheduled_scan_file().await?;
             let Some(entry) = file.saved.projects.get_mut(&project_id).filter(|entry| {
-                entry.mode == Mode::Enabled && entry.epoch == epoch && entry.handoff.is_none()
+                self.project_admission.scan_allowed(&project_id, entry)
+                    && entry.epoch == epoch
+                    && entry.handoff.is_none()
             }) else {
                 return Ok(());
             };
@@ -1291,7 +1684,9 @@ impl TicketApplication {
                 .projects
                 .get_mut(&permit.project_id)
                 .filter(|entry| {
-                    entry.same_epoch(permit)
+                    self.project_admission
+                        .scan_allowed(&permit.project_id, entry)
+                        && entry.same_epoch(permit)
                         && entry
                             .call
                             .as_ref()
@@ -1371,7 +1766,9 @@ impl TicketApplication {
             .projects
             .get(&permit.project_id)
             .is_some_and(|entry| {
-                entry.same_epoch(permit)
+                self.project_admission
+                    .scan_allowed(&permit.project_id, entry)
+                    && entry.same_epoch(permit)
                     && entry.call.as_ref().is_some_and(|call| {
                         call.call_id == permit.call_id && call.expires_at > Utc::now()
                     })
@@ -1460,9 +1857,9 @@ impl TicketApplication {
             let Some(report) = file
                 .saved
                 .projects
-                .values_mut()
-                .filter(|entry| entry.mode == Mode::Enabled)
-                .flat_map(|entry| &mut entry.reports)
+                .iter_mut()
+                .filter(|(id, entry)| self.project_admission.scan_allowed(id, entry))
+                .flat_map(|(_, entry)| &mut entry.reports)
                 .filter(|report| report.retry_at <= now)
                 .min_by_key(|report| report.retry_at)
             else {
@@ -1545,7 +1942,7 @@ impl TicketApplication {
             .saved
             .projects
             .get_mut(project_id)
-            .filter(|entry| entry.mode == Mode::Enabled)
+            .filter(|entry| self.project_admission.scan_allowed(project_id, entry))
         else {
             return Ok(false);
         };
@@ -1761,6 +2158,279 @@ mod tests {
         state.shutdown().await;
     }
 
+    async fn activity_host(root: &Path) -> crate::AppState {
+        let mut config = Config::default();
+        config.features.ticket_mutation = true;
+        config.features.ticket_dispatch = true;
+        Box::pin(crate::AppState::new_with_provider_and_memory_store(
+            root.to_path_buf(),
+            config,
+            Arc::new(crate::app_state::UnconfiguredProvider {
+                message: "no model needed for activity controls".into(),
+            }),
+            bamboo_memory::memory_store::MemoryStore::new(root.join("jiandu")),
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_pause_survives_restart_and_does_not_reenable_individually_paused_scans() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let state = Box::pin(activity_host(&root)).await;
+        let project = state
+            .project_store
+            .create("Project controls", None)
+            .unwrap()
+            .id;
+        let other = state.project_store.create("No scanner", None).unwrap().id;
+        let app = &state.tickets;
+        assert_eq!(
+            app.project_activity(&project).await.unwrap(),
+            ProjectActivity {
+                paused: false,
+                needs_resume: false,
+                scan_enabled: false,
+            }
+        );
+        app.project_scan_control(&project, Some(Action::Enable))
+            .await
+            .unwrap();
+        app.pause_project_activity(&state.project_store.get(&project).unwrap())
+            .await
+            .unwrap();
+        assert!(!app.project_activity(&other).await.unwrap().paused);
+        app.project_scan_control(&other, Some(Action::Enable))
+            .await
+            .unwrap();
+        app.project_scan_control(&other, Some(Action::Pause))
+            .await
+            .unwrap();
+        state.shutdown().await;
+        drop(state);
+
+        let state = Box::pin(activity_host(&root)).await;
+        let app = &state.tickets;
+        // A previous binding alone does not imply outstanding automation.
+        assert!(!app.project_activity(&other).await.unwrap().paused);
+        assert_eq!(
+            app.project_scan_control(&other, None).await.unwrap()["mode"],
+            "paused"
+        );
+        assert_eq!(
+            app.project_activity(&project).await.unwrap(),
+            ProjectActivity {
+                paused: true,
+                needs_resume: false,
+                scan_enabled: true,
+            }
+        );
+        let paused = app.project_scan_control(&project, None).await.unwrap();
+        assert_eq!(paused["mode"], "paused");
+        assert_eq!(paused["activity_paused"], true);
+        assert!(paused["next_at"].is_null());
+        for action in [Action::Enable, Action::Resume] {
+            assert!(matches!(
+                app.project_scan_control(&project, Some(action)).await,
+                Err(Error::ResourceBlocked(_))
+            ));
+        }
+        let approved = state.project_store.get(&project).unwrap();
+        app.resume_project_activity(&approved).await.unwrap();
+        assert_eq!(
+            app.project_scan_control(&project, None).await.unwrap()["mode"],
+            "enabled"
+        );
+        for (action, mode) in [(Action::Pause, "paused"), (Action::Disable, "off")] {
+            app.pause_project_activity(&approved).await.unwrap();
+            app.project_scan_control(&project, Some(action))
+                .await
+                .unwrap();
+            app.resume_project_activity(&approved).await.unwrap();
+            assert_eq!(
+                app.project_scan_control(&project, None).await.unwrap()["mode"],
+                mode
+            );
+            assert!(!app.project_activity(&project).await.unwrap().scan_enabled);
+        }
+        state.shutdown().await;
+    }
+
+    #[test]
+    fn unfinished_manager_status_and_permission_handoffs_never_prove_idle() {
+        let mut manager = Session::new("manager-turn", "test");
+        for status in ["running", "pending", "suspended", "awaiting_response"] {
+            manager.set_last_run_status(status);
+            assert!(has_unfinished_manager_turn(&manager), "{status}");
+        }
+        manager.set_last_run_status("completed");
+        assert!(!has_unfinished_manager_turn(&manager));
+        for key in [
+            bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
+            bamboo_engine::session_app::respond::PERMISSION_REEXECUTE_METADATA_KEY,
+            bamboo_engine::session_app::respond::PERMISSION_REEXECUTE_GENERATION_METADATA_KEY,
+        ] {
+            manager.metadata.insert(key.into(), "pending".into());
+            assert!(has_unfinished_manager_turn(&manager), "{key}");
+            manager.metadata.remove(key);
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_resume_waiting_for_scan_lock_cannot_grant_a_replacement_manager() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let state = Box::pin(activity_host(&root)).await;
+        let app = &state.tickets;
+        let id = state.project_store.create("Owner grant", None).unwrap().id;
+        app.project_scan_control(&id, Some(Action::Enable))
+            .await
+            .unwrap();
+        let approved = state.project_store.get(&id).unwrap();
+        app.pause_project_activity(&approved).await.unwrap();
+        let previous = approved
+            .project_manager
+            .as_ref()
+            .unwrap()
+            .session_id
+            .to_string();
+        let manager = state
+            .storage
+            .load_session(&previous)
+            .await
+            .unwrap()
+            .unwrap();
+        let held = app.project_admission.hold(&manager).unwrap();
+
+        // An owner action has already validated the displayed revision, but
+        // an in-progress scan is ahead of it in the publication queue.
+        let writer = app.project_scan_lock.lock().await;
+        let resume = app.resume_project_activity(&approved);
+        tokio::pin!(resume);
+        assert!(futures::poll!(&mut resume).is_pending());
+        let replacement = state
+            .project_store
+            .update(&id, approved.revision, |project| {
+                project.project_manager = Some(ProjectManagerBinding {
+                    session_id: Uuid::new_v4(),
+                    created_at: Utc::now(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        drop(writer);
+        assert!(matches!(resume.await, Err(Error::RevisionConflict)));
+        // Even at the new revision, the old Manager lifetime is not the
+        // binding for which this Host may publish a grant.
+        let mut stale_binding = replacement.clone();
+        stale_binding.project_manager = approved.project_manager.clone();
+        assert!(matches!(
+            app.resume_project_activity(&stale_binding).await,
+            Err(Error::RevisionConflict)
+        ));
+        let mut stale_birth = replacement;
+        stale_birth.created_at -= Duration::seconds(1);
+        assert!(matches!(
+            app.resume_project_activity(&stale_birth).await,
+            Err(Error::RevisionConflict)
+        ));
+        assert!(matches!(held.has_changed(), Ok(false)));
+        assert_eq!(
+            app.project_activity(&id).await.unwrap(),
+            ProjectActivity {
+                paused: true,
+                needs_resume: false,
+                scan_enabled: true
+            }
+        );
+        let scan = app.project_scan_control(&id, None).await.unwrap();
+        assert_eq!(scan["activity_paused"], true);
+        assert_eq!(scan["mode"], "paused");
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_suspended_manager_with_no_typed_wait_stays_cold_after_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let state = Box::pin(activity_host(&root)).await;
+        let project = state
+            .project_store
+            .create("Deferred resume", None)
+            .unwrap()
+            .id;
+        state
+            .tickets
+            .project_scan_control(&project, Some(Action::Enable))
+            .await
+            .unwrap();
+        state
+            .tickets
+            .project_scan_control(&project, Some(Action::Disable))
+            .await
+            .unwrap();
+        let id = state
+            .project_store
+            .get(&project)
+            .unwrap()
+            .project_manager
+            .unwrap()
+            .session_id
+            .to_string();
+        state.shutdown().await;
+        let mut manager = state.storage.load_session(&id).await.unwrap().unwrap();
+        let mut resume = bamboo_agent_core::Message::user("Child result ready");
+        resume.metadata = Some(serde_json::json!({
+            "hidden_from_ui": true,
+            "runtime_kind": "child_completion_resume"
+        }));
+        manager.add_message(resume);
+        manager.set_last_run_status("suspended");
+        assert!(!manager.has_runtime_wait());
+        state.storage.save_session(&manager).await.unwrap();
+        drop(state);
+
+        let state = Box::pin(activity_host(&root)).await;
+        assert_eq!(
+            state.tickets.project_activity(&project).await.unwrap(),
+            ProjectActivity {
+                paused: true,
+                needs_resume: true,
+                scan_enabled: false,
+            }
+        );
+        assert!(!state.tickets.project_admission.manager_allowed(&manager));
+        state
+            .tickets
+            .resume_project_activity(&state.project_store.get(&project).unwrap())
+            .await
+            .unwrap();
+        assert!(state.tickets.project_admission.manager_allowed(&manager));
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_host_never_inherits_the_previous_scan_grant() {
+        let (root, app, project) = scheduled_project().await;
+        let cold =
+            TicketApplication::open(root.path(), app.storage.clone(), app.config.clone()).await;
+        let observed = policy::ScanReadiness::default();
+        assert!(cold
+            .take_scan_project(Utc::now(), &observed)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            app.take_scan_project(Utc::now(), &observed)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            project
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dispatch_acknowledgement_reloads_the_queue_after_contention() {
         let (root, app, project) = scheduled_project().await;
@@ -1824,6 +2494,7 @@ mod tests {
         let mut file = ScanFile::open(root.path()).unwrap();
         let entry = file.saved.projects.entry(project.clone()).or_default();
         entry.controls(Action::Enable).unwrap();
+        app.project_admission.state.lock().set_scan(&project, entry);
         file.save().unwrap();
         (root, app, project)
     }

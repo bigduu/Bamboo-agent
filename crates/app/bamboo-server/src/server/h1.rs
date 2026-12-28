@@ -30,6 +30,7 @@ pub(super) fn build_h1_server<F, I, S, B>(
     listeners: Vec<TcpListener>,
     workers: usize,
     tls: Option<ServerConfig>,
+    proactive_shutdown: Option<tokio_util::sync::CancellationToken>,
 ) -> io::Result<Server>
 where
     F: Fn() -> I + Send + Clone + 'static,
@@ -108,5 +109,17 @@ where
         };
     }
 
-    Ok(builder.run())
+    let server = builder.run();
+    if let Some(shutdown) = proactive_shutdown {
+        // SIGTERM and ServerHandle::stop(true) start a drain before the
+        // Server future finishes. Never wait for a slow HTTP response to
+        // finish before revoking the Host's proactive model/dispatch grants.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                _ = graceful_shutdown_signal.notified() => shutdown.cancel(),
+            }
+        });
+    }
+    Ok(server)
 }

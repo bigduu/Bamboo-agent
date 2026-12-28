@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
 struct Proof<'a> {
+    admission: &'a super::super::project_scan::ProjectAdmission,
     manager: ProjectManagerRootProof<'a>,
     caller: &'a SessionCallerReference,
     watch: &'a Watch,
@@ -80,7 +81,8 @@ impl ProjectWorkerFollowupProof for Proof<'_> {
     }
     fn retain(&self, manager: &Session, worker: &Session) -> io::Result<Box<dyn Send + Sync>> {
         let lease = self.manager.retain(manager, worker)?;
-        if !available(manager)
+        if !self.admission.manager_allowed(manager)
+            || !available(manager)
             || !self.caller.matches_session(manager)
             || !watch::current(manager).contains(self.watch)
             || !owns(self.caller, worker, self.watch)
@@ -126,6 +128,7 @@ impl TicketApplication {
             .await
             .ok()?;
         let proof = Proof {
+            admission: &self.project_admission,
             manager: ProjectManagerRootProof {
                 projects: &host.creator.projects,
                 project_id: &project.id,
@@ -165,6 +168,15 @@ impl TicketApplication {
         let Some(manager) = self.storage.load_runtime_control_plane(id).await.ok()? else {
             return Some(vec![]);
         };
+        if !manager.is_project_manager_session() {
+            return Some(vec![]);
+        }
+        let project = ProjectId::parse(manager.project_id_meta()?).ok()?;
+        self.inspect_project_manager(&project, Some(&manager)).await;
+        if !self.project_admission.manager_allowed(&manager) {
+            // Explicit owner resume schedules a fresh observation.
+            return Some(vec![]);
+        }
         let mut watches = watch::current(&manager);
         watches.retain(|w| !w.finished(&manager));
         let targets = watches.iter().map(|w| w.worker.clone()).collect::<Vec<_>>();
@@ -187,7 +199,9 @@ impl TicketApplication {
             generation =
                 generation.max(self.publish_worker_change(&manager, &project, watch).await);
         }
-        if let Some(generation) = generation {
+        if let Some(generation) =
+            generation.filter(|_| self.project_admission.manager_allowed(&manager))
+        {
             if let Err(error) = runs.router.request_activation(id, generation).await {
                 tracing::warn!(%error,"Worker activation will be reconciled by the Inbox");
             }
