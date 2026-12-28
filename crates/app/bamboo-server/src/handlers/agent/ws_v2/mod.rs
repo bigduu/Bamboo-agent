@@ -955,7 +955,7 @@ async fn subscribe_with_actor_resume(
                     ActorSnapshotPrincipal::host_owner(),
                     root_id,
                     &actor_id,
-                    ActorSnapshotLimits::default(),
+                    ActorSnapshotLimits::host_inspector(),
                 )
                 .await
             else {
@@ -1045,7 +1045,7 @@ async fn subscribe_tree(
             ActorSnapshotPrincipal::host_owner(),
             &root_id,
             &root_id,
-            ActorSnapshotLimits::default(),
+            ActorSnapshotLimits::host_inspector(),
         )
         .await
         .is_err()

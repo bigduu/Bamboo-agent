@@ -957,6 +957,33 @@ The resume response contains `session_id`, `status`, `events_url`, and the
 
 ---
 
+### Actor snapshots
+
+Only the host owner can read a snapshot. Send this header to request the
+inspector profile with fallbacks for older servers.
+
+```http
+GET /api/v1/actors/{root_id}/snapshot
+Accept: application/vnd.bamboo.actor-snapshot.v2+json;profile=inspector, application/vnd.bamboo.actor-snapshot.v2+json, application/json;q=0.9
+```
+
+The inspector profile uses the same v2 JSON schema and response media type as
+plain v2. At equal quality, the server prefers the inspector profile over
+plain v2, then v2 over v1.
+
+| Read | Nodes including the root | File reads | Total source bytes | Response bytes |
+|---|---:|---:|---:|---:|
+| v1 and plain v2 | 256 | 2,048 | 16 MiB | 256 KiB |
+| v2 inspector and host WebSocket subscription checks for actor, activity and tree channels | 1,024 | 8,192 | 64 MiB | 1 MiB |
+
+All profiles limit directory entries to 4,096 and each source to at most 1 MiB.
+Private runtime data counts toward the source budget even when the response
+omits it. The optional `subtree_id` query
+parameter narrows the response. The server still validates the entire root
+tree. HTTP 413 means the snapshot exceeded a budget. No partial tree is returned.
+
+---
+
 ### Event Streaming
 
 #### Subscribe to Events (Recommended)
