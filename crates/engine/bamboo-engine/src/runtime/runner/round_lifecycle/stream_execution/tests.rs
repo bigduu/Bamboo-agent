@@ -4693,7 +4693,15 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
             "{choice}"
         );
     }
-    assert!(first_blocks[0].content.contains("explorer role"));
+    assert!(first_blocks[0]
+        .content
+        .contains("explorer role for a leaf check"));
+    assert!(first_blocks[0]
+        .content
+        .contains("Worker (omit role and target)"));
+    assert!(!first_blocks[0]
+        .content
+        .contains("For uncertain or multi-step work"));
     assert!(first_blocks[0]
         .content
         .contains("Inspect authoritative child progress"));
