@@ -89,7 +89,6 @@ fn workspace_conflict_response(
     }))
 }
 
-/// Render assignment rejections, leaving store failures to each caller's error policy.
 pub(crate) fn project_workspace_error_response(
     error: ProjectWorkspaceValidationError,
 ) -> Result<actix_web::HttpResponse, ProjectStoreError> {
