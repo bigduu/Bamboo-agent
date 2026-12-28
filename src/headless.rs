@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use actix_web::{body, web};
 
+#[cfg(test)]
 use bamboo_agent_core::storage::Storage as _;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
@@ -27,9 +28,11 @@ pub mod acp;
 mod artifacts;
 mod completion;
 mod console;
+mod execution;
 mod originals;
 mod prompt;
 mod routing;
+mod segments;
 mod setup;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
 #[cfg(test)]
@@ -477,6 +480,22 @@ async fn before_stop<T>(
     }
 }
 
+/// State owned by one execution tree. A resumed question replaces only
+/// the event subscription. It keeps the same run, console and cancellation.
+struct Execution<'a> {
+    state: web::Data<AppState>,
+    id: String,
+    invocation: std::sync::Arc<bamboo_engine::session_activation::HeadlessRun>,
+    models: ModelSelection,
+    reasoning_effort: Option<bamboo_domain::reasoning::ReasoningEffort>,
+    output: OutputMode,
+    terminal: &'a mut StreamResult,
+    control: &'a RunControl,
+    events: tokio::sync::broadcast::Receiver<AgentEvent>,
+    console: console::Console,
+    completion: completion::Completion,
+}
+
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
@@ -510,7 +529,7 @@ async fn run_session(
 
     // Subscribe to the session's event stream BEFORE starting execution.
     let sender = state.get_session_event_sender(&session.id).await;
-    let mut events = sender.subscribe();
+    let events = sender.subscribe();
 
     // Parse the optional reasoning-effort override once (applies to the initial
     // execute and to any resume after a pending question).
@@ -599,291 +618,21 @@ async fn run_session(
             } => true,
         }
     };
-    tokio::pin!(stop);
-    let mut completion = completion::Completion::default();
-    let data = state;
-    // -p / ExecuteRequest parity (#246 part A): every field `ExecuteRequest`
-    // actually carries (model/provider/model_ref, skill_mode, reasoning_effort)
-    // is threaded through from CLI flags above and below — none are hardcoded
-    // to `None` anymore. `--system-prompt`/`--append-system-prompt`,
-    // per-execute `--allowed-tools`/`--disallowed-tools`, and `--max-turns` are
-    // intentionally NOT exposed as CLI flags: `ExecuteRequest` has no fields
-    // for them today, and adding flags with no server-side effect would be
-    // inventing behavior the API doesn't back.
-    terminal.enter(RunStage::Execute);
-    let admission = Box::pin(handle_execute(
-        data.clone(),
-        session_id.clone(),
-        web::Json(ExecuteRequest {
-            model: model_selection.model.clone(),
-            provider: model_selection.provider.clone(),
-            model_ref: model_selection.model_ref.clone(),
-            skill_mode: args.skill_mode.clone(),
-            reasoning_effort,
-            client_sync: None,
-            // #74: a headless `-p` run has no interactive approver. The handler
-            // re-derives + persists this onto the root session each execute, so
-            // its sub-agents (which inherit it) route gated actions to the
-            // off-loop model-reviewer instead of escalating to an absent human.
-            no_human_approver: true,
-            // No `--budget-*` CLI flags yet (issue #221 follow-up); a headless
-            // run gets the config-level `run_budget` default like every other
-            // path.
-            run_budget: None,
-            upstream_retry: None,
-            // Headless runs cannot offer an interactive same-run continuation.
-            live_bootstrap_resume: false,
-            resume_interrupted: false,
-        }),
-    ));
-    let response = match before_stop(&mut stop, admission).await {
-        Ok(response) if !response.status().is_success() => {
-            if let Some(artifacts) = terminal.artifacts.as_mut() {
-                artifacts.rejected(response.status().as_u16());
-            }
-            return Err(format!("execute rejected: HTTP {}", response.status()));
-        }
-        Ok(response) => Some(response),
-        Err(expired) => {
-            completion.interrupt(expired);
-            completion.start_drain(&invocation);
-            None
-        }
-    };
-    // Retain this runner's receipt if a follow-on activation replaces the
-    // live runner before the execution tree becomes quiescent.
-    let runner = if let Some(response) =
-        response.filter(|_| output.is_machine() || terminal.artifacts.is_some())
-    {
-        let accepted = body::to_bytes(response.into_body())
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ExecuteResponse>(&bytes).ok())
-            .filter(|response| response.status == "started" && response.session_id == session_id);
-        let run_id = accepted.and_then(|response| response.run_id);
-        if let Some(artifacts) = terminal.artifacts.as_mut() {
-            artifacts.started(run_id.clone());
-        }
-        let runners = data.agent_runners.read().await;
-        run_id.and_then(|run_id| {
-            runners
-                .get(&session_id)
-                .filter(|runner| runner.run_id == run_id)
-                .cloned()
-        })
-    } else {
-        None
-    };
-
-    // ---- drive the run ----
-    // Drain each execution segment to quiescence. When the run pauses on a
-    // pending question (e.g. a permission gate, since headless has no UI
-    // approver), prompt the operator on the terminal and submit the answer to
-    // resume — we do NOT silently bypass. Repeat until the tree finishes with no
-    // pending question.
-    let mut console = console::Console::default();
-
-    'run: loop {
-        let mut saw_terminal = false;
-        let mut last_event = Instant::now();
-        let mut poll = tokio::time::interval(Duration::from_millis(400));
-        let started = Instant::now();
-
-        loop {
-            tokio::select! {
-                expired = &mut stop, if completion.stopping_since.is_none() => {
-                    completion.interrupt(expired);
-                    completion.start_drain(&invocation);
-                }
-                ev = events.recv() => {
-                    match ev {
-                        Ok(event) => {
-                            last_event = Instant::now();
-                            if let Some(artifacts) = terminal.artifacts.as_mut() {
-                                artifacts.observe(&event);
-                            }
-                            if let Some(events) = &control.events {
-                                let _ = events.send(event.clone());
-                            }
-                            console.render(output, &event);
-                            match event {
-                                // A question parks only the current execution segment.
-                                AgentEvent::Complete { .. } | AgentEvent::NeedClarification { .. } => saw_terminal = true,
-                                AgentEvent::Cancelled { .. } => {
-                                    saw_terminal = true;
-                                    completion.interrupt(false);
-                                    completion.start_drain(&invocation);
-                                }
-                                AgentEvent::Error { message } => {
-                                    saw_terminal = true;
-                                    completion.start_drain(&invocation);
-                                    completion.error = Some(message);
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            if !saw_terminal {
-                                completion.error = Some("runner event channel closed before completion".into());
-                            }
-                            break;
-                        },
-                    }
-                }
-                _ = poll.tick() => {
-                    // A parked root may never publish another terminal event.
-                    // Give exact runners a bounded chance to finish persistence
-                    // and usage accounting without resuming any parked work.
-                    if let Some(since) = completion.stopping_since {
-                        if !invocation.active() || since.elapsed() >= Duration::from_secs(5) {
-                            break;
-                        }
-                        continue;
-                    }
-                    // Startup grace: give the spawn a moment to register the runner.
-                    if started.elapsed() < Duration::from_secs(2) {
-                        continue;
-                    }
-                    if !saw_terminal && !invocation.active() {
-                        // Broadcast events can lag behind a failed runner.
-                        use bamboo_server::app_state::AgentStatus;
-                        if let Some(runner) = data.agent_runners.read().await.get(&session_id) {
-                            match &runner.status {
-                                AgentStatus::Error(message) => completion.error = Some(message.clone()),
-                                AgentStatus::Cancelled => completion.interrupt(false),
-                                _ => continue,
-                            }
-                            break;
-                        }
-                    }
-                    if saw_terminal
-                        && last_event.elapsed() > Duration::from_millis(1200)
-                        && !invocation.active()
-                        && tree_quiescent(&data, &session_id).await
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Segment quiescent. Stop on error or when using machine output.
-        // Otherwise resume through a pending question if one is parked, else done.
-        if completion.stopped() || output.is_machine() {
-            break 'run;
-        }
-        let pending = data
-            .storage
-            .load_session(&session_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|session| session.pending_question);
-        let Some(pending) = pending else { break 'run };
-
-        let response = match before_stop(&mut stop, prompt_pending_response(&pending)).await {
-            Ok(response) => response,
-            Err(expired) => {
-                completion.interrupt(expired);
-                break 'run;
-            }
-        };
-        let Some(response) = response else {
-            // Either EOF on a TTY or a headless gate with no submittable
-            // fail-closed answer (see `HeadlessPromptAction::Abort`). Either way,
-            // leave the question unanswered and exit — the gated tool never ran.
-            eprintln!("• leaving the question unanswered (headless, fail-closed)");
-            break 'run;
-        };
-
-        // Re-subscribe before resuming so no event of the resumed segment is lost.
-        events = data.get_session_event_sender(&session_id).await.subscribe();
-        terminal.enter(RunStage::Respond);
-        let respond = Box::pin(submit_response(
-            data.clone(),
-            web::Path::from(session_id.clone()),
-            web::Json(RespondRequest {
-                response,
-                expected_tool_call_id: Some(pending.tool_call_id.clone()),
-                model: model_selection.model.clone(),
-                provider: model_selection.provider.clone(),
-                model_ref: model_selection.model_ref.clone(),
-                reasoning_effort,
-            }),
-        ));
-        let resp = match before_stop(&mut stop, respond).await {
-            Ok(response) => response,
-            Err(expired) => {
-                completion.interrupt(expired);
-                break 'run;
-            }
-        };
-        match resp {
-            Ok(http) if http.status().is_success() => terminal.enter(RunStage::Agent),
-            Ok(http) => {
-                if let Some(artifacts) = terminal.artifacts.as_mut() {
-                    artifacts.rejected(http.status().as_u16());
-                }
-                completion.error = Some(format!("respond rejected: HTTP {}", http.status()));
-                break 'run;
-            }
-            Err(error) => {
-                completion.error = Some(format!("respond failed: {error}"));
-                break 'run;
-            }
-        }
+    Execution {
+        state,
+        id: session_id,
+        invocation,
+        models: model_selection,
+        reasoning_effort,
+        output,
+        terminal,
+        control,
+        events,
+        console: console::Console::default(),
+        completion: completion::Completion::default(),
     }
-
-    // Machine output may leave the loop at a saved question. Determine the
-    // persisted outcome before granting a successful service handoff.
-    if completion.stopped() {
-        invocation.cancel();
-    }
-    let final_session = data.storage.load_session(&session_id).await.ok().flatten();
-    let saved = final_session.as_ref().and_then(saved_interruption);
-    let (termination, exit) = completion
-        .finish(&invocation, saved, &mut stop, args.timeout_secs, terminal)
-        .await;
-    // ---- final output ----
-    let final_reply = final_session.as_ref().and_then(|session| {
-        session
-            .messages
-            .iter()
-            .rev()
-            .find(|message| matches!(message.role, Role::Assistant))
-            .map(|message| message.content.clone())
-    });
-
-    if terminal.artifacts.is_some()
-        || terminal.recovery.is_some()
-        || matches!(output, OutputMode::Protocol)
-    {
-        terminal.termination = termination;
-        if terminal.artifacts.is_some() {
-            terminal.artifact_session = final_session;
-        }
-    }
-    if output.is_machine() || terminal.artifacts.is_some() {
-        terminal.usage = runner.and_then(|runner| runner.terminal_usage());
-    }
-    if output.is_machine() {
-        terminal.reply = final_reply;
-    } else {
-        println!();
-        if !console.streamed_tokens {
-            if let Some(reply) = &final_reply {
-                println!("{reply}");
-            }
-        }
-        match &exit {
-            Ok(()) => eprintln!("✔ finished"),
-            Err(e) => eprintln!("✘ {e}"),
-        }
-        eprintln!("session: {session_id}");
-        eprintln!("continue with: bamboo -p \"<next message>\" -s {session_id}");
-    }
-    exit
+    .drive(args.skill_mode, args.timeout_secs, stop)
+    .await
 }
 
 fn saved_interruption(session: &Session) -> Option<RunStatus> {
@@ -903,30 +652,6 @@ mod model_routing_tests;
 #[cfg(all(test, unix))]
 #[path = "headless_quiet_exec_tests.rs"]
 mod quiet_exec_tests;
-
-/// The tree is done when the root runner is not running, the root is not
-/// suspended waiting for children, and no child runner is still running.
-async fn tree_quiescent(state: &AppState, session_id: &str) -> bool {
-    use bamboo_server::app_state::AgentStatus;
-
-    {
-        let runners = state.agent_runners.read().await;
-        let busy = runners
-            .get(session_id)
-            .is_some_and(|r| matches!(r.status, AgentStatus::Running | AgentStatus::Pending));
-        if busy {
-            return false;
-        }
-    }
-    match state.storage.load_session(session_id).await {
-        Ok(Some(session)) => session
-            .agent_runtime_state
-            .as_ref()
-            .map(|s| s.waiting_for_children.is_none())
-            .unwrap_or(true),
-        _ => true,
-    }
-}
 
 #[derive(Default)]
 struct ReasoningProgress {
