@@ -6,9 +6,10 @@ use std::sync::{
 };
 
 use super::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
+use crate::gold_auto_answer::format_recent_messages;
 use bamboo_agent_core::tools::{FunctionSchema, ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentError, AgentEvent, GoldCheckpoint, GoldConfidence, GoldDecision};
-use bamboo_agent_core::{Message, Role, Session};
+use bamboo_agent_core::{Message, Session};
 use bamboo_domain::ReasoningEffort;
 use bamboo_llm::{LLMProvider, LLMRequestOptions};
 use chrono::Utc;
@@ -533,36 +534,6 @@ pub fn build_gold_messages(
 
     messages.push(Message::user(user_prompt));
     messages
-}
-
-fn format_recent_messages(session: &Session, limit: usize) -> String {
-    let start = session.messages.len().saturating_sub(limit);
-    let mut lines = Vec::new();
-
-    for message in session.messages.iter().skip(start) {
-        let role = match message.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        };
-
-        let mut content = message.content.trim().replace('\n', " ");
-        if content.chars().count() > 240 {
-            content = format!("{}…", content.chars().take(240).collect::<String>());
-        }
-        if content.is_empty() {
-            content = "<empty>".to_string();
-        }
-
-        lines.push(format!("- [{}] {}", role, content));
-    }
-
-    if lines.is_empty() {
-        "- <no messages>".to_string()
-    } else {
-        lines.join("\n")
-    }
 }
 
 pub fn get_gold_evaluation_tools() -> Vec<ToolSchema> {
