@@ -319,9 +319,7 @@ pub(crate) fn read_path_change(
         return None;
     };
     let target = Path::new(path);
-    let Some(name) = target.file_name().and_then(|s| s.to_str()) else {
-        return None;
-    };
+    let name = target.file_name().and_then(|s| s.to_str())?;
     (target.is_absolute()
         && !workspace.trim().is_empty()
         && target.starts_with(workspace.trim())

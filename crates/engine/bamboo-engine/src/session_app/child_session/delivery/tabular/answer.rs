@@ -20,8 +20,8 @@ static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     )).unwrap()
 });
 
-fn checked<'a>(
-    messages: &'a [Message],
+fn checked(
+    messages: &[Message],
     frame: &Frame,
     marker: &str,
     label: &str,

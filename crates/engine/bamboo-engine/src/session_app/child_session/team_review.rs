@@ -208,10 +208,9 @@ impl Review {
                     && state.steps[2].actor.as_ref() == Some(&outcome.child_session_id)
                     && state.steps[2].source.is_none()
                     && super::delivery::followup_failure(meta).is_some()
+                    && failed_followup.replace(i).is_some()
                 {
-                    if failed_followup.replace(i).is_some() {
-                        return Some(Err("team_review: follow-up failed after retry"));
-                    }
+                    return Some(Err("team_review: follow-up failed after retry"));
                 }
                 if require_validation
                     && outcome.status == "completed"
