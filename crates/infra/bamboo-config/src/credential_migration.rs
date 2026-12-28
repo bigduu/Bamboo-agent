@@ -4034,61 +4034,39 @@ fn persist_exact_credential_transaction_inner(
         }
         None => return store.revision_unchecked(),
     };
-    if active_section.is_none() && proxy_only && reset_scope.is_none() {
-        let expected = proxy_expected_revision.ok_or_else(|| {
-            ConfigStoreError::Validation(
-                "proxy auth credential revision precondition is required".to_string(),
-            )
-        })?;
-        if prepared.expected_revision != expected {
-            return Err(ConfigStoreError::Conflict {
-                expected,
-                actual: prepared.expected_revision,
-            });
-        }
-    }
-    if active_section.is_none() && env_only && reset_scope.is_none() {
-        let expected = env_expected_revision.ok_or_else(|| {
-            ConfigStoreError::Validation(
-                "env credential revision precondition is required".to_string(),
-            )
-        })?;
-        if prepared.expected_revision != expected {
-            return Err(ConfigStoreError::Conflict {
-                expected,
-                actual: prepared.expected_revision,
-            });
-        }
-    }
-    if active_section.is_none() && notification_only && reset_scope.is_none() {
-        let expected = notification_expected_revision.ok_or_else(|| {
-            ConfigStoreError::Validation(
-                "notification credential revision precondition is required".to_string(),
-            )
-        })?;
-        if prepared.expected_revision != expected {
-            return Err(ConfigStoreError::Conflict {
-                expected,
-                actual: prepared.expected_revision,
-            });
-        }
-    }
     if active_section.is_none() {
-        if let Some((_, expected)) = connect_transaction {
-            if prepared.expected_revision != expected {
-                return Err(ConfigStoreError::Conflict {
-                    expected,
-                    actual: prepared.expected_revision,
-                });
+        let actual = prepared.expected_revision;
+        let check = |expected| {
+            if actual == expected {
+                Ok(())
+            } else {
+                Err(ConfigStoreError::Conflict { expected, actual })
             }
+        };
+        if reset_scope.is_none() {
+            for (selected, name, revision) in [
+                (proxy_only, "proxy auth", proxy_expected_revision),
+                (env_only, "env", env_expected_revision),
+                (
+                    notification_only,
+                    "notification",
+                    notification_expected_revision,
+                ),
+            ] {
+                if selected {
+                    check(revision.ok_or_else(|| {
+                        ConfigStoreError::Validation(format!(
+                            "{name} credential revision precondition is required"
+                        ))
+                    })?)?;
+                }
+            }
+        }
+        if let Some((_, expected)) = connect_transaction {
+            check(expected)?;
         }
         if let Some((_, _, expected)) = access_transaction {
-            if prepared.expected_revision != expected {
-                return Err(ConfigStoreError::Conflict {
-                    expected,
-                    actual: prepared.expected_revision,
-                });
-            }
+            check(expected)?;
         }
     }
     if proxy_only && active_section.is_some() && prepared.required_refs.is_empty() {
@@ -4112,53 +4090,35 @@ fn persist_exact_credential_transaction_inner(
             credential_value_is_valid_for_scope(scope, value)
         })?;
     }
-    let (config_bytes, provider_bytes) = if proxy_only {
-        (
-            prepare_proxy_auth_config_document(domain_original, config)?,
-            providers_original.clone(),
-        )
+    let mut provider_update = None;
+    let config_bytes = if proxy_only {
+        prepare_proxy_auth_config_document(domain_original, config)?
     } else if env_only {
-        (
-            prepare_env_var_config_document(domain_original, config)?,
-            providers_original.clone(),
-        )
+        prepare_env_var_config_document(domain_original, config)?
     } else if notification_only {
-        (
-            prepare_notification_config_document(
-                domain_original,
-                config,
-                notification_reset || reset_is(ExactTransactionScope::Notifications),
-            )?,
-            providers_original.clone(),
-        )
+        prepare_notification_config_document(
+            domain_original,
+            config,
+            notification_reset || reset_is(ExactTransactionScope::Notifications),
+        )?
     } else if cluster_only {
-        (
-            prepare_cluster_fabric_config_document(domain_original, config)?,
-            providers_original.clone(),
-        )
+        prepare_cluster_fabric_config_document(domain_original, config)?
     } else if connect_only {
-        (
-            prepare_connect_config_document(domain_original, config)?,
-            providers_original.clone(),
-        )
+        prepare_connect_config_document(domain_original, config)?
     } else if access_only {
-        (
-            prepare_access_control_config_document(
-                domain_original,
-                config,
-                reset_is(ExactTransactionScope::AccessControl),
-            )?,
-            providers_original.clone(),
-        )
+        prepare_access_control_config_document(
+            domain_original,
+            config,
+            reset_is(ExactTransactionScope::AccessControl),
+        )?
     } else if mcp_only {
-        (
-            serde_json::to_vec_pretty(&config.mcp)?,
-            providers_original.clone(),
-        )
+        serde_json::to_vec_pretty(&config.mcp)?
     } else {
-        config
+        let (bytes, providers) = config
             .prepare_provider_transaction_documents(&providers_original)
-            .map_err(|error| ConfigStoreError::Validation(error.to_string()))?
+            .map_err(|error| ConfigStoreError::Validation(error.to_string()))?;
+        provider_update = Some(providers);
+        bytes
     };
     let (
         authority_name,
@@ -4347,7 +4307,7 @@ fn persist_exact_credential_transaction_inner(
     if exact_scope.is_none() {
         staging.add(
             PROVIDERS_FILE,
-            &provider_bytes,
+            provider_update.as_deref().unwrap_or(&providers_original),
             Some(&providers_original),
             false,
             None,
@@ -4561,47 +4521,38 @@ fn persist_exact_credential_transaction_inner(
         cluster_only && active_section.is_some() && cluster_post_commit.is_some();
     let cluster_install_tracker = adopted_cluster_transaction.then(ClusterInstallTracker::new);
     let mut installed_cluster_candidate = None;
-    let completion = if cluster_fault_after_manifest {
-        Err(ConfigStoreError::Validation(
-            "injected cluster exact transaction fault after manifest".to_string(),
-        ))
-    } else {
-        match install_pending(
+    let completion = (|| {
+        if cluster_fault_after_manifest {
+            return Err(ConfigStoreError::Validation(
+                "injected cluster exact transaction fault after manifest".to_string(),
+            ));
+        }
+        install_pending(
             data_dir,
             &mut manifest,
             cluster_install_tracker.as_ref(),
             #[cfg(test)]
             fault,
-        ) {
-            Err(error) => Err(error),
-            Ok(()) => {
-                let capture = adopted_cluster_transaction
-                    .then(|| load_durable_cluster_candidate_under_migration_lock(data_dir))
-                    .transpose();
-                if let Err(error) = capture {
-                    Err(error)
-                } else {
-                    installed_cluster_candidate = capture.expect("checked above");
-                    #[cfg(any(test, feature = "test-utils"))]
-                    let before_finish_fault = cluster_only
-                        && active_section.is_some()
-                        && take_cluster_exact_commit_test_fault(
-                            data_dir,
-                            ClusterExactCommitTestFault::BeforeFinish,
-                        );
-                    #[cfg(not(any(test, feature = "test-utils")))]
-                    let before_finish_fault = false;
-                    if before_finish_fault {
-                        Err(ConfigStoreError::Validation(
-                            "injected cluster exact transaction fault before finish".to_string(),
-                        ))
-                    } else {
-                        finish_transaction(data_dir, manifest.clone())
-                    }
-                }
-            }
+        )?;
+        if adopted_cluster_transaction {
+            installed_cluster_candidate = Some(
+                load_durable_cluster_candidate_under_migration_lock(data_dir)?,
+            );
         }
-    };
+        #[cfg(any(test, feature = "test-utils"))]
+        if cluster_only
+            && active_section.is_some()
+            && take_cluster_exact_commit_test_fault(
+                data_dir,
+                ClusterExactCommitTestFault::BeforeFinish,
+            )
+        {
+            return Err(ConfigStoreError::Validation(
+                "injected cluster exact transaction fault before finish".to_string(),
+            ));
+        }
+        finish_transaction(data_dir, manifest.clone())
+    })();
     if let Err(initial_error) = completion {
         if cluster_install_tracker
             .as_ref()
@@ -4617,56 +4568,44 @@ fn persist_exact_credential_transaction_inner(
         if !adopted_cluster_transaction {
             return Err(initial_error);
         }
+        let mut recovery_failure = |live: Option<&MigrationManifest>, error: &ConfigStoreError| {
+            report_cluster_committed_recovery_failure(
+                data_dir,
+                config,
+                &manifest,
+                live,
+                installed_cluster_candidate.as_ref(),
+                &initial_error,
+                error,
+                &mut cluster_post_commit,
+            )
+            .ok_or_else(|| cluster_commit_indeterminate_error(&initial_error, error))
+        };
         let live_before_recovery = match load_live_cluster_transaction_manifest(data_dir, &manifest)
         {
             Ok(LiveClusterTransaction::NotCommitted | LiveClusterTransaction::Aborting) => {
                 return Err(initial_error);
             }
             Ok(LiveClusterTransaction::Committed(live)) => live,
-            Err(inspection_error) => {
-                if let Some(revision) = report_cluster_committed_recovery_failure(
-                    data_dir,
-                    config,
-                    &manifest,
-                    None,
-                    installed_cluster_candidate.as_ref(),
-                    &initial_error,
-                    &inspection_error,
-                    &mut cluster_post_commit,
-                ) {
-                    return Ok(revision);
-                }
-                return Err(cluster_commit_indeterminate_error(
-                    &initial_error,
-                    &inspection_error,
-                ));
-            }
+            Err(error) => return recovery_failure(None, &error),
         };
-        let recovery = {
+        let recovery = (|| {
             #[cfg(any(test, feature = "test-utils"))]
             if take_cluster_exact_commit_test_fault(
                 data_dir,
                 ClusterExactCommitTestFault::AfterManifestRecoveryFailure,
             ) {
-                Err(ConfigStoreError::Validation(
+                return Err(ConfigStoreError::Validation(
                     "injected cluster exact transaction recovery failure".to_string(),
-                ))
-            } else {
-                recover_committed_with_cluster_tracker(
-                    data_dir,
-                    cluster_install_tracker.as_ref(),
-                    #[cfg(test)]
-                    None,
-                )
+                ));
             }
-            #[cfg(not(any(test, feature = "test-utils")))]
             recover_committed_with_cluster_tracker(
                 data_dir,
                 cluster_install_tracker.as_ref(),
                 #[cfg(test)]
                 None,
             )
-        };
+        })();
         if cluster_install_tracker
             .as_ref()
             .is_some_and(|tracker| tracker.outcome() != ClusterInstallOutcome::CommitIntent)
@@ -4679,71 +4618,23 @@ fn persist_exact_credential_transaction_inner(
         match recovery {
             Ok(_) => match load_durable_cluster_candidate_under_migration_lock(data_dir) {
                 Ok(actual) => installed_cluster_candidate = Some(actual),
-                Err(load_error) => {
-                    if let Some(revision) = report_cluster_committed_recovery_failure(
-                        data_dir,
-                        config,
-                        &manifest,
-                        Some(&live_before_recovery),
-                        installed_cluster_candidate.as_ref(),
-                        &initial_error,
-                        &load_error,
-                        &mut cluster_post_commit,
-                    ) {
-                        return Ok(revision);
-                    }
-                    return Err(cluster_commit_indeterminate_error(
-                        &initial_error,
-                        &load_error,
-                    ));
-                }
+                Err(error) => return recovery_failure(Some(&live_before_recovery), &error),
             },
             Err(recovery_error) => {
-                let live_after_recovery =
-                    match load_live_cluster_transaction_manifest(data_dir, &manifest) {
-                        Ok(
-                            LiveClusterTransaction::NotCommitted | LiveClusterTransaction::Aborting,
-                        ) => return Err(recovery_error),
-                        Ok(LiveClusterTransaction::Committed(live)) => Some(live),
-                        Err(inspection_error) => {
-                            let combined = ConfigStoreError::Validation(format!(
-                                "{recovery_error}; cluster transaction state inspection failed \
-                                 ({inspection_error})"
-                            ));
-                            if let Some(revision) = report_cluster_committed_recovery_failure(
-                                data_dir,
-                                config,
-                                &manifest,
-                                None,
-                                installed_cluster_candidate.as_ref(),
-                                &initial_error,
-                                &combined,
-                                &mut cluster_post_commit,
-                            ) {
-                                return Ok(revision);
-                            }
-                            return Err(cluster_commit_indeterminate_error(
-                                &initial_error,
-                                &combined,
-                            ));
-                        }
-                    };
-                if let Some(revision) = report_cluster_committed_recovery_failure(
-                    data_dir,
-                    config,
-                    &manifest,
-                    live_after_recovery.as_ref(),
-                    installed_cluster_candidate.as_ref(),
-                    &initial_error,
-                    &recovery_error,
-                    &mut cluster_post_commit,
-                ) {
-                    return Ok(revision);
-                }
-                return Err(cluster_commit_indeterminate_error(
-                    &initial_error,
-                    &recovery_error,
-                ));
+                return match load_live_cluster_transaction_manifest(data_dir, &manifest) {
+                    Ok(LiveClusterTransaction::NotCommitted | LiveClusterTransaction::Aborting) => {
+                        Err(recovery_error)
+                    }
+                    Ok(LiveClusterTransaction::Committed(live)) => {
+                        recovery_failure(Some(&live), &recovery_error)
+                    }
+                    Err(inspection_error) => {
+                        let combined = ConfigStoreError::Validation(format!(
+                            "{recovery_error}; cluster transaction state inspection failed ({inspection_error})"
+                        ));
+                        recovery_failure(None, &combined)
+                    }
+                };
             }
         }
     }
