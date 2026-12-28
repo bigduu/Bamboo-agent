@@ -519,10 +519,12 @@ class TrialHistory:
         self.home = self.directory.__enter__()
         self.port = 0
         self.token = None
+        self.config_digest = None
+        self.attempts = 0
         return self
 
     def __exit__(self, *info):
-        self.home = self.token = None
+        self.home = self.token = self.config_digest = None
         self.port = 0
         return self.directory.__exit__(*info)
 
@@ -530,6 +532,19 @@ class TrialHistory:
         if not self.home:
             raise RuntimeError("Trial history is closed")
         return nullcontext(self.home)
+
+    def next_workspace(self, config):
+        if not self.home:
+            raise RuntimeError("Trial history is closed")
+        # A restart uses the migrated settings from the first process.
+        signature = digest(json.dumps(config, sort_keys=True))
+        if self.config_digest is not None and signature != self.config_digest:
+            raise ValueError("Cannot change configuration within one trial history")
+        self.config_digest = signature
+        # Even a process that never saves a root has consumed its workspace.
+        work = Path(self.home).resolve() / f"work-{self.attempts}"
+        self.attempts += 1
+        return work
 
     @contextmanager
     def listen(self, meter):
@@ -583,17 +598,10 @@ def trial(
     listener = history.listen(meter) if history is not None else meter.listen()
     with directory as temp, listener as endpoint:
         home = Path(temp).resolve()
-        work, data, tmp = home / "work", home / "data", home / "tmp"
+        data, tmp = home / "data", home / "tmp"
         previous = set()
         if history is not None:
             previous = set((data / "sessions").glob("*/actor-authority.json"))
-            # Keep history, never share input files across tasks.
-            work = home / f"work-{len(previous)}"
-        work.mkdir()
-        for d in [data, tmp]:
-            d.mkdir(exist_ok=history is not None)
-        for name, body in docs.items():
-            (work / name).write_text(body, encoding="utf8")
         config = {
             "provider": "openai",
             "features": {"provider_model_ref": True},
@@ -626,6 +634,12 @@ def trial(
                 "max_admitted_per_root": 1 if kind == "limit" else 2,
             },
         }
+        work = history.next_workspace(config) if history is not None else home / "work"
+        work.mkdir()
+        for d in [data, tmp]:
+            d.mkdir(exist_ok=history is not None)
+        for name, body in docs.items():
+            (work / name).write_text(body, encoding="utf8")
         if history is None or not (data / "config.json").exists():
             (data / "config.json").write_text(json.dumps(config))
         cmd = [

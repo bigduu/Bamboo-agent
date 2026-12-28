@@ -120,6 +120,26 @@ class TeamBenchmark(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             history.reopen()
 
+    def test_history_survives_failure_before_session_creation(self):
+        def start(history, kind="sum", model="test"):
+            meter = Meter("https://provider.invalid", model, "upstream-only", 1)
+            return bench.trial(Path("unused"), kind, 1, model, meter, 10, history=history)
+
+        with bench.TrialHistory() as history, patch.object(bench.subprocess, "Popen") as cli:
+            cli.return_value.wait.return_value = 1
+            cli.return_value.poll.return_value = 1
+            for index in range(2):
+                row = start(history)
+                self.assertEqual((row["exit_code"], row["created_roots"]), (1, 0))
+                work = cli.call_args.kwargs["cwd"]
+                self.assertEqual(work.name, f"work-{index}")
+                self.assertFalse((work / "stale").exists())
+                (work / "stale").touch()
+            for kind, model in (("sum", "changed"), ("limit", "test")):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "configuration"):
+                    start(history, kind, model)
+            self.assertEqual(cli.call_count, 2)
+
     def test_history_restores_one_local_provider_but_starts_fresh_accounting(self):
         def meter():
             return Meter("https://provider.invalid", "test", "upstream-only", 1)
