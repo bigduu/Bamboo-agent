@@ -3,6 +3,47 @@ use crate::api::{ChatStart, ChatSubmission};
 use crate::event::Loaded;
 
 impl App {
+    fn queued_message_is_current(&self, session_id: &str, local_input: &str) -> bool {
+        self.chat.session_id.as_deref() == Some(session_id)
+            && self.chat.queued_chat_input.as_deref() == Some(local_input)
+    }
+    pub(super) fn on_queued_chat_question(
+        &mut self,
+        session_id: String,
+        local_input: String,
+        input: String,
+        pending: &PendingQuestion,
+    ) {
+        if self.queued_message_is_current(&session_id, &local_input) {
+            self.chat.late_chat_input = Some((local_input, Some(input)));
+            self.show_confirmed_pending_question(session_id, pending);
+        }
+    }
+    pub(super) fn on_queued_chat_reply(
+        &mut self,
+        session_id: &str,
+        local_input: &str,
+        result: Loaded<Vec<ChatMessage>>,
+    ) {
+        if !self.queued_message_is_current(session_id, local_input) {
+            return;
+        }
+        self.chat.queued_chat_input = None;
+        match result {
+            Ok(rows) => {
+                self.finish_parent_terminal("reply received".into());
+                self.reconcile_turn_history(local_input, rows);
+            }
+            Err(error) => {
+                self.end_queued_watch();
+                self.notify(
+                    NoticeLevel::Warn,
+                    format!("Queued message accepted; reading its reply failed: {error}"),
+                );
+            }
+        }
+    }
+
     pub(super) fn on_session_deleted(
         &mut self,
         session_id: String,

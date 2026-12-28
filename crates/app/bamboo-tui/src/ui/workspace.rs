@@ -486,7 +486,7 @@ impl Workspace {
 
     pub(crate) fn render(&mut self, frame: &mut Frame, app: &App) {
         let screen = frame.area();
-        if screen.width < super::MIN_TERMINAL_WIDTH || screen.height < super::MIN_TERMINAL_HEIGHT {
+        if super::terminal_too_small(screen.width, screen.height) {
             self.set_focused(false);
             super::render(frame, app);
             return;

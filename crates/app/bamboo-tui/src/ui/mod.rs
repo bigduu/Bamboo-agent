@@ -21,12 +21,16 @@ use crate::app::App;
 pub const MIN_TERMINAL_WIDTH: u16 = 60;
 pub const MIN_TERMINAL_HEIGHT: u16 = 20;
 
+pub(crate) fn terminal_too_small(width: u16, height: u16) -> bool {
+    width < MIN_TERMINAL_WIDTH || height < MIN_TERMINAL_HEIGHT
+}
+
 pub fn render(f: &mut Frame, app: &App) {
     crate::theme::with_palette(app.theme, || render_with_palette(f, app));
 }
 
 fn render_with_palette(f: &mut Frame, app: &App) {
-    if f.area().width < MIN_TERMINAL_WIDTH || f.area().height < MIN_TERMINAL_HEIGHT {
+    if terminal_too_small(f.area().width, f.area().height) {
         layout::render_terminal_too_small(f, app);
         return;
     }

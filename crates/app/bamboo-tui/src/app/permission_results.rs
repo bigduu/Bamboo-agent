@@ -2,7 +2,38 @@ use super::*;
 use crate::api::{PermissionMutationFailure, SessionMutationFailure, VersionedSession};
 use crate::event::Loaded;
 
+/// Ignore a completion that belongs to an editor that has since been replaced.
+fn finish_submission(
+    editor: &mut Option<PermissionEditor>,
+    epoch: u64,
+) -> Option<&mut PermissionEditor> {
+    let editor = editor.as_mut().filter(|editor| editor.epoch == epoch)?;
+    editor.submitting = false;
+    Some(editor)
+}
+
 impl App {
+    pub(super) fn on_permission_diagnosed(
+        &mut self,
+        epoch: u64,
+        result: Loaded<serde_json::Value>,
+    ) {
+        let Some(editor) = finish_submission(&mut self.permission_editor, epoch) else {
+            return;
+        };
+        match result {
+            Ok(outcome) => {
+                self.permission_editor = None;
+                self.config.permissions.diagnosis = Some(outcome);
+                self.notify(NoticeLevel::Info, "Permission diagnosis completed");
+            }
+            Err(error) => {
+                editor.error = Some(error.clone());
+                self.notify(NoticeLevel::Error, error);
+            }
+        }
+    }
+
     pub(super) fn on_permission_policy_loaded(
         &mut self,
         epoch: u64,
@@ -86,14 +117,9 @@ impl App {
         {
             confirm.submitting = false;
         }
-        let Some(editor) = self
-            .permission_editor
-            .as_mut()
-            .filter(|editor| editor.epoch == epoch)
-        else {
+        let Some(editor) = finish_submission(&mut self.permission_editor, epoch) else {
             return;
         };
-        editor.submitting = false;
         match result {
             Ok(snapshot) => {
                 self.permission_policy_epoch = self.permission_policy_epoch.wrapping_add(1);
@@ -124,16 +150,14 @@ impl App {
             Err(error) => {
                 let conflict = error.conflict;
                 let message = error.to_string();
-                if let Some(editor) = self.permission_editor.as_mut() {
-                    editor.refresh_revision_on_load = conflict;
-                    editor.error = Some(if conflict {
-                        format!(
-                                    "Policy revision changed; draft preserved and policy is refreshing. Review, then save again. {message}"
-                                )
-                    } else {
-                        message.clone()
-                    });
-                }
+                editor.refresh_revision_on_load = conflict;
+                editor.error = Some(if conflict {
+                    format!(
+                        "Policy revision changed; draft preserved and policy is refreshing. Review, then save again. {message}"
+                    )
+                } else {
+                    message.clone()
+                });
                 if conflict {
                     // The CAS token and exact rule body reviewed by the
                     // operator are stale. Never silently rebase a

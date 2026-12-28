@@ -2,6 +2,34 @@ use super::*;
 use crate::event::Loaded;
 
 impl App {
+    fn question_request_is_current(&self, session_id: &str, epoch: u64) -> bool {
+        epoch == self.answer_epoch && self.chat.session_id.as_deref() == Some(session_id)
+    }
+    pub(super) fn on_pending_question_checked(
+        &mut self,
+        session_id: String,
+        epoch: u64,
+        result: Loaded<PendingQuestion>,
+    ) {
+        if !self.question_request_is_current(&session_id, epoch) {
+            return;
+        }
+        match result {
+            Ok(pending) if pending.has_pending_question => {
+                self.show_confirmed_pending_question(session_id, &pending);
+            }
+            Ok(_) => {
+                self.notify(NoticeLevel::Info, "No pending question on the server");
+            }
+            Err(e) => {
+                self.notify(
+                    NoticeLevel::Error,
+                    format!("Failed to check pending question: {e}"),
+                );
+            }
+        }
+    }
+
     pub(super) fn on_pending_question_reconciled(
         &mut self,
         session_id: String,
@@ -9,9 +37,8 @@ impl App {
         reconcile_epoch: u64,
         result: Loaded<PendingQuestion>,
     ) {
-        if epoch != self.answer_epoch
+        if !self.question_request_is_current(&session_id, epoch)
             || reconcile_epoch != self.pending_reconcile_epoch
-            || self.chat.session_id.as_deref() != Some(session_id.as_str())
             || self
                 .pending_question
                 .as_ref()
@@ -107,8 +134,7 @@ impl App {
         identity: QuestionIdentity,
         result: Loaded<PendingQuestion>,
     ) {
-        if epoch != self.answer_epoch
-            || self.chat.session_id.as_deref() != Some(session_id.as_str())
+        if !self.question_request_is_current(&session_id, epoch)
             || self
                 .pending_question
                 .as_ref()
