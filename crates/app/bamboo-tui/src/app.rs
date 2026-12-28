@@ -36,7 +36,7 @@ use crate::keymap::{
 use crate::schedule_form::{
     parse_schedule_clock, parse_schedule_once_at, ScheduleForm, SCHEDULE_ONCE_AT_INPUT_ERROR,
 };
-use crate::search::ranked_indices;
+use crate::search::{matching_indices, ranked_indices, selected_index};
 use crate::subagents::{SubagentTreeState, SubagentTreeStatus, MAX_SUBAGENT_TREE_SESSIONS};
 use crate::task_plan::{TaskPlanOverlayState, TaskPlanPane, TaskProgressState};
 use crate::ui::workspace::{SettingsMenu, TerminalSetting, Workspace, WorkspaceAction};
@@ -45,6 +45,8 @@ mod catalog_results;
 mod chat_stream;
 mod child_stream;
 mod permission_results;
+mod picker_input;
+use picker_input::{picker_selection, FilterEdit};
 mod question_results;
 mod session_browsing;
 mod session_results;
@@ -3873,32 +3875,14 @@ impl ModelPicker {
     }
 
     fn refresh_filter(&mut self, preserve: Option<(String, String)>) {
-        // Keep the catalog's current/recent/provider grouping stable while
-        // filtering. `ranked_indices` still supplies fuzzy subsequence
-        // matching, but visible rows retain their pre-grouped source order
-        // instead of interleaving providers by match score.
-        let ranked = ranked_indices(&self.models, &self.query, model_search_text);
-        let mut matched = vec![false; self.models.len()];
-        for index in ranked {
-            if let Some(slot) = matched.get_mut(index) {
-                *slot = true;
-            }
-        }
-        self.visible = matched
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, is_match)| is_match.then_some(index))
-            .collect();
-        self.selected = preserve
-            .and_then(|key| {
-                self.visible.iter().position(|index| {
-                    self.models
-                        .get(*index)
-                        .is_some_and(|model| model_key(model) == key)
-                })
-            })
-            .unwrap_or(0)
-            .min(self.visible.len().saturating_sub(1));
+        // Provider groups already have their own order, independent of the fuzzy score.
+        self.visible = matching_indices(&self.models, &self.query, model_search_text);
+        self.selected = selected_index(
+            &self.models,
+            &self.visible,
+            preserve,
+            |m, (provider, name)| &m.reference.provider == provider && &m.reference.model == name,
+        );
     }
 }
 
@@ -3977,16 +3961,9 @@ impl SessionPicker {
 
     fn refresh_filter(&mut self, preserve_id: Option<String>) {
         self.visible = ranked_indices(&self.sessions, &self.query, session_search_text);
-        self.selected = preserve_id
-            .and_then(|id| {
-                self.visible.iter().position(|index| {
-                    self.sessions
-                        .get(*index)
-                        .is_some_and(|session| session.id == id)
-                })
-            })
-            .unwrap_or(0)
-            .min(self.visible.len().saturating_sub(1));
+        self.selected = selected_index(&self.sessions, &self.visible, preserve_id, |s, id| {
+            &s.id == id
+        });
     }
 }
 
@@ -4143,16 +4120,9 @@ impl CommandPalette {
         // later mouse-up can activate a different command in the same row.
         self.mouse_pressed_item = None;
         self.visible = ranked_indices(&self.entries, self.search_query(), command_search_text);
-        self.selected = preserve_key
-            .and_then(|key| {
-                self.visible.iter().position(|index| {
-                    self.entries
-                        .get(*index)
-                        .is_some_and(|entry| entry.key() == key)
-                })
-            })
-            .unwrap_or(0)
-            .min(self.visible.len().saturating_sub(1));
+        self.selected = selected_index(&self.entries, &self.visible, preserve_key, |entry, key| {
+            entry.key() == *key
+        });
     }
 }
 
@@ -14849,16 +14819,24 @@ impl App {
 
     fn handle_session_picker_browse_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::SessionPickerBrowse, key);
-        match action {
-            Some(ActionId::Refresh) => self.reload_session_picker(),
-            Some(ActionId::ClearInput) => {
-                if let Some(picker) = self.session_picker.as_mut() {
-                    let preserve = picker.selected_session().map(|s| s.id.clone());
-                    picker.query.clear();
-                    picker.selection_touched = true;
-                    picker.refresh_filter(preserve);
+        if let Some(edit) = FilterEdit::from_key(action, key) {
+            if let Some(picker) = self.session_picker.as_mut() {
+                let preserve = picker.selected_session().map(|s| s.id.clone());
+                edit.apply(&mut picker.query);
+                picker.selection_touched = true;
+                picker.refresh_filter(preserve);
+                // Only newly typed characters can request another page.
+                if matches!(edit, FilterEdit::Insert(_))
+                    && !picker.query.is_empty()
+                    && picker.next_offset.is_some()
+                {
+                    self.load_next_session_picker_page();
                 }
             }
+            return;
+        }
+        match action {
+            Some(ActionId::Refresh) => self.reload_session_picker(),
             Some(ActionId::DeleteSelection) => {
                 if let Some(session) = self
                     .session_picker
@@ -14905,30 +14883,7 @@ impl App {
             Some(ActionId::RenameSession) => self.begin_session_rename(),
             Some(ActionId::ToggleSessionPin) => self.begin_session_pin_toggle(),
             Some(ActionId::Cancel) => self.close_session_picker(),
-            Some(ActionId::Backspace) => {
-                if let Some(picker) = self.session_picker.as_mut() {
-                    let preserve = picker.selected_session().map(|s| s.id.clone());
-                    picker.query.pop();
-                    picker.selection_touched = true;
-                    picker.refresh_filter(preserve);
-                }
-            }
-            None => {
-                if let Some(character) = text_character(key) {
-                    if let Some(picker) = self.session_picker.as_mut() {
-                        let preserve = picker.selected_session().map(|s| s.id.clone());
-                        picker.query.push(character);
-                        picker.selection_touched = true;
-                        picker.refresh_filter(preserve);
-                    }
-                    if self.session_picker.as_ref().is_some_and(|picker| {
-                        !picker.query.is_empty() && picker.next_offset.is_some()
-                    }) {
-                        self.load_next_session_picker_page();
-                    }
-                }
-            }
-            Some(_) => {}
+            _ => {}
         }
     }
 
@@ -15307,97 +15262,29 @@ impl App {
 
     fn handle_command_palette_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::CommandPalette, key);
-        let resolving = self
-            .command_palette
-            .as_ref()
-            .is_some_and(|palette| palette.resolving);
-        if resolving {
-            if action == Some(ActionId::Cancel) {
-                self.close_command_palette();
-            }
+        if action == Some(ActionId::Cancel) {
+            self.close_command_palette();
             return;
         }
-
-        match action {
-            Some(ActionId::Cancel) => self.close_command_palette(),
-            Some(ActionId::ClearInput) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    let preserve = palette.selected_entry().map(CommandPaletteEntry::key);
-                    palette.input.clear();
-                    palette.error = None;
-                    palette.refresh_filter(preserve);
-                }
+        let Some(palette) = self.command_palette.as_mut().filter(|p| !p.resolving) else {
+            return;
+        };
+        if let Some(edit) = FilterEdit::from_key(action, key) {
+            let preserve = palette.selected_entry().map(CommandPaletteEntry::key);
+            edit.apply(&mut palette.input);
+            palette.error = None;
+            palette.refresh_filter(preserve);
+        } else if let Some(selected) =
+            picker_selection(action, palette.selected, palette.visible.len())
+        {
+            palette.selected = selected;
+            palette.error = None;
+        } else {
+            match action {
+                Some(ActionId::Refresh) if !palette.loading => self.reload_command_catalog(),
+                Some(ActionId::Activate) => self.activate_command_palette_selection(),
+                _ => {}
             }
-            Some(ActionId::Refresh) => {
-                if self
-                    .command_palette
-                    .as_ref()
-                    .is_some_and(|palette| !palette.loading)
-                {
-                    self.reload_command_catalog();
-                }
-            }
-            Some(ActionId::NavigateUp) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    palette.selected = palette.selected.saturating_sub(1);
-                    palette.error = None;
-                }
-            }
-            Some(ActionId::NavigateDown) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    if palette.selected + 1 < palette.visible.len() {
-                        palette.selected += 1;
-                    }
-                    palette.error = None;
-                }
-            }
-            Some(ActionId::PageUp) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    palette.selected = palette.selected.saturating_sub(8);
-                    palette.error = None;
-                }
-            }
-            Some(ActionId::PageDown) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    palette.selected = palette
-                        .selected
-                        .saturating_add(8)
-                        .min(palette.visible.len().saturating_sub(1));
-                    palette.error = None;
-                }
-            }
-            Some(ActionId::JumpFirst) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    palette.selected = 0;
-                    palette.error = None;
-                }
-            }
-            Some(ActionId::JumpLast) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    palette.selected = palette.visible.len().saturating_sub(1);
-                    palette.error = None;
-                }
-            }
-            Some(ActionId::Activate) => self.activate_command_palette_selection(),
-            Some(ActionId::Backspace) => {
-                if let Some(palette) = self.command_palette.as_mut() {
-                    let preserve = palette.selected_entry().map(CommandPaletteEntry::key);
-                    palette.input.pop();
-                    palette.error = None;
-                    palette.refresh_filter(preserve);
-                }
-            }
-            None => {
-                if let Some(character) = text_character(key) {
-                    if let Some(palette) = self.command_palette.as_mut() {
-                        let preserve = palette.selected_entry().map(CommandPaletteEntry::key);
-                        palette.input.push(character);
-                        palette.error = None;
-                        palette.refresh_filter(preserve);
-                    }
-                }
-            }
-            Some(_) => {}
         }
     }
 
@@ -15675,98 +15562,30 @@ impl App {
 
     async fn handle_model_picker_key(&mut self, key: KeyEvent) -> Result<()> {
         let action = self.resolve_context_action(ActionContext::ModelPicker, key);
-        let Some(picker) = self.model_picker.as_ref() else {
+        let Some(picker) = self.model_picker.as_mut().filter(|p| !p.applying) else {
             return Ok(());
         };
-        if picker.applying {
-            return Ok(());
-        }
-        if action == Some(ActionId::ClearInput) {
-            if let Some(picker) = self.model_picker.as_mut() {
-                let preserve = picker.selected_model().map(model_key);
-                picker.query.clear();
-                picker.refresh_filter(preserve);
-            }
-            return Ok(());
-        }
-
-        match action {
-            Some(ActionId::NavigateUp) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.selected = picker.selected.saturating_sub(1);
-                }
-            }
-            Some(ActionId::NavigateDown) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    if picker.selected + 1 < picker.visible.len() {
-                        picker.selected += 1;
+        if let Some(edit) = FilterEdit::from_key(action, key) {
+            let preserve = picker.selected_model().map(model_key);
+            edit.apply(&mut picker.query);
+            picker.refresh_filter(preserve);
+        } else if let Some(selected) =
+            picker_selection(action, picker.selected, picker.visible.len())
+        {
+            picker.selected = selected;
+        } else {
+            match action {
+                Some(ActionId::Activate) => {
+                    if let Some(model) = picker.selected_model().cloned() {
+                        self.apply_model(model);
                     }
                 }
+                Some(ActionId::PreviousReasoningEffort) => picker.cycle_reasoning_effort(-1),
+                Some(ActionId::NextReasoningEffort) => picker.cycle_reasoning_effort(1),
+                Some(ActionId::Cancel) => self.close_model_picker(),
+                Some(ActionId::Refresh) => self.reload_model_catalog(),
+                _ => {}
             }
-            Some(ActionId::PageUp) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.selected = picker.selected.saturating_sub(8);
-                }
-            }
-            Some(ActionId::PageDown) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.selected = picker
-                        .selected
-                        .saturating_add(8)
-                        .min(picker.visible.len().saturating_sub(1));
-                }
-            }
-            Some(ActionId::JumpFirst) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.selected = 0;
-                }
-            }
-            Some(ActionId::JumpLast) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.selected = picker.visible.len().saturating_sub(1);
-                }
-            }
-            Some(ActionId::Activate) => {
-                let model = self
-                    .model_picker
-                    .as_ref()
-                    .and_then(ModelPicker::selected_model)
-                    .cloned();
-                if let Some(model) = model {
-                    self.apply_model(model);
-                }
-            }
-            Some(ActionId::PreviousReasoningEffort) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.cycle_reasoning_effort(-1);
-                }
-            }
-            Some(ActionId::NextReasoningEffort) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    picker.cycle_reasoning_effort(1);
-                }
-            }
-            Some(ActionId::Cancel) => self.close_model_picker(),
-            Some(ActionId::Backspace) => {
-                if let Some(picker) = self.model_picker.as_mut() {
-                    let preserve = picker.selected_model().map(model_key);
-                    picker.query.pop();
-                    picker.refresh_filter(preserve);
-                }
-            }
-            Some(ActionId::Refresh) => {
-                self.reload_model_catalog();
-            }
-            None => {
-                if let Some(character) = text_character(key) {
-                    if let Some(picker) = self.model_picker.as_mut() {
-                        let preserve = picker.selected_model().map(model_key);
-                        picker.query.push(character);
-                        picker.refresh_filter(preserve);
-                    }
-                }
-            }
-            Some(_) => {}
         }
         Ok(())
     }
