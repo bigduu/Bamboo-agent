@@ -35,6 +35,7 @@ mod input_ownership;
 mod lesson_exposure;
 mod selected_root_prefix;
 mod task_snapshot_position;
+mod team_timing;
 
 #[tokio::test]
 async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
@@ -4679,13 +4680,18 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
     assert_eq!(first_blocks.len(), 1);
     for choice in [
         "Before reading, choose who does each part.",
-        "Follow user constraints.",
-        "Work alone on simple tasks.",
-        "When useful and allowed, split independent checks with one child or launch several in parallel.",
+        "Follow user instructions and scope.",
+        "Keep quick checks local.",
+        "Delegate substantial independent work in parallel when allowed.",
+        "Reuse suitable members.",
         "Respect capacity and budget.",
         "Sequence dependencies and conflicts.",
     ] {
-        assert_eq!(first_blocks[0].content.matches(choice).count(), 1, "{choice}");
+        assert_eq!(
+            first_blocks[0].content.matches(choice).count(),
+            1,
+            "{choice}"
+        );
     }
     assert!(first_blocks[0].content.contains("explorer role"));
     assert!(first_blocks[0]

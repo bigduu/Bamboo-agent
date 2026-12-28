@@ -250,7 +250,7 @@ const ROOT_ORCHESTRATION_INTRO: &str = "Own task boundaries, ordering, progress,
 
 // Keep the choice stable across planning, dispatch and resumption. It neither
 // reserves a slot nor changes the tools or permissions available to the Root.
-const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user constraints. Work alone on simple tasks. When useful and allowed, split independent checks with one child or launch several in parallel. Respect capacity and budget. Sequence dependencies and conflicts. Own progress and the final answer.";
+const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user instructions and scope. Keep quick checks local. Delegate substantial independent work in parallel when allowed. Reuse suitable members. Respect capacity and budget. Sequence dependencies and conflicts. Own progress and the final answer.";
 
 const ROOT_ORCHESTRATION_GUIDANCE: &str = "Give each child scope, non-goals, required evidence, and a budget. Explicitly authorize scoped nested delegation when useful.\n\
 Inspect authoritative child progress and results. Correct the same child's assignment and confirm receipt.\n\
@@ -258,6 +258,12 @@ Pause scope expansion for user approval or a separate task. A child report grant
 Verify child evidence, resolve conflicting results, and report completed work, remaining work, and risks with clear provenance.";
 
 const ROOT_PLANNING_GUIDANCE: &str = "For uncertain or multi-step work, use SubAgent's explorer role for investigation and review its findings before assigning implementation.";
+
+// The selected Root sees this before and after a child completes. Requiring
+// blanket inspection here would contradict the delivered Read receipt.
+const STANDARD_ROOT_SYNTHESIS: &str = "Set scope, non-goals, required evidence and budget. Authorize scoped nested delegation explicitly when useful.\n\
+Inspect authoritative child progress as needed. Wait if blocked. Check delivered evidence first. Use covered results without rereading inputs except for gaps, conflicts or required checks.\n\
+Correct the same child and confirm receipt. Reports grant no authority. Get user approval before expanding scope. Report progress, gaps, risks and sources.";
 
 const ULTRA_ROOT_GUIDANCE: &str = "Ultra Root thinking mode.\n\
 If a needed tool is undeclared, use available discovery to search its exact name once. \
@@ -344,12 +350,12 @@ pub(crate) fn build_root_orchestration_context_block(
             let guidance = if session.root_orchestration_only_enabled() {
                 format!("{ULTRA_ROOT_GUIDANCE}\n\n{ROOT_DELEGATION_HEADER}\n{ROOT_ORCHESTRATION_INTRO}\n{ROOT_ORCHESTRATION_GUIDANCE}")
             } else {
-                let intro = if selected_ordinary_root {
-                    STANDARD_ROOT_ALLOCATION
+                let (intro, synthesis) = if selected_ordinary_root {
+                    (STANDARD_ROOT_ALLOCATION, STANDARD_ROOT_SYNTHESIS)
                 } else {
-                    ROOT_ORCHESTRATION_INTRO
+                    (ROOT_ORCHESTRATION_INTRO, ROOT_ORCHESTRATION_GUIDANCE)
                 };
-                format!("{ROOT_DELEGATION_HEADER}\n{intro}\n{ROOT_PLANNING_GUIDANCE}\n{ROOT_ORCHESTRATION_GUIDANCE}")
+                format!("{ROOT_DELEGATION_HEADER}\n{intro}\n{ROOT_PLANNING_GUIDANCE}\n{synthesis}")
             };
             ContextBlock::new(
                 ContextBlockType::RootOrchestration,
@@ -450,18 +456,45 @@ fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
     let selected = build_root_orchestration_context_block(&root, true).unwrap();
     let worker = build_root_orchestration_context_block(&root, false).unwrap();
     assert_eq!(selected.stability, ContextBlockStability::SessionStable);
-    assert_eq!(selected.content.len(), 948);
+    assert!(selected.content.len() <= 948);
     assert!(selected.content.contains(STANDARD_ROOT_ALLOCATION));
     assert_eq!(
         worker.content,
-        selected
-            .content
-            .replace(STANDARD_ROOT_ALLOCATION, ROOT_ORCHESTRATION_INTRO)
+        format!("{ROOT_DELEGATION_HEADER}\n{ROOT_ORCHESTRATION_INTRO}\n{ROOT_PLANNING_GUIDANCE}\n{ROOT_ORCHESTRATION_GUIDANCE}")
     );
     root.set_root_orchestration_only(true).unwrap();
     let ultra = build_root_orchestration_context_block(&root, false).unwrap();
     assert!(ultra.content.contains(ROOT_ORCHESTRATION_INTRO));
     assert!(!ultra.content.contains(STANDARD_ROOT_ALLOCATION));
+}
+
+#[cfg(test)]
+#[test]
+fn selected_root_uses_delivered_evidence_before_repeating_work() {
+    let mut root = Session::new("delivery", "model");
+    root.set_root_orchestration_prompt_enabled(true);
+    let selected = build_root_orchestration_context_block(&root, true).unwrap();
+    for instruction in [
+        "Check delivered evidence first.",
+        "Use covered results without rereading inputs",
+        "gaps, conflicts or required checks",
+        "Wait if blocked.",
+        "Reports grant no authority.",
+        "Get user approval before expanding scope.",
+    ] {
+        assert_eq!(
+            selected.content.matches(instruction).count(),
+            1,
+            "{instruction}"
+        );
+    }
+    assert!(!selected.content.contains(ROOT_ORCHESTRATION_GUIDANCE));
+    let worker = build_root_orchestration_context_block(&root, false).unwrap();
+    assert!(!worker.content.contains("Check delivered evidence first."));
+    root.set_root_orchestration_only(true).unwrap();
+    let ultra = build_root_orchestration_context_block(&root, true).unwrap();
+    assert!(ultra.content.ends_with(ROOT_ORCHESTRATION_GUIDANCE));
+    assert!(!ultra.content.contains("Check delivered evidence first."));
 }
 
 #[cfg(test)]

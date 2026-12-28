@@ -18,6 +18,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
+mod credential_updates;
+
 #[cfg(test)]
 struct InitialMcpApplyTestHook {
     before: Box<dyn FnOnce() + Send + 'static>,
@@ -133,135 +135,43 @@ fn run_cluster_after_commit_before_adoption_test_hook(data_dir: &Path, expected_
 }
 
 #[cfg(test)]
-type CredentialCommitTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type CredentialCommitTestHooks =
-    std::sync::Mutex<std::collections::HashMap<(PathBuf, SectionId), CredentialCommitTestHook>>;
+mod test_hooks {
+    use super::{PathBuf, SectionId};
+    use std::collections::HashMap;
+    use std::hash::Hash;
+    use std::sync::{LazyLock, Mutex, MutexGuard};
 
-#[cfg(test)]
-fn credential_after_commit_before_live_test_hooks() -> &'static CredentialCommitTestHooks {
-    static HOOKS: std::sync::OnceLock<CredentialCommitTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
+    type Callback = Box<dyn FnOnce() + Send>;
+    pub(super) struct Hooks<K>(LazyLock<Mutex<HashMap<K, Callback>>>);
 
-#[cfg(test)]
-fn set_credential_after_commit_before_live_test_hook(
-    data_dir: &Path,
-    section: SectionId,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    credential_after_commit_before_live_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((data_dir.to_path_buf(), section), Box::new(hook));
-}
+    impl<K: Eq + Hash> Hooks<K> {
+        const fn new() -> Self {
+            Self(LazyLock::new(|| Mutex::new(HashMap::new())))
+        }
 
-#[cfg(test)]
-fn run_credential_after_commit_before_live_test_hook(data_dir: &Path, section: SectionId) {
-    let hook = credential_after_commit_before_live_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(data_dir.to_path_buf(), section));
-    if let Some(hook) = hook {
-        hook();
+        fn lock(&self) -> MutexGuard<'_, HashMap<K, Callback>> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        pub(super) fn set(&self, key: impl Into<K>, hook: impl FnOnce() + Send + 'static) {
+            self.lock().insert(key.into(), Box::new(hook));
+        }
+
+        pub(super) fn run(&self, key: &K) {
+            // Release the lock before running a potentially blocking callback.
+            let hook = self.lock().remove(key);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
-}
 
-#[cfg(test)]
-type GenericBeforeEventTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type GenericBeforeEventTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, GenericBeforeEventTestHook>>;
-
-#[cfg(test)]
-fn generic_before_event_test_hooks() -> &'static GenericBeforeEventTestHooks {
-    static HOOKS: std::sync::OnceLock<GenericBeforeEventTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_generic_before_event_test_hook(data_dir: &Path, hook: impl FnOnce() + Send + 'static) {
-    generic_before_event_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_generic_before_event_test_hook(data_dir: &Path) {
-    let hook = generic_before_event_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type GenericBeforeProviderPublishTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type GenericBeforeProviderPublishTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, GenericBeforeProviderPublishTestHook>>;
-
-#[cfg(test)]
-fn generic_before_provider_publish_test_hooks() -> &'static GenericBeforeProviderPublishTestHooks {
-    static HOOKS: std::sync::OnceLock<GenericBeforeProviderPublishTestHooks> =
-        std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_generic_before_provider_publish_test_hook(
-    data_dir: &Path,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    generic_before_provider_publish_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_generic_before_provider_publish_test_hook(data_dir: &Path) {
-    let hook = generic_before_provider_publish_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type ResetAfterDeleteTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type ResetAfterDeleteTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, ResetAfterDeleteTestHook>>;
-
-#[cfg(test)]
-fn reset_after_delete_test_hooks() -> &'static ResetAfterDeleteTestHooks {
-    static HOOKS: std::sync::OnceLock<ResetAfterDeleteTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_reset_after_delete_test_hook(data_dir: &Path, hook: impl FnOnce() + Send + 'static) {
-    reset_after_delete_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_reset_after_delete_test_hook(data_dir: &Path) {
-    let hook = reset_after_delete_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
+    pub(super) static CREDENTIAL_AFTER_COMMIT: Hooks<(PathBuf, SectionId)> = Hooks::new();
+    pub(super) static GENERIC_BEFORE_EVENT: Hooks<PathBuf> = Hooks::new();
+    pub(super) static GENERIC_BEFORE_PROVIDER_PUBLISH: Hooks<PathBuf> = Hooks::new();
+    pub(super) static RESET_AFTER_DELETE: Hooks<PathBuf> = Hooks::new();
 }
 
 struct FacadeRuntimeMaterialization {
@@ -600,7 +510,7 @@ async fn publish_dependent_config<T>(
             }
         }
         #[cfg(test)]
-        run_generic_before_provider_publish_test_hook(&context.app_data_dir);
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.run(&context.app_data_dir);
         *live_config = candidate.clone();
         // The registry suppresses self-write echoes, so the watcher will not
         // repair this omission: an accepted Core write must publish the policy
@@ -4315,10 +4225,7 @@ impl McpEditor {
                             match commit {
                                 Ok(Ok((mut committed, commit))) => {
                                     #[cfg(test)]
-                                    run_credential_after_commit_before_live_test_hook(
-                                        &app_data_dir,
-                                        SectionId::Mcp,
-                                    );
+                                    test_hooks::CREDENTIAL_AFTER_COMMIT.run(&(app_data_dir.clone(), SectionId::Mcp));
                                     match install_credential_section_commit(commit, &mut committed, &config_application, SectionId::Mcp) {
                                         Ok(installed) => {
                                             inputs.bind_committed_credentials(&committed, installed.metadata.credential_health.revision, Some(facade.as_ref()));
@@ -5504,7 +5411,7 @@ impl AppState {
             })?;
 
         #[cfg(test)]
-        run_generic_before_provider_publish_test_hook(&self.app_data_dir);
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.run(&self.app_data_dir);
         let mut provider = self.provider.write().await;
         self.provider_registry.replace_with(candidate_registry);
         *provider = new_provider;
@@ -5584,23 +5491,16 @@ impl AppState {
     /// effects captured from this reload.
     pub async fn reload_config_and_runtime(&self) -> Result<Config, AppError> {
         let io = self.config_io_lock.clone().lock_owned().await;
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
         let config = self.config.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let account_sink = self.account_sink.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             let _io = io;
-            let mut new_config = config_facade
+            let mut new_config = context
+                .config_facade
                 .as_ref()
-                .map(|facade| load_facade_effective_config(facade, &app_data_dir))
+                .map(|facade| load_facade_effective_config(facade, &context.app_data_dir))
                 .unwrap_or_else(|| {
-                    Config::from_data_dir_without_publish(Some(app_data_dir.clone()))
+                    Config::from_data_dir_without_publish(Some(context.app_data_dir.clone()))
                 });
             {
                 let previous = config.read().await;
@@ -5611,17 +5511,17 @@ impl AppState {
                 let message =
                     "provider configuration is invalid; retaining last-known-good generation"
                         .to_string();
-                if let Some(facade) = config_facade.as_ref() {
+                if let Some(facade) = context.config_facade.as_ref() {
                     if let Some(event) = facade
                         .registry()
                         .mark_runtime_degraded(SectionId::Providers, message.clone())
                     {
-                        publish_registry_event(&account_sink, &event).await;
+                        publish_registry_event(&context.account_sink, &event).await;
                     }
                 }
                 publish_section_failure(
-                    &config_live_health,
-                    &account_sink,
+                    &context.config_live_health,
+                    &context.account_sink,
                     "providers",
                     SectionStatus::Invalid,
                     message,
@@ -5633,27 +5533,18 @@ impl AppState {
             }
             new_config.publish_env_vars();
             *config.write().await = new_config.clone();
-            config_application
+            context
+                .config_application
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
-                .record_facade_publication(config_facade.as_deref());
+                .record_facade_publication(context.config_facade.as_deref());
             Self::apply_config_effects_owned(
                 new_config.clone(),
                 ConfigUpdateEffects {
                     reload_provider: bamboo_config::patch::ReloadMode::Strict,
                     reconcile_mcp: bamboo_config::patch::ReloadMode::Strict,
                 },
-                ConfigRuntimeEffectContext {
-                    app_data_dir,
-                    config_facade,
-                    provider_registry,
-                    provider,
-                    mcp_manager,
-                    account_sink,
-                    config_live_health,
-                    mcp_config_live_health,
-                    config_application,
-                },
+                context,
             )
             .await?;
             Ok::<_, AppError>(new_config)
@@ -5694,23 +5585,16 @@ impl AppState {
             ));
         }
 
-        let config_application = self.config_application.clone();
-        let app_data_dir = self.app_data_dir.clone();
         let config = self.config.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let account_sink = self.account_sink.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             let _io = io;
             let mut deletion_error = None;
             for path in [
-                app_data_dir.join("config.json"),
-                app_data_dir.join("model_limits.json"),
-                app_data_dir.join("connect.json"),
-                app_data_dir.join("connect.json.bak"),
+                context.app_data_dir.join("config.json"),
+                context.app_data_dir.join("model_limits.json"),
+                context.app_data_dir.join("connect.json"),
+                context.app_data_dir.join("connect.json.bak"),
             ] {
                 let result = match tokio::fs::try_exists(&path).await {
                     Ok(true) => tokio::fs::remove_file(&path).await,
@@ -5726,9 +5610,10 @@ impl AppState {
                 }
             }
             #[cfg(test)]
-            run_reset_after_delete_test_hook(&app_data_dir);
+            test_hooks::RESET_AFTER_DELETE.run(&context.app_data_dir);
 
-            let mut new_config = Config::from_data_dir_without_publish(Some(app_data_dir.clone()));
+            let mut new_config =
+                Config::from_data_dir_without_publish(Some(context.app_data_dir.clone()));
             {
                 let previous = config.read().await;
                 preserve_runtime_broker(&mut new_config, &previous);
@@ -5741,17 +5626,7 @@ impl AppState {
                     reload_provider: bamboo_config::patch::ReloadMode::BestEffort,
                     reconcile_mcp: bamboo_config::patch::ReloadMode::BestEffort,
                 },
-                ConfigRuntimeEffectContext {
-                    app_data_dir,
-                    config_facade: None,
-                    provider_registry,
-                    provider,
-                    mcp_manager,
-                    account_sink,
-                    config_live_health,
-                    mcp_config_live_health,
-                    config_application,
-                },
+                context,
             )
             .await?;
             match deletion_error {
@@ -5780,7 +5655,7 @@ impl AppState {
                 );
                 #[cfg(test)]
                 if result.is_ok() {
-                    run_generic_before_event_test_hook(&data_dir);
+                    test_hooks::GENERIC_BEFORE_EVENT.run(&data_dir);
                 }
                 result
             })
@@ -5795,7 +5670,7 @@ impl AppState {
                 let result = config.save_to_dir(data_dir.clone());
                 #[cfg(test)]
                 if result.is_ok() {
-                    run_generic_before_event_test_hook(&data_dir);
+                    test_hooks::GENERIC_BEFORE_EVENT.run(&data_dir);
                 }
                 result
             })
@@ -5875,15 +5750,7 @@ impl AppState {
             warn_plugin_trust_enforcement_off();
         }
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         // The detached task owns every step after dispatch. Dropping the
         // request's JoinHandle cannot strand a completed durable/facade commit
         // ahead of live publication, its exact events, or requested effects.
@@ -5897,8 +5764,8 @@ impl AppState {
             let snapshot = {
                 let _io = io;
                 let commit = Self::persist_config_snapshot(
-                    app_data_dir.clone(),
-                    config_facade.clone(),
+                    context.app_data_dir.clone(),
+                    context.config_facade.clone(),
                     snapshot.clone(),
                 )
                 .await?;
@@ -5908,7 +5775,7 @@ impl AppState {
                         let events = install_facade_config_commit(
                             commit,
                             &mut published,
-                            &config_application,
+                            &context.config_application,
                         )
                         .map_err(|e| {
                             AppError::InternalError(anyhow::anyhow!(
@@ -5929,21 +5796,11 @@ impl AppState {
                 // Keep synchronous event enqueue inside the same serialization
                 // boundary as durable commit and live installation. Otherwise a
                 // later local writer can enqueue r2 before this task enqueues r1.
-                publish_exact_facade_events(&account_sink, &events).await?;
+                publish_exact_facade_events(&context.account_sink, &events).await?;
                 Self::apply_config_effects_owned_after_forcing(
                     snapshot.clone(),
                     effects,
-                    ConfigRuntimeEffectContext {
-                        app_data_dir,
-                        config_facade,
-                        provider_registry,
-                        provider,
-                        mcp_manager,
-                        account_sink,
-                        config_live_health,
-                        mcp_config_live_health,
-                        config_application,
-                    },
+                    context,
                     forced_mcp_replacements,
                     false,
                 )
@@ -6099,8 +5956,7 @@ impl AppState {
                 .await;
         }
         let io = self.config_io_lock.clone().lock_owned().await;
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
+        let config_facade = &self.config_facade;
         let deleting_instance = matches!(kind, ProviderConfigUpdate::DeleteInstance(_));
         let edit_base =
             if matches!(kind, ProviderConfigUpdate::InstanceEdit) && config_facade.is_some() {
@@ -6207,18 +6063,12 @@ impl AppState {
             (candidate, live_base, newly_off, provider_expected_revision)
         };
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             let snapshot = {
                 let _io = io;
-                let data_dir = app_data_dir.clone();
-                let commit_facade = config_facade.clone();
+                let data_dir = context.app_data_dir.clone();
+                let commit_facade = context.config_facade.clone();
                 let (candidate, commit) = tokio::task::spawn_blocking(move || {
                     let result = if let Some(facade) = commit_facade {
                         let commit = if let Some(base) = deletion_base.as_ref() {
@@ -6257,7 +6107,7 @@ impl AppState {
                         Ok((load_committed_effective_config(&data_dir)?, None))
                     };
                     #[cfg(test)]
-                    run_generic_before_event_test_hook(&data_dir);
+                    test_hooks::GENERIC_BEFORE_EVENT.run(&data_dir);
                     result
                 })
                 .await
@@ -6266,30 +6116,14 @@ impl AppState {
                         "provider credential transaction task failed: {error}"
                     ))
                 })?
-                .map_err(|error| match error {
-                    ConfigStoreError::Conflict { expected, actual } => {
-                        AppError::ConfigConflict { expected, actual }
-                    }
-                    ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                    ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                        anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                    ),
-                    ConfigStoreError::Io(error) => AppError::StorageError(error),
-                    ConfigStoreError::Json(_) => {
-                        AppError::BadRequest("configuration document is invalid".to_string())
-                    }
-                    ConfigStoreError::LegacyCredential(error) => error.into(),
-                    ConfigStoreError::Watch(error) => AppError::InternalError(anyhow::anyhow!(
-                        "configuration watch failed: {error}"
-                    )),
-                })?;
+                .map_err(map_exact_credential_store_error)?;
                 let (mut snapshot, events) = match commit {
                     Some(commit) => {
                         let mut published = live_base;
                         let installed = install_credential_section_commit(
                             commit,
                             &mut published,
-                            &config_application,
+                            &context.config_application,
                             SectionId::Providers,
                         )
                         .map_err(|error| {
@@ -6307,24 +6141,14 @@ impl AppState {
                     snapshot.publish_env_vars();
                     *cfg = snapshot.clone();
                 }
-                publish_exact_facade_events(&account_sink, &events).await?;
+                publish_exact_facade_events(&context.account_sink, &events).await?;
                 if enforcement_newly_off {
                     warn_plugin_trust_enforcement_off();
                 }
                 Self::apply_config_effects_owned_after_forcing(
                     snapshot.clone(),
                     effects,
-                    ConfigRuntimeEffectContext {
-                        app_data_dir,
-                        config_facade,
-                        provider_registry,
-                        provider,
-                        mcp_manager,
-                        account_sink,
-                        config_live_health,
-                        mcp_config_live_health,
-                        config_application,
-                    },
+                    context,
                     HashSet::new(),
                     deleting_instance
                         && snapshot.default_provider_instance.is_none()
@@ -6341,575 +6165,6 @@ impl AppState {
         transaction.await.map_err(|error| {
             AppError::InternalError(anyhow::anyhow!(
                 "provider config transaction task failed: {error}"
-            ))
-        })?
-    }
-
-    /// Mutate user env vars through the recoverable Env-section + credential
-    /// exact transaction. The detached task owns the mutation so request
-    /// cancellation cannot strand durable metadata ahead of runtime.
-    pub async fn update_env_var_credentials<F>(
-        &self,
-        expected_revision: u64,
-        mut env_intents: std::collections::BTreeSet<String>,
-        full_replace: bool,
-        update: F,
-    ) -> Result<
-        (
-            Config,
-            u64,
-            bamboo_config::CredentialSectionRuntimeMetadata,
-            Option<bamboo_config::SectionEnvelope<Value>>,
-        ),
-        AppError,
-    >
-    where
-        F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
-    {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::Env,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            if full_replace {
-                env_intents.extend(candidate.env_vars.iter().map(|entry| entry.name.clone()));
-            }
-            update(&mut candidate)?;
-            if config_facade.is_none() {
-                candidate.assign_connect_platform_ids();
-            }
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_env_var_credential_transaction_at_revision_with_adoption(
-                            &transaction_dir,
-                            &mut candidate,
-                            &env_intents,
-                            expected_revision,
-                            facade.as_ref(),
-                        )?;
-                    #[cfg(test)]
-                    run_credential_after_commit_before_live_test_hook(
-                        &transaction_dir,
-                        SectionId::Env,
-                    );
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_env_var_credential_transaction_at_revision(
-                            &transaction_dir,
-                            &mut candidate,
-                            &env_intents,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "env credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(
-                        commit,
-                        &mut published,
-                        &config_application,
-                        SectionId::Env,
-                    )
-                    .map_err(|error| {
-                        AppError::InternalError(anyhow::anyhow!(
-                            "env process adoption failed: {error}"
-                        ))
-                    })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "env credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            published.publish_env_vars();
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "env credential transaction task failed: {error}"
-            ))
-        })?
-    }
-
-    /// Mutate notification metadata and ntfy/Bark credentials through the
-    /// recoverable Notifications-section + credential exact transaction. The
-    /// detached task completes durable commit and live publication even if the
-    /// initiating HTTP request is cancelled.
-    pub async fn update_notification_credentials<F>(
-        &self,
-        expected_revision: u64,
-        secret_intents: std::collections::BTreeSet<String>,
-        reset_domain: bool,
-        update: F,
-    ) -> Result<
-        (
-            Config,
-            u64,
-            bamboo_config::CredentialSectionRuntimeMetadata,
-            Option<bamboo_config::SectionEnvelope<Value>>,
-        ),
-        AppError,
-    >
-    where
-        F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
-    {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::Notifications,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            update(&mut candidate)?;
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_notification_credential_transaction_at_revision_with_reset_and_adoption(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            reset_domain,
-                            expected_revision,
-                            facade.as_ref(),
-                        )?;
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_notification_credential_transaction_at_revision_with_reset(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            reset_domain,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "notification credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "configuration commit outcome is indeterminate: {message}"
-                    ))
-                }
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(commit, &mut published, &config_application, SectionId::Notifications)
-                        .map_err(|error| {
-                            AppError::InternalError(anyhow::anyhow!(
-                                "notification process adoption failed: {error}"
-                            ))
-                        })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "notification credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "notification credential transaction task failed: {error}"
-            ))
-        })?
-    }
-
-    /// Replace connect metadata and explicitly touched platform credentials
-    /// through the active connect-section + credential exact transaction.
-    /// The detached task owns durable commit and runtime publication so a
-    /// cancelled HTTP request cannot leave memory behind the committed pair.
-    pub async fn update_connect_credentials<F>(
-        &self,
-        expected_revision: u64,
-        secret_intents: bamboo_config::patch::ConnectSecretIntents,
-        update: F,
-    ) -> Result<
-        (
-            Config,
-            u64,
-            bamboo_config::CredentialSectionRuntimeMetadata,
-            Option<bamboo_config::SectionEnvelope<Value>>,
-        ),
-        AppError,
-    >
-    where
-        F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
-    {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::Connect,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            update(&mut candidate)?;
-            candidate.assign_connect_platform_ids();
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_connect_credential_transaction_at_revision_with_adoption(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            expected_revision,
-                            facade.as_ref(),
-                        )?;
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_connect_credential_transaction_at_revision(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "connect credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(
-                        commit,
-                        &mut published,
-                        &config_application,
-                        SectionId::Connect,
-                    )
-                    .map_err(|error| {
-                        AppError::InternalError(anyhow::anyhow!(
-                            "connect process adoption failed: {error}"
-                        ))
-                    })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "connect credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "connect credential transaction task failed: {error}"
-            ))
-        })?
-    }
-
-    /// Mutate access-control metadata and verifier records through the active
-    /// access-control section + credential exact transaction.
-    pub async fn update_access_control_credentials<F>(
-        &self,
-        expected_revision: u64,
-        password_intent: bool,
-        device_intents: std::collections::BTreeSet<String>,
-        update: F,
-    ) -> Result<
-        (
-            Config,
-            u64,
-            bamboo_config::CredentialSectionRuntimeMetadata,
-            Option<bamboo_config::SectionEnvelope<Value>>,
-        ),
-        AppError,
-    >
-    where
-        F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
-    {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::AccessControl,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            update(&mut candidate)?;
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_access_control_credential_transaction_at_revision_with_adoption(
-                        &transaction_dir,
-                        &mut candidate,
-                        password_intent,
-                        &device_intents,
-                        expected_revision,
-                        facade.as_ref(),
-                    )?;
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_access_control_credential_transaction_at_revision(
-                            &transaction_dir,
-                            &mut candidate,
-                            password_intent,
-                            &device_intents,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "access-control credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(commit, &mut published, &config_application, SectionId::AccessControl)
-                        .map_err(|error| {
-                            AppError::InternalError(anyhow::anyhow!(
-                                "access-control process adoption failed: {error}"
-                            ))
-                        })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "access-control credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "access-control credential transaction task failed: {error}"
             ))
         })?
     }
@@ -7025,23 +6280,7 @@ impl AppState {
             .map_err(|error| {
                 AppError::InternalError(anyhow::anyhow!("cluster snapshot task failed: {error}"))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             if exact.section.revision != expected_revision {
                 return Err(AppError::ConfigConflict {
                     expected: expected_revision,
@@ -7085,23 +6324,7 @@ impl AppState {
                     "cluster credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let bamboo_config::ClusterFabricTransactionCommit {
                 revision,
                 adoption,
@@ -7254,16 +6477,8 @@ impl AppState {
     {
         let config_io_lock = self.config_io_lock.clone();
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
+        let context = self.dependent_runtime_context();
         let credential_store = self.credential_store.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
 
         // This task owns the mutation after dispatch. Dropping the request's
         // JoinHandle does not cancel it, so the blocking durable transaction,
@@ -7277,9 +6492,9 @@ impl AppState {
                 cfg.clone()
             };
             let mut candidate = live_base.clone();
-            if config_facade.is_some() {
+            if context.config_facade.is_some() {
                 install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
+                    context.app_data_dir.clone(),
                     SectionId::Core,
                     expected_revision,
                     &mut candidate,
@@ -7287,7 +6502,7 @@ impl AppState {
                 .await?;
             }
             update(&mut candidate);
-            if config_facade.is_none() {
+            if context.config_facade.is_none() {
                 candidate.assign_connect_platform_ids();
                 candidate.refresh_encrypted_secrets().map_err(|error| {
                     crate::config_manager::map_config_write_error(
@@ -7295,7 +6510,7 @@ impl AppState {
                     )
                 })?;
             }
-            let transaction_dir = app_data_dir.clone();
+            let transaction_dir = context.app_data_dir.clone();
             let status_reference =
                 candidate
                     .proxy_auth_credential_ref
@@ -7304,7 +6519,7 @@ impl AppState {
                         bamboo_config::CredentialRef::parse("proxy.default.auth")
                             .expect("canonical proxy credential reference is valid")
                     });
-            let commit_facade = config_facade.clone();
+            let commit_facade = context.config_facade.clone();
             let (candidate, revision, reference, commit) =
                 tokio::task::spawn_blocking(move || {
                 if let Some(facade) = commit_facade {
@@ -7343,30 +6558,14 @@ impl AppState {
                     "proxy credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
                     let installed = install_credential_section_commit(
                         commit,
                         &mut published,
-                        &config_application,
+                        &context.config_application,
                         SectionId::Core,
                     )
                     .map_err(|error| {
@@ -7389,25 +6588,10 @@ impl AppState {
             *config.write().await = published.clone();
 
             if let Some(installed) = installed.as_ref() {
-                publish_exact_facade_events(&account_sink, &installed.events).await?;
+                publish_exact_facade_events(&context.account_sink, &installed.events).await?;
             }
 
-            Self::apply_config_effects_owned(
-                published.clone(),
-                effects,
-                ConfigRuntimeEffectContext {
-                    app_data_dir,
-                    config_facade,
-                    provider_registry,
-                    provider,
-                    mcp_manager,
-                    account_sink,
-                    config_live_health,
-                    mcp_config_live_health,
-                    config_application,
-                },
-            )
-            .await?;
+            Self::apply_config_effects_owned(published.clone(), effects, context).await?;
 
             let (status, health) = if let Some(installed) = installed {
                 (
@@ -7475,15 +6659,7 @@ impl AppState {
             (cfg.plugin_trust.enforcement_is_off(), cfg.clone())
         };
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             // Same #126 serialization as update_config: mutate + persist under
             // the config-IO lock so a reload can't interleave. Provider/MCP
@@ -7492,8 +6668,8 @@ impl AppState {
             let new_config = {
                 let _io = io;
                 let commit = Self::persist_config_snapshot(
-                    app_data_dir.clone(),
-                    config_facade.clone(),
+                    context.app_data_dir.clone(),
+                    context.config_facade.clone(),
                     new_config.clone(),
                 )
                 .await?;
@@ -7503,14 +6679,16 @@ impl AppState {
                     new_config
                 };
                 let events = match commit {
-                    Some(commit) => {
-                        install_facade_config_commit(commit, &mut published, &config_application)
-                            .map_err(|error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "failed to install committed configuration section: {error}"
-                                ))
-                            })?
-                    }
+                    Some(commit) => install_facade_config_commit(
+                        commit,
+                        &mut published,
+                        &context.config_application,
+                    )
+                    .map_err(|error| {
+                        AppError::InternalError(anyhow::anyhow!(
+                            "failed to install committed configuration section: {error}"
+                        ))
+                    })?,
                     None => Vec::new(),
                 };
                 let enforcement_newly_off = !was_off && published.plugin_trust.enforcement_is_off();
@@ -7525,23 +6703,8 @@ impl AppState {
                 if enforcement_newly_off {
                     warn_plugin_trust_enforcement_off();
                 }
-                publish_exact_facade_events(&account_sink, &events).await?;
-                Self::apply_config_effects_owned(
-                    published.clone(),
-                    effects,
-                    ConfigRuntimeEffectContext {
-                        app_data_dir,
-                        config_facade,
-                        provider_registry,
-                        provider,
-                        mcp_manager,
-                        account_sink,
-                        config_live_health,
-                        mcp_config_live_health,
-                        config_application,
-                    },
-                )
-                .await?;
+                publish_exact_facade_events(&context.account_sink, &events).await?;
+                Self::apply_config_effects_owned(published.clone(), effects, context).await?;
                 published
             };
             Ok::<_, AppError>(new_config)
@@ -7633,7 +6796,7 @@ impl AppState {
                     let mut provider_inputs = inputs.clone();
                     provider_inputs.verify_provider_registry(&new_config, &candidate_registry);
                     #[cfg(test)]
-                    run_generic_before_provider_publish_test_hook(&app_data_dir);
+                    test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.run(&app_data_dir);
                     {
                         // Never hold the provider guard while acquiring the MCP
                         // reconcile guard below.
@@ -8994,6 +8157,37 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn notification_write_without_live_facade_reloads_the_committed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = bamboo_config::ConfigFacade::open_or_migrate(dir.path())
+            .unwrap()
+            .effective_config();
+        let workers = initial.server.workers;
+        let mut state =
+            AppState::new_with_provider(dir.path().to_owned(), initial, Arc::new(WorkingProvider))
+                .await
+                .unwrap();
+        stop_config_watcher(&mut state);
+        assert!(state.config_facade.is_none());
+
+        let (published, revision, _, section) = state
+            .update_notification_credentials(0, BTreeSet::new(), false, move |candidate| {
+                candidate.notifications.ntfy.topic = "committed".into();
+                candidate.server.workers = workers + 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(revision, 1);
+        assert!(section.is_none());
+        assert_eq!(published.notifications.ntfy.topic, "committed");
+        assert_eq!(published.server.workers, workers);
+        let live = state.config.read().await;
+        assert_eq!(live.notifications.ntfy.topic, "committed");
+        assert_eq!(live.server.workers, workers);
+    }
+
+    #[tokio::test]
     async fn exact_notification_publication_installs_only_its_owned_runtime_section() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
@@ -9172,10 +8366,13 @@ for line in sys.stdin:
 
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        set_credential_after_commit_before_live_test_hook(dir.path(), SectionId::Env, move || {
-            reached_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
+        test_hooks::CREDENTIAL_AFTER_COMMIT.set(
+            (dir.path().to_owned(), SectionId::Env),
+            move || {
+                reached_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+        );
         let baseline_seq = state.account_sink.latest_seq();
         let mut credential_feed = state.account_sink.subscribe();
         let mut env_feed = state.account_sink.subscribe();
@@ -9316,10 +8513,13 @@ for line in sys.stdin:
 
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        set_credential_after_commit_before_live_test_hook(dir.path(), SectionId::Env, move || {
-            reached_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
+        test_hooks::CREDENTIAL_AFTER_COMMIT.set(
+            (dir.path().to_owned(), SectionId::Env),
+            move || {
+                reached_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+        );
         let updating = {
             let state = state.clone();
             tokio::spawn(async move {
@@ -9831,7 +9031,7 @@ for line in sys.stdin:
         let baseline_seq = state.account_sink.latest_seq();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -9974,7 +9174,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let held_provider = state.provider.write().await;
         let (provider_ready_tx, provider_ready_rx) = std::sync::mpsc::channel();
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             provider_ready_tx.send(()).unwrap();
         });
 
@@ -10093,7 +9293,7 @@ for line in sys.stdin:
         drop(quiesced);
         let (reload_ready_tx, reload_ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             let _ = reload_ready_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -10212,7 +9412,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let (reload_ready_tx, reload_ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             let _ = reload_ready_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -10425,10 +9625,13 @@ for line in sys.stdin:
             bamboo_config::credential_ref("mcp", "cancelled-start", "env_TOKEN").unwrap();
         let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_credential_after_commit_before_live_test_hook(dir.path(), SectionId::Mcp, move || {
-            let _ = commit_tx.send(());
-            release_rx.recv().unwrap();
-        });
+        test_hooks::CREDENTIAL_AFTER_COMMIT.set(
+            (dir.path().to_owned(), SectionId::Mcp),
+            move || {
+                let _ = commit_tx.send(());
+                release_rx.recv().unwrap();
+            },
+        );
 
         let operation = {
             let state = state.clone();
@@ -10908,7 +10111,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let (deleted_tx, deleted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_reset_after_delete_test_hook(dir.path(), move || {
+        test_hooks::RESET_AFTER_DELETE.set(dir.path(), move || {
             let _ = deleted_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -11001,7 +10204,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -11071,7 +10274,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -11188,7 +10391,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -11263,7 +10466,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });

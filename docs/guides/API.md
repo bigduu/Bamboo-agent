@@ -411,6 +411,11 @@ covers child planning, progress checks, correction, scope control, and final
 evidence. Child sessions do not receive it. This prompt choice does not change
 tool permissions.
 
+In Standard mode, an ordinary Root with this option enabled is prompted to
+check the evidence already delivered by members before repeating their reads. It can
+still check missing or conflicting evidence and perform required verification.
+A member's report alone never authorizes a change of scope.
+
 See [Agent Team across batches](#use-agent-team-across-batches) for first-turn assignments,
 continuation in the same session and returning to direct handling.
 
