@@ -1,3 +1,4 @@
+mod catalog;
 pub mod chat;
 mod code_fences;
 pub mod config;

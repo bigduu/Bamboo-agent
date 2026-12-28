@@ -1,3 +1,4 @@
+use super::catalog;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -8,21 +9,17 @@ use crate::api::types::SessionSummary;
 use crate::api::{SessionLoopPreviewMode, SessionLoopPreviewState};
 use crate::app::{App, SessionActivity, SessionActivityStatus, SessionListLoopStatus};
 use crate::keymap::{ActionContext, ActionId};
-use crate::text;
+use crate::text::{self, truncate_cells};
 use crate::theme::colors;
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
-    if app.sessions.loading && app.sessions.sessions.is_empty() {
-        let loading =
-            Paragraph::new("Loading sessions...").style(Style::default().fg(colors::inactive()));
-        f.render_widget(loading, area);
-        return;
-    }
-
-    if let Some(err) = &app.sessions.error {
-        let error =
-            Paragraph::new(format!("Error: {}", err)).style(Style::default().fg(colors::error()));
-        f.render_widget(error, area);
+    if catalog::render_status(
+        f,
+        area,
+        app.sessions.loading && app.sessions.sessions.is_empty(),
+        "Loading sessions...",
+        app.sessions.error.as_deref(),
+    ) {
         return;
     }
 
@@ -74,38 +71,16 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        Line::from(vec![
-            Span::styled(
-                " Sessions",
-                Style::default()
-                    .fg(colors::brand())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!(
-                    "[{}] Refresh",
-                    app.key_hint(ActionContext::Sessions, ActionId::Refresh)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Delete",
-                    app.key_hint(ActionContext::Sessions, ActionId::DeleteSelection)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Open",
-                    app.key_hint(ActionContext::Sessions, ActionId::Activate)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-        ])
+        catalog::action_header(
+            app,
+            ActionContext::Sessions,
+            " Sessions",
+            &[
+                (ActionId::Refresh, "Refresh"),
+                (ActionId::DeleteSelection, "Delete"),
+                (ActionId::Activate, "Open"),
+            ],
+        )
     };
     let mut header = vec![header];
     if let Some(metadata) = loop_metadata {
@@ -117,32 +92,21 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(header), chunks[0]);
 
     // Session list
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(session_header(chunks[1].width));
-
-    let selected = app
-        .sessions
-        .selected
-        .min(app.sessions.sessions.len().saturating_sub(1));
-    let capacity = chunks[1].height.saturating_sub(1) as usize;
-    let visible = visible_window(app.sessions.sessions.len(), selected, capacity);
-    for (i, session) in app
-        .sessions
-        .sessions
-        .iter()
-        .enumerate()
-        .take(visible.end)
-        .skip(visible.start)
-    {
-        lines.push(session_row_line_with_activity(
-            session,
-            i == selected,
-            chunks[1].width,
-            app.session_activity_for_summary(session),
-        ));
-    }
-
-    let list = Paragraph::new(lines);
+    let list = catalog::list(
+        chunks[1],
+        session_header(chunks[1].width),
+        &app.sessions.sessions,
+        app.sessions.selected,
+        None,
+        |session, selected, width| {
+            session_row_line_with_activity(
+                session,
+                selected,
+                width,
+                app.session_activity_for_summary(session),
+            )
+        },
+    );
     f.render_widget(list, chunks[1]);
 
     // Page info: `page X/Y · total N · [ ] to page`.
@@ -223,28 +187,6 @@ fn loop_metadata_detail(status: &SessionListLoopStatus) -> Option<String> {
         (Some(detail), None) | (None, Some(detail)) => Some(detail),
         (None, None) => None,
     }
-}
-
-/// Select the contiguous list window that keeps `selected` visible.
-///
-/// Lists use this after reserving one line for their column header. Keeping the
-/// selected item at the bottom while moving forward is predictable and leaves
-/// the maximum amount of preceding context at compact terminal heights.
-pub(crate) fn visible_window(
-    item_count: usize,
-    selected: usize,
-    capacity: usize,
-) -> std::ops::Range<usize> {
-    if item_count == 0 || capacity == 0 {
-        return 0..0;
-    }
-    let selected = selected.min(item_count - 1);
-    let capacity = capacity.min(item_count);
-    let start = selected
-        .saturating_add(1)
-        .saturating_sub(capacity)
-        .min(item_count - capacity);
-    start..start + capacity
 }
 
 /// Status glyph + color for a session row, in priority order: a running run
@@ -416,12 +358,9 @@ pub(crate) fn session_row_line_with_activity(
     ])
 }
 
-pub(crate) fn truncate_cells(value: &str, max_width: usize) -> String {
-    text::truncate_cells(value, max_width)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::catalog::visible_window;
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;

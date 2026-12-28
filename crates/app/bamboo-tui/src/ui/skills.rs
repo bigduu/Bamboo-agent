@@ -1,3 +1,4 @@
+use super::catalog;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -6,21 +7,17 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::keymap::{ActionContext, ActionId};
+use crate::text::truncate_cells;
 use crate::theme::colors;
-use crate::ui::sessions::{truncate_cells, visible_window};
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
-    if app.skills.loading && app.skills.skills.is_empty() {
-        let loading =
-            Paragraph::new("Loading skills...").style(Style::default().fg(colors::inactive()));
-        f.render_widget(loading, area);
-        return;
-    }
-
-    if let Some(err) = &app.skills.error {
-        let error =
-            Paragraph::new(format!("Error: {}", err)).style(Style::default().fg(colors::error()));
-        f.render_widget(error, area);
+    if catalog::render_status(
+        f,
+        area,
+        app.skills.loading && app.skills.skills.is_empty(),
+        "Loading skills...",
+        app.skills.error.as_deref(),
+    ) {
         return;
     }
 
@@ -54,44 +51,21 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(header, chunks[0]);
 
     // Skill list
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        truncate_cells(
+    let list = catalog::list(
+        chunks[1],
+        catalog::columns(
+            chunks[1],
             if compact {
                 "   Name · status · description"
             } else {
                 "   ID  Name  Status  Description"
             },
-            chunks[1].width as usize,
         ),
-        Style::default().fg(colors::subtle()),
-    )));
-
-    let selected = app
-        .skills
-        .selected
-        .min(app.skills.skills.len().saturating_sub(1));
-    let capacity = chunks[1].height.saturating_sub(1) as usize;
-    let visible = visible_window(app.skills.skills.len(), selected, capacity);
-    for (i, skill) in app
-        .skills
-        .skills
-        .iter()
-        .enumerate()
-        .take(visible.end)
-        .skip(visible.start)
-    {
-        lines.push(skill_row_line(skill, i == selected, chunks[1].width));
-    }
-
-    if app.skills.skills.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No skills available.",
-            Style::default().fg(colors::inactive()),
-        )));
-    }
-
-    let list = Paragraph::new(lines);
+        &app.skills.skills,
+        app.skills.selected,
+        Some("  No skills available."),
+        skill_row_line,
+    );
     f.render_widget(list, chunks[1]);
 
     // Detail

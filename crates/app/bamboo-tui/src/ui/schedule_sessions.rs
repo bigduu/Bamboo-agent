@@ -8,8 +8,9 @@ use crate::app::{App, ScheduleSessionsContent};
 use crate::keymap::{ActionContext, ActionId};
 use crate::theme::colors;
 
+use super::catalog::visible_window;
 use super::schedules::clip_schedule_text;
-use super::sessions::{session_row_line_with_activity, visible_window};
+use super::sessions::session_row_line_with_activity;
 
 pub(super) fn render(frame: &mut Frame, app: &App) {
     let Some(pane) = &app.schedule_sessions else {
