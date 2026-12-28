@@ -272,22 +272,15 @@ fn resolve_csp_header_value(
     }
 }
 
-/// CORS allowlist sourced from env vars.
-///
-/// Supported entries:
-/// - Exact origins: `https://app.example.com`, `http://localhost:5173`
-/// - Hosts (any scheme/port): `app.example.com`, `127.0.0.1`
-/// - Wildcard subdomains (any scheme/port): `*.example.com`
-#[derive(Debug, Clone, Default)]
 struct CorsAllowlist {
+    allow_local: bool,
     exact_origins: HashSet<String>,
     hosts: Vec<HostPattern>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum HostPattern {
     Exact(String),
-    Suffix(String), // stored with leading dot, e.g. ".example.com"
+    Suffix(String),
 }
 
 fn normalize_origin(origin: &str) -> Option<String> {
@@ -308,94 +301,89 @@ fn origin_key(url: &url::Url) -> Option<String> {
     })
 }
 
-fn parse_cors_allowlist(raw: &str) -> CorsAllowlist {
-    let mut allow = CorsAllowlist::default();
+impl CorsAllowlist {
+    fn for_bind(bind: &str, configured: &str) -> Self {
+        let mut exact_origins = HashSet::new();
+        let mut hosts = Vec::new();
 
-    for item in raw.split(',') {
-        let token = item.trim();
-        if token.is_empty() {
-            continue;
-        }
-
-        if token.contains("://") {
-            // Exact origin match. Normalize to an origin-like form so common inputs
-            // (trailing slashes, explicit :443, etc.) still match real Origin headers.
-            match normalize_origin(token) {
-                Some(origin) => {
-                    allow.exact_origins.insert(origin);
+        for token in configured
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if token.contains("://") {
+                if let Some(origin) = normalize_origin(token) {
+                    exact_origins.insert(origin);
+                } else {
+                    warn!("Invalid CORS origin entry '{token}'; expected an origin like https://app.example.com");
                 }
-                None => {
-                    warn!(
-                        "Invalid CORS origin entry '{}'; expected an origin like https://app.example.com",
-                        token
-                    );
+            } else if let Some(domain) = token.strip_prefix("*.") {
+                if !domain.is_empty() {
+                    hosts.push(HostPattern::Suffix(format!(
+                        ".{}",
+                        domain.to_ascii_lowercase()
+                    )));
                 }
+            } else {
+                hosts.push(HostPattern::Exact(token.to_ascii_lowercase()));
             }
-            continue;
         }
 
-        // Host-based match.
-        let host = token.to_ascii_lowercase();
-        if let Some(rest) = host.strip_prefix("*.") {
-            // Wildcard subdomains.
-            if !rest.is_empty() {
-                allow.hosts.push(HostPattern::Suffix(format!(".{rest}")));
+        if !exact_origins.is_empty() || !hosts.is_empty() {
+            info!(
+                "CORS allowlist enabled via BAMBOO_CORS_ALLOW_ORIGINS ({} exact origin(s), {} host pattern(s))",
+                exact_origins.len(),
+                hosts.len()
+            );
+        }
+
+        let allow_local = match bind {
+            "127.0.0.1" | "localhost" | "::1" => {
+                info!("CORS configured for development mode: allowing local/Tauri origins (+ optional allowlist)");
+                true
             }
-        } else {
-            allow.hosts.push(HostPattern::Exact(host));
+            "0.0.0.0" => {
+                info!("CORS configured for 0.0.0.0 bind: allowing localhost/loopback origins (+ optional allowlist)");
+                true
+            }
+            host => {
+                info!("CORS configured for custom bind address: {host} (+ optional allowlist)");
+                hosts.push(HostPattern::Exact(host.to_ascii_lowercase()));
+                false
+            }
+        };
+        Self {
+            allow_local,
+            exact_origins,
+            hosts,
         }
     }
 
-    allow
-}
-
-fn parse_cors_allowlist_env() -> CorsAllowlist {
-    // Comma-separated list. Examples:
-    //   BAMBOO_CORS_ALLOW_ORIGINS="https://app.example.com,http://localhost:5173,*.example.com"
-    //   BAMBOO_CORS_ALLOW_ORIGINS="app.example.com,127.0.0.1"
-    const ENV_KEY: &str = "BAMBOO_CORS_ALLOW_ORIGINS";
-
-    let raw = match std::env::var(ENV_KEY) {
-        Ok(v) => v,
-        Err(_) => return CorsAllowlist::default(),
-    };
-
-    let allow = parse_cors_allowlist(&raw);
-
-    if !allow.exact_origins.is_empty() || !allow.hosts.is_empty() {
-        info!(
-            "CORS allowlist enabled via BAMBOO_CORS_ALLOW_ORIGINS ({} exact origin(s), {} host pattern(s))",
-            allow.exact_origins.len(),
-            allow.hosts.len()
-        );
+    fn allows(&self, origin: &str) -> bool {
+        if (self.allow_local && is_local_dev_origin(origin)) || self.exact_origins.contains(origin)
+        {
+            return true;
+        }
+        if self.hosts.is_empty() && self.exact_origins.is_empty() {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(origin) else {
+            return false;
+        };
+        if !self.exact_origins.is_empty()
+            && origin_key(&url).is_some_and(|key| self.exact_origins.contains(&key))
+        {
+            return true;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.to_ascii_lowercase();
+        self.hosts.iter().any(|pattern| match pattern {
+            HostPattern::Exact(name) => host == *name,
+            HostPattern::Suffix(suffix) => host.ends_with(suffix),
+        })
     }
-
-    allow
-}
-
-fn is_allowed_by_allowlist(origin: &str, allow: &CorsAllowlist) -> bool {
-    if allow.exact_origins.contains(origin) {
-        return true;
-    }
-    if allow.hosts.is_empty() && allow.exact_origins.is_empty() {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(origin) else {
-        return false;
-    };
-    if !allow.exact_origins.is_empty()
-        && origin_key(&url).is_some_and(|key| allow.exact_origins.contains(&key))
-    {
-        return true;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    allow.hosts.iter().any(|pattern| match pattern {
-        HostPattern::Exact(name) => host == *name,
-        HostPattern::Suffix(suffix) => host.ends_with(suffix),
-    })
 }
 
 fn is_local_dev_origin(origin: &str) -> bool {
@@ -486,35 +474,11 @@ pub async fn add_asset_cache_headers<B: MessageBody + 'static>(
 /// origins. `BAMBOO_CORS_ALLOW_ORIGINS` extends that set on every bind.
 /// The server port does not restrict the origin port.
 pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
-    let mut allowlist = parse_cors_allowlist_env();
-    let allow_local = match bind_addr {
-        "127.0.0.1" | "localhost" | "::1" => {
-            info!("CORS configured for development mode: allowing local/Tauri origins (+ optional allowlist)");
-            true
-        }
-        "0.0.0.0" => {
-            info!("CORS configured for 0.0.0.0 bind: allowing localhost/loopback origins (+ optional allowlist)");
-            true
-        }
-        host => {
-            info!(
-                "CORS configured for custom bind address: {} (+ optional allowlist)",
-                host
-            );
-            allowlist
-                .hosts
-                .push(HostPattern::Exact(host.to_ascii_lowercase()));
-            false
-        }
-    };
-
+    let configured = std::env::var("BAMBOO_CORS_ALLOW_ORIGINS").unwrap_or_default();
+    let allowlist = CorsAllowlist::for_bind(bind_addr, &configured);
     let cors = Cors::default()
         .allowed_origin_fn(move |origin, _| {
-            let Ok(origin) = origin.to_str() else {
-                return false;
-            };
-            (allow_local && is_local_dev_origin(origin))
-                || is_allowed_by_allowlist(origin, &allowlist)
+            origin.to_str().is_ok_and(|value| allowlist.allows(value))
         })
         .allow_any_method()
         .allow_any_header()
@@ -1158,45 +1122,45 @@ mod tests {
     }
 
     #[test]
-    fn cors_allowlist_parses_hosts_and_origins() {
-        let allow = parse_cors_allowlist(
-            "https://app.example.com/, app.example2.com, *.example.net , http://localhost:5173",
+    fn cors_allowlist_matches_origins_hosts_and_subdomains_alongside_the_bind() {
+        let allow = CorsAllowlist::for_bind(
+            "internal.example",
+            "https://APP.example.com/, app2.example.com, *.example.net , http://localhost:5173",
         );
-        assert!(allow.exact_origins.contains("https://app.example.com"));
-        assert!(allow.exact_origins.contains("http://localhost:5173"));
-        assert!(allow
-            .hosts
-            .contains(&HostPattern::Exact("app.example2.com".to_string())));
-        assert!(allow
-            .hosts
-            .contains(&HostPattern::Suffix(".example.net".to_string())));
+        for origin in [
+            "https://app.example.com",
+            "https://app.example.com:443",
+            "http://app2.example.com:5173",
+            "https://x.example.net",
+            "http://localhost:5173",
+            "https://internal.example:8443",
+        ] {
+            assert!(allow.allows(origin), "{origin}");
+        }
+        for origin in [
+            "http://app.example.com",
+            "https://example.net",
+            "https://notexample.net",
+            "https://evil.com",
+            "http://localhost:5174",
+        ] {
+            assert!(!allow.allows(origin), "{origin}");
+        }
     }
 
     #[test]
-    fn cors_allowlist_matches_exact_and_wildcard_hosts() {
-        let mut allow = CorsAllowlist::default();
-        allow
-            .exact_origins
-            .insert("https://app.example.com".to_string());
-        allow
-            .hosts
-            .push(HostPattern::Exact("app2.example.com".to_string()));
-        allow
-            .hosts
-            .push(HostPattern::Suffix(".example.net".to_string()));
-
-        assert!(is_allowed_by_allowlist("https://app.example.com", &allow));
-        assert!(is_allowed_by_allowlist(
-            "https://app.example.com:443",
-            &allow
-        ));
-        assert!(is_allowed_by_allowlist(
-            "http://app2.example.com:5173",
-            &allow
-        ));
-        assert!(is_allowed_by_allowlist("https://x.example.net", &allow));
-        assert!(!is_allowed_by_allowlist("https://example.net", &allow));
-        assert!(!is_allowed_by_allowlist("https://evil.com", &allow));
+    fn local_cors_defaults_depend_on_the_literal_bind() {
+        for bind in ["127.0.0.1", "localhost", "::1", "0.0.0.0"] {
+            let allow = CorsAllowlist::for_bind(bind, "https://extra.example");
+            assert!(allow.allows("tauri://localhost"), "{bind}");
+            assert!(allow.allows("https://extra.example"), "{bind}");
+        }
+        for bind in ["127.0.0.2", "[::1]", "LOCALHOST"] {
+            let allow = CorsAllowlist::for_bind(bind, "");
+            assert!(is_loopback_bind(bind), "{bind}");
+            assert!(!allow.allows("https://tauri.localhost"), "{bind}");
+            assert!(allow.allows(&format!("http://{bind}:1234")), "{bind}");
+        }
     }
 
     #[test]
