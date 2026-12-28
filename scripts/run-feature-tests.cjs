@@ -686,7 +686,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The test-utils gate and additive cases are unchanged.
 // #5126 keeps revocation tests in default Tickets (packages-0) and
 // Orchestration (packages-3). The test-utils gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "0d07777a164146ce0fa776ac69e8a3f7b990234f1c1fe5cf59f29dffc2161c96";
+// #5174 adds ordinary parent-question regressions in Orchestration (packages-3)
+// and Server Tools (packages-4). The test-utils gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "09bc14f8769797445179781b88b528ac5a34d72232fc0de12564c2dca624ec9e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
