@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
 
 use super::super::{
-    internal_error, MemoryMetricsQuery, MemoryMetricsSummary, MemoryTimelinePoint,
-    PromptMemoryMetricsSummary,
+    MemoryMetricsQuery, MemoryMetricsSummary, MemoryTimelinePoint, PromptMemoryMetricsSummary,
 };
+use super::metrics_response;
 use crate::app_state::AppState;
 use crate::handlers::agent::metrics::core_handlers::filters::{
     normalize_days, resolve_timeline_granularity, TimelineGranularity,
@@ -470,6 +470,19 @@ pub(crate) async fn build_memory_timeline(
     Ok(timeline)
 }
 
+fn unsupported_scope(query: &MemoryMetricsQuery, view: &str) -> Option<HttpResponse> {
+    let scope @ (MemoryScope::Session | MemoryScope::Section) = query.scope? else {
+        return None;
+    };
+    Some(crate::error::json_error(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "{} scope is not supported for memory metrics {view}",
+            scope.as_str()
+        ),
+    ))
+}
+
 /// Gets an aggregated durable memory summary for metrics dashboards.
 ///
 /// # HTTP Route
@@ -478,26 +491,20 @@ pub async fn memory_summary(
     state: web::Data<AppState>,
     query: web::Query<MemoryMetricsQuery>,
 ) -> impl Responder {
-    if let Some(scope @ (MemoryScope::Session | MemoryScope::Section)) = query.scope {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(
-                format!("{} scope is not supported for memory metrics summary", scope.as_str())
-            ),
-        }));
+    if let Some(response) = unsupported_scope(&query, "summary") {
+        return response;
     }
 
-    match build_memory_summary(
-        &state.memory_store,
-        state.project_store.as_ref(),
-        &state.session_store,
-        state.storage.as_ref(),
-        &query.into_inner(),
+    metrics_response(
+        build_memory_summary(
+            &state.memory_store,
+            state.project_store.as_ref(),
+            &state.session_store,
+            state.storage.as_ref(),
+            &query.into_inner(),
+        )
+        .await,
     )
-    .await
-    {
-        Ok(summary) => HttpResponse::Ok().json(summary),
-        Err(error) => internal_error(error),
-    }
 }
 
 /// Gets a durable memory activity and inventory timeline for charting.
@@ -508,24 +515,18 @@ pub async fn memory_timeline(
     state: web::Data<AppState>,
     query: web::Query<MemoryMetricsQuery>,
 ) -> impl Responder {
-    if let Some(scope @ (MemoryScope::Session | MemoryScope::Section)) = query.scope {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(
-                format!("{} scope is not supported for memory metrics timeline", scope.as_str())
-            ),
-        }));
+    if let Some(response) = unsupported_scope(&query, "timeline") {
+        return response;
     }
 
-    match build_memory_timeline(
-        &state.memory_store,
-        state.project_store.as_ref(),
-        &query.into_inner(),
+    metrics_response(
+        build_memory_timeline(
+            &state.memory_store,
+            state.project_store.as_ref(),
+            &query.into_inner(),
+        )
+        .await,
     )
-    .await
-    {
-        Ok(timeline) => HttpResponse::Ok().json(timeline),
-        Err(error) => internal_error(error),
-    }
 }
 
 #[cfg(test)]

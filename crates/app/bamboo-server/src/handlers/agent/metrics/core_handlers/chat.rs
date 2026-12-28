@@ -5,6 +5,7 @@ use super::filters::{
     build_chat_timeline_filter, build_sessions_filter, build_summary_filter,
     resolve_timeline_granularity, TimelineGranularity,
 };
+use super::metrics_response;
 use crate::app_state::AppState;
 
 /// Gets chat metrics summary
@@ -16,10 +17,7 @@ pub async fn summary(
     query: web::Query<MetricsSummaryQuery>,
 ) -> impl Responder {
     let filter = build_summary_filter(&query);
-    match state.metrics_service.summary_filtered(filter).await {
-        Ok(summary) => HttpResponse::Ok().json(summary),
-        Err(error) => internal_error(error),
-    }
+    metrics_response(state.metrics_service.summary_filtered(filter).await)
 }
 
 /// Gets metrics grouped by model
@@ -31,10 +29,7 @@ pub async fn by_model(
     query: web::Query<MetricsSummaryQuery>,
 ) -> impl Responder {
     let filter = build_summary_filter(&query);
-    match state.metrics_service.by_model_filtered(filter).await {
-        Ok(data) => HttpResponse::Ok().json(data),
-        Err(error) => internal_error(error),
-    }
+    metrics_response(state.metrics_service.by_model_filtered(filter).await)
 }
 
 /// Lists sessions with optional filters
@@ -46,11 +41,7 @@ pub async fn sessions(
     query: web::Query<MetricsSessionsQuery>,
 ) -> impl Responder {
     let filter = build_sessions_filter(&query);
-
-    match state.metrics_service.sessions(filter).await {
-        Ok(data) => HttpResponse::Ok().json(data),
-        Err(error) => internal_error(error),
-    }
+    metrics_response(state.metrics_service.sessions(filter).await)
 }
 
 /// Gets detailed metrics for a specific session
@@ -79,36 +70,22 @@ pub async fn daily(
 ) -> impl Responder {
     let filter = build_chat_timeline_filter(&query);
 
+    let metrics = &state.metrics_service;
     match resolve_timeline_granularity(query.granularity.as_deref()) {
-        TimelineGranularity::Weekly => {
-            match state
-                .metrics_service
+        TimelineGranularity::Weekly => metrics_response(
+            metrics
                 .weekly_for_model(filter.days, filter.end_date, filter.model)
-                .await
-            {
-                Ok(data) => HttpResponse::Ok().json(data),
-                Err(error) => internal_error(error),
-            }
-        }
-        TimelineGranularity::Monthly => {
-            match state
-                .metrics_service
+                .await,
+        ),
+        TimelineGranularity::Monthly => metrics_response(
+            metrics
                 .monthly_for_model(filter.days, filter.end_date, filter.model)
-                .await
-            {
-                Ok(data) => HttpResponse::Ok().json(data),
-                Err(error) => internal_error(error),
-            }
-        }
-        TimelineGranularity::Daily => {
-            match state
-                .metrics_service
+                .await,
+        ),
+        TimelineGranularity::Daily => metrics_response(
+            metrics
                 .daily_for_model(filter.days, filter.end_date, filter.model)
-                .await
-            {
-                Ok(data) => HttpResponse::Ok().json(data),
-                Err(error) => internal_error(error),
-            }
-        }
+                .await,
+        ),
     }
 }
