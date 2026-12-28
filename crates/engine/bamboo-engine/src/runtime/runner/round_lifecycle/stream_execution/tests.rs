@@ -4677,6 +4677,16 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
         .filter(|message| message.content.contains("context_type: root_orchestration"))
         .collect::<Vec<_>>();
     assert_eq!(first_blocks.len(), 1);
+    for choice in [
+        "Before reading, choose who does each part.",
+        "Follow user constraints.",
+        "Work alone on simple tasks.",
+        "When useful and allowed, split independent checks with one child or launch several in parallel.",
+        "Respect capacity and budget.",
+        "Sequence dependencies and conflicts.",
+    ] {
+        assert_eq!(first_blocks[0].content.matches(choice).count(), 1, "{choice}");
+    }
     assert!(first_blocks[0].content.contains("explorer role"));
     assert!(first_blocks[0]
         .content

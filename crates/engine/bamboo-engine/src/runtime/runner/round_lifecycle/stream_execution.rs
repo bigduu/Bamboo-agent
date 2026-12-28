@@ -1707,7 +1707,9 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut sticky_root_policy = None;
     let mut plain_root_task = false;
     let mut context_blocks = vec![build_session_identity_context_block(session)];
-    let mut orchestration = build_root_orchestration_context_block(session);
+    let selected_ordinary_root =
+        session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
+    let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
     let supervisor_policy_digest = orchestration
         .as_ref()
         .filter(|_| session.supervisor_incarnation_id().is_some())
@@ -1738,18 +1740,18 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if requested_family == Some(ProviderFamily::OpenAi)
         && native_protocol.is_none()
         && super::uses_sticky_fallback(loading_mode)
-        && (session.root_orchestration_prompt_enabled()
+        && (selected_ordinary_root
             || (orchestration.is_none()
                 && session
                     .task_list
                     .as_ref()
-                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())))
-        && ordinary_projection_root(session, config)
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())
+                && ordinary_projection_root(session, config)))
     {
         // OpenAI sticky fallback without an explicit native protocol can use
         // Chat or Responses. Project only the selected Root policy, never a
         // Worker handoff. Native replay is still resolved at its own anchors.
-        if session.root_orchestration_prompt_enabled() {
+        if selected_ordinary_root {
             sticky_root_policy = orchestration.clone();
         } else {
             plain_root_task = true;
