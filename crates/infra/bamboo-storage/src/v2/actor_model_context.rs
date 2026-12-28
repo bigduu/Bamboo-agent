@@ -1,5 +1,5 @@
 //! Opt-in existing-ledger representation commit, not provider context authority.
-use super::actor_transcript::{object, splice, CheckpointRead, Source};
+use super::actor_transcript::{object, publish_checkpoint, splice, CheckpointRead, Source};
 use super::*;
 use bamboo_domain::session::provider_transcript::{
     ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
@@ -520,33 +520,18 @@ impl SessionStoreV2 {
             let Some(output) = output else {
                 return Ok(recheck().map(|s| ActorModelContextOutcome::Already(visible(&s))));
             };
-            let mut replaced = false;
-            let mut rejection = None;
             let path = directory.join(RUNTIME_SIDECAR_FILE);
-            let write = durable_atomic_write_blocking(&path, output.as_bytes(), |phase| {
-                if phase == DurableWritePhase::AfterReplace {
-                    replaced = true;
-                }
+            let (_, write) = publish_checkpoint(
+                &path,
+                output.as_bytes(),
+                recheck,
+                "Actor model-context final authority rejected",
+                Error::OutcomeUnconfirmed,
                 #[cfg(test)]
-                if let Some(hook) = &hook {
-                    hook.visit(phase)?;
-                }
-                if phase == DurableWritePhase::BeforeReplace {
-                    if let Err(error) = recheck() {
-                        rejection = Some(error);
-                        return Err(io::Error::other(
-                            "Actor model-context final authority rejected",
-                        ));
-                    }
-                }
-                Ok(())
-            });
+                hook.as_deref(),
+            );
             if let Err(error) = write {
-                return Ok(Err(if replaced {
-                    Error::OutcomeUnconfirmed(error)
-                } else {
-                    rejection.unwrap_or(Error::BeforePublication(error))
-                }));
+                return Ok(Err(error));
             }
             let readback = (|| -> Result<Session> {
                 #[cfg(test)]

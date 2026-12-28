@@ -645,6 +645,44 @@ fn patched_main(
     Ok((output, retention))
 }
 
+/// Recheck authority at the last reversible phase. After replacement even
+/// a hook failure is ambiguous. Claim diagnostics also need the replace bit.
+pub(super) fn publish_checkpoint<E: From<io::Error>, T>(
+    path: &Path,
+    bytes: &[u8],
+    mut verify: impl FnMut() -> std::result::Result<T, E>,
+    rejection_message: &'static str,
+    unconfirmed: fn(io::Error) -> E,
+    #[cfg(test)] hook: Option<&super::actor_transcript_tests::TranscriptWriteHook>,
+) -> (bool, std::result::Result<(), E>) {
+    let mut replaced = false;
+    let mut rejection = None;
+    let write = durable_atomic_write_blocking(path, bytes, |phase| {
+        if phase == DurableWritePhase::AfterReplace {
+            replaced = true;
+        }
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.visit(phase)?;
+        }
+        if phase == DurableWritePhase::BeforeReplace {
+            if let Err(error) = verify() {
+                rejection = Some(error);
+                return Err(io::Error::other(rejection_message));
+            }
+        }
+        Ok(())
+    });
+    let result = write.map_err(|error| {
+        if replaced {
+            unconfirmed(error)
+        } else {
+            rejection.unwrap_or_else(|| error.into())
+        }
+    });
+    (replaced, result)
+}
+
 pub(super) struct CheckpointRead {
     pub(super) guards: Arc<DefaultWriterGuards>,
     pub(super) directory: PathBuf,
@@ -746,7 +784,7 @@ impl SessionStoreV2 {
         #[cfg(test)]
         let hook = self.transcript_write_hook.lock().unwrap().clone();
         let committed = Self::default_writer_job(&guards, move || {
-            let initial = (|| -> Result<()> {
+            let verify = || -> Result<()> {
                 let initial = Source::read(&directory, &id, kind, &root)?;
                 if !source.unchanged(&initial) {
                     return Err(ActorTranscriptAppendError::InvalidSource);
@@ -758,50 +796,23 @@ impl SessionStoreV2 {
                 }
                 actor_directory::current_live(&initial.entry, &request.fence, Utc::now())?;
                 Ok(())
-            })();
-            if let Err(error) = initial {
+            };
+            // The second call uses a fresh host clock after the publication barrier.
+            if let Err(error) = verify() {
                 return Ok(Err(error));
             }
-            let mut replaced = false;
-            let mut rejection = None;
             let path = directory.join("session.json");
-            let write = durable_atomic_write_blocking(&path, output.as_bytes(), |phase| {
-                // Set before faults: after rename, failure is always ambiguous.
-                if phase == DurableWritePhase::AfterReplace {
-                    replaced = true;
-                }
+            let (_, write) = publish_checkpoint(
+                &path,
+                output.as_bytes(),
+                verify,
+                "Actor transcript final authority rejected",
+                ActorTranscriptAppendError::OutcomeUnconfirmed,
                 #[cfg(test)]
-                if let Some(hook) = &hook {
-                    hook.visit(phase)?;
-                }
-                if phase == DurableWritePhase::BeforeReplace {
-                    let check = (|| {
-                        let current = Source::read(&directory, &id, kind, &root)?;
-                        if !source.unchanged(&current) {
-                            return Err(ActorTranscriptAppendError::InvalidSource);
-                        }
-                        if !ancestors.matches_current(&home, &current.entry.actor)? {
-                            return Err(ActorTranscriptAppendError::PrefixConflict);
-                        }
-                        // This fresh host clock is deliberately AFTER the publication barrier.
-                        actor_directory::current_live(&current.entry, &request.fence, Utc::now())?;
-                        Ok(())
-                    })();
-                    if let Err(error) = check {
-                        rejection = Some(error);
-                        return Err(io::Error::other(
-                            "Actor transcript final authority rejected",
-                        ));
-                    }
-                }
-                Ok(())
-            });
+                hook.as_deref(),
+            );
             if let Err(error) = write {
-                return Ok(Err(if replaced {
-                    ActorTranscriptAppendError::OutcomeUnconfirmed(error)
-                } else {
-                    rejection.unwrap_or(ActorTranscriptAppendError::BeforePublication(error))
-                }));
+                return Ok(Err(error));
             }
             let readback = (|| {
                 #[cfg(test)]

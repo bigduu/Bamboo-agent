@@ -1,6 +1,7 @@
 //! Explicit Main-only input checkpoint. No admission/release/ACK or cache caller.
 use super::actor_transcript::{
-    appended_array, decode, encoded, object, regular_bytes, splice, CheckpointRead, Source,
+    appended_array, decode, encoded, object, publish_checkpoint, regular_bytes, splice,
+    CheckpointRead, Source,
 };
 use super::*;
 use crate::FileSessionInbox;
@@ -348,19 +349,7 @@ impl SessionStoreV2 {
                 &directory.join("session.json"),
                 move |_, path| {
                     let operation = (|| {
-                        let initial =
-                            Source::read(&directory, &request.fence.actor_id, kind, &root)?;
-                        if !source.unchanged(&initial)
-                            || !ancestors.matches_current(&home, &initial.entry.actor)?
-                        {
-                            return Err(ActorInputCheckpointError::PrefixConflict);
-                        }
-                        running(&initial, &request)?;
-                        let (envelope, proof) = current_input(&inbox, &inbox_dir, &request)?;
-                        let present = already(&source, &request, &envelope, &proof)?;
-                        let mut replaced = false;
-                        let mut rejection = None;
-                        let verify = || -> Result<()> {
+                        let read_input = || -> Result<_> {
                             let current =
                                 Source::read(&directory, &request.fence.actor_id, kind, &root)?;
                             if !source.unchanged(&current)
@@ -369,8 +358,12 @@ impl SessionStoreV2 {
                                 return Err(ActorInputCheckpointError::PrefixConflict);
                             }
                             running(&current, &request)?;
-                            let (current_envelope, current_proof) =
-                                current_input(&inbox, &inbox_dir, &request)?;
+                            current_input(&inbox, &inbox_dir, &request)
+                        };
+                        let (envelope, proof) = read_input()?;
+                        let present = already(&source, &request, &envelope, &proof)?;
+                        let verify = || -> Result<()> {
+                            let (current_envelope, current_proof) = read_input()?;
                             if current_envelope != envelope || current_proof != proof {
                                 return Err(ActorInputCheckpointError::Unsupported);
                             }
@@ -386,34 +379,16 @@ impl SessionStoreV2 {
                             )?)
                         };
                         if let Some(output) = &output {
-                            let write =
-                                durable_atomic_write_blocking(path, output.as_bytes(), |phase| {
-                                    if phase == DurableWritePhase::AfterReplace {
-                                        replaced = true;
-                                    }
-                                    #[cfg(test)]
-                                    if let Some(hook) = &hook {
-                                        hook.visit(phase)?;
-                                    }
-                                    if phase == DurableWritePhase::BeforeReplace {
-                                        if let Err(error) = verify() {
-                                            rejection = Some(error);
-                                            return Err(io::Error::other(
-                                                "Actor input final authority rejected",
-                                            ));
-                                        }
-                                    }
-                                    Ok(())
-                                });
-                            if let Err(error) = write {
-                                return Err(if replaced {
-                                    ActorInputCheckpointError::OutcomeUnconfirmed(error)
-                                } else {
-                                    rejection.unwrap_or(
-                                        ActorInputCheckpointError::BeforePublication(error),
-                                    )
-                                });
-                            }
+                            let (_, write) = publish_checkpoint(
+                                path,
+                                output.as_bytes(),
+                                verify,
+                                "Actor input final authority rejected",
+                                ActorInputCheckpointError::OutcomeUnconfirmed,
+                                #[cfg(test)]
+                                hook.as_deref(),
+                            );
+                            write?;
                         } else {
                             verify()?;
                         }
@@ -799,39 +774,25 @@ impl SessionStoreV2 {
                 verify("initial_verification", &mut observation)?;
                 let path = directory.join("session.json");
                 if let Some(output) = &output {
-                    let mut replaced = false;
-                    let mut rejection = None;
                     observation.stage = "publication";
                     observation.component = "write";
                     observation.write_attempted = true;
-                    let write = durable_atomic_write_blocking(&path, output.as_bytes(), |phase| {
-                        if phase == DurableWritePhase::AfterReplace {
-                            replaced = true;
-                        }
-                        #[cfg(test)]
-                        if let Some(hook) = &hook {
-                            hook.visit(phase)?;
-                        }
-                        if phase == DurableWritePhase::BeforeReplace {
-                            if let Err(error) = verify("before_replace", &mut observation) {
-                                rejection = Some(error);
-                                return Err(io::Error::other(
-                                    "Actor claim seed authority rejected",
-                                ));
-                            }
+                    let (replaced, write) = publish_checkpoint(
+                        &path,
+                        output.as_bytes(),
+                        || {
+                            verify("before_replace", &mut observation)?;
                             observation.stage = "publication";
                             observation.component = "write";
-                        }
-                        Ok(())
-                    });
+                            Ok(())
+                        },
+                        "Actor claim seed authority rejected",
+                        ActorInputCheckpointError::OutcomeUnconfirmed,
+                        #[cfg(test)]
+                        hook.as_deref(),
+                    );
                     observation.replaced = replaced;
-                    if let Err(error) = write {
-                        return Err(if replaced {
-                            ActorInputCheckpointError::OutcomeUnconfirmed(error)
-                        } else {
-                            rejection.unwrap_or(ActorInputCheckpointError::BeforePublication(error))
-                        });
-                    }
+                    write?;
                 }
                 observation.stage = "readback";
                 observation.component = "session";
