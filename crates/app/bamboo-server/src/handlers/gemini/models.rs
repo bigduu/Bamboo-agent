@@ -16,14 +16,9 @@ pub async fn list_models(state: web::Data<AppState>) -> Result<HttpResponse, App
             models
         }
         Err(error) => {
-            finish_model_list(
-                &state,
-                forward_id,
-                Some(format!("Failed to list models: {error}")),
-            );
-            return Err(AppError::InternalError(anyhow!(
-                "Failed to list models: {error}"
-            )));
+            let message = format!("Failed to list models: {error}");
+            finish_model_list(&state, forward_id, Some(message.clone()));
+            return Err(AppError::InternalError(anyhow!(message)));
         }
     };
 
