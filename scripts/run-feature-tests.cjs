@@ -694,7 +694,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5194 adds unconditional Manager goal and activation paths to ticket_application
 // and agent_spawn. Tests stay with server-app-state, server-other, server-tests-1
 // and packages-2/3. All four feature contexts and 22 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "1a163c8cce54e0e4b9cb1a970f1df60ef37e9c99d6298147f5ec6400664560cb";
+// #5253 updates two placement literals in the default ticket_runtime_files
+// capacity test. The ticket-runtime-fixtures case, all four feature contexts
+// and the 22 additive cases retain their existing owners.
+const FEATURE_SOURCE_SHA256 = "154517f9305413d0152d1840e1450262547be0a3371b0def8c38f88e5a6e004b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

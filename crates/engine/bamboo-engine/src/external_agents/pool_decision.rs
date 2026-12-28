@@ -91,6 +91,17 @@ pub(crate) struct Attempt<'a> {
 impl Attempt<'_> {
     pub(crate) fn candidates(&mut self, count: usize) {
         self.decision.candidates = count;
+        self.decision.eligible = 0;
+        self.decision.blockers.clear();
+        self.decision.missing_tools.clear();
+    }
+
+    pub(crate) fn transient(&self) -> bool {
+        use PlacementBlocker::{AtCapacity, NoMatchingRole, RouteUnavailable};
+        self.decision
+            .blockers
+            .iter()
+            .any(|reason| matches!(reason, AtCapacity | NoMatchingRole | RouteUnavailable))
     }
 
     pub(crate) fn reject(&mut self, reason: PlacementBlocker) {
