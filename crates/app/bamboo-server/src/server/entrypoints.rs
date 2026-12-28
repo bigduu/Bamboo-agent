@@ -19,8 +19,7 @@ use super::tls::http_transport;
 use crate::app_state::AppState;
 use crate::config::{
     build_cors, build_security_headers, configure_body_limits, is_loopback_bind,
-    production_rate_limiter, require_limiter_for_nonloopback, wrap_governor_and_cors,
-    ClientIpKeyExtractor,
+    production_rate_limiter, wrap_governor_and_cors, ClientIpKeyExtractor,
 };
 use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
 use crate::rate_limit::RateLimiterConfig;
@@ -72,7 +71,6 @@ fn is_api_path(path: &str) -> bool {
 pub(super) fn network_app(
     state: &web::Data<AppState>,
     limiter: &RateLimiterConfig<ClientIpKeyExtractor>,
-    apply_rate_limit: bool,
     bind: &str,
     port: u16,
 ) -> App<
@@ -87,7 +85,7 @@ pub(super) fn network_app(
     let app = App::new()
         .configure(configure_body_limits)
         .app_data(state.clone());
-    wrap_governor_and_cors(app, limiter, apply_rate_limit, bind, port)
+    wrap_governor_and_cors(app, limiter, !is_loopback_bind(bind), bind, port)
         .wrap(build_security_headers())
         .wrap(actix_web::middleware::from_fn(
             crate::config::add_asset_cache_headers,
@@ -411,15 +409,7 @@ async fn serve(
 ) -> Result<(), String> {
     info!("Starting unified server on {}:{}...", bind, port);
 
-    // Loopback/desktop binds skip the limiter (see is_loopback_bind): the local
-    // frontend bursts ~45 asset requests on load. Network binds stay throttled.
-    let apply_rate_limit = !is_loopback_bind(bind);
-    // Bind-aware guard: a non-loopback bind must have the limiter applied (it is,
-    // below). Defends against a future edit that disables it for a routable bind.
-    // Checked BEFORE the async app-state/static-dir setup so a bad bind fails fast,
-    // consistent with `start_with_bind_tls`. #169, #428.
-    require_limiter_for_nonloopback(bind, apply_rate_limit)?;
-
+    let loopback = is_loopback_bind(bind);
     let static_dir = resolve_runtime_static_dir(&bamboo_home_dir, static_dir)?;
     let (scheme, rustls_cfg) = http_transport(tls.as_ref())?;
 
@@ -449,7 +439,7 @@ async fn serve(
         require_password = match &startup {
             StartupPassword::Set(_) => true,
             StartupPassword::Initialize { required, .. } => {
-                *required || (apply_rate_limit && password_configured)
+                *required || (!loopback && password_configured)
             }
         };
         if require_password {
@@ -478,39 +468,31 @@ async fn serve(
     // below consumes `app_state`. #119.
     let app_state_for_shutdown = app_state.clone();
     let workers = resolve_worker_count();
-    let tailscale = if !apply_rate_limit
-        && rustls_cfg.is_none()
-        && static_dir.is_some()
-        && TailscaleAccess::supported()
-    {
-        match TailscaleAccess::bind(&bamboo_home_dir).await {
-            Ok((listener, access)) => {
-                listeners.push(listener);
-                Some(access)
+    let tailscale =
+        if loopback && rustls_cfg.is_none() && static_dir.is_some() && TailscaleAccess::supported()
+        {
+            match TailscaleAccess::bind(&bamboo_home_dir).await {
+                Ok((listener, access)) => {
+                    listeners.push(listener);
+                    Some(access)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Tailscale ingress unavailable");
+                    None
+                }
             }
-            Err(error) => {
-                tracing::warn!(%error, "Tailscale ingress unavailable");
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let tailscale_for_factory = tailscale.clone();
 
     // All workers must share a single per-IP budget.
     let rate_limiter = production_rate_limiter(require_password && static_dir.is_some());
-    let bind_for_cors = bind.to_owned();
+    let bind_addr = bind.to_owned();
     let app_factory = move || {
-        let mut app = network_app(
-            &app_state,
-            &rate_limiter,
-            apply_rate_limit,
-            &bind_for_cors,
-            port,
-        )
-        .wrap(actix_web::middleware::from_fn(restrict_ingress))
-        .configure(|cfg| configure_routes_with_frontend(cfg, static_dir.as_deref()));
+        let mut app = network_app(&app_state, &rate_limiter, &bind_addr, port)
+            .wrap(actix_web::middleware::from_fn(restrict_ingress))
+            .configure(|cfg| configure_routes_with_frontend(cfg, static_dir.as_deref()));
 
         if require_password {
             app = app.app_data(RequireAccessPassword);

@@ -10,8 +10,7 @@ use super::listeners::{build_resolved_listeners, DEFAULT_WORKER_COUNT};
 use super::tls::http_transport;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_rate_limiter, configure_body_limits, is_loopback_bind,
-    require_limiter_for_nonloopback,
+    build_cors, build_rate_limiter, configure_body_limits, require_limiter_for_nonloopback,
 };
 use crate::routes::configure_routes;
 use bamboo_config::TlsConfig;
@@ -111,8 +110,9 @@ impl WebService {
             return Err("Web service is already running".to_string());
         }
 
-        let apply_rate_limit = static_dir.is_some() && !is_loopback_bind(bind);
-        require_limiter_for_nonloopback(bind, apply_rate_limit)?;
+        if static_dir.is_none() {
+            require_limiter_for_nonloopback(bind, false)?;
+        }
         self.port = port;
         let static_dir = static_dir
             .as_deref()
@@ -130,15 +130,9 @@ impl WebService {
         let listeners = build_resolved_listeners(bind, port)?;
         let server = if let Some((dir, rate_limiter)) = frontend {
             let factory = move || {
-                network_app(
-                    &app_state,
-                    &rate_limiter,
-                    apply_rate_limit,
-                    &bind_addr,
-                    port,
-                )
-                .configure(configure_routes)
-                .service(static_files(&dir))
+                network_app(&app_state, &rate_limiter, &bind_addr, port)
+                    .configure(configure_routes)
+                    .service(static_files(&dir))
             };
             build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
         } else {
