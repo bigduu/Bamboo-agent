@@ -33,10 +33,10 @@ pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, 
         }
         models.push(Model {
             id,
-            object: "model".to_string(),
+            object: "model",
             created: 1626777600,
             owned_by: entry.reference.provider,
-            supported_endpoint_types: vec!["openai".to_string()],
+            supported_endpoint_types: ["openai"],
         });
     }
 
@@ -44,7 +44,7 @@ pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, 
 
     Ok(HttpResponse::Ok().json(ListModelsResponse {
         success: true,
-        object: "list".to_string(),
+        object: "list",
         data: models,
         bamboo_vision_model,
     }))

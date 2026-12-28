@@ -5,7 +5,7 @@ use std::collections::HashMap;
 #[derive(Debug, Serialize)]
 pub(super) struct ListModelsResponse {
     pub(super) success: bool,
-    pub(super) object: String,
+    pub(super) object: &'static str,
     pub(super) data: Vec<Model>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bamboo_vision_model: Option<String>,
@@ -14,10 +14,10 @@ pub(super) struct ListModelsResponse {
 #[derive(Debug, Serialize)]
 pub(super) struct Model {
     pub(super) id: String,
-    pub(super) object: String,
+    pub(super) object: &'static str,
     pub(super) created: u64,
     pub(super) owned_by: String,
-    pub(super) supported_endpoint_types: Vec<String>,
+    pub(super) supported_endpoint_types: [&'static str; 1],
 }
 
 // ============================================================================
@@ -247,13 +247,13 @@ mod tests {
         let response = ListModelsResponse {
             bamboo_vision_model: None,
             success: true,
-            object: "list".to_string(),
+            object: "list",
             data: vec![Model {
                 id: "gpt-4".to_string(),
-                object: "model".to_string(),
+                object: "model",
                 created: 1234567890,
                 owned_by: "openai".to_string(),
-                supported_endpoint_types: vec!["chat".to_string()],
+                supported_endpoint_types: ["chat"],
             }],
         };
 
