@@ -79,6 +79,9 @@ pub enum AppError {
     #[error(transparent)]
     LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
 
+    #[error("Internal server error: MCP runtime initialization failed before commit; retaining last-known-good generation")]
+    McpInitializationFailed,
+
     #[error("Internal server error: {0}")]
     InternalError(#[from] anyhow::Error),
 
@@ -183,6 +186,10 @@ impl AppError {
                 (StatusCode::GONE, Some("provider_create_operation_gone"))
             }
             Self::LegacyCredential(error) => (StatusCode::SERVICE_UNAVAILABLE, Some(error.code())),
+            Self::McpInitializationFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("mcp_initialization_failed"),
+            ),
             Self::InternalError(_) | Self::StorageError(_) | Self::SerializationError(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, None)
             }
@@ -380,6 +387,12 @@ mod tests {
                 503,
                 "legacy proxy authentication is invalid",
                 Some("invalid_legacy_proxy_auth"),
+            ),
+            (
+                McpInitializationFailed,
+                500,
+                "Internal server error: MCP runtime initialization failed before commit; retaining last-known-good generation",
+                Some("mcp_initialization_failed"),
             ),
             (
                 InternalError(anyhow::anyhow!("Something went wrong")),
