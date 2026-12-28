@@ -788,6 +788,20 @@ fn child_final_assistant_text(child: &Session) -> Option<String> {
 // Legacy read_activation receipts predate the dispatch fingerprint check.
 pub(crate) const READ_ACTIVATION: &str = "direct_read_activation";
 
+/// Diagnostic projection of an admitted outcome, independent of its prose.
+pub(crate) fn admitted_child_report(parent: &Session, row: &Message) -> Option<(String, bool)> {
+    let SessionMessageBody::ChildOutcome(body) = parent_work::admitted_outcome(parent, row)?.body
+    else {
+        return None;
+    };
+    let meta = row.metadata.as_ref()?;
+    if meta["child_session_id"] != body.child_session_id || meta["child_status"] != body.status {
+        return None;
+    }
+    let complete = body.status == "completed" && meta["child_final_response_included"] == true;
+    Some((body.child_session_id, complete))
+}
+
 fn completed_child_notice(
     parent: &Session,
     child: Option<&Session>,

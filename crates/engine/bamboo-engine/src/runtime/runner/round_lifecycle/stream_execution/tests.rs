@@ -35,6 +35,7 @@ mod input_ownership;
 mod lesson_exposure;
 mod selected_root_prefix;
 mod task_snapshot_position;
+mod team_timing;
 
 #[tokio::test]
 async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
