@@ -15,6 +15,7 @@ use actix_web::{body, web};
 use bamboo_agent_core::storage::Storage as _;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
+use bamboo_engine::session_app::child_session::{review_delivery, ReviewDelivery};
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
 use bamboo_server::handlers::agent::plugin::HeadlessDiscovery;
@@ -390,6 +391,21 @@ async fn execute(
             terminal.termination = Some(RunStatus::Cancelled);
             return Err("run cancelled before execution".into());
         }
+        let boot_started = Instant::now();
+        let owns_host = state.is_none();
+        let builtin_team = owns_host
+            && args.session.is_none()
+            && args.project_id.is_none()
+            && args.skill_mode.is_none()
+            && args.protect_workspace_originals.is_none()
+            && bamboo_engine::session_app::child_session::builtin_read_team(&args.prompt);
+        // Initialize the bundled tokenizer concurrently with storage, skills
+        // and local service setup. The ordinary first count shares its OnceLock.
+        let _preload = builtin_team.then(|| {
+            tokio::task::spawn_blocking(
+                bamboo_engine::session_app::child_session::prepare_read_team,
+            )
+        });
         let (state, discovery) = match state {
             Some(state) => (state, None),
             None => {
@@ -399,11 +415,15 @@ async fn execute(
                 (web::Data::new(state), Some(discovery))
             }
         };
-        let owns_host = discovery.is_some();
+        if owns_host {
+            tracing::debug!(target: "bamboo.team_timing", phase = "host_boot",
+                elapsed_us = boot_started.elapsed().as_micros() as u64, "Headless host ready");
+        }
         let result = Box::pin(run_session(
             args,
             state.clone(),
             discovery,
+            builtin_team,
             output,
             &mut terminal,
             control,
@@ -469,14 +489,23 @@ async fn before_stop<T>(
     }
 }
 
+// Production exposes the same SessionStoreV2 as both the typed store
+// and the Storage trait object. Its full commit already maintains the
+// index. Keep the mirror write for hosts with genuinely distinct stores.
+fn separate_session_index(state: &AppState) -> bool {
+    !std::ptr::addr_eq(state.storage.as_ref(), state.session_store.as_ref())
+}
+
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
     discovery: Option<HeadlessDiscovery>,
+    builtin_team: bool,
     output: OutputMode,
     terminal: &mut StreamResult,
     control: &RunControl,
 ) -> Result<(), String> {
+    let setup_started = Instant::now();
     // Admit explicit CLI intent before creating/changing a session. A selected
     // provider without a default model is an error, not parent inheritance.
     terminal.enter(RunStage::ModelResolution);
@@ -529,6 +558,7 @@ async fn run_session(
     }
 
     // ---- session: continue or create ----
+    let mut fresh_team = None;
     let session_id = match &args.session {
         Some(id) => {
             let existing = state
@@ -651,16 +681,29 @@ async fn run_session(
                 session.workspace = Some(display);
             }
             let id = session.id.clone();
-            state
-                .storage
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("save session: {e}"))?;
-            state
-                .session_store
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("index session: {e}"))?;
+            // No live actor or external index can see this fresh CLI root yet.
+            // Make its first durable snapshot include the admitted user prompt,
+            // permission mode and model. Recovery still needs a saved owner.
+            if builtin_team
+                && args.recovery_dir.is_none()
+                && terminal.artifacts.is_none()
+                && !separate_session_index(&state)
+            {
+                fresh_team = Some(Box::new(session));
+            } else {
+                state
+                    .storage
+                    .save_session(&session)
+                    .await
+                    .map_err(|e| format!("save session: {e}"))?;
+                if separate_session_index(&state) {
+                    state
+                        .session_store
+                        .save_session(&session)
+                        .await
+                        .map_err(|e| format!("index session: {e}"))?;
+                }
+            }
             id
         }
     };
@@ -723,12 +766,15 @@ async fn run_session(
     // and later reopened interactively correctly resets to the human-present
     // posture instead of staying sticky-true.
     {
-        let mut session = state
-            .storage
-            .load_session(&session_id)
-            .await
-            .map_err(|e| format!("load session: {e}"))?
-            .ok_or_else(|| "session vanished".to_string())?;
+        let mut session = match fresh_team {
+            Some(session) => *session,
+            None => state
+                .storage
+                .load_session(&session_id)
+                .await
+                .map_err(|e| format!("load session: {e}"))?
+                .ok_or_else(|| "session vanished".to_string())?,
+        };
         originals = originals::prepare(
             &args,
             &session,
@@ -803,7 +849,9 @@ async fn run_session(
                 .save_session(&session)
                 .await
                 .map_err(|e| format!("save session: {e}"))?;
-            let _ = state.session_store.save_session(&session).await;
+            if separate_session_index(&state) {
+                let _ = state.session_store.save_session(&session).await;
+            }
         }
         if let Some(artifacts) = terminal.artifacts.as_mut() {
             let permission_mode = state
@@ -921,6 +969,8 @@ async fn run_session(
     // intentionally NOT exposed as CLI flags: `ExecuteRequest` has no fields
     // for them today, and adding flags with no server-side effect would be
     // inventing behavior the API doesn't back.
+    let setup_elapsed = setup_started.elapsed();
+    let admission_started = Instant::now();
     terminal.enter(RunStage::Execute);
     let admission = Box::pin(handle_execute(
         data.clone(),
@@ -968,6 +1018,9 @@ async fn run_session(
             None
         }
     };
+    tracing::debug!(target: "bamboo.team_timing", phase = "headless_dispatch",
+        setup_us = setup_elapsed.as_micros() as u64,
+        admission_us = admission_started.elapsed().as_micros() as u64, "Initial execution requested");
     // Retain this runner's receipt if a follow-on activation replaces the
     // live runner before the execution tree becomes quiescent.
     let runner = if let Some(response) =
@@ -1003,6 +1056,7 @@ async fn run_session(
     let mut streamed_tokens = false;
     let mut reasoning_progress = ReasoningProgress::default();
 
+    let mut checked_stranded_review = false;
     'run: loop {
         let mut saw_terminal = false;
         let mut last_event = Instant::now();
@@ -1010,7 +1064,22 @@ async fn run_session(
         let started = Instant::now();
 
         loop {
+            // The terminal event and the last runner's release can arrive
+            // in either order. Recheck after both, without a polling delay.
+            if builtin_team
+                && saw_terminal
+                && stopping_since.is_none()
+                && last_event.elapsed() <= Duration::from_millis(1200)
+                && !invocation.active()
+                && events.is_empty()
+                && settled_team_reply(&data, &session_id).await
+                && events.is_empty()
+                && !invocation.active()
+            {
+                break;
+            }
             tokio::select! {
+                _ = invocation.runner_retired(), if builtin_team && saw_terminal && stopping_since.is_none() => {}
                 expired = &mut stop, if stopping_since.is_none() => {
                     timed_out = expired;
                     cancelled = true;
@@ -1096,6 +1165,16 @@ async fn run_session(
                         && !invocation.active()
                         && tree_quiescent(&data, &session_id).await
                     {
+                        if builtin_team && !checked_stranded_review && events.is_empty() {
+                            checked_stranded_review = true;
+                            if data.child_completion_coordinator.recover_headless_review(&session_id).await {
+                                last_event = Instant::now();
+                                continue;
+                            }
+                        }
+                        if builtin_team && (!events.is_empty() || invocation.active()) {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -1187,6 +1266,14 @@ async fn run_session(
     let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
     if paused {
         exit = Err("run paused for input or approval in the saved session".into());
+    }
+
+    if builtin_team && exit.is_ok() && !paused && !cancelled {
+        if let Some(ReviewDelivery::Pending | ReviewDelivery::Ready) =
+            final_session.as_ref().and_then(review_delivery)
+        {
+            exit = Err("team_delivery: original member update is not acknowledged".into());
+        }
     }
 
     // Finish once per invocation, after any in-process approval resumes.
@@ -1295,6 +1382,61 @@ mod model_routing_tests;
 #[cfg(all(test, unix))]
 #[path = "headless_quiet_exec_tests.rs"]
 mod quiet_exec_tests;
+
+fn team_reply_saved(session: &Session) -> bool {
+    session.last_run_status().as_deref() == Some("completed")
+        && !matches!(
+            review_delivery(session),
+            Some(ReviewDelivery::Pending | ReviewDelivery::Ready)
+        )
+        && !session.has_runtime_wait()
+        && session.last_run_error().is_none()
+        && session.messages.last().is_some_and(|m| {
+            m.role == Role::Assistant
+                && m.phase
+                    .as_ref()
+                    .is_none_or(|phase| phase.as_str() == "final_answer")
+                && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && !m.content.trim().is_empty()
+                && !m
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta["output_truncated"] == true)
+        })
+}
+
+async fn settled_team_reply(state: &AppState, session_id: &str) -> bool {
+    use bamboo_server::app_state::AgentStatus;
+    let Some(run) = state
+        .agent_runners
+        .read()
+        .await
+        .get(session_id)
+        .filter(|r| matches!(r.status, AgentStatus::Completed))
+        .map(|r| r.run_id.clone())
+    else {
+        return false;
+    };
+    let Ok(Some(saved)) = state.storage.load_session(session_id).await else {
+        return false;
+    };
+    if !team_reply_saved(&saved) || saved.host_run_id().is_some_and(|id| id != run) {
+        return false;
+    }
+    let Ok(children) = state.storage.list_child_run_statuses(session_id).await else {
+        return false;
+    };
+    children.len() == 2
+        && children
+            .iter()
+            .all(|(_, status)| status.as_deref() == Some("completed"))
+        && state
+            .agent_runners
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|r| r.run_id == run && matches!(r.status, AgentStatus::Completed))
+}
 
 /// The tree is done when the root runner is not running, the root is not
 /// suspended waiting for children, and no child runner is still running.
@@ -1778,4 +1920,29 @@ mod tests {
         let err = validate_timeout_secs(Some(0)).unwrap_err();
         assert!(err.contains("--timeout"), "got: {err}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn early_team_exit_requires_a_durable_complete_final_reply() {
+    let mut root = Session::new("root", "model");
+    root.add_message(Message::user("test"));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::assistant("answer", None));
+    assert!(!team_reply_saved(&root));
+    root.set_last_run_status("completed");
+    assert!(team_reply_saved(&root));
+    root.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
+    assert!(!team_reply_saved(&root));
+    root.metadata.remove("runtime.suspend_reason");
+    root.messages.last_mut().unwrap().metadata =
+        Some(serde_json::json!({"output_truncated": true}));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::assistant("", None));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::user("next"));
+    assert!(!team_reply_saved(&root));
 }

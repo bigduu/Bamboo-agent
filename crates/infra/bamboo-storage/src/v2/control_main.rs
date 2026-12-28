@@ -351,6 +351,9 @@ pub(super) struct ProofCache(Arc<arc_swap::ArcSwapOption<CheckedMain>>);
 pub(super) enum ProofView {
     Snapshot,
     Fields,
+    /// A Child writer never reconciles a transcript from its fence check.
+    /// Retain the exact physical evidence, without a duplicate hydrated copy.
+    CheckOnly,
 }
 
 impl CheckedMain {
@@ -455,7 +458,7 @@ impl ProofCache {
         let prior = self.0.load_full().filter(|e| e.path == path);
         if let Some(entry) = prior.as_ref() {
             let bytes = match view {
-                ProofView::Fields => Some(entry.fields.as_slice()),
+                ProofView::Fields | ProofView::CheckOnly => Some(entry.fields.as_slice()),
                 ProofView::Snapshot => entry.snapshot(),
             };
             if let Some(bytes) = bytes.filter(|_| entry.matches(&raw)) {
@@ -513,12 +516,14 @@ impl ProofCache {
             .iter()
             .map(|log| log.layout_weight())
             .sum::<Option<usize>>();
-        let full = layout.and_then(|rows| {
-            reserve(
-                base.saturating_add(rows)
-                    .saturating_add(hydrated.as_ref().map_or(0, Vec::capacity)),
-            )
-        });
+        let full = layout
+            .filter(|_| !matches!(view, ProofView::CheckOnly))
+            .and_then(|rows| {
+                reserve(
+                    base.saturating_add(rows)
+                        .saturating_add(hydrated.as_ref().map_or(0, Vec::capacity)),
+                )
+            });
         let (snapshot, permit) = if let Some(permit) = full {
             (
                 hydrated.map_or(Snapshot::Inline, Snapshot::Hydrated),
@@ -637,6 +642,17 @@ fn read_with_watch(
         }
         _ => validated(&key.0, &mut open(&key.0, reader)?, reader).map(Arc::new),
     }
+}
+
+/// Admission needs the entire validated generation for both identity and
+/// execution. A cached projection can never supply its transcript.
+pub(super) async fn read_full(path: &Path) -> io::Result<Vec<u8>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut file = open(&path, Reader::Control)?;
+        validated(&path, &mut file, Reader::Control)
+    })
+    .await?
 }
 
 pub(super) async fn read(path: &Path) -> io::Result<Arc<Vec<u8>>> {

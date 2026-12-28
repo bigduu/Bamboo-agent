@@ -343,7 +343,16 @@ async fn execute_and_apply_single_tool_call(
         );
     }
     let checkpointed_failure =
-        checkpointed_argument_failure(&state.checkpointed_failed_arguments, tool_call);
+        checkpointed_argument_failure(&state.checkpointed_failed_arguments, tool_call).or_else(
+            || {
+                crate::session_app::child_session::team_review::rejection(
+                    session,
+                    admitted_execution_name.as_deref(),
+                    &tool_call.function.arguments,
+                )
+                .map(per_call::ToolExecutionOutcome::rejected_before_dispatch)
+            },
+        );
     let suppressed = (checkpointed_failure.is_none() && quiet_tracking_active)
         .then(|| {
             policy_guard
@@ -990,6 +999,10 @@ async fn execute_round_tool_calls_inner(
                 if policy_guard
                     .check_before_execution_for_name(call, pending.len(), admitted.as_deref())
                     .is_err()
+                    // Persist each dispatch receipt before validating the next
+                    // label. The actual background workers still run in parallel.
+                    || (admitted.as_deref() == Some("SubAgent")
+                        && crate::session_app::child_session::team_review::Review::current(session).is_some())
                     || (admitted.as_deref() == Some("write_stdin")
                         && no_progress::quiet_poll_guard_active(session, runtime_state, config))
                     || (session_flags.plan_read_only

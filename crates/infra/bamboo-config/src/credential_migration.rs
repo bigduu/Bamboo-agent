@@ -1708,20 +1708,7 @@ fn install_section_split_migration_locked_inner(
         None,
         &mut staged,
     )?;
-    for file in &plan.files {
-        stage_file(
-            &stage_dir,
-            &backup_dir,
-            file.name,
-            &file.candidate,
-            file.original_present.then_some(file.original.as_slice()),
-            false,
-            Some(file.revision),
-            InstallMode::Migration,
-            None,
-            &mut staged,
-        )?;
-    }
+    stage_sections(&stage_dir, &backup_dir, &plan.files, &mut staged)?;
     if let Some(compound) = plan.credential_plan.as_ref() {
         for cleanup in &compound.legacy_cleanups {
             let original = match &cleanup.original {
@@ -1850,6 +1837,65 @@ fn install_section_split_migration_locked_inner(
         activated: true,
         resumed,
     })
+}
+
+// The validated plan contains distinct filenames. Only stage *new* sections
+// concurrently in the private, uncommitted transaction. Keep backup encryption
+// on the migration thread, preserve manifest order and wait for every writer
+// before the directory sync and journal. Installation remains serialized.
+fn stage_sections(
+    stage: &Path,
+    backup: &Path,
+    files: &[crate::section_facade::PlannedSectionFile],
+    staged: &mut Vec<StagedFile>,
+) -> ConfigStoreResult<()> {
+    let write = |chunk: &[crate::section_facade::PlannedSectionFile]| {
+        let mut entries = Vec::with_capacity(chunk.len());
+        for file in chunk {
+            stage_file(
+                stage,
+                backup,
+                file.name,
+                &file.candidate,
+                file.original_present.then_some(file.original.as_slice()),
+                false,
+                Some(file.revision),
+                InstallMode::Migration,
+                None,
+                &mut entries,
+            )?;
+        }
+        Ok::<_, ConfigStoreError>(entries)
+    };
+    for group in files.chunk_by(|a, b| a.original_present == b.original_present) {
+        if group[0].original_present || group.len() < 4 {
+            staged.extend(write(group)?);
+            continue;
+        }
+        std::thread::scope(|scope| {
+            let mut chunks = group.chunks(group.len().div_ceil(4));
+            let first = chunks.next().expect("non-empty section group");
+            let workers: Vec<_> = chunks
+                .map(|part| {
+                    (
+                        part,
+                        std::thread::Builder::new().spawn_scoped(scope, move || write(part)),
+                    )
+                })
+                .collect();
+            staged.extend(write(first)?);
+            for (part, worker) in workers {
+                staged.extend(match worker {
+                    Ok(handle) => handle
+                        .join()
+                        .map_err(|_| std::io::Error::other("section staging worker panicked"))??,
+                    Err(_) => write(part)?,
+                });
+            }
+            Ok::<_, ConfigStoreError>(())
+        })?;
+    }
+    Ok(())
 }
 
 fn validate_section_split_plan(
@@ -9382,9 +9428,27 @@ fn stage_file(
     expected_revision: Option<u64>,
     staged: &mut Vec<StagedFile>,
 ) -> ConfigStoreResult<()> {
-    AtomicFileStore::new(stage_dir.join(name))
-        .sensitive(sensitive)
-        .write_bytes_without_backup(candidate)?;
+    if !sensitive && original.is_none() && install_mode == InstallMode::Migration {
+        // A private, new migration candidate has no readers or earlier
+        // contents. Create exclusively and sync the bytes. All staging paths
+        // sync the entire directory after the writers finish and before the
+        // journal can reference it. Never use this for live config installs.
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(stage_dir.join(name))?;
+        output.write_all(candidate)?;
+        output.sync_all()?;
+    } else {
+        AtomicFileStore::new(stage_dir.join(name))
+            .sensitive(sensitive)
+            .write_bytes_without_backup(candidate)?;
+    }
     if let Some(original) = original {
         let plaintext = std::str::from_utf8(original).map_err(|_| {
             ConfigStoreError::Validation("migration backup source is not valid UTF-8".to_string())
@@ -17861,6 +17925,37 @@ mod tests {
         projection
             .into_migration_plan(data_dir, source_hashes)
             .unwrap()
+    }
+
+    #[test]
+    fn section_staging_keeps_order_and_waits_for_private_writes_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = default_section_split_plan(dir.path());
+        let files: Vec<_> = plan
+            .files
+            .into_iter()
+            .filter(|f| !f.original_present)
+            .collect();
+        assert!(files.len() >= 4);
+        let backup = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        stage_sections(stage.path(), backup.path(), &files, &mut entries).unwrap();
+        assert_eq!(entries.len(), files.len());
+        for (f, e) in files.iter().zip(entries) {
+            assert_eq!(f.name, e.name);
+            assert_eq!(
+                std::fs::read(stage.path().join(f.name)).unwrap(),
+                f.candidate
+            );
+        }
+        let broken = tempfile::tempdir().unwrap();
+        let collision = broken.path().join(files[0].name);
+        std::fs::write(&collision, b"previous").unwrap();
+        assert!(stage_sections(broken.path(), backup.path(), &files, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read(collision).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(backup.path()).unwrap().count(), 0);
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
     }
 
     #[test]

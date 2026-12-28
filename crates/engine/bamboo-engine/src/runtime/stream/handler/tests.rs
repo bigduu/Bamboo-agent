@@ -1747,6 +1747,10 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
         ("short", 2_399, 30_000, false),
         ("replacement", 5_000, 5_000, false),
         ("configured_limit", 90_000, 30_000, true),
+        ("member", 90_000, 15_000, true),
+        ("member_short", 6_400, 3_000, true),
+        ("member_retry", 90_000, 30_000, false),
+        ("member_barrier", 90_000, 30_000, false),
         ("metadata", 10_400, 10_400, false),
         ("metadata_configured", 90_000, 30_000, false),
         ("started", 10_400, 9_000, false),
@@ -1754,10 +1758,15 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
     ] {
         let mut context = timeout_context(40, 30, 9);
         context.managed_response_established();
-        context.stage_initial_reasoning = case != "replacement";
-        context.allocate_private_wait(Duration::from_millis(available), backoff);
+        context.stage_initial_reasoning = !matches!(case, "replacement" | "member_retry");
+        context.allocate_private_wait(
+            Duration::from_millis(available),
+            backoff,
+            case.starts_with("member")
+                .then_some(Duration::from_secs(15)),
+        );
         let first = match case {
-            "metadata" | "metadata_configured" => {
+            "metadata" | "metadata_configured" | "member_barrier" => {
                 Some(LLMChunk::ReasoningSignature("protected".into()))
             }
             "started" => Some(LLMChunk::ReasoningToken("productive".into())),
@@ -1807,13 +1816,117 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn direct_read_watchdog_only_replaces_unissued_private_progress() {
+    for (case, expected, eligible) in [
+        ("private", 15, true),
+        ("short_idle", 6, true),
+        ("private_tool", 15, true),
+        ("dispatch_parent", 15, true),
+        ("dispatch_parent_replacement", 40, false),
+        ("private_transport", 15, true),
+        ("continued", 25, true),
+        ("visible", 40, false),
+        ("signature", 40, false),
+        ("replacement", 40, false),
+        ("ordinary", 40, false),
+    ] {
+        let mut context = timeout_context(60, 50, if case == "short_idle" { 6 } else { 40 });
+        context.managed_response_established();
+        let parent = case.starts_with("dispatch_parent");
+        context.stage_initial_reasoning = !case.ends_with("replacement");
+        context.allocate_private_wait(
+            Duration::from_secs(90),
+            Duration::from_millis(400),
+            (case != "ordinary" && !parent).then_some(Duration::from_secs(15)),
+        );
+        if parent {
+            let original_wait = context.first_semantic_wait(true);
+            context.cap_staged_idle(Duration::from_secs(15));
+            assert_eq!(context.first_semantic_wait(true), original_wait);
+            assert!(original_wait > Duration::from_secs(15));
+            assert_eq!(context.semantic_idle_wait(false), Duration::from_secs(40));
+        }
+        let mut frames = vec![(0, LLMChunk::ReasoningToken("staged".into()))];
+        match case {
+            "private_tool" => frames.push((
+                0,
+                LLMChunk::ToolCallsIndexed(vec![(
+                    0,
+                    ToolCall {
+                        id: "call".into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "Read".into(),
+                            arguments: "{\"file".into(),
+                        },
+                    },
+                )]),
+            )),
+            "continued" => frames.push((10, LLMChunk::ReasoningToken("progress".into()))),
+            "visible" => frames.push((0, LLMChunk::Token("visible".into()))),
+            "signature" => frames.push((0, LLMChunk::ReasoningSignature("protected".into()))),
+            _ => {}
+        }
+        let prefix = stream::iter(frames).then(|(delay, frame)| async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            Ok(frame)
+        });
+        let pending = stream::repeat(()).then(move |_| async move {
+            if case != "private_transport" {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(LLMChunk::TransportActivity)
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let start = tokio::time::Instant::now();
+        let failure = super::consume_llm_stream_for_round(
+            Box::pin(prefix.chain(pending)),
+            Some(&tx),
+            &CancellationToken::new(),
+            "watchdog",
+            &context,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(expected), "{case}");
+        assert_eq!(
+            failure.partial_output.private_stream_retry.is_ok(),
+            eligible,
+            "{case}"
+        );
+        let AgentError::StreamTimeout(timeout) = failure.error else {
+            panic!("{case}")
+        };
+        assert!(timeout.semantic_output_started());
+        assert!(!timeout.retry_safe(), "never a generic turn retry");
+        if eligible {
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    matches!(event, AgentEvent::ReasoningToken { content } if content.is_empty())
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn headless_stream_disconnect_signature_releases_reserved_wait_for_original_stream() {
     // A barrier can also arrive exactly when the split timer becomes ready.
     for at in [0, 5] {
         let mut context = timeout_context(40, 30, 9);
         context.managed_response_established();
         context.stage_initial_reasoning = true;
-        context.allocate_private_wait(Duration::from_millis(10_400), Duration::from_millis(400));
+        context.allocate_private_wait(
+            Duration::from_millis(10_400),
+            Duration::from_millis(400),
+            None,
+        );
         let original = stream::iter([
             (at, LLMChunk::ReasoningSignature("protected".into())),
             (6 - at, LLMChunk::Token("valid".into())),

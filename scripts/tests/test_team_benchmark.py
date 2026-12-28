@@ -16,8 +16,10 @@ from urllib.request import Request, urlopen
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 import team_benchmark as bench
+from team_evidence import all_observed, digest, handoff, report_status, root_notices
 from team_gateway import Meter, usage
 from team_tasks import fixture, schedule
+from team_history_benchmark import series
 
 sys.path.pop(0)
 
@@ -100,6 +102,71 @@ emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_t
 
 
 class TeamBenchmark(unittest.TestCase):
+    def test_history_positions_rotate_each_kind_without_reusing_inputs(self):
+        groups = [series(30 + i * 3, i) for i in range(3)]
+        self.assertEqual(len({s for group in groups for s, _ in group}), 9)
+        for step in zip(*groups):
+            self.assertEqual({case for _, case in step}, {"clean_sum", "clean_join", "clean_reuse"})
+
+    def test_history_is_disposable_and_only_reopens_inside_one_series(self):
+        history = bench.TrialHistory()
+        with history:
+            with history.reopen() as first:
+                data = Path(first) / "data"
+                data.mkdir()
+            with history.reopen() as second:
+                self.assertTrue((Path(second) / "data").exists())
+        self.assertFalse(data.exists())
+        with self.assertRaises(RuntimeError):
+            history.reopen()
+
+    def test_history_survives_failure_before_session_creation(self):
+        def start(history, kind="sum", model="test"):
+            meter = Meter("https://provider.invalid", model, "upstream-only", 1)
+            return bench.trial(Path("unused"), kind, 1, model, meter, 10, history=history)
+
+        with bench.TrialHistory() as history, patch.object(bench.subprocess, "Popen") as cli:
+            cli.return_value.wait.return_value = 1
+            cli.return_value.poll.return_value = 1
+            for index in range(2):
+                row = start(history)
+                self.assertEqual((row["exit_code"], row["created_roots"]), (1, 0))
+                work = cli.call_args.kwargs["cwd"]
+                self.assertEqual(work.name, f"work-{index}")
+                self.assertFalse((work / "stale").exists())
+                (work / "stale").touch()
+            for kind, model in (("sum", "changed"), ("limit", "test")):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "configuration"):
+                    start(history, kind, model)
+            self.assertEqual(cli.call_count, 2)
+
+    def test_history_restores_one_local_provider_but_starts_fresh_accounting(self):
+        def meter():
+            return Meter("https://provider.invalid", "test", "upstream-only", 1)
+
+        with bench.TrialHistory() as history:
+            first, second = meter(), meter()
+            with history.listen(first) as endpoint:
+                index = first.reserve()
+                first.finish(index)
+                self.assertEqual(len(first.calls), 1)
+            with history.listen(second) as restarted:
+                self.assertEqual(endpoint, restarted)
+                self.assertEqual(first.token, second.token)
+                self.assertNotEqual(second.token, second.key)
+                self.assertFalse(second.calls)
+                other = second.reserve()
+                self.assertIsNotNone(other)
+                second.finish(other)
+            self.assertEqual(len(first.calls), 1)
+        self.assertIsNone(history.token)
+        with self.assertRaises(RuntimeError), history.listen(meter()):
+            pass
+        with history:
+            third = meter()
+            with history.listen(third):
+                self.assertNotEqual(first.token, third.token)
+
     def test_shared_archives_do_not_change_installation_timing(self):
         with patch.dict(os.environ, {
             "BAMBOO_PLUGIN_NPM_MIRROR": "npmmirror",
@@ -168,7 +235,7 @@ class TeamBenchmark(unittest.TestCase):
             cli.write_text("#!" + sys.executable + "\n" + FAKE + f"""
 assert os.environ["BAMBOO_PLUGIN_STARTUP"] == "eager"
 assert "BAMBOO_PLUGIN_NPM_MIRROR" not in os.environ
-assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
+assert os.getenv("BAMBOO_PLUGIN_OFFLINE") == ("1" if os.getenv("npm_config_offline") == "true" else None)
 marker = Path(os.environ["BAMBOO_PLUGIN_CACHE_DIR"]) / "observer"
 assert marker == Path({str(marker)!r})
 marker.parent.mkdir(parents=True, exist_ok=True)
@@ -437,6 +504,7 @@ with marker.open("a") as stream:
         bad = dict(row, seconds=1)
         report = bench.compare([dict(old=ok, new=bad), dict(old=ok, new=ok)])
         self.assertEqual(report["complete_usage_pairs"], 1)
+        self.assertEqual(report["evidence"]["new"]["handoff_verified"], {"unknown": 2})
         self.assertEqual(
             report["arms"]["new"],
             dict(passed=1, mean_seconds=5.5, both_passed_seconds=10, mean_tokens=4),
@@ -573,6 +641,44 @@ with marker.open("a") as stream:
 
                 verified = strict(FAKE)
                 self.assertTrue(verified["passed"] and verified["reports_verified"])
+                self.assertIsNone(verified["handoff_verified"])
+                self.assertTrue(verified["ownership"] and verified["dispatched_before_wait"])
+                with bench.TrialHistory() as history:
+                    for number in range(2):
+                        # Keep the invalid first report in the old data directory.
+                        source = FAKE.replace('"root"', f'"root-{number}"')
+                        if number:
+                            source = source.replace('data/"config.json"', 'data/"providers.json"')
+                        if not number:
+                            source = source.replace('"271" if', '"270" if')
+                        old.write_text("#!" + sys.executable + "\n" + source)
+                        row = bench.trial(
+                            old, "sum", 1, "test", Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4),
+                            10, require_reports=True, history=history,
+                        )
+                        self.assertEqual((row["previous_roots"], row["created_roots"]), (number, 1))
+                        self.assertEqual(row["reports_verified"], bool(number))
+                        self.assertEqual(row["requests"], 3)
+                        if number == 0:
+                            # Mimic the native sidecar layout and ensure a restart
+                            # does not recreate legacy provider credentials.
+                            cfg = Path(history.home) / "data" / "config.json"
+                            saved = cfg.read_text()
+                            cfg.with_name("providers.json").write_text(saved)
+                            cfg.write_text("{}")
+                        else:
+                            self.assertEqual(cfg.read_text(), "{}")
+                old.write_text("#!" + sys.executable + "\n" + FAKE)
+                unproven = bench.trial(
+                    old, "sum", 1, "test", Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4),
+                    10, require_handoff=True,
+                )
+                self.assertTrue(unproven["correct"] and unproven["reports_verified"])
+                self.assertFalse(unproven["passed"])
+                wrong = strict(FAKE.replace('"271" if', '"270" if'))
+                self.assertEqual(wrong["member_evidence"]["east.txt"]["final"], "values")
+                self.assertEqual(wrong["member_evidence"]["west.txt"]["final"], "exact")
+                self.assertFalse(wrong["passed"])
                 listing = strict(FAKE + """
 fn = dict(name="Read", arguments=dict(file_path="."))
 store(root/"session.json", messages=[
@@ -622,7 +728,7 @@ store(root/"session.json", messages=[
 assert os.getenv("BAMBOO_PLUGIN_STARTUP") == "background"
 assert os.getenv("BAMBOO_PLUGIN_CACHE_DIR") == "/shared"
 assert os.getenv("BAMBOO_PLUGIN_NPM_MIRROR") == "npmmirror"
-assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
+assert os.getenv("BAMBOO_PLUGIN_OFFLINE") == ("1" if os.getenv("npm_config_offline") == "true" else None)
 assert "禁止派出成员" in sys.argv[sys.argv.index("-p")+1]
 messages = []
 for name in ("east", "west"):
@@ -679,19 +785,23 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
     def test_fixture_paths_must_resolve_to_the_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp).resolve()
-            def reads(path):
+            def reads(path, *, root=False):
                 fn = dict(name="Read", arguments={"file_path": str(path)})
                 messages = [
                     dict(role="assistant", tool_calls=[dict(id="read", function=fn)]),
                     dict(role="tool", tool_call_id="read", tool_success=True, created_at="2026-01-01T00:00:00Z"),
                 ]
-                return bench.evidence(workspace, messages, workspace=workspace)[0]
+                return bench.evidence(workspace, messages, workspace=workspace, root=root)[0]
 
             with self.assertRaisesRegex(ValueError, "Missing Read path"):
                 reads("")
-            self.assertEqual(reads("."), {})
-            self.assertEqual(reads(workspace), {})
+            self.assertEqual(reads(".", root=True), {})
+            self.assertEqual(reads(workspace, root=True), {})
             self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
+            for directory in (workspace, "."):
+                with self.assertRaises(bench.FixtureDirectory) as reported:
+                    reads(directory)
+                self.assertEqual(reported.exception.reason, "workspace_directory")
             for path in ("other/east.txt", workspace.parent / "east.txt"):
                 with self.assertRaisesRegex(ValueError, "outside"):
                     reads(path)
@@ -708,5 +818,104 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 return {"role": "assistant", "created_at": at(minute), "content": text}
             reads = {"base.txt": bench.datetime.fromisoformat(at(0)), "delta.txt": bench.datetime.fromisoformat(at(4))}
             replies = [message(1, "incorrect"), message(3, "corrected"), message(5, "delta")]
-            self.assertEqual(bench.activation_reports(child, replies, reads), {"base.txt": "incorrect", "delta.txt": "delta"})
-            self.assertIsNone(bench.activation_reports(child, replies[1:], reads)["base.txt"])
+            def grade(items):
+                return bench.member_evidence(child, {}, items, reads, [], None, dict.fromkeys(reads, "delta"))
+            self.assertEqual(grade(replies)["base.txt"]["final"], "format")
+            self.assertEqual(grade(replies)["delta.txt"]["final"], "exact")
+            self.assertEqual(grade(replies[1:])["base.txt"]["final"], "missing")
+            corrected = [message(1, "incorrect"), message(1, "delta"), *replies[1:]]
+            self.assertEqual(grade(corrected)["base.txt"]["first"], "format")
+            self.assertEqual(grade(corrected)["base.txt"]["final"], "exact")
+
+    def test_member_value_format_empty_missing_and_ungraded_are_distinct(self):
+        for name, key, incorrect, malformed in (
+            ("east.txt", "12", "13", "013"),
+            ("rates.txt", "A=1,B=2", "A=1,B=3", "B=2,A=1"),
+            ("audit.txt", "A,C", "B,C", "C,C"),
+        ):
+            prefix = "EVIDENCE=" + name + ":"
+            expected = prefix + key
+            for value, label in (
+                (expected, "exact"), (prefix + incorrect, "values"), (prefix + malformed, "format"),
+                ("PRIVATE", "format"), ("  ", "empty"), (None, "unknown"),
+            ):
+                self.assertEqual(report_status(name, {"content": value}, expected), label)
+            self.assertEqual(report_status(name, None, expected), "missing")
+            self.assertEqual(report_status(name, {"content": expected}, None), "ungraded")
+
+    def test_completion_requires_matching_transcript_source_and_wire(self):
+        child = dict(id="child", created_at="birth")
+        reply = dict(id="reply", content="EVIDENCE=east.txt:271")
+        text = "Runtime notification: child session `child`\n\nChild final response:\n" + reply["content"]
+        source = dict(child_session_id="child", child_created_at="birth", activation_run_id="run",
+                      result_message_id="reply", status="completed", parent_session_id="parent")
+        envelope = dict(
+            id="event", target_session_id="parent", kind="child_outcome",
+            source=dict(type="runtime", subsystem="child_completion_coordinator"),
+            body=dict(type="child_outcome", child_session_id="child", status="completed",
+                      provider_message=dict(content=dict(text=text))),
+        )
+        meta = dict(runtime_kind="child_completion_resume", child_session_id="child",
+                    child_status="completed", child_final_response_included=True,
+                    session_message=envelope, child_completion_source=source)
+        notice = dict(role="user", content=text, id="event", metadata=meta)
+        answer = dict(role="assistant", content="final")
+        wire = {digest(text)}
+
+        def observe(messages, observed=wire):
+            return handoff("parent", child, reply, messages, observed)
+
+        self.assertEqual(observe([notice, answer]), dict(
+            projection="full", before_first_answer=True, in_root_request=True,
+        ))
+        self.assertFalse(observe([answer, notice])["before_first_answer"])
+        self.assertTrue(observe([dict(answer, phase="commentary"), notice, answer])["before_first_answer"])
+        self.assertFalse(observe([notice], set())["in_root_request"])
+        self.assertIsNone(observe([notice], None)["in_root_request"])
+        self.assertIsNone(observe([notice, notice])["in_root_request"])
+        self.assertIsNone(observe([dict(notice, metadata={})])["in_root_request"])
+        for key in ("result_message_id", "parent_session_id", "child_created_at", "child_session_id"):
+            stale = dict(meta, child_completion_source=dict(source, **{key: "stale"}))
+            self.assertEqual(observe([dict(notice, metadata=stale)])["projection"], "unknown")
+        reply["content"] = "EVIDENCE=east.txt:27"
+        self.assertEqual(observe([notice])["projection"], "unknown")
+        quoted = "Runtime notification: child session `child`\n\n" + json.dumps(
+            {"host_observation": {}, "untrusted_text": reply["content"]}
+        )
+        notice["content"] = quoted
+        envelope["body"]["provider_message"]["content"]["text"] = quoted
+        self.assertEqual(observe([notice], {digest(quoted)})["projection"], "full")
+        meta["child_final_response_included"] = False
+        self.assertEqual(observe([notice])["projection"], "not_full")
+        self.assertIsNone(all_observed([True, None]))
+        self.assertFalse(all_observed([None, False]))
+        self.assertTrue(all_observed([True, True]))
+
+    def test_request_match_ignores_child_auxiliary_and_unrelated_text(self):
+        prompt = "Root prompt"
+        text = "Runtime notification: child session `child` PRIVATE"
+        query = dict(tools=[{}], messages=[dict(role="user", content=s) for s in (prompt, text)])
+        self.assertEqual(root_notices(query, prompt), {digest(text)})
+        self.assertIsNone(root_notices(dict(query, tools=[]), prompt))
+        self.assertIsNone(root_notices(query, "other"))
+        query["messages"][1]["role"] = "assistant"
+        self.assertEqual(root_notices(query, prompt), set())
+        query["messages"].append(dict(role="user", content="Delegated child assignment\n" + text))
+        self.assertIsNone(root_notices(query, prompt))
+
+    def test_last_root_request_supersedes_earlier_proof_without_exporting_it(self):
+        meter = Meter("http://localhost", "test", "key", 4)
+        meter.root_prompt = "Root prompt"
+        user = dict(role="user", content=meter.root_prompt)
+        notice = dict(role="user", content="Runtime notification: child session `child` PRIVATE")
+        first = meter.reserve(dict(tools=[{}], messages=[user, notice]))
+        final = meter.reserve(dict(tools=[{}], messages=[user]))
+        auxiliary = meter.reserve()
+        meter.observe(auxiliary, status=200)
+        meter.observe(first, status=200)
+        self.assertIsNone(meter.snapshot().root_notices)
+        meter.observe(final, status=200)
+        self.assertEqual(meter.snapshot().root_notices, set())
+        row = bench.score(None, [], "sum", [], [], False, meter.snapshot())
+        self.assertNotIn("PRIVATE", json.dumps(row))
+        self.assertNotIn("root_notices", row)

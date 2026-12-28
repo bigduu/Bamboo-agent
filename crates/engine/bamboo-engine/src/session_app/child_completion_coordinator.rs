@@ -18,6 +18,7 @@ use bamboo_domain::{
     SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
 };
 
+use super::child_result_frame::{RESULT_END, RESULT_GUARD};
 use crate::app_context::AgentSessionContext;
 use crate::execution::agent_spawn::spawn_session_execution_with_title_generation;
 use crate::execution::child_completion::{
@@ -106,7 +107,7 @@ use child_completion_recovery::{
     ReleasedWaitEvidence,
 };
 pub(crate) use parent_work::{
-    explicit_pair_wait, ready_ids, released_member_event,
+    admitted_outcome, explicit_pair_wait, ready_ids, released_member_event,
     MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
     PARENT_WORK_CONSIDERED,
 };
@@ -176,6 +177,66 @@ fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState)
     }
 }
 
+fn inbox_gate_closed(latest: &Session) -> bool {
+    latest.is_parked_for_planned_update()
+        || latest.has_pending_question()
+        || is_local_chat_delegation_parent(latest)
+        || latest
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+}
+
+/// The child-wait CAS can have already opened the reasoning gate. In that
+/// case a second full save would change only updated_at. Use a fresh strict
+/// execution snapshot, never the earlier callback's session or cached history.
+async fn settled_inbox_parent(
+    persistence: &LockedSessionStore,
+    id: &str,
+) -> std::io::Result<Option<Session>> {
+    let _guard = persistence.acquire_lock(id).await;
+    let Some(parent) = persistence
+        .storage()
+        .load_execution_admission_snapshot(id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if parent.id != id
+        || parent.kind != SessionKind::Root
+        || !parent.authority_identity.is_ordinary()
+        || crate::ticket_runtime::is_managed_work_root(&parent)
+        || parent.supervisor_management.is_some()
+        || parent.last_run_status().as_deref() != Some("suspended")
+        || parent.last_run_error().is_some()
+        || inbox_gate_closed(&parent)
+        || parent.metadata.contains_key("runtime.suspend_reason")
+    {
+        return Ok(None);
+    }
+    let Some(runtime) = parent.agent_runtime_state.as_ref() else {
+        return Ok(None);
+    };
+    if runtime.status != AgentStatusState::Idle
+        || runtime.suspension.is_some()
+        || runtime.waiting_for_children.is_some()
+        || runtime.has_background_wait()
+        || runtime
+            .plan_mode
+            .as_ref()
+            .is_some_and(|p| p.status == bamboo_domain::PlanModeStatus::AwaitingApproval)
+        || parent
+            .metadata
+            .get(AGENT_RUNTIME_STATE_METADATA_KEY)
+            .and_then(|raw| serde_json::from_str::<AgentRuntimeState>(raw).ok())
+            .as_ref()
+            != Some(runtime)
+    {
+        return Ok(None);
+    }
+    tracing::debug!(target: "bamboo.session_persistence", phase="idle_parent", "Reusing committed parent activation state");
+    Ok(Some(parent))
+}
+
 /// Re-read and prepare an activation target under the same per-session
 /// persistence lock that commits the generic suspension clear.
 ///
@@ -197,12 +258,7 @@ async fn prepare_session_inbox_activation(
             // has already advanced the prefix's interrupt watermark.
             if expected_birth.is_some_and(|birth| {
                 latest.created_at != birth || crate::ticket_runtime::is_managed_work_root(latest)
-            }) || latest.is_parked_for_planned_update()
-                || latest.has_pending_question()
-                || is_local_chat_delegation_parent(latest)
-                || latest
-                    .metadata
-                    .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+            }) || inbox_gate_closed(latest)
             {
                 return;
             }
@@ -431,6 +487,14 @@ fn build_child_completion_envelope(
             content.push_str("\n\n");
             content.push_str(error);
         }
+        if provider_oversized
+            && provider_message
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta["child_output_truncated"] == true)
+        {
+            content.push_str(CHILD_LIMIT_WARNING);
+        }
         bounded_provider_message.content = content;
         if provider_oversized {
             bounded_provider_message.content_parts = None;
@@ -450,6 +514,7 @@ fn build_child_completion_envelope(
                 "child_session_id",
                 "child_status",
                 "child_final_response_included",
+                "child_output_truncated",
                 "child_completion_source",
                 "child_completion_source_sha256",
                 "guardian_approved",
@@ -787,6 +852,9 @@ fn child_final_assistant_text(child: &Session) -> Option<String> {
 
 // Legacy read_activation receipts predate the dispatch fingerprint check.
 pub(crate) const READ_ACTIVATION: &str = "direct_read_activation";
+// A dispatched error can keep a member in its scoped catalog. It is
+// never a successful Read, a source of values, or a delivery receipt.
+pub(crate) const READ_FAILURE: &str = "direct_read_failure";
 
 /// Diagnostic projection of an admitted outcome, independent of its prose.
 pub(crate) fn admitted_child_report(parent: &Session, row: &Message) -> Option<(String, bool)> {
@@ -810,16 +878,60 @@ fn completed_child_notice(
     answer: Option<&str>,
     projection: Option<&serde_json::Value>,
 ) -> Message {
-    let read = child
+    let mut notice = child_notice_body(parent, child, completion, remaining, answer, projection);
+    if let Some(child) = child {
+        super::child_session::delivery::bind_check(child, &mut notice);
+        super::child_session::delivery::bind_followup(parent, child, completion, &mut notice);
+    }
+    notice
+}
+
+fn child_notice_body(
+    parent: &Session,
+    child: Option<&Session>,
+    completion: &ChildCompletion,
+    remaining: usize,
+    answer: Option<&str>,
+    projection: Option<&serde_json::Value>,
+) -> Message {
+    let committed = child
         .zip(completion.source.as_ref())
         .filter(|(child, source)| {
             source.matches_completion(completion)
                 && answer.is_some()
                 && source.committed_result_text(child) == answer
-        })
-        .and_then(|(child, source)| {
-            super::child_session::result_projection::read_observation(parent, child, source)
         });
+    // A complete delivery can still carry a partial answer. Trust only the
+    // provider marker on the exact sealed result, never the child's prose.
+    if committed.is_some_and(|(child, source)| {
+        source
+            .result_message_id
+            .as_ref()
+            .and_then(|id| child.messages.iter().find(|m| &m.id == id))
+            .and_then(|m| m.metadata.as_ref())
+            .is_some_and(|meta| meta["output_truncated"] == true)
+            && super::child_session::result_projection::ordinary_completed_child(child)
+            && source.result(child, parent).as_deref() == answer
+    }) {
+        let mut message = if let Some(value) = projection {
+            typed_child_resume_message(completion, remaining, value)
+        } else {
+            let result = serde_json::json!({"untrusted_text":answer});
+            let body = format!(
+                "{}\n\n{result}",
+                child_resume_body(completion, remaining, None)
+            );
+            plain_child_notice(completion, body, true)
+        };
+        message.content.push_str(CHILD_LIMIT_WARNING);
+        if let Some(meta) = message.metadata.as_mut() {
+            meta["child_output_truncated"] = serde_json::Value::Bool(true);
+        }
+        return message;
+    }
+    let read = committed.and_then(|(child, source)| {
+        super::child_session::result_projection::read_observation(parent, child, source)
+    });
     if let Some(value) = projection {
         let evidence = read.filter(|_| {
             value["view"] == "typed_result"
@@ -828,7 +940,17 @@ fn completed_child_notice(
                 && value["truncated"] != true
                 && value["child_text"].as_str() == answer
         });
-        return typed_child_notice(completion, remaining, value, evidence);
+        let checked = evidence.as_ref().map(|v| v["report_validated"] == true);
+        let mut message =
+            if checked == Some(true) && super::child_session::delivery::dispatch_only(parent) {
+                compact_typed_read(completion, remaining, value, evidence)
+            } else {
+                typed_child_notice(completion, remaining, value, evidence)
+            };
+        if let Some(validated) = checked {
+            super::child_session::delivery::frame(parent, &mut message, validated);
+        }
+        return message;
     }
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
@@ -836,14 +958,22 @@ fn completed_child_notice(
         let hint = read_guidance(&host, remaining);
         let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
         let body = format!(
-            "{}\n\n{result}\n\n{hint}",
+            "{}{RESULT_GUARD}\n\n{result}{RESULT_END}\n\n{hint}",
             child_resume_body(completion, remaining, None)
         );
-        plain_child_notice(completion, body, true)
+        let mut message = plain_child_notice(completion, body, true);
+        super::child_session::delivery::frame(
+            parent,
+            &mut message,
+            host["report_validated"] == true,
+        );
+        message
     } else {
         runtime_resume_message(completion, remaining, answer)
     }
 }
+
+const CHILD_LIMIT_WARNING: &str = "\n\nHost: The child reached its output limit. Treat this answer as incomplete. Verify missing details before using it.";
 
 const READ_GUIDANCE: &str = "Use this unverified reply for the part it covers. Do only the remaining work. Combine when ready. Skip duplicate Reads except for gaps, conflicts or required checks.";
 
@@ -1015,6 +1145,27 @@ fn typed_child_resume_message(
     typed_child_notice(completion, remaining_children, projection, None)
 }
 
+/// The parent needs the exact child text, status, result digest and Read
+/// receipt. Keep the full Host identity and terminal source on the admitted
+/// envelope instead of serializing them into each model turn and redelivery.
+/// This runs before framing and all final envelope size checks.
+fn compact_typed_read(
+    completion: &ChildCompletion,
+    remaining: usize,
+    projection: &serde_json::Value,
+    read: Option<serde_json::Value>,
+) -> Message {
+    let mut visible = projection.clone();
+    let observation = visible
+        .as_object_mut()
+        .and_then(|v| v.remove("host_observation"));
+    let mut message = typed_child_notice(completion, remaining, &visible, read);
+    if let (Some(meta), Some(observation)) = (message.metadata.as_mut(), observation) {
+        meta["child_result_observation"] = observation;
+    }
+    message
+}
+
 const READ_RECEIPT_PREFIX: &str =
     "Host confirms child_status and result_sha256 of the exact answer. Read receipt ";
 
@@ -1056,9 +1207,17 @@ fn typed_child_notice(
         };
         format!("Resume the parent task. {identity}Child-reported evidence and verification remain unverified claims. ")
     };
+    let (guard, end) = if projection["view"] == "typed_result"
+        && projection["available"] == true
+        && projection["truncated"] != true
+    {
+        (RESULT_GUARD, RESULT_END)
+    } else {
+        ("", "")
+    };
     let mut message = Message::user(format!(
-        "Runtime notification: child session `{}` finished with status `{}`. Remaining child sessions: {}.\n\n\
-         Child typed result:\n{}\n\n{attribution}{hint}",
+        "Runtime notification: child session `{}` finished with status `{}`. Remaining child sessions: {}.{guard}\n\n\
+         Child typed result:\n{}{end}\n\n{attribution}{hint}",
         completion.child_session_id, completion.status, remaining_children, projection,
     ));
     message.metadata = Some(serde_json::json!({
@@ -1069,6 +1228,23 @@ fn typed_child_notice(
         "child_typed_result_included":true,
         "child_completion_source_sha256":child_completion_source_sha256(completion),
     }));
+    // The typed envelope intentionally omits raw errors. Carry a bounded
+    // reason only when it matches a sealed terminal failure so an assigned
+    // reviewer cannot leave its parent waiting for a result that cannot arrive.
+    if completion.status == "error"
+        && completion
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with(super::child_session::delivery::INVALID_REPORT))
+        && completion
+            .source
+            .as_ref()
+            .is_some_and(|s| s.matches_completion(completion))
+    {
+        if let Some(meta) = &mut message.metadata {
+            meta["child_report_rejected"] = serde_json::Value::Bool(true);
+        }
+    }
     message.never_compress = false;
     message
 }
@@ -2154,8 +2330,10 @@ impl ChildCompletionCoordinator {
         // double-resume race (see `parent_locks` for the full scenario). The
         // inner std::sync::Mutex is released immediately so no sync lock is
         // held across the await that follows.
+        let completion_started = std::time::Instant::now();
         let per_parent = session_resume_lock(&completion.parent_session_id);
         let _per_parent_guard = per_parent.lock().await;
+        let acquired = completion_started.elapsed();
 
         let recovering_released_wait = released_replay.is_some();
         let mut unavailable_siblings = HashSet::new();
@@ -2608,12 +2786,6 @@ impl ChildCompletionCoordinator {
                 }
                 return;
             }
-            let activation_policy =
-                if should_resume || guardian_control_changed || recovering_released_wait {
-                    SessionActivationPolicy::RespectSpecificWait
-                } else {
-                    SessionActivationPolicy::InterruptSpecificWait
-                };
             let mut typed_result = if let Some(child) = loaded_child.as_ref() {
                 match self
                     .project_child_completion(&completion, child, &parent)
@@ -2683,6 +2855,38 @@ impl ChildCompletionCoordinator {
                 && active_wait
                     .as_ref()
                     .is_some_and(|wait| wait.child_session_ids.len() > 1);
+            // For an explicit parallel Read and wait, a single successful
+            // result cannot finish the task. Keep the same durable admission,
+            // but let the last sibling upgrade and activate the entire batch.
+            // Recovery can re-observe this same durable wait. Unrelated
+            // controllers, incomplete results and failures interrupt normally.
+            let defer_pair = ordinary_all
+                && !should_resume
+                && remaining_children == 1
+                && !recovering_released_wait
+                && !crate::ticket_runtime::is_managed_work_root(&parent)
+                && loaded_child.as_ref().is_some_and(|child| {
+                    !super::child_session::named_profile::is_ticket_creator(child)
+                })
+                && child_final_response
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                && resume_message.metadata.as_ref().is_some_and(|m| {
+                    m["child_final_response_included"] == true
+                        && m["child_output_truncated"] != true
+                })
+                && active_wait.as_ref().is_some_and(|wait| {
+                    super::child_session::team_review::join_read_pair(&parent, wait)
+                });
+            let activation_policy = if should_resume
+                || guardian_control_changed
+                || recovering_released_wait
+                || defer_pair
+            {
+                SessionActivationPolicy::RespectSpecificWait
+            } else {
+                SessionActivationPolicy::InterruptSpecificWait
+            };
             let mut join_siblings = should_resume && ordinary_all;
             let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
@@ -3171,7 +3375,13 @@ impl ChildCompletionCoordinator {
             // particular, do not stamp Suspended over a parent already reasoning
             // on an earlier result. The original wait is left byte-for-byte intact.
             if !should_resume && !guardian_control_changed && child_admission.is_some() {
-                break (parent, true, messenger, child_admission, child_admissions);
+                break (
+                    parent,
+                    !defer_pair,
+                    messenger,
+                    child_admission,
+                    child_admissions,
+                );
             }
 
             if should_resume {
@@ -3291,6 +3501,11 @@ impl ChildCompletionCoordinator {
         // same parent, and the state is already durably settled above).
         let resume_parent_id = parent.id.clone();
         drop(_per_parent_guard);
+        let committed = completion_started.elapsed();
+        tracing::debug!(target: "bamboo.team_timing", phase = "parent_outcome",
+            lock_us = acquired.as_micros() as u64,
+            commit_us = committed.saturating_sub(acquired).as_micros() as u64,
+            should_resume, "Parent wait transition complete");
 
         if should_resume {
             if let (Some(messenger), Some(admission)) = (messenger, child_admission) {
@@ -3322,6 +3537,9 @@ impl ChildCompletionCoordinator {
             } else {
                 self.resume_parent(resume_parent_id).await;
             }
+            tracing::debug!(target: "bamboo.team_timing", phase = "parent_wakeup",
+                activation_us = completion_started.elapsed().saturating_sub(committed).as_micros() as u64,
+                "Parent activation requested");
         }
     }
 }
@@ -3923,30 +4141,52 @@ impl ChildCompletionCoordinator {
         if !backlog.activation_pending() {
             return Ok(SessionActivationReserveOutcome::NoWork);
         }
-        if runtime_startup.is_none()
+        let interrupt = runtime_startup.is_none() && backlog.interrupt_pending();
+        let settled = if interrupt
+            && self.storage.supports_atomic_child_wait_control_plane()
             && self
-                .defer_prior_child_interrupt(inbox.as_ref(), target_session_id, backlog)
-                .await
+                .agent
+                .activation_router()
+                .is_some_and(|router| router.has_live_headless_root(target_session_id))
         {
-            return Ok(SessionActivationReserveOutcome::NoWork);
-        }
-        // Load and mutate under the persistence lock. A coordinator that armed
-        // a child/Bash wait immediately before this activation therefore wins.
-        let prepared = prepare_session_inbox_activation(
-            &self.persistence,
-            target_session_id,
-            runtime_startup.is_none() && backlog.interrupt_pending(),
-            runtime_startup
-                .as_ref()
-                .map(|startup| startup.target_created_at),
-            child_scheduler.is_some(),
-        )
-        .await
-        .map_err(|error| {
-            bamboo_domain::SessionActivationError::Internal(format!(
-                "persist resumable SessionInbox target: {error}"
-            ))
-        })?;
+            settled_inbox_parent(&self.persistence, target_session_id)
+                .await
+                .map_err(|error| {
+                    bamboo_domain::SessionActivationError::Internal(format!(
+                        "verify idle parent: {error}"
+                    ))
+                })?
+        } else {
+            None
+        };
+        let prepared = if let Some(parent) = settled {
+            // No outstanding wait, so this cannot be a prior-generation
+            // interrupt of a reused Child. Reservation and admission still run.
+            Some((parent, true))
+        } else {
+            if runtime_startup.is_none()
+                && self
+                    .defer_prior_child_interrupt(inbox.as_ref(), target_session_id, backlog)
+                    .await
+            {
+                return Ok(SessionActivationReserveOutcome::NoWork);
+            }
+            prepare_session_inbox_activation(
+                &self.persistence,
+                target_session_id,
+                interrupt,
+                runtime_startup
+                    .as_ref()
+                    .map(|startup| startup.target_created_at),
+                child_scheduler.is_some(),
+            )
+            .await
+            .map_err(|error| {
+                bamboo_domain::SessionActivationError::Internal(format!(
+                    "persist resumable SessionInbox target: {error}"
+                ))
+            })?
+        };
         let Some((session, ready)) = prepared else {
             return Ok(SessionActivationReserveOutcome::NotFound);
         };
@@ -6289,6 +6529,61 @@ impl ChildCompletionCoordinator {
         }
     }
 
+    /// A headless run can become idle between releasing its child wait and
+    /// scheduling the final parent turn. Recover only a still-suspended
+    /// review with the original, complete, unacknowledged update. Never
+    /// republish a child message or retry an errored/cancelled execution.
+    pub async fn recover_headless_review(&self, session_id: &str) -> bool {
+        use super::child_session::{review_delivery, ReviewDelivery};
+        let Some(deadline) = self.headless_run_deadline_for(session_id) else {
+            return false;
+        };
+        let lock = session_resume_lock(session_id);
+        let _held = lock.lock().await;
+        let Some(parent) = self.load_session(session_id).await else {
+            return false;
+        };
+        if parent.last_run_status().as_deref() != Some("suspended")
+            || parent.last_run_error().is_some()
+            || parent.has_pending_question()
+            || parent.has_runtime_wait()
+            || !matches!(
+                parent
+                    .metadata
+                    .get("runtime.suspend_reason")
+                    .map(String::as_str),
+                None | Some("" | "waiting_for_children")
+            )
+            || review_delivery(&parent) != Some(ReviewDelivery::Ready)
+            || !self
+                .agent_runners
+                .read()
+                .await
+                .get(session_id)
+                .is_some_and(|r| {
+                    matches!(r.status, AgentStatus::Completed)
+                        && !r.cancel_token.is_cancelled()
+                        && parent.host_run_id() == Some(r.run_id.as_str())
+                })
+            || deadline.remaining().is_zero()
+        {
+            return false;
+        }
+        let snapshot = self.config.read().await.clone();
+        let outcome =
+            crate::session_app::resume::resume_session_execution_with_configured_fallback(
+                self,
+                session_id,
+                self.build_resume_config(&parent, &snapshot),
+            )
+            .await;
+        tracing::info!(%session_id, outcome = outcome.as_str(), "Rechecked suspended review delivery");
+        matches!(
+            outcome,
+            ResumeOutcome::Started { .. } | ResumeOutcome::AlreadyRunning { .. }
+        )
+    }
+
     async fn sweep_one_suspended_session(
         &self,
         session_id: &str,
@@ -8036,6 +8331,123 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sealed_format_rejection_reaches_typed_reviews_without_raw_errors() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("Inspect the assigned input"));
+        let mut child = typed_test_child(&parent, "child", "prior");
+        child.set_last_run_status("error");
+        child.set_last_run_error(format!(
+            "Tool error: {}",
+            crate::session_app::child_session::delivery::INVALID_REPORT
+        ));
+        ChildCompletionSource::prepare(&mut child, "error-run", &Default::default());
+        let mut completion = typed_test_completion(&child);
+        let projection = unavailable_child_result("typed_result", "report_not_current_final");
+        let present = |c: &ChildCompletion| typed_child_resume_message(c, 0, &projection);
+        let message = present(&completion);
+        assert_eq!(message.metadata.unwrap()["child_report_rejected"], true);
+        assert!(!message.content.contains("team_report:"));
+        completion.error = Some("different".into());
+        assert!(present(&completion)
+            .metadata
+            .unwrap()
+            .get("child_report_rejected")
+            .is_none());
+        completion.source = None;
+        completion.error = child.last_run_error();
+        assert!(present(&completion)
+            .metadata
+            .unwrap()
+            .get("child_report_rejected")
+            .is_none());
+    }
+
+    #[test]
+    fn compact_read_keeps_the_entire_seal_off_wire_and_frames_the_visible_reply() {
+        use crate::session_app::child_session::delivery;
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line NOTE=<filename>.log:<result> with one integer.",
+        ));
+        let child = typed_test_child(&parent, "child", "NOTE=sample.log:43");
+        let completion = typed_test_completion(&child);
+        let projection = sealed_child_report(&completion, &child, &parent).unwrap();
+        let read = serde_json::json!({"read_succeeded":true,"report_validated":true,"call_in_batch":1,"batch_size":2});
+        let original = typed_child_notice(&completion, 0, &projection, Some(read.clone()));
+        let mut compact = compact_typed_read(&completion, 0, &projection, Some(read));
+        delivery::frame(&parent, &mut compact, true);
+        let meta = compact.metadata.as_ref().unwrap();
+        assert_eq!(
+            meta["child_result_observation"],
+            projection["host_observation"]
+        );
+        assert_eq!(
+            meta["child_result_observation"]["terminal_source"],
+            serde_json::json!(completion.source)
+        );
+        assert_eq!(
+            meta["child_completion_source_sha256"],
+            original.metadata.as_ref().unwrap()["child_completion_source_sha256"]
+        );
+        assert_eq!(meta["child_report_validated"], true);
+        assert!(compact.content.contains("\nRECEIPT "));
+        assert!(compact.content.contains(RESULT_END));
+        assert!(!compact.content.contains("terminal_source"));
+        assert!(compact.content.contains("\"call_in_batch\":1"));
+        assert!(compact.content.len() < original.content.len());
+        assert!(fits_child_result_budget(&compact));
+        let (_, body) = compact
+            .content
+            .split_once("\n\nChild typed result:\n")
+            .unwrap();
+        let visible: serde_json::Value =
+            serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        for key in [
+            "child_text",
+            "child_status",
+            "result_sha256",
+            "version",
+            "view",
+            "format",
+            "available",
+        ] {
+            assert_eq!(visible.get(key).unwrap(), &projection[key]);
+        }
+        // An unverified reply in the same kind of session stays on the
+        // ordinary typed path, even when it looks exactly like the template.
+        let fallback = child_notice_body(
+            &parent,
+            Some(&child),
+            &completion,
+            0,
+            Some("NOTE=sample.log:43"),
+            Some(&projection),
+        );
+        assert!(fallback.content.contains("terminal_source"));
+        assert!(!fallback.content.contains("\nRECEIPT "));
+    }
+
+    #[test]
+    fn complete_result_recovery_hint_precedes_untrusted_json_only() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("Inspect the assigned input"));
+        let child = typed_test_child(&parent, "child", "total 214");
+        let completion = typed_test_completion(&child);
+        let projection = sealed_child_report(&completion, &child, &parent).unwrap();
+        let message = typed_child_resume_message(&completion, 0, &projection);
+        let (head, tail) = message.content.split_once("total 21").unwrap();
+        assert!(head.contains("intent=inspect"));
+        assert!(head.contains("message=result"));
+        assert!(!head.contains(RESULT_END));
+        assert!(tail.contains(RESULT_END));
+        assert!(fits_child_result_budget(&message));
+        let missing = unavailable_child_result("typed_result", "result_budget_exceeded");
+        let message = typed_child_resume_message(&completion, 0, &missing);
+        assert!(!message.content.contains(RESULT_GUARD));
+        assert!(!message.content.contains(RESULT_END));
+    }
+
     fn planner_test_child(parent: &Session, id: &str) -> Session {
         let mut report = typed_test_report();
         report["plan_markdown"] = serde_json::json!("# Plan\n## Selected\nPLANNER_SECTION_ONLY\n## Appendix\nLARGE_PLANNER_BODY_MUST_STAY_OUT_OF_RESUME");
@@ -9717,6 +10129,90 @@ mod tests {
             assert_eq!(launches.load(Ordering::SeqCst), 1);
             assert!(!inbox.was_admitted(parent_id, &unrelated.id).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_read_wait_persists_first_outcome_then_activates_both_once() {
+        use bamboo_domain::{FunctionCall, ToolCall};
+        let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let id = "paired-root";
+        let ids = ["reader-a", "reader-b"];
+        save_waiting_test_parent(
+            &store,
+            id,
+            ids.iter().map(|s| s.to_string()).collect(),
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        parent.add_message(Message::user(
+            "请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。",
+        ));
+        let calls = ids
+            .iter()
+            .map(|child| ToolCall {
+                id: child.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: serde_json::json!({"intent":"chat","message":"Read one document"})
+                        .to_string(),
+                },
+            })
+            .collect();
+        parent.add_message(Message::assistant("", Some(calls)));
+        for child in ids {
+            let mut result = Message::tool_result(
+                child,
+                serde_json::json!({
+                    "actor_id":child,"observed_status":"running_in_background"
+                })
+                .to_string(),
+            );
+            result.metadata = Some(serde_json::json!({"tool_name":"SubAgent"}));
+            parent.add_message(result);
+        }
+        let mut state = read_runtime_state(&parent);
+        state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
+        write_runtime_state(&mut parent, &state);
+        store.save_session(&parent).await.unwrap();
+        let a = save_completion_test_child(&store, id, ids[0], "completed").await;
+        save_completion_test_child(&store, id, ids[1], "running").await;
+        coordinator.on_child_completed(a.clone()).await;
+        coordinator.on_child_completed(a).await;
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "no speculative model turn"
+        );
+        let snapshot = inbox.inspect(id).await.unwrap();
+        assert_eq!(snapshot.pending, 1);
+        assert!(!snapshot.interrupt_pending());
+        assert_eq!(
+            read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                .waiting_for_children,
+            state.waiting_for_children
+        );
+        let b = save_completion_test_child(&store, id, ids[1], "completed").await;
+        coordinator.on_child_completed(b).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let claims = inbox.claim(id, 8).await.unwrap();
+        let mut observed: Vec<_> = claims
+            .iter()
+            .map(|claim| {
+                let SessionMessageBody::ChildOutcome(outcome) = &claim.envelope.body else {
+                    panic!("expected outcome");
+                };
+                outcome.child_session_id.clone()
+            })
+            .collect();
+        observed.sort();
+        assert_eq!(observed, ids);
+        assert!(
+            read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                .waiting_for_children
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -12376,6 +12872,54 @@ mod tests {
         let parent = store.load_session(parent_id).await.unwrap().unwrap();
         assert!(read_runtime_state(&parent).waiting_for_children.is_none());
         assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn settled_parent_reuses_only_a_current_idle_gate_and_keeps_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let locked = LockedSessionStore::new(store.clone());
+        let mut session = Session::new("idle-headless-parent", "model");
+        session.add_message(Message::user("original input"));
+        let mut gate = AgentRuntimeState::new("run");
+        gate.status = AgentStatusState::Idle;
+        write_runtime_state(&mut session, &gate);
+        session.set_last_run_status("suspended");
+        store.save_session(&session).await.unwrap();
+        let original = store.load_session(&session.id).await.unwrap().unwrap();
+        let ready = settled_inbox_parent(&locked, &session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.updated_at, original.updated_at);
+        assert_eq!(ready.messages.last().unwrap().content, "original input");
+        // A later durable wait must win even if the previous callback loaded
+        // its own settled snapshot. No time-based cache of idle status.
+        locked
+            .update_runtime_config(&session.id, |latest| {
+                let mut state = read_runtime_state(latest);
+                state.status = AgentStatusState::Suspended;
+                write_runtime_state(latest, &state);
+                latest.metadata.insert(
+                    "runtime.suspend_reason".into(),
+                    "waiting_for_children".into(),
+                );
+            })
+            .await
+            .unwrap();
+        assert!(settled_inbox_parent(&locked, &session.id)
+            .await
+            .unwrap()
+            .is_none());
+        let saved = store.load_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.metadata["runtime.suspend_reason"],
+            "waiting_for_children"
+        );
     }
 
     #[tokio::test]

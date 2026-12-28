@@ -5,6 +5,7 @@
 //!
 //! "Round" is kept only as a counter for metrics compatibility.
 
+use super::team_check::TeamCheck;
 use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3714,7 +3715,7 @@ async fn handle_tool_calls_path(
         }
     }
     let mut native_items = Some(stream_output.provider_transcript_items);
-    let assistant = assistant_with_visible_identity(
+    let mut assistant = assistant_with_visible_identity(
         Message::assistant_with_reasoning(
             stream_output.content,
             (!usable.is_empty()).then_some(usable),
@@ -3723,6 +3724,9 @@ async fn handle_tool_calls_path(
         .with_reasoning_signature(reasoning_signature),
         stream_output.visible_message,
     );
+    if let Some(origin) = tool_dispatch.host_tool_origin {
+        assistant.metadata = Some(serde_json::json!({"tool_origin":origin}));
+    }
     let hosted_anchor = if native_items.iter().flatten().any(|item| {
         item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
             && item.origin() == ProviderTranscriptOrigin::Provider
@@ -3874,6 +3878,36 @@ async fn handle_tool_calls_path(
     }
     if tool_execution.waiting_for_children {
         waiting_for_children = true;
+    }
+
+    // A completed two-worker dispatch can register the same durable
+    // targeted wait as the end-of-turn gate without another model turn.
+    if round_status == MetricsRoundStatus::Success
+        && !awaiting_clarification
+        && !waiting_for_children
+        && !tool_execution.yield_supervisor_wait
+        && !cancel_token.is_cancelled()
+        && frame.config.persistence.is_some()
+        && frame.config.ticket_worker_plan.is_none()
+        && frame.config.paced_loop_turn.is_none()
+        && frame.config.effective_counted_loop().is_none()
+        && !frame.config.goal_loop_active()
+        && bamboo_agent_core::tools::suspension_allowed()
+        && !crate::runtime::loop_control::suspension::active(frame.config)
+        && !session.has_runtime_wait()
+        && session.pending_question.is_none()
+        && runtime_state.waiting_for_children.is_none()
+        && runtime_state.waiting_for_bash.is_none()
+    {
+        if let Some(targets) = crate::session_app::child_session::team_review::wait_targets(
+            session,
+            &stream_output.tool_calls,
+        ) {
+            waiting_for_children =
+                maybe_suspend_for_children(session, frame.config, runtime_state, Some(&targets))
+                    .await?
+                    .is_some();
+        }
     }
 
     let unchanged_targets = policy_guard.unchanged_child_inspection_targets();
@@ -4347,6 +4381,10 @@ async fn run_pipeline_inner(
     config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
+    let mut review_retried = false;
+    let mut report_retry = None;
+    let mut retry_read_pair = false;
+    let mut repeated_read_receipt = None;
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = None;
@@ -4597,6 +4635,10 @@ async fn run_pipeline_inner(
                 correction = None;
             }
             acceptance = super::acceptance::AcceptanceReview::new(session);
+            review_retried = false;
+            report_retry = None;
+            retry_read_pair = false;
+            repeated_read_receipt = None;
             tool_policy_guard.reset_observation_progress();
         }
         // Any intervening round breaks the streak, even one without tool calls.
@@ -4662,6 +4704,89 @@ async fn run_pipeline_inner(
                     acceptance.rounds_to_reserve(),
                 ),
         );
+        // The same provisional-answer path keeps a premature team answer
+        // out of both the stream and the provider's continuation history.
+        let pending_review = if ordinary_root {
+            match crate::session_app::child_session::team_review::Review::current(session) {
+                Some(Err(reason)) => return Err(AgentError::Tool(reason.to_owned())),
+                Some(Ok(review)) if !review.finished() => {
+                    if max_rounds_summary_used || budget_summary_used {
+                        return Err(AgentError::Tool(
+                            "team_review: budget exhausted before all receipts".into(),
+                        ));
+                    }
+                    (delivery_eligible
+                        && !delivery.private_reply
+                        && !delivery.pending()
+                        && !standalone_discovery
+                        && session.pending_question.is_none()
+                        && config.paced_loop_turn.is_none())
+                    .then_some(review)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let check_team = split_request.is_none()
+            && !max_rounds_summary_used
+            && !budget_summary_used
+            && !standalone_discovery
+            && !delivery.private_reply
+            && !delivery.pending()
+            && session.pending_question.is_none()
+            && config.paced_loop_turn.is_none()
+            && acceptance_stage != AcceptanceStage::Review;
+        // A fast first member can wake the parent during the second chat.
+        // Rejoin through the same serialized gate as the initial dispatch,
+        // before an implicit model wait can consume the peer's completion.
+        if check_team
+            && !fresh_human_input
+            && !resumed_progress_question
+            && !cancel_token.is_cancelled()
+            && config.persistence.is_some()
+            && config.ticket_worker_plan.is_none()
+            && config.effective_counted_loop().is_none()
+            && !config.goal_loop_active()
+            && bamboo_agent_core::tools::suspension_allowed()
+            && !crate::runtime::loop_control::suspension::active(config)
+            && !state.runtime_state.has_background_wait()
+            && !config
+                .hook_runner
+                .has_hooks_for(AgentHookPoint::BeforeRound)
+        {
+            if let Some(peer) = pending_review.as_ref().and_then(|review| {
+                review.pending_peer(session, state.runtime_state.waiting_for_children.as_ref())
+            }) {
+                receipt.settle().await?;
+                let targets = [peer.to_owned()];
+                if maybe_suspend_for_children(
+                    session,
+                    config,
+                    &mut state.runtime_state,
+                    Some(&targets),
+                )
+                .await?
+                .is_some()
+                {
+                    break;
+                }
+            }
+        }
+        let team_check =
+            if check_team && pending_review.is_none() && (!ordinary_root || delivery_eligible) {
+                TeamCheck::prepare(session, config, ordinary_root).await
+            } else {
+                None
+            };
+        if let Some(check) = team_check.as_ref().filter(|c| c.exhausted(session)) {
+            return Err(AgentError::Tool(check.rejection("").into()));
+        }
+        let acceptance_stage = if pending_review.is_some() || team_check.is_some() {
+            AcceptanceStage::Buffer
+        } else {
+            acceptance_stage
+        };
         let buffer_acceptance = acceptance_stage.buffers_reply();
         let reporting_only = acceptance_stage == AcceptanceStage::Review;
         let observation_progress_hint = match &correction {
@@ -4671,6 +4796,44 @@ async fn run_pipeline_inner(
             )),
             _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
         };
+
+        let report_hint = if team_check.is_none()
+            && !pending_review
+                .as_ref()
+                .is_some_and(|r| r.supplies_report_hint())
+            && delivery_eligible
+            && (turn_counter == 0 || retry_read_pair)
+            && !standalone_discovery
+        {
+            crate::session_app::child_session::team_review::dispatch_hint(session).map(|hint| {
+                if retry_read_pair {
+                    format!("Both calls selected the same assignment. Neither ran. Choose the first message once and the second once. {hint}")
+                } else {
+                    hint
+                }
+            })
+        } else {
+            None
+        };
+        let protocol_hint = team_check.as_ref().map(|c| {
+            c.next_hint(
+                session,
+                report_retry.as_ref(),
+                repeated_read_receipt.as_deref(),
+            )
+        });
+        let observation_progress_hint =
+            if pending_review.is_some() || report_hint.is_some() || protocol_hint.is_some() {
+                let parts = [
+                    protocol_hint,
+                    pending_review.as_ref().map(|r| r.dispatch_hint(session)),
+                    report_hint,
+                    observation_progress_hint,
+                ];
+                Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
+            } else {
+                observation_progress_hint
+            };
 
         // --- Task round state ---
         if let Some(ctx) = state.task_context.as_mut() {
@@ -4743,39 +4906,10 @@ async fn run_pipeline_inner(
         let current_inputs = state.current_inputs.take();
         let (round_result, current_inputs) =
             crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
-        if let Some(host) = config.sdk_skill_execution_host.as_ref() {
-            // A preset-bound direct call already has its tool. Avoid ranking
-            // unrelated automatic suggestions on this one request. Explicit
-            // selections, active workflows and other hosts keep their prompt.
-            let direct = delivery_eligible
-                && !buffer_acceptance
-                && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
-                && !session.metadata.contains_key("selected_skill_ids")
-                && !session.metadata.contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-                && super::super::desktop::eligible(session)
-                && super::super::desktop::Launch::immediate(
-                    session,
-                    &super::super::session_setup::tool_schemas::resolve_available_tool_schemas_for_session(
-                        config, tools.as_ref(), session,
-                    ),
-                ).is_some();
-            let context = if direct {
-                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%session.id,"Nova direct tool prompt");
-                host.render_direct_tool_prompt(session, &state.execution_id).await?
-            } else {
-                host.render_skill_prompt(session, &state.execution_id).await?
-            };
-            if context.is_empty() {
-                session.metadata.remove("skill.context");
-            } else {
-                session.metadata.insert("skill.context".into(), context);
-            }
-            super::super::session_setup::refresh_prompt_snapshot(session);
-        }
         config.team_recheck = None;
         // Observe eligible routes before deciding whether a planning receipt
         // has renewed a target, even when the ready rows kept their IDs.
-        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
+        let mut tool_schemas = super::super::session_setup::capabilities::round_schemas(
             session, config, tools.as_ref(),
         ).await;
         if delivery_eligible && !standalone_discovery && !buffer_acceptance && !reporting_only
@@ -4787,6 +4921,39 @@ async fn run_pipeline_inner(
             config.team_recheck = super::super::session_setup::capabilities::reconsider_team(
                 session, &mut team_schedule, &config.prior_team,
             );
+        }
+        let direct_dispatch = super::team_check::narrow_catalog(
+            session, config, team_check.as_ref(), delivery_eligible && check_team, &mut tool_schemas,
+        );
+
+        if let Some(host) = config.sdk_skill_execution_host.as_ref() {
+            // Decide after the capability filter. Only an exact built-in
+            // dispatch or preset-bound desktop call can omit suggestions.
+            // The host still checks the live input, owner and execution.
+            let direct = direct_dispatch || (delivery_eligible
+                && !buffer_acceptance
+                && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
+                && !session.metadata.contains_key("selected_skill_ids")
+                && !session.metadata.contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+                && super::super::desktop::eligible(session)
+                && super::super::desktop::Launch::immediate(
+                    session,
+                    &super::super::session_setup::tool_schemas::resolve_available_tool_schemas_for_session(
+                        config, tools.as_ref(), session,
+                    ),
+                ).is_some());
+            let context = if direct {
+                tracing::debug!(session_id=%session.id, direct_dispatch,"Direct tool prompt");
+                host.render_direct_tool_prompt(session, &state.execution_id).await?
+            } else {
+                host.render_skill_prompt(session, &state.execution_id).await?
+            };
+            if context.is_empty() {
+                session.metadata.remove("skill.context");
+            } else {
+                session.metadata.insert("skill.context".into(), context);
+            }
+            super::super::session_setup::refresh_prompt_snapshot(session);
         }
 
         if config.goal_loop_active() {
@@ -4809,14 +4976,19 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
-        // Ordinary chat has no command scope. A headless invocation must
-        // still own the session.
+        // At most one private replacement across a verified direct member's
+        // opening and reporting rounds. The wire and consumer retain vetoes.
         let disconnect = std::sync::OnceLock::new();
-        let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
+        let may_resume = !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
             && config.loop_control.is_none() && config.effective_counted_loop().is_none()
-            && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                .is_none_or(|scope| scope.owns_live_root(&session.id));
+            && if ordinary_root {
+                bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                    .is_none_or(|scope| scope.owns_live_root(&session.id))
+            } else {
+                report_retry.is_none()
+                    && team_check.as_ref().is_some_and(|c| c.may_resume_read(session, config, turn_counter))
+            };
         for attempt in 1..=attempt_limit {
             if attempt > 1 {
                 if let Err(error) = receipt.settle().await {
@@ -4915,6 +5087,12 @@ async fn run_pipeline_inner(
             let llm_output = match boxed_for_debug(|| super::session_model::execute(
                 session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
+                (ordinary && pending_observation.is_none()
+                    && report_retry.is_none() && !cancel_token.is_cancelled()
+                    && ((turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                        || (direct_dispatch && pending_review.is_some() && !fresh_human_input
+                            && !resumed_progress_question)))
+                    .then_some(&tools),
                 observation_progress_hint.as_deref(),
                 Some(
                     crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
@@ -5049,6 +5227,7 @@ async fn run_pipeline_inner(
                             match boxed_for_debug(|| super::session_model::execute(
                                 session, state, config, &mut llm, event_tx, cancel_token,
                                 &tool_schemas_after_recovery,
+                                None,
                                 observation_progress_hint.as_deref(),
                                 Some(
                                     crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
@@ -5492,6 +5671,80 @@ async fn run_pipeline_inner(
                 ));
                 break;
             }
+            // A closed two-file assignment is a single batch. Never start
+            // either worker on a duplicate proposal or invent a replacement
+            // call. Charge the attempt and allow one fresh proposal.
+            if retry_read_pair || (direct_dispatch && turn_counter == 0
+                && pending_review.is_none() && team_check.is_none()
+                && stream_output.tool_calls.len() == 2) {
+                let coverage = if direct_dispatch && !llm_output.output_truncated {
+                    crate::session_app::child_session::dispatch_schema::opening_coverage(
+                        &tool_schemas, &stream_output.tool_calls,
+                    )
+                } else {
+                    None
+                };
+                if coverage == Some(false) || (retry_read_pair && coverage != Some(true)) {
+                    if let Some(visible) = stream_output.visible_message {
+                        let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                            message_id: visible.message_id,
+                        }).await;
+                    }
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    let room = config.run_budget.max_rounds
+                        .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                    } else if !retry_read_pair && room {
+                        retry_read_pair = true;
+                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    } else {
+                        terminal_error = Some(AgentError::Tool("Both distinct read assignments are required before dispatch".into()));
+                    }
+                    break;
+                }
+                retry_read_pair = false;
+            }
+            if !llm_output.output_truncated && !stream_output.tool_calls.is_empty() {
+                if let Some(check) = &team_check {
+                    // An interrupted report already has a committed receipt.
+                    // Do not let a replacement replay even a single Read.
+                    let replay = disconnect.get().is_some() && matches!(check, TeamCheck::Member { local: true, .. });
+                    // An unadvertised call on the answer-only path cannot execute,
+                    // even if a provider emits it despite the empty catalog.
+                    let answer_only = config.compact_read_context && tool_schemas.is_empty()
+                        && (direct_dispatch || matches!(check, TeamCheck::Member { local: true, .. }));
+                    if answer_only || replay || check.invalid_correction(session, &stream_output.tool_calls)
+                        || (stream_output.tool_calls.len() > 1
+                        && check.redundant_reads(session, config, &stream_output.tool_calls).await) {
+                        // Discard the whole private proposal before dispatch.
+                        // Never execute a selected subset of a tool batch.
+                        if let Some(visible) = stream_output.visible_message {
+                            let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                                message_id: visible.message_id,
+                            }).await;
+                        }
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                            session, round_activity.token_usage(),
+                        );
+                        let room = config.run_budget.max_rounds
+                            .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                        if cancel_token.is_cancelled() {
+                            terminal_error = Some(AgentError::Cancelled);
+                        } else if room && (check.reconsider_path(session, config, &stream_output.tool_calls, &mut repeated_read_receipt)
+                            || check.retry(session, config, "", &mut report_retry, false).await.is_some()) {
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        } else {
+                            terminal_error = Some(AgentError::Tool(check.rejection("").into()));
+                        }
+                        break;
+                    }
+                }
+            }
             let activation_attempt =
                 match validate_explicit_activation_first_step(session, &stream_output.tool_calls) {
                     Ok(attempt) => attempt,
@@ -5563,6 +5816,7 @@ async fn run_pipeline_inner(
                                 state.runtime_state.waiting_for_children.as_ref() == Some(wait)
                             });
                         if (inherited_untagged_wait || supervisor_reasoning_reply)
+                            && pending_review.is_none() && team_check.is_none()
                             && !delivery.private_reply
                         {
                             // This safety-net wait can also survive a real user
@@ -5638,6 +5892,21 @@ async fn run_pipeline_inner(
                     terminal_error = Some(AgentError::Cancelled);
                     break;
                 }
+                if let Some(review) = &pending_review {
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    if !review_retried && config.run_budget.max_total_tokens.is_none()
+                        && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1)
+                    {
+                        review_retried = true;
+                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    } else {
+                        terminal_error = Some(AgentError::Tool(format!("team_review: incomplete. {}", review.hint())));
+                    }
+                    break;
+                }
                 if acceptance_stage == AcceptanceStage::Buffer
                     && acceptance.request(session, config)
                 {
@@ -5655,6 +5924,46 @@ async fn run_pipeline_inner(
                         sent_complete: false,
                     });
                     break;
+                }
+                // Account for a rejected draft once. A complete ACK only
+                // needs a corrected answer, not another copy of the data.
+                let mut team_proof = None;
+                if let Some(check) = &team_check {
+                    let draft = &stream_output.content;
+                    let Some((reply, proof)) = check.validate(draft, llm_output.output_truncated, report_retry.is_some()) else {
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                            session, round_activity.token_usage(),
+                        );
+                        let room = config.run_budget.max_rounds
+                            .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                        let extend = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1);
+                        if cancel_token.is_cancelled() {
+                            terminal_error = Some(AgentError::Cancelled);
+                        } else if room && (report_retry.is_none() || !llm_output.output_truncated)
+                            && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        } else {
+                            terminal_error = Some(AgentError::Tool(check.rejection(draft).into()));
+                        }
+                        break;
+                    };
+                    if reply != stream_output.content {
+                        stream_output.content = reply;
+                        stream_output.provider_transcript_items.clear();
+                        stream_output.reasoning_content.clear();
+                        stream_output.reasoning_signature = None;
+                    }
+                    let mut proof = proof;
+                    if let (Some(super::team_check::Retry::Parent(state)), Some(delivery)) =
+                        (&report_retry, proof.get_mut("team_delivery"))
+                    {
+                        delivery["first_retry_reason"] = serde_json::json!(state.first_reason());
+                        if state.final_pass() {
+                            delivery["late_correction"] = serde_json::json!(true);
+                        }
+                    }
+                    team_proof = Some(proof);
                 }
                 // Terminal handling for a no-tool-calls round. The Gold
                 // goal-continuation gate is evaluated FIRST inside
@@ -5687,11 +5996,11 @@ async fn run_pipeline_inner(
                         .with_reasoning_signature(reasoning_signature),
                     stream_output.visible_message,
                 );
-                // Worker transcripts and private drafts have separate delivery contracts.
-                if session.kind == bamboo_domain::SessionKind::Root
-                    && !delivery.private_reply
-                    && llm_output.output_truncated
-                {
+                if let Some(proof) = team_proof {
+                    assistant.metadata = Some(proof);
+                }
+                // Preserve the provider stop reason on public worker answers too.
+                if !delivery.private_reply && llm_output.output_truncated {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
                 }
                 if buffer_acceptance {
@@ -16959,6 +17268,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
+                host_tool_origin: None,
                 desktop_error: None,
                 reads: early.completed,
                 mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17020,6 +17330,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            host_tool_origin: None,
             desktop_error: None,
             reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17133,6 +17444,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17452,6 +17764,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,

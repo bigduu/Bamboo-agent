@@ -15,7 +15,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -2125,6 +2126,26 @@ pub struct ConfigDirectoryWatcher {
     _watcher: DirectoryWatch,
     changes: mpsc::Receiver<Vec<PathBuf>>,
     self_writes: SelfWriteMarkers,
+    stop: ConfigWatcherStop,
+}
+
+/// Interrupt a blocking receiver on shutdown without extending the
+/// filesystem worker's lifetime or delivering a synthetic config edit.
+#[derive(Clone, Default)]
+pub struct ConfigWatcherStop {
+    stopped: Arc<AtomicBool>,
+    wake: Weak<mpsc::Sender<Vec<PathBuf>>>,
+}
+
+impl ConfigWatcherStop {
+    pub fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            if let Some(tx) = self.wake.upgrade() {
+                // The receiver checks stopped before inspecting the batch.
+                let _ = tx.send(Vec::new());
+            }
+        }
+    }
 }
 
 /// Cloneable marker used by async section applicators after an internal
@@ -2173,6 +2194,11 @@ impl ConfigDirectoryWatcher {
         let watcher = register(directory, raw_tx)?;
 
         let (changes_tx, changes) = mpsc::channel();
+        let changes_tx = Arc::new(changes_tx);
+        let stop = ConfigWatcherStop {
+            wake: Arc::downgrade(&changes_tx),
+            ..Default::default()
+        };
         let self_writes: SelfWriteMarkers = Arc::new(Mutex::new(HashMap::new()));
         std::thread::spawn(move || loop {
             #[cfg(target_os = "macos")]
@@ -2207,7 +2233,12 @@ impl ConfigDirectoryWatcher {
             _watcher: watcher,
             changes,
             self_writes,
+            stop,
         })
+    }
+
+    pub fn stop_handle(&self) -> ConfigWatcherStop {
+        self.stop.clone()
     }
 
     pub fn mark_self_write(&self, path: impl Into<PathBuf>) {
@@ -2225,9 +2256,15 @@ impl ConfigDirectoryWatcher {
         // Filter at delivery and share the original deadline across skipped batches.
         let start = Instant::now();
         loop {
+            if self.stop.stopped.load(Ordering::Acquire) {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
             let mut paths = self
                 .changes
                 .recv_timeout(timeout.saturating_sub(start.elapsed()))?;
+            if self.stop.stopped.load(Ordering::Acquire) {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
             let mut markers = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
             markers.retain(|_, (marked, _)| marked.elapsed() < Duration::from_secs(2));
             paths.retain(|path| {
@@ -4884,6 +4921,43 @@ mod tests {
         assert_eq!(snapshot.revision, disk.revision);
         assert_eq!(snapshot.data.value, winner);
         assert_eq!(snapshot.data.as_ref(), &disk.data);
+    }
+
+    #[test]
+    fn watcher_stop_wakes_receiver_and_never_fabricates_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let watcher = ConfigDirectoryWatcher::watch(dir.path(), Duration::from_millis(10)).unwrap();
+        let stop = watcher.stop_handle();
+        let (ready, waiting) = mpsc::channel();
+        let (done, exited) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    watcher.recv_timeout(Duration::from_secs(60)),
+                    Err(mpsc::RecvTimeoutError::Disconnected),
+                );
+            }
+            done.send(()).unwrap();
+        });
+        waiting.recv().unwrap();
+        stop.stop();
+        stop.stop();
+        exited.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        let other = ConfigDirectoryWatcher::watch(dir.path(), Duration::from_millis(10)).unwrap();
+        let interrupt = other.stop_handle();
+        interrupt
+            .wake
+            .upgrade()
+            .unwrap()
+            .send(vec![dir.path().join("queued.json")])
+            .unwrap();
+        interrupt.stop();
+        assert_eq!(
+            other.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

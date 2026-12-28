@@ -24,11 +24,25 @@ use serde_json::{json, Value};
 mod assignment;
 pub(crate) use assignment::project_assignment;
 
+fn compact_read_wait(params: &mut Value) {
+    if params["properties"]["until"]["properties"]["delivery_v3"].is_object()
+        && params.get("required").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|a| !a.iter().any(|item| item == "until"))
+        })
+    {
+        if let Some(fields) = params["properties"].as_object_mut() {
+            fields.remove("until");
+        }
+    }
+}
+
 pub(crate) async fn round_schemas(
     session: &mut Session,
     config: &mut AgentLoopConfig,
     tools: &dyn ToolExecutor,
 ) -> Vec<ToolSchema> {
+    config.compact_read_context = false;
     let host = &mut config.capability_observations;
     if let Some(settings) = &config.capability_settings {
         let live = settings.read().await;
@@ -42,7 +56,20 @@ pub(crate) async fn round_schemas(
         }
         _ => None,
     };
-    let schemas = resolve_tool_schemas_for_round(config, tools, session);
+    let mut schemas = resolve_tool_schemas_for_round(config, tools, session);
+    // For a bounded parallel Read assignment the parent waits for its own
+    // children only. Leave the registry, permission checks and other rounds
+    // untouched. Never change a schema with required condition parameters.
+    if !config.capability_observations.project_worker
+        && config.ticket_worker_plan.is_none()
+        && crate::session_app::child_session::team_review::parallel_read(session)
+    {
+        for schema in &mut schemas {
+            if schema.function.name == "SubAgent" {
+                compact_read_wait(&mut schema.function.parameters);
+            }
+        }
+    }
     config.native_exec_guidance = bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .is_some_and(|scope| scope.owns_live_root(&session.id))
         && schemas.iter().any(|s| s.function.name == "exec_command")

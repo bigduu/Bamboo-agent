@@ -163,25 +163,25 @@ fn delivery_schema() -> Value {
     let source = json!({
         "type":"object","additionalProperties":false,"required":["provider"],
         "properties":{
-            "provider":{"type":"string","enum":["github","gitlab","ticket"],"description":"Available observation source."},
-            "instance":{"type":"string","description":"Configured GitLab host, port and prefix without scheme, token or URL."},
-            "project_id":{"type":"integer","minimum":1,"description":"GitLab target project. Use local IID as target."},
-            "artifact_sha256":{"type":"string","description":"Required deployment digest if set. GitLab job or SHA alone cannot verify it."},
-            "environment_id":{"type":"integer","minimum":1,"description":"For deployment_succeeded only. Target deployment ID."},
+            "provider":{"type":"string","enum":["github","gitlab","ticket"]},
+            "instance":{"type":"string","description":"GitLab host[:port][/prefix] only. No tokens."},
+            "project_id":{"type":"integer","minimum":1,"description":"GitLab project. Target local IID."},
+            "artifact_sha256":{"type":"string","description":"Deployment digest. Job or SHA alone is insufficient."},
+            "environment_id":{"type":"integer","minimum":1,"description":"Deployment ID only for deployment_succeeded."},
             "fork":{"type":"object","additionalProperties":false,"required":["project_id","repository"],"properties":{
                 "project_id":{"type":"integer","minimum":1},"repository":{"type":"string"}}},
-            "submission":{"type":"string","description":"Exact authorized Ticket submission ID."},
-            "sha256":{"type":"string","description":"Managed digest for artifact_verified or report_passed."},
+            "submission":{"type":"string","description":"Authorized Ticket submission ID."},
+            "sha256":{"type":"string","description":"Managed artifact_verified/report_passed digest."},
             "report":{"type":"object","additionalProperties":false,"required":["head","tests"],"properties":{
                 "head":{"type":"string"},"tests":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}}}}
         }
     });
     json!({"type":"object","additionalProperties":false,"required":["id","revision","source"],
-    "description":"One per requirement. Use delivery=true, delivery_task and mode=all.",
+    "description":"One per requirement. Set delivery_task and stable per-task id. Start revision at 1, +1 per recheck/change. Keep conditions.",
     "properties":{
-        "id":{"type":"string","description":"Stable ID unique per task."},
-        "revision":{"type":"integer","minimum":1,"description":"Start at 1, add 1 per recheck or revision. Keep conditions."},
-        "background":{"type":"boolean","description":"Return now, observe until deadline. For unnumbered changes use target unbound without head."},
+        "id":{"type":"string"},
+        "revision":{"type":"integer","minimum":1},
+        "background":{"type":"boolean","description":"Return now. Watch to deadline. For unnumbered changes use target unbound, no head."},
         "source":source
     }})
 }
@@ -207,53 +207,22 @@ pub(super) fn parameters_schema() -> Value {
         "artifact_verified",
         "report_passed",
     ];
-    json!({
-        "type": "object", "additionalProperties": false,
-        "properties": {
-            "until":{"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
-                "description":"Writable Root wait without target. Host tracks delegated Project Workers. Copy Manager list wait_condition or inspect ticket_changed/worker_changed. Mode any wakes on change or revocation. Check decisions including denial before rewaiting. Ticket/approval needs board authority. Only authorized Supervisors or Project Managers observe ticket_accepted, approval_resolved or question_answered (last two for Ticket requests only). Ticket delivery requires acceptance. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base and CI, reviews and approval for current revision.",
-                "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Existing task ID for delivery=true. Keep prior commitments until verified."},"checkout":{"type":"string","description":"Workspace-relative checkout for delivery_task."},"repository":{"type":"string","description":"Target path including GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
+    let mut schema = child_session::dispatch_schema::parameters();
+    let properties = schema["properties"]
+        .as_object_mut()
+        .expect("SubAgent parameters");
+    let fields = std::mem::take(properties);
+    properties.insert("until".into(), json!({"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
+                "description":"Writable Root wait, no target. Host tracks delegated Project Workers. Copy Manager list wait_condition or inspect ticket_changed/worker_changed. Mode any wakes on change/revocation. Check all decisions before rewaiting. Ticket/approval needs board authority. Only authorized Supervisors/Project Managers observe ticket_accepted and Ticket-only approval_resolved/question_answered. Ticket delivery needs acceptance. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base, CI, reviews and approval for current revision.",
+                "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Existing task for delivery=true. Keep commitments until verified."},"checkout":{"type":"string","description":"Workspace-relative path."},"repository":{"type":"string","description":"Include GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","description":"Use intent=wait alone, no polling. For ci_passed use target=PR number, repository=owner/repo, head=40 lowercase hex, base=branch.","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
-                        "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
-            "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Shorten new local chat Worker runtime only. Idle timeout unchanged."},
-            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"New Worker workspace-relative paths. Overlap defers launch. No permission grant."},
-            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. Wait omits message/role/model/reply_to. Child ask_parent waits for its parent's reply to a short message."},
-            "target": {"type":"string", "description":"Child ActorId required for control. Omit to create/wait all. For prior/... chat omit role. exec_command IDs use write_stdin."},
-            "role": {
-                "type": "string",
-                "description": concat!(
-                    "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
-                    "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
-                    "explorer reads without editing or delegating, implementer edits, reviewer reviews independently. ",
-                    "Roles can use shell tools when permitted by the runtime. ",
-                    "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
-                )
-            },
-            "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
-            "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat task, files and evidence or correction. Control cancel/retry. Inspect target for overview, diagnostics, messages, message, result or error. Without target inspect models, tree (Root or Host-routed Child subtree) or forced_permission_audit (Root only). Verify inference separately from stored model_ref and reasoning_effort. For truncation reuse inspect unchanged once for full_result (32 KiB). Page via {view,cursor} with same view and unchanged next_cursor. Never decode. Tree changes invalidate cursors. Only view=message accepts message_id (required first, optional matching ID on later pages)."},
-            "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
-        }
-    })
+                        "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}}));
+    properties.extend(fields);
+    schema
 }
 
-pub(super) fn description() -> &'static str {
-    concat!(
-        "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer matching reusable_targets. Follow-ups return receipts. ",
-        "For new children use role=explorer for independent read-only investigation. Handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
-        "Ordinary Sessions do simple work directly. Trusted Supervisors delegate even simple execution, retaining orchestration and necessary read-only acquisition. ",
-        "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
-        "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
-        "Shared worktree. Missing or policy-redirected workspaces block creation. ",
-        "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Work first. Wait only for unfinished work. Completion resumes parent. ",
-        "Untargeted waits can signal work_available/results_available once per ready Task/new result even without a plan. ",
-        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Finished targets return now. Don't poll already_delivered. Verify delivery separately.",
-    )
-}
+pub(super) use child_session::dispatch_schema::description;
 
 /// Must run before launch-owner classification. Only legacy calls retain the
 /// previous missing-action → create behavior.
@@ -315,8 +284,12 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             "max_total_secs must be a positive integer in seconds",
         ));
     }
-    let parsed: FacadeArgs =
-        serde_json::from_value(args).map_err(|_| invalid("Invalid compact SubAgent arguments"))?;
+    let bad_args = if args["intent"] == "wait" && args.get("until").is_none() {
+        r#"For a child wait send only {"intent":"wait"} for all or {"intent":"wait","target":"<ActorId>"} for one. Use until for condition waits."#
+    } else {
+        "Invalid compact SubAgent arguments"
+    };
+    let parsed: FacadeArgs = serde_json::from_value(args).map_err(|_| invalid(bad_args))?;
     if let Some(wait) = &parsed.until {
         if parsed.intent != Intent::Wait || has_target {
             return Err(invalid("until requires wait without a separate target"));
@@ -1527,6 +1500,18 @@ pub(super) fn inspect_tree<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_wait_shows_valid_forms_without_relaxing_validation() {
+        let error = normalize(json!({"intent":"wait","deadline_ms":5000}))
+            .err()
+            .expect("top-level timeout is invalid");
+        assert!(error.to_string().contains(r#"{"intent":"wait"}"#));
+        assert!(normalize(json!({"intent":"wait"})).is_ok());
+        assert!(normalize(json!({"intent":"wait","target":"child"})).is_ok());
+        assert!(normalize(json!({"intent":"wait","max_total_secs":60})).is_err());
+        assert!(normalize(json!({"intent":"inspect","target":"child","message":"result"})).is_ok());
+    }
 
     #[test]
     fn subagent_permission_classification_matches_real_facade_routes() {

@@ -332,11 +332,23 @@ impl SessionStoreV2 {
             // absent ordinary Session must still allow its first execution.
             return self.load_session_unlocked(id).await;
         }
-        let Some(side) = self.load_root_authority_unchecked(id).await? else {
+        let started = Instant::now();
+        let Some((side, transcript)) = self.read_root_authority(id, true).await? else {
             return Ok(None);
         };
-        let main_bytes = read_regular(&directory.join("session.json")).await?;
-        compact_main::validate_full_main(&main_bytes)?;
+        let main_bytes = match transcript {
+            Some(bytes) => {
+                tracing::debug!(target: "bamboo.team_timing", phase = "activation_read",
+                    elapsed_us = started.elapsed().as_micros() as u64,
+                    "Reusing this admission's validated Main");
+                bytes
+            }
+            None => {
+                let bytes = read_regular(&directory.join("session.json")).await?;
+                compact_main::validate_full_main(&bytes)?;
+                bytes
+            }
+        };
         let main: Session = serde_json::from_slice(&main_bytes)
             .map_err(|_| invalid("invalid canonical session.json"))?;
         main.check_conversation_generation(&side)
@@ -378,6 +390,20 @@ impl SessionStoreV2 {
         &self,
         id: &str,
     ) -> io::Result<Option<Session>> {
+        Ok(self
+            .read_root_authority(id, false)
+            .await?
+            .map(|(side, _)| side))
+    }
+
+    // Only the locked admission reader consumes the full bytes. The control
+    // reader stays bounded and never retains a transcript. Supervisor and
+    // pending-response reconciliation keep their separate read boundaries.
+    async fn read_root_authority(
+        &self,
+        id: &str,
+        admission: bool,
+    ) -> io::Result<Option<(Session, Option<Vec<u8>>)>> {
         validate_session_id(id)?;
         // The default Supervisor can reuse its fixed ID after revocation.
         // Its birth check must use the bounded committed proof below; the
@@ -418,14 +444,22 @@ impl SessionStoreV2 {
         self.validate_root_tool_authority_against_proof(id, &side)
             .await?;
         self.validate_supervisor_proof(&side).await?;
+        let mut transcript = None;
         if !matches!(
             side.authority_identity,
             SessionAuthorityIdentity::Supervisor { .. }
         ) {
             let path = directory.join("session.json");
             require_regular(&path).await?;
-            let main_bytes = super::control_main::read(&path).await?;
-            let main: MainIdentity = serde_json::from_slice(&main_bytes)
+            let projection;
+            let main_bytes: &[u8] =
+                if admission && !crate::session_merge::has_uncommitted_response_marker(&side) {
+                    transcript.insert(super::control_main::read_full(&path).await?)
+                } else {
+                    projection = super::control_main::read(&path).await?;
+                    &projection
+                };
+            let main: MainIdentity = serde_json::from_slice(main_bytes)
                 .map_err(|_| invalid("invalid canonical session.json"))?;
             validate_management(
                 &main.authority_identity,
@@ -473,7 +507,7 @@ impl SessionStoreV2 {
         side.root_session_id = id.to_string();
         side.messages.clear();
         side.clear_stale_root_token_budget();
-        Ok(Some(side))
+        Ok(Some((side, transcript)))
     }
 
     /// The only code path allowed to assign Supervisor authority. The fixed ID

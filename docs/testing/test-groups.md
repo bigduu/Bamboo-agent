@@ -1098,6 +1098,667 @@ adjustments. In the reuse case, the two activations are scored separately. A lat
 Root answer. This checks stored answers only. It cannot prove how the Root
 used them. Compare only runs with the same prompt mode.
 
+### Diagnosing a Team run
+
+Use `--require-handoff` for a stricter comparison. It implies
+`--require-reports` and uses the same prompt and request budget. It also
+requires every expected member's full completion notice in the last observed
+Root request and every matching notice in the saved Root transcript before
+its first non-commentary answer. Missing proof prevents a strict pass.
+The other two modes keep their existing pass criteria.
+
+Each `member_evidence` entry uses a fixture filename, including separate
+`base.txt` and `delta.txt` entries when the same worker runs twice.
+A null entry means the assignment lacks unambiguous evidence.
+
+| Observation | Meaning |
+| --- | --- |
+| `first`, `final` | First and last eligible member replies following the Read. Labels distinguish `exact`, `values`, `format`, `empty`, `missing`, `unknown` and `ungraded`. Unconstrained nonempty replies are ungraded. |
+| `projection` | `full` requires a matching Host completion with the reply present. `not_full` records an explicit omission or partial result. Missing or ambiguous evidence yields `unknown`. |
+| `before_first_answer` | Position of the correlated completion relative to the first Root answer in saved history. |
+| `in_root_request` | The exact notice appeared as a user message in the last identified Root request accepted by the local meter with an upstream HTTP 200. |
+
+Compare `first_reports_verified` with `reports_verified` to see whether a
+later correction masks a member's initial error. Both are null without a
+report requirement. Only the final report affects the existing score.
+
+`delivered` retains its historical scheduling and ownership meaning. Inspect
+`dispatched_before_wait`, `ownership`, `reuse_verified` and `overlap` separately. The run-level
+`handoff_verified` and `ready_before_first_answer` summarize the request
+and transcript checks respectively. A null means unknown. The per-case
+`evidence` summary counts yes, no and unknown outcomes by arm across all trials.
+
+The meter identifies Root requests by the exact original user prompt and a
+tool surface. It compares notice digests in memory and exports neither
+digests nor bodies. The checker binds the parent, child lifetime, result
+message and runtime envelope. A rewritten notice, an inspect-only recovery,
+or an unsupported envelope may lack a match. This cannot determine whether
+the model used a message or establish a persistent fault from one run.
+
+To exercise this path with a trusted native CLI without a provider account, run
+
+```sh
+python3 -B scripts/team_handoff_check.py --binary /path/to/bamboo
+```
+
+The loopback provider dispatches two synthetic Read assignments, then
+returns the same correct Root answer in both conditions. The second run
+changes only the east subtotal. The command emits JSON lines and exits
+successfully when the control passes, the second run isolates the east error
+and both runs have full handoff evidence. Scripted usage numbers exercise
+metering only. They are unsuitable for measuring model cost or quality.
+
+### Controlled multi-agent faults
+
+Run the local provider with a trusted native CLI. Each seed runs nine
+independent sessions. The scripted Root always returns the answer key,
+even when a member makes an error. This isolates attribution from final
+answer quality. The CLI runs actual SubAgent, Read, wait, resume and
+persistence paths. No external provider account is needed.
+
+```sh
+python3 -B scripts/team_fault_benchmark.py --binary /path/to/bamboo \
+  --output trials.jsonl --jobs 3 --seeds 11 12 13 14 --require-limit-warning
+python3 -B scripts/team_fault_benchmark.py --replay trials.jsonl --require-limit-warning
+```
+
+The output path must be new. Replay recomputes predictions from recorded
+observations without running the CLI. Omit the warning gate for binaries
+predating native output-limit warnings.
+
+| Fault | Injection and required evidence |
+| --- | --- |
+| `output_limit` | End a subtotal one digit early with Chat finish reason `length`. Correlate the worker marker or the provider's tool receipt and reply digest with an incorrect report. |
+| `result_truncated` | Clip a full notification inside the answer in the local proxy. Require the exact prefix in the last Root request. |
+| `handoff_missing` | Drop one complete notification in the proxy. Require its saved envelope, an absent child identity and an intact sibling on the wire. |
+| `review_omitted` | Skip dispatch of the independent audit task. Check a single worker, one new assignment, no audit and reuse for the follow-up. |
+| `reuse_mismatch` | Dispatch the follow-up to a fresh worker. Compare unique owners of the base and delta Reads. |
+
+Controls include clean runs of both tasks, a trailing newline on one notice,
+and the same wrong subtotal with a normal stop. The newline still fails the
+strict byte match. A changed wrapper alone cannot diagnose loss. Missing
+telemetry or an ambiguous owner can lead to abstention. The native warning
+gate checks the worker marker and warning in the correlated Root notice
+before its first answer and in the last Root request. It checks unaffected
+subtotal members for spurious warnings too.
+
+The baseline maps the older Team fields to alerts for comparison. Older
+versions had no five-way classifier. Scoring requires the exact fault and
+fixture filename with no additional alerts. Abstentions on positives count
+as misses. Each false positive rate uses all other cases of the same task,
+including other injections. Invalid runs are counted separately and fail
+the command, as do incorrect diagnoses or any control alerts. These cases
+measure detection of controlled symptoms. They do not estimate production
+fault frequency, model recovery or task accuracy.
+
+### Live Team recovery benchmark
+
+This mode spends real provider tokens. Choose a trusted CLI and a stable
+Chat Completions model with streamed usage trailers. The meter reads
+`TEAM_API_KEY`. The CLI sees only a short-lived loopback key. Each seed
+runs seven isolated CLI sessions per binary, each capped at 22 requests by
+default. Three seeds and two binaries allow up to 924 upstream calls.
+The fixtures contain synthetic bills and stock movements. Keep the same
+model, concurrency, timeout, request limit and seeds across arms.
+
+```sh
+for arm in before after; do
+  python3 -B scripts/team_recovery_benchmark.py \
+    --binary "./bamboo-$arm" --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" \
+    --jobs 3 --seeds 31 32 33 --output "$arm.jsonl"
+done
+python3 -B scripts/team_recovery_score.py --before before.jsonl --after after.jsonl
+```
+
+Each file must be new. Multiple captures of disjoint seeds from the same
+binary can follow each scoring flag. The scorer checks the full schedule
+before pairing. Replaying the records does not call the model. The proxy
+buffers Root streams in both arms so it can change a single fragmented tool
+call. It preserves the provider's original usage, including the cost of
+generating any call later removed. It never generates answers. The CLI,
+Root, workers and any auxiliary requests all use the selected model route.
+
+| Case | Exposure and recovery |
+| --- | --- |
+| `budget` | Limit the first model completion after the selected subtotal Read to 16 output tokens. Require the provider to report `length`. A correct, complete member report must subsequently reach the Root. |
+| `truncate` | Cut the first matching notification inside a numeric subtotal, hiding the last digit and suffix. Check for a full report from the original member in the final Root request. |
+| `drop` | Remove that notification. As for truncation, suppress an initial duplicate in a wait receipt. Retain later retrievals. A message from another member or an unsupported numeric format cannot establish recovery. |
+| `skip_review` | Remove the audit dispatch from a real parallel batch. Require the missing independent audit to run and deliver its report. |
+| `new_worker` | Remove the original target from a real delta follow-up. Require a fresh launch receipt and then a successful follow-up, Read and report from the original base worker. |
+
+`clean_sum` and `clean_reuse` are controls for the first three and final
+two cases respectively. Missed injections, known early leaks and proven
+routing mismatches stay in the capture outside the recovery denominator.
+An injection with a missing audit trail or a timeout counts as a failure. A successful recovery needs the
+exact CLI answer, successful assigned Reads by the intended workers,
+their exact reports in the last Root request and no Root Read. A correct
+final number alone is insufficient. These are behavioral observations,
+not proof of the model's internal reasoning.
+
+`by_fault` uses each arm's exposed cases. `paired` restricts both arms
+to common exposures. For incremental costs, `valid_control` requires a
+successful clean run, `paired_valid_control` requires this in both arms
+on common exposures, and `recovered_cost` requires a successful clean
+run and recovery within one arm. Deltas subtract the matching unmodified
+run on the same binary and seed. They include failed recoveries and normal scheduling
+variation. Inspect `control_failures` before interpreting costs. Negative
+deltas are possible. Wall time covers the CLI from launch to exit.
+`extra_active_seconds` subtracts time before the first model request.
+Usage includes cached inputs exactly once and all observed auxiliary calls.
+A missing usage trailer excludes the pair only from token statistics.
+Recovery, elapsed time and unmeasured requests remain visible. Report
+the sample counts and distinguish controlled trials from production rates.
+
+#### Automatic independent review
+
+A direct human request can activate review in an ordinary Root session
+without a header. Start the first sentence with a request to assign two
+members and explicitly request independent review. The following examples
+show the two supported workflows.
+
+```text
+Use two agents for an independent code review. Have one check the change
+and the other independently check the tests.
+```
+
+```text
+请安排两名成员进行独立审核，后续修改交回原成员。请一人检查配置，另一人独立核对规则，双方完成后把修改任务发给第一人。
+```
+
+Bamboo supplies the routing labels to the model. The two initial chats
+use `[owner]` and `[review]`. The second example also requires
+`[followup]` on a chat to the original owner. A two-member review
+alone ends after the two distinct results. Only the current human
+request can start the workflow. The bounded Chinese and English rules
+check the opening sentence and reject ambiguous or negated directions.
+They cannot infer arbitrary review intent from prose. For custom labels
+or wording outside that scope use the explicit declaration below.
+
+When both initial chats have successful Host receipts, or the owner
+accepts the required follow-up, the ordinary runner can suspend for
+those actors directly. The same shortcut applies to two parallel chats
+when asked to dispatch two members and then wait. It rechecks active
+children and uses the existing persisted wait owner. Incomplete
+dispatch, other outstanding waits and managed loops retain their own
+control path. A parallel Read-only brief can omit the project delivery
+condition schema from the presented SubAgent tool. Permission checks
+still apply. A requested exact success format takes precedence over
+generic report headings. A blocked worker must still report the blocker.
+
+##### Matched CLI trials without declarations
+
+Set `TEAM_API_KEY` for a trusted Chat Completions route with usage
+trailers. The following six seeds allow at most 1,056 upstream requests.
+Each arm runs a two-file control, an ordinary review with follow-up and
+two mutations of that same review prompt per seed. Odd seeds use
+independent bill calculations for the control. Even seeds join items
+and prices with an explicit instruction to omit independent review.
+Natural review requests rotate between two Chinese forms and one
+English form. The benchmark supplies no routing labels. Seeded inputs
+do not fix provider sampling or completion timing.
+
+```sh
+python3 -B scripts/team_auto_review.py --before ./bamboo-before \
+  --after ./bamboo-after --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" \
+  --jobs 3 --seeds 41 42 43 44 45 46 --output auto-results
+python3 -B scripts/team_recovery_score.py \
+  --before auto-results/before.jsonl --after auto-results/after.jsonl
+```
+
+The output directory must be new. Adjacent scheduled trials share a
+prompt, with the first arm alternating by seed. Jobs can overlap.
+The scorer checks the two schedules and prompt hashes, including each
+mutation against the corresponding clean review. `automatic.all_clean`
+includes every unmodified task, even failures. `ordinary` is the group
+without a review request. `review_control` measures unmodified requests
+for review and `review_requested` includes the corresponding fault trials.
+Activation is observed from status guidance on a Root model request.
+A rejected dispatch and a triggered review are counted separately.
+Report counts distinguish exact first replies, wrong values, invalid
+format and missing evidence. The recovery verdict still requires
+the actual Reads, independent actors, exact delivery and final answer.
+Keep this series separate from manually declared review triples.
+
+
+##### Team latency and recovery checks
+
+Use two different builds and a route with streamed usage trailers. The
+following run starts 48 real CLI processes. It can spend up to 1,056
+requests. Set `TEAM_API_KEY`, `TEAM_BASE_URL` and `TEAM_MODEL` privately.
+Use an empty destination path. The harness starts each CLI with its own
+HOME and the default plugin startup policy for that binary.
+
+```sh
+python3 -B scripts/team_auto_review.py --before ./before --after ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 --latency \
+  --seeds 91 92 93 94 95 96 --output latency-run
+
+python3 -B scripts/team_recovery_score.py \
+  --before latency-run/before.jsonl --after latency-run/after.jsonl
+
+python3 -B scripts/team_latency.py \
+  --before latency-run/before.jsonl --after latency-run/after.jsonl
+```
+
+Only the first command contacts a model. The last two work offline. Compare
+the `automatic` controls and per-fault recovery results alongside `latency`.
+The last command exits nonzero on a drop in observed strict success,
+answer correctness or exact first or final reports across the control and
+review groups. It also requires common exposure to both injected faults
+on all seeds and checks the recovery rate of each fault separately.
+These are observed rates on a small paired sample.
+
+For the other three faults, capture a separate set with the same
+model, builds and limits. This adds 24 live CLI processes and up to
+528 requests. It pairs a normal two-file task with a member output
+limit, a clipped message and a lost message. Use a fresh output directory
+and distinct seeds for each subsequent replication.
+
+```sh
+python3 -B scripts/team_auto_review.py --before ./before --after ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 --transfers \
+  --seeds 101 102 103 --output transfer-run
+
+python3 -B scripts/team_latency.py \
+  --before transfer-run/before.jsonl --after transfer-run/after.jsonl
+```
+
+The transfer mode includes timing. Its `all_clean` group contains only
+the normal controls. Its `ordinary` group also includes the three faults.
+Truncation and loss are applied to messages headed to the model, after
+Host delivery. An already visible unmodified inline result invalidates
+the exposure. Always report both the scheduled and paired exposure counts.
+
+- `first_ms` measures launch to first request, which may be auxiliary.
+  `tail_ms` measures the final Root response to CLI exit. Both include
+  local scheduling, and neither is time to first token.
+- `join_ms` measures from the last post-Read response among the two
+  initial members to the first Root request carrying both report markers.
+  `followup_ms` measures the equivalent gap for an additional assignment.
+  This includes delivery, persistence, scheduling and any intervening
+  model work. Missing markers have no duration. A visible marker alone
+  never proves that the data or actor was correct.
+- `partial_rounds` counts Root requests with just one initial report marker.
+  `wait_rounds` counts assistant turns containing only SubAgent waits in
+  observed Root history. `wait_calls` counts individual waits, including
+  parallel waits. `duplicate_payloads` counts identical upstream request
+  bodies within a trial, using in-memory comparisons only. An additional
+  wait typically changes the history and produces a different payload.
+- On a resumed Read pair, a separate reminder asks the model to check each
+  notification for its own footer and inspect missing results once. It
+  requires two distinct dispatches with matching admitted, framed outcomes
+  and no further tool use. A footer is a presentation cue only. The model
+  may still miss a cut made after the Host assembled the messages.
+  `pair_check` records whether the request carries this reminder.
+  `other_read` classifies unexpected Read names without saving a path.
+  Neither marker counts toward successful delivery.
+- For a requested match by key outside an independent review, the same
+  reminder asks the parent to verify the aggregate from each contribution.
+  The guidance uses the current user request only and adds no model round.
+  Review dispatch and result scoring do not parse or rewrite reply values.
+
+For an implicit All wait on an explicitly parallel Read pair, the Host
+persists the first complete result without requesting a separate model
+turn. The terminal sibling releases the wait and the two durable messages
+can be processed together. This requires matching launch receipts. A
+failure, a provisional send, an explicit tool wait, a guardian control
+transition or unrelated work retains the ordinary handling. A fresh
+built-in Read team may also overlap first installs and end the CLI idle
+grace after verified final persistence. See [plugin startup](../guides/PLUGINS.md).
+
+##### Compact Read reports and delivery receipts
+
+These same two commands exercise an additional Host check when the
+current human request explicitly asks two members to use only Read in
+parallel, then wait, and declares a one-line report template. For example,
+`Reply in one line PROOF=<filename>.csv:<result> with one integer`.
+The compact grammar supports an integer, a comma list of letters or
+letter/integer pairs. An explicit request for alphabetical order permits
+sorting. A clause naming a file or its stem can restrict that member to
+letters only. A member must have a matching assignment and a complete Read
+receipt for the current activation. Only unambiguous presentation changes
+are allowed. A wrong label, wrong filename, duplicate key, mixed list or
+partial output cannot be silently repaired. A format check alone cannot
+establish numerical accuracy. Follow-up tasks can depend on the original member's earlier
+answer. When a required reviewer exhausts the format retry and the Host
+admits its terminal format error, pending review stops. Ordinary prose
+and general structured reports keep their own paths.
+
+The parent binds each complete Read frame to its admitted source and
+dispatch. A short code after each frame must be echoed on a private first
+line in the final turn. The Host removes this line before publication.
+A missing or repeated code holds the draft back. Within the run budget
+the Host reloads the original admitted notices from the parent store and
+reissues unconfirmed ones once. When the header cannot identify a subset,
+all outstanding frames are reissued. A completed result inspection or
+wait can carry the reissue on the existing next model turn after the
+original frames were admitted. Attaching those notices to an existing
+query leaves one chance to correct the receipt header. That retry reuses
+the same frames. The trial records `draft_retried` on a confirmed reply.
+The provider projection omits the superseded copy while an exact
+reissue remains selected. The durable original stays in the Inbox.
+This creates no new completion, Read, dispatch, or review credit. The codes detect lost or clipped frames.
+They do not authenticate a transport or rule out an interior edit that
+preserves a footer.
+
+Use the `delivery` block in the offline comparison alongside the usual
+accuracy and timing checks. Compare `raw_exact` from each trial's
+`raw_first` before Host formatting,
+`exact_validated` for exact saved reports with Host validation,
+`normalized` and `retried` for repairs, and `strict_confirmed` for tasks
+with both process success and verified wire receipts for every member.
+Budget-limited first streams can be empty. Missing observations stay
+visible in `raw_observed` versus `expected`. The proxy checks the final
+stream's codes and public answer against the transcript. The redelivery
+channel also requires the exact originally faulted notification in a later
+request, the same actor and notice ID, and an exact reply after a verified
+Read. When both frames were reissued, the unaffected sibling must match
+its entire original notification in a prior upstream request and have its
+own matching redelivery and receipt. On a retry with an exact reissue,
+`retained_original` records
+whether the original was also present at the proxy before fault injection.
+No raw prompts, drafts, receipt IDs or codes are saved in the exports.
+
+##### Per-turn tools and independent review coverage
+
+For an explicit local Read team with the compact grammar above, the
+Host can narrow the tools advertised for a particular request. A member
+sees the existing Read schema. A Root that delegates all file access
+can see just SubAgent. The selection runs after tool policy and preserves
+the original schema. It grants no new tools. A subsequent task resolves
+its own tools. Explicit ranges, plugin-dependent work and noncompact
+requests keep normal selection.
+
+On this exact tool surface the first Session identity and workspace
+snapshots keep their complete typed contents with a shorter wrapper.
+Event IDs, revisions and digests stay in the persisted ledger. The
+encoding participates in the prompt cache scope. A later revision,
+workspace change or ordinary request uses the normal event format.
+Project instructions, workflow policy, history and tool results are
+unchanged. The trace's `prompt_sizes` field groups serialized bytes
+by a fixed set of message roles and context types. It is diagnostic
+only. Never use byte counts in place of provider usage.
+
+A reviewer needs a matching frozen reviewer profile with Read access.
+An independent dispatch alone cannot satisfy review. The Host checks the
+sealed report against the current file, assignment and activation before
+issuing its receipt. A partial Read can be followed by one full Read for
+the same assignment. An intervening instruction, unrelated tool or
+unmatched inbox receipt breaks the link. A second incomplete Read, an
+unvalidated completion or a wait result alone cannot finish the review.
+The reviewer can return just the selected identifiers when a file-specific
+clause requests them. An explicit list of letter=integer pairs requires a
+value for each reported key.
+
+A direct member restricted to Read can use one private inference replacement
+before the first Read under the shared connector policy. It cannot repeat a
+tool, override a run budget, bypass the caller scope or retry a rejected report.
+A later successful follow-up may also supersede one unsuccessful activation
+when the Host already authorized and queued an in-place retry. The failed
+notice, the successful retry receipt and the replacement must be in order.
+Both outcomes must be admitted for the same member and the same inbox input.
+The successful report must have a new sealed source and pass full validation.
+The first failure stays in history and never earns a receipt. No extra work is
+scheduled by this comparison.
+
+A narrow additional check covers explicit complete updates. For example,
+a request can ask a member to read `changes.csv` and `add adjustment by key`,
+and specify `changes.csv: all keys` as a list of letter=integer pairs.
+The Host uses the same member's previous admitted report and two numbered,
+two-column CSV or TSV Read results. It requires the same identifier column,
+identical unique keys, a named integer adjustment column and agreement
+between the previous report and original table. Checked integer addition
+or subtraction detects a wrong value or a missing key. The Host never
+writes a corrected number or includes the expected values in a retry.
+Only a successful check earns `team_report.update_checked`. One
+corrective request can identify submitted keys with incorrect arithmetic
+and show up to six pairs of input operands, taken from that member's
+existing Read evidence. Its hint is local to the current Read. A second rejected report stops
+the run. Existing cancellation and token or round limits still apply.
+
+For an identifiers-only report the Host can also verify an explicit
+positive equality filter. For example, `Read checks.tsv select keys
+where valid=Yes` must describe the same file and the second column must
+match. Only a complete, duplicate-free set of matching keys can earn
+`team_report.selection_checked`. This is a case-sensitive comparison.
+On rejection the retry can state the count of matching rows without
+revealing the identifiers. It does not interpret expressions in file
+contents. Ambiguous instructions and incompatible sources keep ordinary
+report validation.
+
+For a one-integer report an explicit per-file sum such as
+`For n.csv and s.csv, separately sum net where flag=Yes.` can earn
+`team_report.sum_checked`. The report specification must also mention a
+sum and the relevant field or literal. Only complete, consecutively
+numbered CSV or TSV tables with unique headers, a single exact predicate,
+at least one matching row and checked integer arithmetic are eligible.
+A correction may name the count and at most twelve original operands.
+It never substitutes the computed sum.
+
+For an explicit direct copy such as `From prices.csv copy all keys.`
+with `prices.csv: all keys` in the member specification, the Host compares
+the reported single-letter keys and integers with the entire two-column
+table. It also handles a third column with one explicitly named equality
+when both the extraction and output specification identify the same
+selected fields. Rejection can name up to six keys to recheck. Only a
+successful comparison earns `team_report.copy_checked`. The Host verifies
+the exact set of check markers and the actual values again on admission.
+A complete receipt confirms delivery independently of arithmetic. When
+two members return a checked key/value copy, a checked exclusion list
+and a checked update from the original worker, the Host can also check
+an explicitly ordered set of integer totals. For example, after a request
+to omit keys flagged `X`, `最后输出一行 TOTAL=两个整数，使用英文逗号分隔，依次为排除前原始余额合计,移除X后更新余额总额。`
+declares a before/after comparison for one measure. The flag, measure,
+key set, field count and order must agree with the request and the three
+admitted sources. On a mismatch with a complete ACK, the same bounded
+correction budget permits one recalculation without resending the
+reports or using new tools. A successful check sets
+`team_delivery.totals_checked`. Other calculations still require
+independent verification.
+
+A sealed terminal report rejection from a member dispatched for this
+compact pair also stops a run with no independent review plan. A
+different actor, unadmitted event, transport error or prior request
+does not satisfy this test.
+
+Run the previous two paired captures for end-to-end metrics. The
+`context` block reports observed provider usage for Root, child and
+auxiliary requests. Compare tool bytes separately from provider tokens.
+The `review` group counts independent reviews, including faults. Check
+`review_marked`, `review_exact` and `review_confirmed` against
+`review_expected`. The quality check also compares complete receipts,
+validated reports and strict confirmed trials for each fault. Missing
+usage remains unknown. A directory listing and a path outside the
+fixture both fail the file evidence check.
+
+Exercise the edge cases separately on each binary with the same seed and
+a trusted provider. The first command starts 11 additional live tasks.
+The second starts two expected failures. They pass only if repeated bad
+reads or bad filenames stop before the Root publishes an answer, without
+a timeout or request cap.
+
+```sh
+python3 -B scripts/team_context_probe.py --binary ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 \
+  --seeds 134 --output context-check.jsonl
+
+python3 -B scripts/team_context_probe.py --binary ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 2 \
+  --cases range_twice bad_label_twice --seeds 161 --output refusal-check.jsonl
+```
+
+The probe can change arguments, limit a Read, corrupt a report or
+discard a dispatch or notice. It never supplies the result itself.
+The `raw_attempts` flags compare the upstream drafts to the test oracle
+before simulated corruption. They do not prove receipt. Check `applied` as well as `passed`. Optional
+`sibling_clean`, `sibling_budget`, `sibling_truncate` and `sibling_drop`
+cases limit the other member's first Read to one line. `direct_reviewer`,
+`reviewer` and `reviewer_new_worker` exercise named review on the normal,
+missing review and wrong follow-up target tasks. Report these additional
+conditions separately from natural dispatch.
+
+Use `--cases default_owner` to omit the review dispatch and run the
+remaining primary with the default profile. Check the member catalog on
+every model call, including the very first one. A newly launched member
+can start before its dispatch result reaches storage. Only on an initially
+missing receipt can it yield and re-read the parent. If the original
+request is unchanged and the dispatch is still pending, up to three more
+reads share a 32 ms timeout, including delays of 2, 6 and 12 ms. An
+already visible receipt has no extra wait. Only a successful, matching
+dispatch for that member can enable the smaller tool catalog. No
+unverified report is admitted.
+
+For scoped Read members the Host asks the provider to disable parallel
+tool calls inside a member request. The parent can still dispatch both
+members together. A provider can ignore that option. Before executing
+a batch on a fresh update from the original member, the Host checks for
+a duplicate or an unassigned file alongside the explicitly assigned
+update. Only an unambiguous one-table update with a matching dispatch
+gets this protection. The Host rejects the entire proposed batch and
+can request one single Read under the existing correction limits. It
+does not execute a subset or apply this check to ordinary multi-file work.
+
+Use `--cases repeated_read peer_read repeated_read_twice` to copy a real
+follow-up Read within the synthetic test workspace. The second case
+points the copy at the reviewer's file. The last case repeats the fault
+on the correction and must stop before publication. Check actual tool
+counts, wire options and fresh Read receipts in addition to the answer.
+
+Use `--cases wrong_value wrong_value_twice` to change one number in a
+real follow-up response while retaining valid syntax and transport. The
+first case requires a corrected, numerically checked report and confirmed
+delivery. The second requires a stopped run with no published Root answer.
+Use `--cases missing_key missing_key_twice mixed_values` for a missing
+identifier, repeated omission and a combined omission and wrong integer.
+Both members must correct their own reports in the combined check.
+
+Use `--cases wrong_sum wrong_copy wrong_selected wrong_initial` to perturb
+one existing integer in a filtered sum, an all-keys copy, a filtered copy,
+or the original worker's table. Append `_twice` to each case name to
+exercise rejection after a second corrupted report. An unmodified
+response never counts as an injection. Single corruptions require a
+successful retry with the expected check marker and all receipts. Double
+corruptions require a nonzero exit without a final answer or a receipt
+for the corrupt report.
+
+Use `--cases wrong_total wrong_total_twice` for the Root. These change
+only the final integer after an intact acknowledgment. A single error
+requires a checked corrected result and no retransmission. Two errors
+must stop without publishing a result. These probes use a real response
+and do not change the member reports or the acknowledgment codes.
+
+Use `--cases short_budget long_answer fractional_answer` to remove a field
+after a member output limit, repeat a field after a two-table join, or
+change an integer into a fraction after a sum. Append `_twice` for the
+repeated fault. These perturbations require a two-code ACK and an existing
+three-field answer. They preserve the original codes. A corrected answer
+must have `integer_layout_checked`, all receipts and zero retransmissions.
+A second failure must not reach the user as an answer.
+
+The layout check uses the user's own unique, affirmative single-line
+declaration of an uppercase label, two to four comma-separated integers
+and the matching number of distinct column descriptions. It applies after
+two distinct admitted local sum or copy reports, or the existing three
+reports used for checked totals. Only the latter can set `totals_checked`.
+Neither marker counts as proof of transport without matching wire receipts.
+
+Latency instrumentation records the route and start timestamp before
+forwarding. A trace captured before completion or on a failed write keeps
+`trace_incomplete`. It supplies no end time or inferred token bill. Keep
+the CLI wall time even if the request interval cannot be reconstructed.
+
+#### Explicit review and return to the original worker
+
+For a single ordinary Root task, put a declaration on the first line
+of the human request and explain the assignments in the body. For example,
+
+```text
+Bamboo-Team-Review: {"owner":"build","review":"lint","followup":"fix"}
+Send two independent SubAgent chats. Start their messages with [build] and
+[lint] respectively, followed by a space and the task. Ask the first worker
+to build the example. Ask the second to inspect the configuration. After
+both finish, send [fix] and the changes to the original build worker.
+```
+
+Use three distinct case-sensitive labels of 1–32 ASCII letters, digits,
+underscores or hyphens. The first line is limited to 256 bytes. The explicit declaration
+uses the literal prefix `Bamboo-Team-Review: ` and takes priority over automatic detection. A new
+human request ends the declaration. Use compact `SubAgent` chat messages,
+two launches without targets, then one chat addressed to the actual
+owner ActorId. The order of the two launches is free. The Host records
+each dispatch before checking the next one. The two workers can execute
+concurrently. An ordinary wait before both launches or an incorrectly
+addressed follow-up returns a tool error with progress information.
+The caller must correct the dispatch. No extra worker is started by
+the check itself.
+
+The ordinary answer path requires two different actors, complete Host
+results for both and a fresh owner outcome after a queued follow-up.
+A completed initial result may arrive in a terminal wait before its
+Inbox notification. Only a full inline result with the same source digest
+as the notification counts. The digest prevents a late duplicate from
+counting towards a new assignment. Partial results, status alone and
+`already_delivered` without the original receipt provide no new evidence.
+It allows one retry of a premature answer per execution where the
+ordinary budget permits. Invalid declarations, conflicting receipts or
+more than 128 subsequent messages invalidate the review. The check covers
+delivery and actor identity. Evaluating the contents of each reply still
+requires a task-specific test. It does not confer tool permissions or
+extend to child sessions, project managers or requests outside the explicit and automatic workflows.
+
+To compare the same declared workflow on two binaries, use the review
+triple. Every seed runs one clean task, one dropped parallel review and
+one targeted follow-up with the target removed. The order rotates by seed.
+The following run allows up to 792 upstream requests across both arms.
+
+```sh
+for arm in before after; do
+  python3 -B scripts/team_recovery_benchmark.py --review \
+    --binary "./bamboo-$arm" --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" \
+    --jobs 3 --seeds 31 32 33 34 35 36 --output "review-$arm.jsonl"
+done
+python3 -B scripts/team_recovery_score.py \
+  --before review-before.jsonl --after review-after.jsonl
+```
+
+Both arms receive identical declarations and work instructions for a given
+seed. Keep `team-review-v1` separate from the five-fault benchmark.
+A confirmed target mutation requires an original owner target and either a
+distinct new member or a rejection on the exact mutated call with no new
+follow-up launch. `review` reports these outcomes separately, including
+rejections in clean controls. A rejection can be appropriate even on a
+clean run if the model emitted an invalid call. A prevented dispatch only
+counts as recovery when the original worker actually received the task,
+all evidence reached the Root and the final answer passed.
+`inline_first` counts initial results seen via a sealed terminal wait
+before their notice. `pending_notices_at_followup` counts those for which
+the follow-up was accepted before the notice. Neither changes the score.
+
+#### Local result framing
+
+The live `truncate` fault above is **after** Bamboo assembled the request.
+A local guard cannot see subsequent damage. To test a cut **before** the
+guard, run a separate triple. This costs three live CLI sessions per seed.
+Use a binary that emits the matching result frames and have `rustc` on PATH.
+
+```sh
+python3 -B scripts/team_recovery_frame.py --binary ./bamboo-after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 \
+  --seeds 31 32 33 34 --output frame.jsonl
+python3 -B scripts/team_recovery_score.py --before before.jsonl \
+  --after after.jsonl --frame frame.jsonl
+```
+
+The triple rotates clean, cut and guarded runs. For the guarded arm only,
+the proxy feeds the damaged text and the original actor to the same Rust
+projection compiled from `child_result_frame.rs`. Only the model can request
+the original result. The adapter never supplies a replacement value. This
+isolates the projection and model behavior. The native prompt assembly
+test separately checks the Host metadata gate and durable history.
+Keep these results separate from the end-to-end CLI comparison.
+
+### Usage and timing
+
 Each row's `calls` lists the requested effort, upstream HTTP status, observed
 model IDs, usage counts (input, output, total) and cached input per request.
 Unknown counts are null. The CLI requests `low` effort. The meter cannot

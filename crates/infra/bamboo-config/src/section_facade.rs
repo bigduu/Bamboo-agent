@@ -4488,46 +4488,86 @@ pub(crate) fn check_section_layout_members(
     Ok(SectionLayoutMembers::Valid)
 }
 
-fn migrate_editable_sections(data_dir: &Path) -> ConfigStoreResult<()> {
+fn migrate_editable_sections(data_dir: &Path, fresh: bool) -> ConfigStoreResult<()> {
     crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
         crate::ensure_provider_mcp_migration_ready(data_dir)?;
-        if !section_layout_is_active(data_dir)? {
+        // Use the exact marker whose evidence passed under this lock.
+        let Some(completion) = active_section_layout(data_dir)? else {
             return Ok(());
+        };
+        let convert = |sections: &[SectionDescriptor]| {
+            for descriptor in sections.iter().filter(|d| d.id.uses_plain_file()) {
+                let name = descriptor.file_name;
+                crate::config_store::editable::migrate(
+                    &data_dir.join(name),
+                    name,
+                    completion.members[name].revision,
+                )?;
+            }
+            Ok::<_, crate::ConfigStoreError>(())
+        };
+        if !fresh {
+            return convert(&SECTION_DESCRIPTORS);
         }
-        let marker = std::fs::read(data_dir.join(SECTION_LAYOUT_FILE))?;
-        let completion = validate_completed_section_layout_marker(&marker)?;
-        for descriptor in SECTION_DESCRIPTORS
-            .iter()
-            .filter(|d| d.id.uses_plain_file())
-        {
-            let name = descriptor.file_name;
-            crate::config_store::editable::migrate(
-                &data_dir.join(name),
-                name,
-                completion.members[name].revision,
-            )?;
-        }
-        Ok(())
+        // Only after the split and completion ledger are durable. Each editable
+        // file has its own lock, CAS and revision record. Keep provider binding
+        // checks in the first group on this thread, and the migration lock
+        // until every group has stopped, including on an error.
+        std::thread::scope(|scope| {
+            let mut chunks = SECTION_DESCRIPTORS.chunks(SECTION_DESCRIPTORS.len().div_ceil(4));
+            let first = chunks.next().expect("core and provider sections");
+            let workers: Vec<_> = chunks
+                .map(|chunk| {
+                    let worker =
+                        std::thread::Builder::new().spawn_scoped(scope, move || convert(chunk));
+                    (chunk, worker)
+                })
+                .collect();
+            let mut result = convert(first);
+            for (chunk, worker) in workers {
+                let next = match worker {
+                    Ok(thread) => thread.join().unwrap_or_else(|_| {
+                        Err(std::io::Error::other("editable section worker panicked").into())
+                    }),
+                    Err(_) => convert(chunk),
+                };
+                result = result.and(next);
+            }
+            result
+        })
     })
 }
 
-pub fn section_layout_is_active(data_dir: impl AsRef<Path>) -> ConfigStoreResult<bool> {
-    let data_dir = data_dir.as_ref();
+fn completed_marker(
+    data_dir: &Path,
+) -> ConfigStoreResult<Option<(Vec<u8>, SectionLayoutCompletion)>> {
     let Some(bytes) = crate::credential_migration::read_section_attestation_target(
         &data_dir.join(SECTION_LAYOUT_FILE),
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let completion = match validate_completed_section_layout_marker(&bytes) {
-        Ok(completion) => completion,
-        Err(_) => return Ok(false),
+    Ok(validate_completed_section_layout_marker(&bytes)
+        .ok()
+        .map(|completion| (bytes, completion)))
+}
+
+fn active_section_layout(data_dir: &Path) -> ConfigStoreResult<Option<SectionLayoutCompletion>> {
+    let Some((bytes, completion)) = completed_marker(data_dir)? else {
+        return Ok(None);
     };
-    crate::credential_migration::section_layout_completion_evidence_matches(
-        data_dir,
-        &bytes,
-        &completion,
+    Ok(
+        crate::credential_migration::section_layout_completion_evidence_matches(
+            data_dir,
+            &bytes,
+            &completion,
+        )?
+        .then_some(completion),
     )
+}
+
+pub fn section_layout_is_active(data_dir: impl AsRef<Path>) -> ConfigStoreResult<bool> {
+    Ok(active_section_layout(data_dir.as_ref())?.is_some())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5725,19 +5765,31 @@ impl ConfigFacade {
         // A valid completion marker makes this call recovery/repair-only;
         // `migrate_config_facade_layout` branches before reading any legacy
         // root input. Without the marker it performs the one-time split.
-        migrate_config_facade_layout(data_dir)?;
-        migrate_editable_sections(data_dir)?;
-        let completed_marker = has_completed_section_layout_marker(data_dir)?;
-        let completed = completed_layout_allows_legacy_root_reconciliation(data_dir)?;
+        let split = migrate_config_facade_layout(data_dir)?;
+        migrate_editable_sections(data_dir, split.activated && !split.resumed)?;
+        // Classify one marker, not three independent reads. The registry
+        // still revalidates under the migration lock before publication.
+        let (marker, completion) = completed_marker(data_dir)?.ok_or_else(layout_not_committed)?;
+        let members = check_section_layout_members(data_dir, &completion, true)?;
+        let active = crate::credential_migration::section_layout_completion_evidence_matches(
+            data_dir,
+            &marker,
+            &completion,
+        )?;
         let mut startup = None::<LegacyRootReconciliationOutcome>;
-        let active = section_layout_is_active(data_dir)?;
-        if completed_marker && !active && !completed {
-            return Err(crate::ConfigStoreError::Validation(
-                "completed modular configuration evidence is inconsistent; legacy fallback is forbidden"
-                    .to_string(),
-            ));
-        }
-        let startup_registry = if completed && !active {
+        let startup_registry = if !active {
+            if !matches!(members, SectionLayoutMembers::Valid)
+                || !crate::credential_migration::section_layout_allows_legacy_root_reconciliation(
+                    data_dir,
+                    &marker,
+                    &completion,
+                )?
+            {
+                return Err(crate::ConfigStoreError::Validation(
+                    "completed modular configuration evidence is inconsistent; legacy fallback is forbidden"
+                        .to_string(),
+                ));
+            }
             let (registry, outcome) =
                 crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
                     let registry = SectionRegistry::open_configured(data_dir, true)?;
@@ -14748,15 +14800,8 @@ pub fn completed_layout_allows_legacy_root_reconciliation(
     data_dir: impl AsRef<Path>,
 ) -> ConfigStoreResult<bool> {
     let data_dir = data_dir.as_ref();
-    let Some(marker) = crate::credential_migration::read_section_attestation_target(
-        &data_dir.join(SECTION_LAYOUT_FILE),
-    )?
-    else {
+    let Some((marker, completion)) = completed_marker(data_dir)? else {
         return Ok(false);
-    };
-    let completion = match validate_completed_section_layout_marker(&marker) {
-        Ok(completion) => completion,
-        Err(_) => return Ok(false),
     };
     if !matches!(
         check_section_layout_members(data_dir, &completion, true)?,
@@ -14775,13 +14820,7 @@ pub fn completed_layout_allows_legacy_root_reconciliation(
 /// legacy-root drift makes the stronger active-layout predicate false, callers
 /// must never route this directory back through initial legacy loading.
 pub fn has_completed_section_layout_marker(data_dir: impl AsRef<Path>) -> ConfigStoreResult<bool> {
-    let Some(marker) = crate::credential_migration::read_section_attestation_target(
-        &data_dir.as_ref().join(SECTION_LAYOUT_FILE),
-    )?
-    else {
-        return Ok(false);
-    };
-    Ok(validate_completed_section_layout_marker(&marker).is_ok())
+    Ok(completed_marker(data_dir.as_ref())?.is_some())
 }
 
 /// Return whether this directory has crossed the one-way modular authority
@@ -16559,6 +16598,37 @@ mod editable_settings_tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn interrupted_plain_conversion_reopens_without_overwriting_an_edit() {
+        let _key = crate::encryption::set_test_encryption_key([0x52; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(migrate_config_facade_layout(root).unwrap().activated);
+        let broken = root.join(".memory.json.state");
+        fs::write(&broken, b"{").unwrap();
+        assert!(migrate_editable_sections(root, true).is_err());
+        let edited = root.join("core.json");
+        let mut raw = fs::read(&edited).unwrap();
+        assert!(serde_json::from_slice::<Value>(&raw)
+            .unwrap()
+            .get("revision")
+            .is_none());
+        raw.extend_from_slice(b"  \n");
+        fs::write(&edited, &raw).unwrap();
+        fs::remove_file(broken).unwrap();
+        ConfigFacade::open_or_migrate(root).unwrap();
+        assert_eq!(fs::read(edited).unwrap(), raw);
+        for d in SECTION_DESCRIPTORS
+            .iter()
+            .filter(|d| d.id.uses_plain_file())
+        {
+            let data: Value =
+                serde_json::from_slice(&fs::read(root.join(d.file_name)).unwrap()).unwrap();
+            assert!(data.get("revision").is_none(), "{}", d.file_name);
+            validate_section_data(d.file_name, &data).unwrap();
+        }
+    }
 
     #[test]
     fn all_public_sections_use_plain_json_and_provider_edits_survive_restart() {

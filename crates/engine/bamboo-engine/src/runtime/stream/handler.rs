@@ -34,8 +34,8 @@ pub struct StreamTimeoutContext {
     turn_retry_eligible: bool,
     pub(crate) stage_initial_reasoning: bool,
     pub(crate) stream_diagnostics: Option<bamboo_llm::provider::CompletionDiagnostics>,
-    // Only the first semantic wait can borrow time from the single managed
-    // retry. Productive streams keep their ordinary idle deadlines.
+    // Only a private managed attempt can borrow time from its one retry.
+    // A direct Read may also stall while a private delta is still staged.
     private_first_wait: Option<PrivateFirstWait>,
 }
 
@@ -43,6 +43,9 @@ pub struct StreamTimeoutContext {
 struct PrivateFirstWait {
     initial: Duration,
     full: Duration,
+    // Only for the initial, scoped member attempt. The timer restarts on
+    // progress and reverts to the configured idle limit at any barrier.
+    staged_idle: Option<Duration>,
 }
 
 impl StreamTimeoutContext {
@@ -116,13 +119,18 @@ impl StreamTimeoutContext {
     /// connector and execution clocks. Leave short runs alone when even two
     /// minimum one-second waits and the backoff cannot fit. A replacement
     /// gets only the remaining time and never earns another replacement.
-    pub(crate) fn allocate_private_wait(&mut self, remaining: Duration, backoff: Duration) {
+    pub(crate) fn allocate_private_wait(
+        &mut self,
+        remaining: Duration,
+        backoff: Duration,
+        initial_cap: Option<Duration>,
+    ) {
         let wait = if self.stage_initial_reasoning {
             let share = remaining.saturating_sub(backoff) / 2;
             if share < Duration::from_secs(1) {
                 return;
             }
-            share
+            initial_cap.map_or(share, |cap| share.min(cap))
         } else {
             // A clock can expire while establishing the replacement. Even
             // then give a ready response a chance before the biased timer.
@@ -132,7 +140,20 @@ impl StreamTimeoutContext {
         self.private_first_wait = Some(PrivateFirstWait {
             initial: wait.min(configured),
             full: remaining.max(Duration::from_millis(1)).min(configured),
+            staged_idle: initial_cap
+                .filter(|_| self.stage_initial_reasoning)
+                .map(|_| wait),
         });
+    }
+
+    /// Bound the *gap* after private progress without abbreviating a
+    /// healthy slow first token. The connector still owns both sends.
+    pub(crate) fn cap_staged_idle(&mut self, cap: Duration) {
+        if self.stage_initial_reasoning {
+            if let Some(wait) = &mut self.private_first_wait {
+                wait.staged_idle = Some(wait.staged_idle.unwrap_or(wait.initial).min(cap));
+            }
+        }
     }
 
     fn private_retry_available(&self, staging: bool) -> bool {
@@ -153,6 +174,17 @@ impl StreamTimeoutContext {
             Some(wait) => wait.full,
             None => Duration::from_secs(self.policy.first_semantic_timeout_secs),
         }
+    }
+
+    fn private_idle_wait(&self, staging: bool) -> Option<Duration> {
+        let idle = self.private_first_wait.as_ref()?.staged_idle?;
+        self.private_retry_available(staging).then_some(idle)
+    }
+
+    fn semantic_idle_wait(&self, staging: bool) -> Duration {
+        let configured = Duration::from_secs(self.policy.semantic_idle_timeout_secs);
+        self.private_idle_wait(staging)
+            .map_or(configured, |wait| wait.min(configured))
     }
 
     pub(crate) fn disable_turn_retry(&mut self) {
@@ -353,6 +385,7 @@ pub(crate) async fn publish_buffered_response(
     }
 }
 
+#[derive(Default)]
 pub struct StreamHandlingOutput {
     pub response_id: Option<String>,
     /// Stable identity shared by the safe realtime text and persisted message.

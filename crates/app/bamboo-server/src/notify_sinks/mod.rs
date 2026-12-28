@@ -19,7 +19,7 @@ mod command;
 mod desktop;
 mod ntfy;
 
-pub use desktop::{is_sidecar_mode, set_sidecar_mode};
+pub use desktop::{is_sidecar_mode, set_piped_json_output, set_sidecar_mode};
 
 use bamboo_llm::Config;
 
@@ -114,10 +114,8 @@ pub fn attempted_channels(config: &Config, has_watcher: bool, category: &str) ->
     {
         channels.push("command");
     }
-    if desktop::desktop_enabled(
-        config.notifications.desktop.enabled,
-        desktop::is_sidecar_mode(),
-    ) && !desktop::suppressed_by_watcher(category, has_watcher)
+    if desktop::desktop_enabled(config.notifications.desktop.enabled, category)
+        && !desktop::suppressed_by_watcher(category, has_watcher)
     {
         channels.push("desktop");
     }

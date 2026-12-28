@@ -333,6 +333,7 @@ impl AppState {
         // transaction must not make the server exit: retain the compatibility
         // loader's recovered/LKG view for this process so the recovery API can
         // still repair or confirm it. Healthy layouts never take that fallback.
+        let config_started = std::time::Instant::now();
         let (config, config_facade) = match bamboo_config::ConfigFacade::open_or_migrate(
             &bamboo_home_dir,
         ) {
@@ -361,6 +362,8 @@ impl AppState {
             }
         };
         config.publish_env_vars();
+        tracing::debug!(target: "bamboo.team_timing", phase = "host_config",
+            elapsed_us = config_started.elapsed().as_micros() as u64, "Host configuration loaded");
         if let (Some(discovery), Some(facade)) = (discovery, &config_facade) {
             *discovery = HeadlessDiscovery::begin(&bamboo_home_dir, &config.plugin_trust, facade);
         }
@@ -549,8 +552,11 @@ impl AppState {
             max_births: inputs.config.subagents().max_child_births_per_root,
             max_activations: inputs.config.subagents().max_child_activations_per_root,
         };
+        let storage_started = std::time::Instant::now();
         let (session_store, storage) =
             init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
+        tracing::debug!(target: "bamboo.team_timing", phase = "host_storage",
+            elapsed_us = storage_started.elapsed().as_micros() as u64, "Session storage ready");
         Self::start_assembly(StorageReady {
             inputs,
             session_store,
@@ -724,8 +730,13 @@ impl AppState {
         );
         let (mcp_manager, _legacy_mcp_bootstrap) =
             init_mcp_manager(config.clone(), &bamboo_home_dir);
-        let skill_manager = init_skill_manager(&data_dir).await;
-        let metrics_service = init_metrics_service(&data_dir).await?;
+        // Both consumers need the configured paths and neither depends on
+        // the other's store. Join them before starting metrics recovery.
+        let (skill_manager, metrics_service) = tokio::join!(
+            init_skill_manager(&data_dir),
+            init_metrics_service(&data_dir),
+        );
+        let metrics_service = metrics_service?;
 
         // Service input and ToolEvent routing share one AppState-owned
         // lifecycle. The router is built before the tool surfaces so every

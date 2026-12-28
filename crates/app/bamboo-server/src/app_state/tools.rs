@@ -422,9 +422,11 @@ pub(super) fn build_root_tools(
             provider_registry,
         )))
         .with_parent_request_replies(parent_request_replies);
-    let tools_with_sub_agent: Arc<dyn ToolExecutor> = Arc::new(
-        crate::tools::OverlayToolExecutor::new(base_tools, Arc::new(sub_agent_tool.clone())),
-    );
+    let tools_with_sub_agent: Arc<dyn ToolExecutor> =
+        Arc::new(crate::tools::OverlayToolExecutor::native_subagent(
+            base_tools,
+            Arc::new(sub_agent_tool.clone()),
+        ));
 
     // Root sessions can manage schedules via `scheduler`.
     // Background schedule runs intentionally use `tools_for_schedules` above and therefore
