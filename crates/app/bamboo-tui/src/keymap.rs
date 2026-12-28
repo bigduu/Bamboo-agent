@@ -314,7 +314,7 @@ macro_rules! spec {
     };
     ($id:ident, $label:literal, $description:literal, $palette:expr, $availability:ident,
         [$($context:ident),* $(,)?],
-        [$(($default_context:ident, $keys:literal)),* $(,)?]
+        [$($(#[$gate:meta])* ($default_context:ident, $keys:literal)),* $(,)?]
     ) => {
         ActionSpec {
             id: ActionId::$id,
@@ -323,7 +323,7 @@ macro_rules! spec {
             palette: $palette,
             availability: ActionAvailability::$availability,
             contexts: &[$(ActionContext::$context),*],
-            defaults: &[$(DefaultBinding {
+            defaults: &[$($(#[$gate])* DefaultBinding {
                 context: ActionContext::$default_context,
                 keys: $keys,
             }),*],
@@ -331,7 +331,7 @@ macro_rules! spec {
     };
     ($id:ident, $label:literal, $description:literal, $palette:expr,
         [$($context:ident),* $(,)?],
-        [$(($default_context:ident, $keys:literal)),* $(,)?]
+        [$($(#[$gate:meta])* ($default_context:ident, $keys:literal)),* $(,)?]
     ) => {
         spec!(
             $id,
@@ -340,1054 +340,338 @@ macro_rules! spec {
             $palette,
             Always,
             [$($context),*],
-            [$(($default_context, $keys)),*]
+            [$($(#[$gate])* ($default_context, $keys)),*]
         )
     };
 }
 
-pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
-    spec!(
-        QuitOrStop,
-        "Quit or stop",
-        "Stop an active run, otherwise quit the TUI",
-        false,
-        [(Global, "Ctrl+C")]
-    ),
-    spec!(
-        ShowHelp,
-        "Show help",
-        "Open the resolved contextual keybinding reference",
-        true,
-        [(Global, "F1; Leader h"), (Navigation, "?")]
-    ),
-    spec!(
-        ShowNotifications,
-        "Show notifications",
-        "Open the full status, warning, and error log",
-        true,
-        [(Global, "Ctrl+L; Leader l")]
-    ),
-    spec!(
-        OpenCommandPalette,
-        "Command palette",
-        "Search built-in and session-aware commands",
-        false,
-        [(Global, "Ctrl+K; Leader k")]
-    ),
-    spec!(
-        NewSession,
-        "New session",
-        "Start fresh and keep the current session in background",
-        true,
-        Always,
-        [(Global, "Ctrl+N; Leader n")]
-    ),
-    spec!(
-        ReopenPendingQuestion,
-        "Reopen question",
-        "Restore a dismissed pending agent question",
-        false,
-        [(Global, "Ctrl+Q; Leader q")]
-    ),
-    spec!(
-        OpenModelPicker,
-        "Select model",
-        "Choose a provider-qualified model and reasoning profile",
-        true,
-        Chat,
-        [(Global, "Ctrl+O; Leader m")]
-    ),
-    spec!(
-        OpenSessionPicker,
-        "Open session",
-        "Search and resume an existing session",
-        true,
-        Chat,
-        [(Global, "Ctrl+P; Leader p")]
-    ),
-    spec!(
-        OpenParentSession,
-        "Back to parent session",
-        "Return to the parent of the active child session",
-        false,
-        Chat,
-        [(Global, "F4")]
-    ),
-    spec!(
-        OpenSubagentTree,
-        "Sub-agent tree",
-        "Inspect and navigate the active parent/child session graph",
-        true,
-        Chat,
-        [(Global, "Leader a")]
-    ),
-    spec!(
-        OpenTaskPlan,
-        "Task and plan progress",
+// Menu order differs from the serialized enum order. Generate the index
+// from the same rows as the menu. Duplicate or missing actions fail to compile.
+macro_rules! actions {
+    ($($id:ident($($fields:tt)*);)+) => {
+        pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
+            $(spec!($id, $($fields)*)),+
+        ];
+
+        impl ActionId {
+            pub(crate) fn spec(self) -> &'static ActionSpec {
+                enum Slot { $($id),+ }
+                let slot = match self { $(Self::$id => Slot::$id),+ };
+                &ACTION_SPECS[slot as usize]
+            }
+        }
+    };
+}
+
+actions! {
+    QuitOrStop("Quit or stop", "Stop an active run, otherwise quit the TUI",
+        false, [(Global, "Ctrl+C")]);
+    ShowHelp("Show help", "Open the resolved contextual keybinding reference",
+        true, [(Global, "F1; Leader h"), (Navigation, "?")]);
+    ShowNotifications("Show notifications", "Open the full status, warning, and error log",
+        true, [(Global, "Ctrl+L; Leader l")]);
+    OpenCommandPalette("Command palette", "Search built-in and session-aware commands",
+        false, [(Global, "Ctrl+K; Leader k")]);
+    NewSession("New session", "Start fresh and keep the current session in background",
+        true, Always, [(Global, "Ctrl+N; Leader n")]);
+    ReopenPendingQuestion("Reopen question", "Restore a dismissed pending agent question",
+        false, [(Global, "Ctrl+Q; Leader q")]);
+    OpenModelPicker("Select model", "Choose a provider-qualified model and reasoning profile",
+        true, Chat, [(Global, "Ctrl+O; Leader m")]);
+    OpenSessionPicker("Open session", "Search and resume an existing session",
+        true, Chat, [(Global, "Ctrl+P; Leader p")]);
+    OpenParentSession("Back to parent session", "Return to the parent of the active child session",
+        false, Chat, [(Global, "F4")]);
+    OpenSubagentTree("Sub-agent tree", "Inspect and navigate the active parent/child session graph",
+        true, Chat, [(Global, "Leader a")]);
+    OpenTaskPlan("Task and plan progress",
         "Inspect the active session's live task tree and plan lifecycle",
-        true,
-        Chat,
-        [(Global, "Leader t")]
-    ),
-    spec!(
-        StopRun,
-        "Stop active run",
-        "Request cancellation of the active agent run",
-        true,
-        ActiveRun,
-        [(Global, "Ctrl+S; Leader s"), (Chat, "Ctrl+S; Leader s")]
-    ),
-    spec!(
-        ToggleDetails,
-        "Toggle focused details",
-        "Toggle the focused block or the default for new details",
-        true,
-        Chat,
-        [
-            (Chat, "Ctrl+X; Leader x"),
-            (ConversationBlock, "Ctrl+X; Leader x")
-        ]
-    ),
-    spec!(
-        OpenConfigTab,
-        "Open config",
-        "Switch to the configuration tab",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        OpenTerminalSettings,
-        "Terminal settings",
-        "Adjust appearance, tool output, and shortcut hints",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        OpenChatTab,
-        "Open chat",
-        "Return to the active conversation",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        OpenSessionsTab,
-        "Open session list",
-        "Browse and manage all sessions",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        OpenMcpTab,
-        "Open MCP",
-        "Manage MCP servers and inspect their tools",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        OpenSkillsTab,
-        "Open skills",
-        "Browse available skills",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        OpenSchedulesTab,
-        "Open schedules",
-        "Switch to the schedules tab",
-        true,
-        [Global],
-        []
-    ),
-    spec!(
-        NextTab,
-        "Next tab",
-        "Switch to the next top-level tab",
-        false,
-        [(Global, "Tab")]
-    ),
-    spec!(
-        PreviousTab,
-        "Previous tab",
-        "Switch to the previous top-level tab",
-        false,
-        [(Global, "Shift+Tab")]
-    ),
-    spec!(
-        SwitchTab1,
-        "Open Chat tab",
-        "Switch directly to Chat outside text entry",
-        false,
-        [(Navigation, "1")]
-    ),
-    spec!(
-        SwitchTab2,
-        "Open Sessions tab",
-        "Switch directly to Sessions outside text entry",
-        false,
-        [(Navigation, "2")]
-    ),
-    spec!(
-        SwitchTab3,
-        "Open MCP tab",
-        "Switch directly to MCP outside text entry",
-        false,
-        [(Navigation, "3")]
-    ),
-    spec!(
-        SwitchTab4,
-        "Open Schedules tab",
-        "Switch directly to Schedules outside text entry",
-        false,
-        [(Navigation, "4")]
-    ),
-    spec!(
-        SwitchTab5,
-        "Open Skills tab",
-        "Switch directly to Skills outside text entry",
-        false,
-        [(Navigation, "5")]
-    ),
-    spec!(
-        SwitchTab6,
-        "Open Config tab",
-        "Switch directly to Config outside text entry",
-        false,
-        [(Navigation, "6")]
-    ),
-    spec!(
-        NavigateUp,
-        "Move up",
-        "Move selection or scroll one row upward",
-        false,
-        [
-            (Help, "Up; k"),
-            (Notifications, "Up; k"),
-            (QuestionOptions, "Up; k"),
-            (QuestionInspect, "Up; k"),
-            (PermissionRuleConfirm, "Up; k"),
-            (Sessions, "Up"),
-            (Mcp, "Up"),
-            (Schedules, "Up"),
-            (ScheduleRuns, "Up"),
-            (ScheduleSessions, "Up"),
-            (FenceCopyPicker, "Up"),
-            (Skills, "Up"),
-            (Config, "Up; k"),
-            (Permissions, "Up; k"),
-            (SubagentTree, "Up; k"),
-            (TaskPlan, "Up; k"),
-            (SessionPickerBrowse, "Up"),
-            (ModelPicker, "Up"),
-            (CommandPalette, "Up"),
-            (TerminalSettings, "Up; k")
-        ]
-    ),
-    spec!(
-        NavigateDown,
-        "Move down",
-        "Move selection or scroll one row downward",
-        false,
-        [
-            (Help, "Down; j"),
-            (Notifications, "Down; j"),
-            (QuestionOptions, "Down; j"),
-            (QuestionInspect, "Down; j"),
-            (PermissionRuleConfirm, "Down; j"),
-            (Sessions, "Down"),
-            (Mcp, "Down"),
-            (Schedules, "Down"),
-            (ScheduleRuns, "Down"),
-            (ScheduleSessions, "Down"),
-            (FenceCopyPicker, "Down"),
-            (Skills, "Down"),
-            (Config, "Down; j"),
-            (Permissions, "Down; j"),
-            (SubagentTree, "Down; j"),
-            (TaskPlan, "Down; j"),
-            (SessionPickerBrowse, "Down"),
-            (ModelPicker, "Down"),
-            (CommandPalette, "Down"),
-            (TerminalSettings, "Down; j")
-        ]
-    ),
-    spec!(
-        PageUp,
-        "Page up",
-        "Move or scroll one page upward",
-        false,
-        [
-            (Help, "PageUp"),
-            (Notifications, "PageUp"),
-            (QuestionOptions, "PageUp"),
-            (QuestionInspect, "PageUp"),
-            (PermissionRuleConfirm, "PageUp"),
-            (Config, "PageUp"),
-            (ScheduleRuns, "PageUp"),
-            (ScheduleSessions, "PageUp"),
-            (FenceCopyPicker, "PageUp"),
-            (SubagentTree, "PageUp"),
-            (TaskPlan, "PageUp"),
-            (ModelPicker, "PageUp"),
-            (CommandPalette, "PageUp")
-        ]
-    ),
-    spec!(
-        PageDown,
-        "Page down",
-        "Move or scroll one page downward",
-        false,
-        [
-            (Help, "PageDown"),
-            (Notifications, "PageDown"),
-            (QuestionOptions, "PageDown"),
-            (QuestionInspect, "PageDown"),
-            (PermissionRuleConfirm, "PageDown"),
-            (Config, "PageDown"),
-            (ScheduleRuns, "PageDown"),
-            (ScheduleSessions, "PageDown"),
-            (FenceCopyPicker, "PageDown"),
-            (SubagentTree, "PageDown"),
-            (TaskPlan, "PageDown"),
-            (ModelPicker, "PageDown"),
-            (CommandPalette, "PageDown")
-        ]
-    ),
-    spec!(
-        JumpFirst,
-        "Jump to first",
-        "Move to the first item or row",
-        false,
-        [
-            (Help, "Home"),
-            (Notifications, "Home"),
-            (QuestionOptions, "Home"),
-            (QuestionInspect, "Home"),
-            (PermissionRuleConfirm, "Home"),
-            (ConversationBlock, "Home"),
-            (SubagentTree, "Home; g g"),
-            (TaskPlan, "Home; g g"),
-            (ModelPicker, "Home"),
-            (CommandPalette, "Home")
-        ]
-    ),
-    spec!(
-        JumpLast,
-        "Jump to last",
-        "Move to the final item or row",
-        false,
-        [
-            (Help, "End"),
-            (Notifications, "End"),
-            (QuestionOptions, "End"),
-            (QuestionInspect, "End"),
-            (PermissionRuleConfirm, "End"),
-            (ConversationBlock, "End"),
-            (SubagentTree, "End; Shift+G"),
-            (TaskPlan, "End; Shift+G"),
-            (ModelPicker, "End"),
-            (CommandPalette, "End")
-        ]
-    ),
-    spec!(
-        PanLeft,
-        "Pan left",
-        "View earlier columns of the code fence source",
-        false,
-        [(FenceCopyPicker, "Left")]
-    ),
-    spec!(
-        PanRight,
-        "Pan right",
-        "View later columns of the code fence source",
-        false,
-        [(FenceCopyPicker, "Right")]
-    ),
-    spec!(
-        Activate,
-        "Activate",
-        "Use, submit, open, or toggle the selected item",
-        false,
-        [
-            (QuestionOptions, "Enter"),
-            (QuestionCustom, "Enter"),
-            (QuestionNumber, "Enter"),
-            (ConversationBlock, "Enter"),
-            (Notifications, "Enter"),
-            (Sessions, "Enter"),
-            (Mcp, "Enter"),
-            (Schedules, "Enter"),
-            (ScheduleForm, "Enter"),
-            (ScheduleRename, "Enter"),
-            (ScheduleInterval, "Enter"),
-            (ScheduleRuns, "Enter"),
-            (ScheduleSessions, "Enter"),
-            (FenceCopyPicker, "Enter"),
-            (Skills, "Enter"),
-            (Permissions, "Enter"),
-            (SubagentTree, "Enter"),
-            (SessionPickerBrowse, "Enter"),
-            (SessionPickerRename, "Enter"),
-            (ModelPicker, "Enter"),
-            (CommandPalette, "Enter"),
-            (TerminalSettings, "Enter")
-        ]
-    ),
-    spec!(
-        Cancel,
-        "Cancel or close",
-        "Cancel the current mode without applying changes",
-        false,
-        [
-            (Help, "Esc; q; F1"),
-            (Notifications, "Esc; q; F1"),
-            (QuestionOptions, "Esc"),
-            (QuestionCustom, "Esc"),
-            (QuestionNumber, "Esc"),
-            (QuestionInspect, "Esc; v"),
-            (ScheduleForm, "Esc"),
-            (ScheduleRename, "Esc"),
-            (ScheduleInterval, "Esc"),
-            (SchedulePrompt, "Esc"),
-            (ScheduleRuns, "Esc"),
-            (ScheduleSessions, "Esc"),
-            (FenceCopyPicker, "Esc"),
-            (ConfigEditor, "Esc"),
-            (Permissions, "Esc"),
-            (PermissionEditor, "Esc"),
-            (SubagentTree, "Esc; q"),
-            (TaskPlan, "Esc; q"),
-            (SessionPickerBrowse, "Esc"),
-            (SessionPickerRename, "Esc"),
-            (SessionPickerPinning, "Esc"),
-            (ModelPicker, "Esc"),
-            (CommandPalette, "Esc; Ctrl+K"),
-            (TerminalSettings, "Esc")
-        ]
-    ),
-    spec!(
-        Backspace,
-        "Delete previous character",
-        "Remove the previous character from the focused input",
-        false,
-        [
-            (QuestionCustom, "Backspace"),
-            (QuestionNumber, "Backspace"),
-            (ScheduleForm, "Backspace"),
-            (ScheduleRename, "Backspace"),
-            (ScheduleInterval, "Backspace"),
-            (SessionPickerBrowse, "Backspace"),
-            (SessionPickerRename, "Backspace"),
-            (ModelPicker, "Backspace"),
-            (CommandPalette, "Backspace")
-        ]
-    ),
-    spec!(
-        Refresh,
-        "Refresh",
-        "Reload the current catalog or retry its last request",
-        false,
-        [
-            (Sessions, "r"),
-            (Mcp, "r"),
-            (ScheduleRuns, "r"),
-            (SubagentTree, "r; Ctrl+R"),
-            (TaskPlan, "r; Ctrl+R"),
-            (SessionPickerBrowse, "Ctrl+R"),
-            (SessionPickerRename, "Ctrl+R"),
-            (SessionPickerPinning, "Ctrl+R"),
-            (ModelPicker, "Ctrl+R"),
-            (CommandPalette, "Ctrl+R"),
-            (Permissions, "r"),
-            (PermissionModeConfirm, "r")
-        ]
-    ),
-    spec!(
-        ClearInput,
-        "Clear input",
-        "Clear the current input",
-        false,
-        [
-            (SessionPickerBrowse, "Ctrl+U"),
-            (ModelPicker, "Ctrl+U"),
-            (CommandPalette, "Ctrl+U"),
-            (ScheduleInterval, "Ctrl+U")
-        ]
-    ),
-    spec!(
-        PreviousReasoningEffort,
-        "Previous reasoning effort",
+        true, Chat, [(Global, "Leader t")]);
+    StopRun("Stop active run", "Request cancellation of the active agent run",
+        true, ActiveRun, [(Global, "Ctrl+S; Leader s"), (Chat, "Ctrl+S; Leader s")]);
+    ToggleDetails("Toggle focused details", "Toggle the focused block or the default for new details",
+        true, Chat, [(Chat, "Ctrl+X; Leader x"), (ConversationBlock, "Ctrl+X; Leader x")]);
+    OpenConfigTab("Open config", "Switch to the configuration tab",
+        true, [Global], []);
+    OpenTerminalSettings("Terminal settings", "Adjust appearance, tool output, and shortcut hints",
+        true, [Global], []);
+    OpenChatTab("Open chat", "Return to the active conversation",
+        true, [Global], []);
+    OpenSessionsTab("Open session list", "Browse and manage all sessions",
+        true, [Global], []);
+    OpenMcpTab("Open MCP", "Manage MCP servers and inspect their tools",
+        true, [Global], []);
+    OpenSkillsTab("Open skills", "Browse available skills",
+        true, [Global], []);
+    OpenSchedulesTab("Open schedules", "Switch to the schedules tab",
+        true, [Global], []);
+    NextTab("Next tab", "Switch to the next top-level tab",
+        false, [(Global, "Tab")]);
+    PreviousTab("Previous tab", "Switch to the previous top-level tab",
+        false, [(Global, "Shift+Tab")]);
+    SwitchTab1("Open Chat tab", "Switch directly to Chat outside text entry",
+        false, [(Navigation, "1")]);
+    SwitchTab2("Open Sessions tab", "Switch directly to Sessions outside text entry",
+        false, [(Navigation, "2")]);
+    SwitchTab3("Open MCP tab", "Switch directly to MCP outside text entry",
+        false, [(Navigation, "3")]);
+    SwitchTab4("Open Schedules tab", "Switch directly to Schedules outside text entry",
+        false, [(Navigation, "4")]);
+    SwitchTab5("Open Skills tab", "Switch directly to Skills outside text entry",
+        false, [(Navigation, "5")]);
+    SwitchTab6("Open Config tab", "Switch directly to Config outside text entry",
+        false, [(Navigation, "6")]);
+    NavigateUp("Move up", "Move selection or scroll one row upward",
+        false, [(Help, "Up; k"), (Notifications, "Up; k"), (QuestionOptions, "Up; k"),
+            (QuestionInspect, "Up; k"), (PermissionRuleConfirm, "Up; k"), (Sessions, "Up"),
+            (Mcp, "Up"), (Schedules, "Up"), (ScheduleRuns, "Up"), (ScheduleSessions, "Up"),
+            (FenceCopyPicker, "Up"), (Skills, "Up"), (Config, "Up; k"), (Permissions, "Up; k"),
+            (SubagentTree, "Up; k"), (TaskPlan, "Up; k"), (SessionPickerBrowse, "Up"),
+            (ModelPicker, "Up"), (CommandPalette, "Up"), (TerminalSettings, "Up; k")]);
+    NavigateDown("Move down", "Move selection or scroll one row downward",
+        false, [(Help, "Down; j"), (Notifications, "Down; j"), (QuestionOptions, "Down; j"),
+            (QuestionInspect, "Down; j"), (PermissionRuleConfirm, "Down; j"), (Sessions, "Down"),
+            (Mcp, "Down"), (Schedules, "Down"), (ScheduleRuns, "Down"),
+            (ScheduleSessions, "Down"), (FenceCopyPicker, "Down"), (Skills, "Down"),
+            (Config, "Down; j"), (Permissions, "Down; j"), (SubagentTree, "Down; j"),
+            (TaskPlan, "Down; j"), (SessionPickerBrowse, "Down"), (ModelPicker, "Down"),
+            (CommandPalette, "Down"), (TerminalSettings, "Down; j")]);
+    PageUp("Page up", "Move or scroll one page upward",
+        false, [(Help, "PageUp"), (Notifications, "PageUp"), (QuestionOptions, "PageUp"),
+            (QuestionInspect, "PageUp"), (PermissionRuleConfirm, "PageUp"), (Config, "PageUp"),
+            (ScheduleRuns, "PageUp"), (ScheduleSessions, "PageUp"), (FenceCopyPicker, "PageUp"),
+            (SubagentTree, "PageUp"), (TaskPlan, "PageUp"), (ModelPicker, "PageUp"),
+            (CommandPalette, "PageUp")]);
+    PageDown("Page down", "Move or scroll one page downward",
+        false, [(Help, "PageDown"), (Notifications, "PageDown"), (QuestionOptions, "PageDown"),
+            (QuestionInspect, "PageDown"), (PermissionRuleConfirm, "PageDown"),
+            (Config, "PageDown"), (ScheduleRuns, "PageDown"), (ScheduleSessions, "PageDown"),
+            (FenceCopyPicker, "PageDown"), (SubagentTree, "PageDown"), (TaskPlan, "PageDown"),
+            (ModelPicker, "PageDown"), (CommandPalette, "PageDown")]);
+    JumpFirst("Jump to first", "Move to the first item or row",
+        false, [(Help, "Home"), (Notifications, "Home"), (QuestionOptions, "Home"),
+            (QuestionInspect, "Home"), (PermissionRuleConfirm, "Home"),
+            (ConversationBlock, "Home"), (SubagentTree, "Home; g g"), (TaskPlan, "Home; g g"),
+            (ModelPicker, "Home"), (CommandPalette, "Home")]);
+    JumpLast("Jump to last", "Move to the final item or row",
+        false, [(Help, "End"), (Notifications, "End"), (QuestionOptions, "End"),
+            (QuestionInspect, "End"), (PermissionRuleConfirm, "End"), (ConversationBlock, "End"),
+            (SubagentTree, "End; Shift+G"), (TaskPlan, "End; Shift+G"), (ModelPicker, "End"),
+            (CommandPalette, "End")]);
+    PanLeft("Pan left", "View earlier columns of the code fence source",
+        false, [(FenceCopyPicker, "Left")]);
+    PanRight("Pan right", "View later columns of the code fence source",
+        false, [(FenceCopyPicker, "Right")]);
+    Activate("Activate", "Use, submit, open, or toggle the selected item",
+        false, [(QuestionOptions, "Enter"), (QuestionCustom, "Enter"), (QuestionNumber, "Enter"),
+            (ConversationBlock, "Enter"), (Notifications, "Enter"), (Sessions, "Enter"),
+            (Mcp, "Enter"), (Schedules, "Enter"), (ScheduleForm, "Enter"),
+            (ScheduleRename, "Enter"), (ScheduleInterval, "Enter"), (ScheduleRuns, "Enter"),
+            (ScheduleSessions, "Enter"), (FenceCopyPicker, "Enter"), (Skills, "Enter"),
+            (Permissions, "Enter"), (SubagentTree, "Enter"), (SessionPickerBrowse, "Enter"),
+            (SessionPickerRename, "Enter"), (ModelPicker, "Enter"), (CommandPalette, "Enter"),
+            (TerminalSettings, "Enter")]);
+    Cancel("Cancel or close", "Cancel the current mode without applying changes",
+        false, [(Help, "Esc; q; F1"), (Notifications, "Esc; q; F1"), (QuestionOptions, "Esc"),
+            (QuestionCustom, "Esc"), (QuestionNumber, "Esc"), (QuestionInspect, "Esc; v"),
+            (ScheduleForm, "Esc"), (ScheduleRename, "Esc"), (ScheduleInterval, "Esc"),
+            (SchedulePrompt, "Esc"), (ScheduleRuns, "Esc"), (ScheduleSessions, "Esc"),
+            (FenceCopyPicker, "Esc"), (ConfigEditor, "Esc"), (Permissions, "Esc"),
+            (PermissionEditor, "Esc"), (SubagentTree, "Esc; q"), (TaskPlan, "Esc; q"),
+            (SessionPickerBrowse, "Esc"), (SessionPickerRename, "Esc"),
+            (SessionPickerPinning, "Esc"), (ModelPicker, "Esc"), (CommandPalette, "Esc; Ctrl+K"),
+            (TerminalSettings, "Esc")]);
+    Backspace("Delete previous character", "Remove the previous character from the focused input",
+        false, [(QuestionCustom, "Backspace"), (QuestionNumber, "Backspace"),
+            (ScheduleForm, "Backspace"), (ScheduleRename, "Backspace"),
+            (ScheduleInterval, "Backspace"), (SessionPickerBrowse, "Backspace"),
+            (SessionPickerRename, "Backspace"), (ModelPicker, "Backspace"),
+            (CommandPalette, "Backspace")]);
+    Refresh("Refresh", "Reload the current catalog or retry its last request",
+        false, [(Sessions, "r"), (Mcp, "r"), (ScheduleRuns, "r"), (SubagentTree, "r; Ctrl+R"),
+            (TaskPlan, "r; Ctrl+R"), (SessionPickerBrowse, "Ctrl+R"),
+            (SessionPickerRename, "Ctrl+R"), (SessionPickerPinning, "Ctrl+R"),
+            (ModelPicker, "Ctrl+R"), (CommandPalette, "Ctrl+R"), (Permissions, "r"),
+            (PermissionModeConfirm, "r")]);
+    ClearInput("Clear input", "Clear the current input",
+        false, [(SessionPickerBrowse, "Ctrl+U"), (ModelPicker, "Ctrl+U"),
+            (CommandPalette, "Ctrl+U"), (ScheduleInterval, "Ctrl+U")]);
+    PreviousReasoningEffort("Previous reasoning effort",
         "Select the previous canonical reasoning profile",
-        false,
-        [(ModelPicker, "Left")]
-    ),
-    spec!(
-        NextReasoningEffort,
-        "Next reasoning effort",
-        "Select the next canonical reasoning profile",
-        false,
-        [(ModelPicker, "Right")]
-    ),
-    spec!(
-        Confirm,
-        "Confirm",
-        "Accept the pending confirmation",
-        false,
-        [
-            (ServeOffer, "y; Enter"),
-            (SessionDeleteConfirm, "y; Enter"),
-            (ScheduleDeleteConfirm, "y; Enter"),
-            (PermissionDeleteConfirm, "y; Enter"),
-            (PermissionRuleConfirm, "y; Enter"),
-            (PermissionModeConfirm, "y; Enter")
-        ]
-    ),
-    spec!(
-        Reject,
-        "Reject",
-        "Decline or cancel the pending confirmation",
-        false,
-        [
-            (ServeOffer, "n; Esc"),
-            (SessionDeleteConfirm, "n; Esc"),
-            (ScheduleDeleteConfirm, "n; Esc"),
-            (PermissionDeleteConfirm, "n; Esc"),
-            (PermissionRuleConfirm, "n; Esc"),
-            (PermissionModeConfirm, "n; Esc")
-        ]
-    ),
-    spec!(
-        OpenSlashPalette,
-        "Slash commands",
-        "Open command discovery from an empty Chat composer",
-        false,
-        [(Chat, "/")]
-    ),
-    spec!(
-        SendMessage,
-        "Send message",
-        "Send the current Chat composer draft",
-        false,
-        [(Chat, "Enter")]
-    ),
-    ActionSpec {
-        id: ActionId::PasteClipboard,
-        label: "Paste clipboard",
-        description: "Paste a screenshot or text from the macOS clipboard",
-        palette: false,
-        availability: ActionAvailability::Chat,
-        contexts: &[ActionContext::Chat],
-        defaults: if cfg!(target_os = "macos") {
-            &[DefaultBinding {
-                context: ActionContext::Chat,
-                keys: "Ctrl+V; Super+V",
-            }]
-        } else {
-            &[]
-        },
-    },
-    spec!(
-        InsertNewline,
-        "Insert newline",
-        "Insert a newline without sending the Chat draft",
-        false,
-        [(Chat, "Alt+Enter; Shift+Enter")]
-    ),
-    spec!(
-        ScrollTranscriptUp,
-        "Scroll transcript up",
-        "Scroll the Chat transcript upward",
-        false,
-        [(Chat, "PageUp; Alt+Up")]
-    ),
-    spec!(
-        ScrollTranscriptDown,
-        "Scroll transcript down",
-        "Scroll the Chat transcript downward",
-        false,
-        [(Chat, "PageDown; Alt+Down")]
-    ),
-    spec!(
-        ScrollTranscriptTop,
-        "Transcript top",
-        "Jump to the top of the Chat transcript",
-        false,
-        [(Chat, "Ctrl+Home")]
-    ),
-    spec!(
-        ScrollTranscriptBottom,
-        "Transcript bottom",
-        "Jump to the newest Chat output",
-        false,
-        [(Chat, "Ctrl+End; Ctrl+G")]
-    ),
-    spec!(
-        FocusConversationBlocks,
-        "Focus conversation blocks",
+        false, [(ModelPicker, "Left")]);
+    NextReasoningEffort("Next reasoning effort", "Select the next canonical reasoning profile",
+        false, [(ModelPicker, "Right")]);
+    Confirm("Confirm", "Accept the pending confirmation",
+        false, [(ServeOffer, "y; Enter"), (SessionDeleteConfirm, "y; Enter"),
+            (ScheduleDeleteConfirm, "y; Enter"), (PermissionDeleteConfirm, "y; Enter"),
+            (PermissionRuleConfirm, "y; Enter"), (PermissionModeConfirm, "y; Enter")]);
+    Reject("Reject", "Decline or cancel the pending confirmation",
+        false, [(ServeOffer, "n; Esc"), (SessionDeleteConfirm, "n; Esc"),
+            (ScheduleDeleteConfirm, "n; Esc"), (PermissionDeleteConfirm, "n; Esc"),
+            (PermissionRuleConfirm, "n; Esc"), (PermissionModeConfirm, "n; Esc")]);
+    OpenSlashPalette("Slash commands", "Open command discovery from an empty Chat composer",
+        false, [(Chat, "/")]);
+    SendMessage("Send message", "Send the current Chat composer draft",
+        false, [(Chat, "Enter")]);
+    PasteClipboard("Paste clipboard", "Paste a screenshot or text from the macOS clipboard",
+        false, Chat, [Chat], [#[cfg(target_os = "macos")] (Chat, "Ctrl+V; Super+V")]);
+    InsertNewline("Insert newline", "Insert a newline without sending the Chat draft",
+        false, [(Chat, "Alt+Enter; Shift+Enter")]);
+    ScrollTranscriptUp("Scroll transcript up", "Scroll the Chat transcript upward",
+        false, [(Chat, "PageUp; Alt+Up")]);
+    ScrollTranscriptDown("Scroll transcript down", "Scroll the Chat transcript downward",
+        false, [(Chat, "PageDown; Alt+Down")]);
+    ScrollTranscriptTop("Transcript top", "Jump to the top of the Chat transcript",
+        false, [(Chat, "Ctrl+Home")]);
+    ScrollTranscriptBottom("Transcript bottom", "Jump to the newest Chat output",
+        false, [(Chat, "Ctrl+End; Ctrl+G")]);
+    FocusConversationBlocks("Focus conversation blocks",
         "Move keyboard focus from the composer into rendered blocks",
-        false,
-        [(Chat, "Ctrl+B")]
-    ),
-    spec!(
-        ExitConversationBlocks,
-        "Focus composer",
-        "Return keyboard focus to the Chat composer",
-        false,
-        [(ConversationBlock, "Esc; Ctrl+B")]
-    ),
-    spec!(
-        PreviousConversationBlock,
-        "Previous block",
-        "Move focus to the previous conversation block",
-        false,
-        [(ConversationBlock, "Up")]
-    ),
-    spec!(
-        NextConversationBlock,
-        "Next block",
-        "Move focus to the next conversation block",
-        false,
-        [(ConversationBlock, "Down")]
-    ),
-    spec!(
-        ScrollBlockUp,
-        "Scroll block up",
-        "Scroll the focused detail block upward",
-        false,
-        [(ConversationBlock, "k")]
-    ),
-    spec!(
-        ScrollBlockDown,
-        "Scroll block down",
-        "Scroll the focused detail block downward",
-        false,
-        [(ConversationBlock, "j")]
-    ),
-    spec!(
-        ScrollBlockPageUp,
-        "Page block up",
-        "Scroll the focused detail block up by one viewport",
-        false,
-        [(ConversationBlock, "PageUp")]
-    ),
-    spec!(
-        ScrollBlockPageDown,
-        "Page block down",
-        "Scroll the focused detail block down by one viewport",
-        false,
-        [(ConversationBlock, "PageDown")]
-    ),
-    spec!(
-        PreviousDiffHunk,
-        "Previous diff hunk",
-        "Jump to the previous hunk in the focused file change",
-        false,
-        [(ConversationBlock, "[")]
-    ),
-    spec!(
-        NextDiffHunk,
-        "Next diff hunk",
-        "Jump to the next hunk in the focused file change",
-        false,
-        [(ConversationBlock, "]")]
-    ),
-    spec!(
-        ToggleDiffWrap,
-        "Toggle diff wrapping",
+        false, [(Chat, "Ctrl+B")]);
+    ExitConversationBlocks("Focus composer", "Return keyboard focus to the Chat composer",
+        false, [(ConversationBlock, "Esc; Ctrl+B")]);
+    PreviousConversationBlock("Previous block", "Move focus to the previous conversation block",
+        false, [(ConversationBlock, "Up")]);
+    NextConversationBlock("Next block", "Move focus to the next conversation block",
+        false, [(ConversationBlock, "Down")]);
+    ScrollBlockUp("Scroll block up", "Scroll the focused detail block upward",
+        false, [(ConversationBlock, "k")]);
+    ScrollBlockDown("Scroll block down", "Scroll the focused detail block downward",
+        false, [(ConversationBlock, "j")]);
+    ScrollBlockPageUp("Page block up", "Scroll the focused detail block up by one viewport",
+        false, [(ConversationBlock, "PageUp")]);
+    ScrollBlockPageDown("Page block down", "Scroll the focused detail block down by one viewport",
+        false, [(ConversationBlock, "PageDown")]);
+    PreviousDiffHunk("Previous diff hunk", "Jump to the previous hunk in the focused file change",
+        false, [(ConversationBlock, "[")]);
+    NextDiffHunk("Next diff hunk", "Jump to the next hunk in the focused file change",
+        false, [(ConversationBlock, "]")]);
+    ToggleDiffWrap("Toggle diff wrapping",
         "Wrap or clip long lines in the focused diff without changing copied content",
-        false,
-        [(ConversationBlock, "w")]
-    ),
-    spec!(
-        CopyValue,
-        "Copy exact value",
-        "Copy the focused value through OSC 52",
-        false,
-        [
-            ConversationBlock,
-            QuestionOptions,
-            QuestionInspect,
-            FenceCopyPicker
-        ],
-        [
-            (ConversationBlock, "y"),
-            (FenceCopyPicker, "y"),
-            (QuestionOptions, "y"),
-            (QuestionInspect, "y")
-        ]
-    ),
-    spec!(
-        InspectValue,
-        "Inspect full value",
-        "Open the full question/value inspector",
-        false,
-        [(QuestionOptions, "v"), (QuestionCustom, "Ctrl+V")]
-    ),
-    spec!(
-        ToggleInspectorPane,
-        "Toggle inspected value",
-        "Switch between the question and selected option",
-        false,
-        [(QuestionInspect, "Tab"), (TaskPlan, "Tab")]
-    ),
-    spec!(
-        CustomAnswer,
-        "Custom answer",
-        "Enter a free-text answer",
-        false,
-        [(QuestionOptions, "c")]
-    ),
-    spec!(
-        NumberAnswer,
-        "Option by number",
-        "Enter a multi-digit option number",
-        false,
-        [(QuestionOptions, "g")]
-    ),
-    spec!(
-        QuickAnswer1,
-        "Answer option 1",
-        "Submit question option 1",
-        false,
-        [(QuestionOptions, "1")]
-    ),
-    spec!(
-        QuickAnswer2,
-        "Answer option 2",
-        "Submit question option 2",
-        false,
-        [(QuestionOptions, "2")]
-    ),
-    spec!(
-        QuickAnswer3,
-        "Answer option 3",
-        "Submit question option 3",
-        false,
-        [(QuestionOptions, "3")]
-    ),
-    spec!(
-        QuickAnswer4,
-        "Answer option 4",
-        "Submit question option 4",
-        false,
-        [(QuestionOptions, "4")]
-    ),
-    spec!(
-        QuickAnswer5,
-        "Answer option 5",
-        "Submit question option 5",
-        false,
-        [(QuestionOptions, "5")]
-    ),
-    spec!(
-        QuickAnswer6,
-        "Answer option 6",
-        "Submit question option 6",
-        false,
-        [(QuestionOptions, "6")]
-    ),
-    spec!(
-        QuickAnswer7,
-        "Answer option 7",
-        "Submit question option 7",
-        false,
-        [(QuestionOptions, "7")]
-    ),
-    spec!(
-        QuickAnswer8,
-        "Answer option 8",
-        "Submit question option 8",
-        false,
-        [(QuestionOptions, "8")]
-    ),
-    spec!(
-        QuickAnswer9,
-        "Answer option 9",
-        "Submit question option 9",
-        false,
-        [(QuestionOptions, "9")]
-    ),
-    spec!(
-        DeleteSelection,
-        "Delete selection",
-        "Open a destructive confirmation for the selected item",
-        false,
-        [
-            (Sessions, "d"),
-            (Schedules, "d"),
-            (SessionPickerBrowse, "Delete; Ctrl+D"),
-            (Permissions, "d; Delete")
-        ]
-    ),
-    spec!(
-        InspectSelectedSessionLoop,
-        "Check session loop status",
+        false, [(ConversationBlock, "w")]);
+    CopyValue("Copy exact value", "Copy the focused value through OSC 52",
+        false, [ConversationBlock, QuestionOptions, QuestionInspect, FenceCopyPicker],
+            [(ConversationBlock, "y"), (FenceCopyPicker, "y"), (QuestionOptions, "y"),
+            (QuestionInspect, "y")]);
+    InspectValue("Inspect full value", "Open the full question/value inspector",
+        false, [(QuestionOptions, "v"), (QuestionCustom, "Ctrl+V")]);
+    ToggleInspectorPane("Toggle inspected value", "Switch between the question and selected option",
+        false, [(QuestionInspect, "Tab"), (TaskPlan, "Tab")]);
+    CustomAnswer("Custom answer", "Enter a free-text answer",
+        false, [(QuestionOptions, "c")]);
+    NumberAnswer("Option by number", "Enter a multi-digit option number",
+        false, [(QuestionOptions, "g")]);
+    QuickAnswer1("Answer option 1", "Submit question option 1",
+        false, [(QuestionOptions, "1")]);
+    QuickAnswer2("Answer option 2", "Submit question option 2",
+        false, [(QuestionOptions, "2")]);
+    QuickAnswer3("Answer option 3", "Submit question option 3",
+        false, [(QuestionOptions, "3")]);
+    QuickAnswer4("Answer option 4", "Submit question option 4",
+        false, [(QuestionOptions, "4")]);
+    QuickAnswer5("Answer option 5", "Submit question option 5",
+        false, [(QuestionOptions, "5")]);
+    QuickAnswer6("Answer option 6", "Submit question option 6",
+        false, [(QuestionOptions, "6")]);
+    QuickAnswer7("Answer option 7", "Submit question option 7",
+        false, [(QuestionOptions, "7")]);
+    QuickAnswer8("Answer option 8", "Submit question option 8",
+        false, [(QuestionOptions, "8")]);
+    QuickAnswer9("Answer option 9", "Submit question option 9",
+        false, [(QuestionOptions, "9")]);
+    DeleteSelection("Delete selection", "Open a destructive confirmation for the selected item",
+        false, [(Sessions, "d"), (Schedules, "d"), (SessionPickerBrowse, "Delete; Ctrl+D"),
+            (Permissions, "d; Delete")]);
+    InspectSelectedSessionLoop("Check session loop status",
         "Read the selected session's paced loop status",
-        false,
-        [(Sessions, "l")]
-    ),
-    spec!(
-        NextPage,
-        "Next page",
-        "Load the next page of sessions",
-        false,
-        [(Sessions, "]")]
-    ),
-    spec!(
-        PreviousPage,
-        "Previous page",
-        "Load the previous page of sessions",
-        false,
-        [(Sessions, "[")]
-    ),
-    spec!(
-        ShowTools,
-        "Show tools",
-        "Load tools for the selected MCP server",
-        false,
-        [(Mcp, "t")]
-    ),
-    spec!(
-        NewSchedule,
-        "New schedule",
-        "Open the new schedule form",
-        false,
-        [(Schedules, "n")]
-    ),
-    spec!(
-        RenameSchedule,
-        "Rename schedule",
-        "Change the selected schedule's name",
-        false,
-        [(Schedules, "e")]
-    ),
-    spec!(
-        EditScheduleInterval,
-        "Edit schedule interval",
+        false, [(Sessions, "l")]);
+    NextPage("Next page", "Load the next page of sessions",
+        false, [(Sessions, "]")]);
+    PreviousPage("Previous page", "Load the previous page of sessions",
+        false, [(Sessions, "[")]);
+    ShowTools("Show tools", "Load tools for the selected MCP server",
+        false, [(Mcp, "t")]);
+    NewSchedule("New schedule", "Open the new schedule form",
+        false, [(Schedules, "n")]);
+    RenameSchedule("Rename schedule", "Change the selected schedule's name",
+        false, [(Schedules, "e")]);
+    EditScheduleInterval("Edit schedule interval",
         "Change how many seconds pass between runs of the selected Interval schedule",
-        false,
-        [(Schedules, "i")]
-    ),
-    spec!(
-        EditScheduleDailyTime,
-        "Edit Daily schedule time",
+        false, [(Schedules, "i")]);
+    EditScheduleDailyTime("Edit Daily schedule time",
         "Change the selected Daily schedule's saved local clock time",
-        false,
-        [(Schedules, "c")]
-    ),
-    spec!(
-        EditScheduleWeeklyTime,
-        "Edit Weekly schedule time",
+        false, [(Schedules, "c")]);
+    EditScheduleWeeklyTime("Edit Weekly schedule time",
         "Change the selected Weekly Task schedule's saved local clock time",
-        false,
-        [(Schedules, "w")]
-    ),
-    spec!(
-        EditScheduleMonthlyTime,
-        "Edit Monthly schedule time",
+        false, [(Schedules, "w")]);
+    EditScheduleMonthlyTime("Edit Monthly schedule time",
         "Change the selected Monthly Task schedule's saved local clock time",
-        false,
-        [(Schedules, "m")]
-    ),
-    spec!(
-        EditScheduleOnceTime,
-        "Edit Once schedule time",
+        false, [(Schedules, "m")]);
+    EditScheduleOnceTime("Edit Once schedule time",
         "Move an upcoming Once Task schedule to another date and time",
-        false,
-        [(Schedules, "o")]
-    ),
-    spec!(
-        EditScheduleCronExpression,
-        "Edit Cron schedule expression",
+        false, [(Schedules, "o")]);
+    EditScheduleCronExpression("Edit Cron schedule expression",
         "Change the selected Cron Task schedule's saved expression",
-        false,
-        [(Schedules, "x")]
-    ),
-    spec!(
-        EditSchedulePrompt,
-        "Edit task prompt",
-        "Edit the selected Task schedule's saved prompt",
-        false,
-        [(Schedules, "p")]
-    ),
-    spec!(
-        SaveSchedulePrompt,
-        "Save task prompt",
-        "Save the task prompt editor buffer",
-        false,
-        [(SchedulePrompt, "F2; Ctrl+S")]
-    ),
-    spec!(
-        OpenScheduleSessions,
-        "Open schedule Sessions",
-        "List Sessions created by the selected schedule",
-        false,
-        [(Schedules, "s")]
-    ),
-    spec!(
-        RunSchedule,
-        "Run schedule now",
-        "Trigger the selected schedule immediately",
-        false,
-        [(Schedules, "r")]
-    ),
-    spec!(
-        ToggleScheduleEnabled,
-        "Enable or disable schedule",
+        false, [(Schedules, "x")]);
+    EditSchedulePrompt("Edit task prompt", "Edit the selected Task schedule's saved prompt",
+        false, [(Schedules, "p")]);
+    SaveSchedulePrompt("Save task prompt", "Save the task prompt editor buffer",
+        false, [(SchedulePrompt, "F2; Ctrl+S")]);
+    OpenScheduleSessions("Open schedule Sessions", "List Sessions created by the selected schedule",
+        false, [(Schedules, "s")]);
+    RunSchedule("Run schedule now", "Trigger the selected schedule immediately",
+        false, [(Schedules, "r")]);
+    ToggleScheduleEnabled("Enable or disable schedule",
         "Change whether the selected schedule runs automatically",
-        false,
-        [(Schedules, "t")]
-    ),
-    spec!(
-        CancelScheduledRun,
-        "Cancel scheduled run",
+        false, [(Schedules, "t")]);
+    CancelScheduledRun("Cancel scheduled run",
         "Request cancellation of the selected active schedule occurrence",
-        false,
-        [(ScheduleRuns, "x")]
-    ),
-    spec!(
-        NextField,
-        "Next field",
-        "Move focus to the next form field",
-        false,
-        [(ScheduleForm, "Tab; Down")]
-    ),
-    spec!(
-        PreviousField,
-        "Previous field",
-        "Move focus to the previous form field",
-        false,
-        [(ScheduleForm, "Shift+Tab; Up")]
-    ),
-    spec!(
-        PreviousTrigger,
-        "Previous trigger",
+        false, [(ScheduleRuns, "x")]);
+    NextField("Next field", "Move focus to the next form field",
+        false, [(ScheduleForm, "Tab; Down")]);
+    PreviousField("Previous field", "Move focus to the previous form field",
+        false, [(ScheduleForm, "Shift+Tab; Up")]);
+    PreviousTrigger("Previous trigger",
         "Choose the previous schedule trigger while the Trigger field has focus",
-        false,
-        [(ScheduleForm, "Left")]
-    ),
-    spec!(
-        NextTrigger,
-        "Next trigger",
-        "Choose the next schedule trigger while the Trigger field has focus",
-        false,
-        [(ScheduleForm, "Right")]
-    ),
-    spec!(
-        EditConfig,
-        "Edit config",
-        "Open the raw JSON configuration editor",
-        false,
-        [(Config, "e")]
-    ),
-    spec!(
-        SaveConfig,
-        "Save config",
-        "Validate and save the configuration editor buffer",
-        false,
-        [(ConfigEditor, "F2; Ctrl+S; Leader s")]
-    ),
-    spec!(
-        OpenPermissionPolicy,
-        "Open permission policy",
+        false, [(ScheduleForm, "Left")]);
+    NextTrigger("Next trigger", "Choose the next schedule trigger while the Trigger field has focus",
+        false, [(ScheduleForm, "Right")]);
+    EditConfig("Edit config", "Open the raw JSON configuration editor",
+        false, [(Config, "e")]);
+    SaveConfig("Save config", "Validate and save the configuration editor buffer",
+        false, [(ConfigEditor, "F2; Ctrl+S; Leader s")]);
+    OpenPermissionPolicy("Open permission policy",
         "Open the typed permission rules and runtime grants view",
-        true,
-        [Global, Config],
-        [(Config, "p")]
-    ),
-    spec!(
-        TogglePermissionBypass,
-        "Toggle session bypass",
+        true, [Global, Config], [(Config, "p")]);
+    TogglePermissionBypass("Toggle session bypass",
         "Review and confirm a per-session bypass posture change",
-        true,
-        [Global, Permissions],
-        [(Permissions, "b")]
-    ),
-    spec!(
-        NewPermissionRule,
-        "New permission rule",
-        "Create a typed permission rule from exact JSON",
-        false,
-        [(Permissions, "n")]
-    ),
-    spec!(
-        EditPermissionRule,
-        "Edit permission rule",
-        "Edit the selected typed permission rule",
-        false,
-        [(Permissions, "e")]
-    ),
-    spec!(
-        DiagnosePermission,
-        "Diagnose permission",
+        true, [Global, Permissions], [(Permissions, "b")]);
+    NewPermissionRule("New permission rule", "Create a typed permission rule from exact JSON",
+        false, [(Permissions, "n")]);
+    EditPermissionRule("Edit permission rule", "Edit the selected typed permission rule",
+        false, [(Permissions, "e")]);
+    DiagnosePermission("Diagnose permission",
         "Evaluate a typed permission request without consuming a grant",
-        false,
-        [(Permissions, "x")]
-    ),
-    spec!(
-        SavePermissionForm,
-        "Submit permission form",
-        "Validate and submit the typed permission JSON",
-        false,
-        [(PermissionEditor, "F2; Ctrl+S; Leader s")]
-    ),
-    spec!(
-        RenameSession,
-        "Rename session",
-        "Rename the selected session",
-        false,
-        [(SessionPickerBrowse, "F2")]
-    ),
-    spec!(
-        ToggleSessionPin,
-        "Pin or unpin session",
-        "Toggle the selected session's pinned state",
-        false,
-        [(SessionPickerBrowse, "F3")]
-    ),
-    spec!(
-        LoadMore,
-        "Load more",
-        "Load the next session-picker page",
-        false,
-        [(SessionPickerBrowse, "PageDown; ]")]
-    ),
-    spec!(
-        ExpandTreeNode,
-        "Expand tree node",
+        false, [(Permissions, "x")]);
+    SavePermissionForm("Submit permission form", "Validate and submit the typed permission JSON",
+        false, [(PermissionEditor, "F2; Ctrl+S; Leader s")]);
+    RenameSession("Rename session", "Rename the selected session",
+        false, [(SessionPickerBrowse, "F2")]);
+    ToggleSessionPin("Pin or unpin session", "Toggle the selected session's pinned state",
+        false, [(SessionPickerBrowse, "F3")]);
+    LoadMore("Load more", "Load the next session-picker page",
+        false, [(SessionPickerBrowse, "PageDown; ]")]);
+    ExpandTreeNode("Expand tree node",
         "Expand the selected child-session branch or enter its first child",
-        false,
-        [(SubagentTree, "Right; l")]
-    ),
-    spec!(
-        CollapseTreeNode,
-        "Collapse tree node",
-        "Collapse the selected branch or move to its parent",
-        false,
-        [(SubagentTree, "Left; h")]
-    ),
-    spec!(
-        OpenPendingRequest,
-        "Open pending child request",
+        false, [(SubagentTree, "Right; l")]);
+    CollapseTreeNode("Collapse tree node", "Collapse the selected branch or move to its parent",
+        false, [(SubagentTree, "Left; h")]);
+    OpenPendingRequest("Open pending child request",
         "Jump to the exact selected child's clarification or permission request",
-        false,
-        [(SubagentTree, "p")]
-    ),
-];
+        false, [(SubagentTree, "p")]);
+}
 
 impl ActionId {
-    pub(crate) fn spec(self) -> &'static ActionSpec {
-        ACTION_SPECS
-            .iter()
-            .find(|spec| spec.id == self)
-            .expect("every ActionId must have one ActionSpec")
-    }
-
     pub(crate) fn label(self) -> &'static str {
         self.spec().label
     }
