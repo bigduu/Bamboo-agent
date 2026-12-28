@@ -96,6 +96,14 @@ pub(super) fn static_files(static_path: &Path) -> fs::Files {
         .disable_content_disposition()
 }
 
+fn configure_routes_with_frontend(cfg: &mut web::ServiceConfig, dir: Option<&Path>) {
+    configure_routes(cfg);
+    if let Some(path) = dir {
+        info!("Serving static files from: {:?}", path);
+        cfg.service(frontend_files(path));
+    }
+}
+
 /// Desktop and standalone frontends also serve the SPA for deep links.
 fn frontend_files(static_path: &Path) -> fs::Files {
     let index_file = static_path.join("index.html");
@@ -207,7 +215,7 @@ pub async fn run_with_tls(
     let workers = resolve_worker_count();
 
     let app_factory = move || {
-        let mut app = App::new()
+        App::new()
             .configure(configure_body_limits)
             .app_data(app_state.clone())
             .wrap(build_cors("127.0.0.1", port))
@@ -217,14 +225,7 @@ pub async fn run_with_tls(
             .wrap(actix_web::middleware::from_fn(
                 crate::config::add_asset_cache_headers,
             ))
-            .configure(configure_routes); // No rate limiting for desktop mode
-
-        if let Some(static_path) = &static_dir {
-            info!("Serving static files from: {:?}", static_path);
-            app = app.service(frontend_files(static_path));
-        }
-
-        app
+            .configure(|cfg| configure_routes_with_frontend(cfg, static_dir.as_deref()))
     };
 
     let (scheme, rustls_cfg) = http_transport(tls.as_ref())?;
@@ -518,7 +519,7 @@ async fn serve(
             port,
         )
         .wrap(actix_web::middleware::from_fn(restrict_ingress))
-        .configure(configure_routes);
+        .configure(|cfg| configure_routes_with_frontend(cfg, static_dir.as_deref()));
 
         if require_password {
             app = app.app_data(RequireAccessPassword);
@@ -526,11 +527,6 @@ async fn serve(
         if let Some(access) = &tailscale_for_factory {
             app = app.app_data(access.clone());
         }
-        if let Some(static_path) = &static_dir {
-            info!("Serving static files from: {:?}", static_path);
-            app = app.service(frontend_files(static_path));
-        }
-
         app
     };
 
@@ -708,8 +704,7 @@ mod tests {
                 .wrap(actix_web::middleware::from_fn(
                     crate::config::add_asset_cache_headers,
                 ))
-                .configure(crate::routes::configure_routes)
-                .service(frontend_files(static_dir.path())),
+                .configure(|cfg| configure_routes_with_frontend(cfg, Some(static_dir.path()))),
         )
         .await;
         let uri = "/assets/app-abcdef.js";
@@ -799,20 +794,7 @@ mod tests {
         }
     }
 
-    /// #512: every prior route/allow-list test (`routes::tests`,
-    /// `is_api_path_covers_every_registered_version_prefix` above) exercises
-    /// `configure_routes`/`is_api_path` in isolation — never together, and
-    /// never with the `actix_files::Files` SPA-fallback service actually
-    /// mounted the way the real `run`/`run_with_bind_and_static_tls` server
-    /// factories mount it. That gap matters: `Files::new("/", ..)` is
-    /// registered LAST (after `.configure(configure_routes)`), and its
-    /// `default_handler` is the ONLY thing standing between an unmatched path
-    /// and the SPA `index.html`. A route-table assertion can't see that
-    /// interaction; only a real `test::call_service` against the exact same
-    /// composed `App` can. This test builds that composition (routes +
-    /// Files-with-`is_api_path`-gated-fallback, using the shared service in
-    /// `run_with_tls`/`run_with_bind_and_static_tls` above) and drives every
-    /// native-API prefix plus the SPA fallback through it end-to-end.
+    /// Use the production registration order so a catch-all cannot hide API routes.
     #[actix_web::test]
     async fn full_app_assembly_forwards_every_api_prefix_and_still_serves_spa_fallback() {
         use actix_web::http::StatusCode;
@@ -824,8 +806,7 @@ mod tests {
 
         let app = test::init_service(
             App::new()
-                .configure(crate::routes::configure_routes)
-                .service(frontend_files(static_dir.path())),
+                .configure(|cfg| configure_routes_with_frontend(cfg, Some(static_dir.path()))),
         )
         .await;
 
