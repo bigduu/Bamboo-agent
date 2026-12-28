@@ -115,24 +115,8 @@ impl OverlayToolExecutor {
             // Browser calls can carry typed input or in-memory file bytes, and
             // browser_eval can carry page source. A repaired preview must not
             // reach logs, including for namespaced calls resolved here.
-            let private_arguments = [
-                "browser",
-                "browser_eval",
-                "session_message",
-                "session_coordination",
-                "session_loop",
-                "spawn_session",
-                "work_overview",
-                "work_search",
-                "work_inspect",
-                "work_changes",
-                "work_update",
-                "work_dispatch",
-                "project_manager_work",
-                "work_project_manager",
-            ]
-            .iter()
-            .any(|name| self.overlay.name().eq_ignore_ascii_case(name));
+            let private_arguments =
+                bamboo_tools::executor::private_tool_arguments(self.overlay.name());
             let warning_for_log = if private_arguments {
                 "[redacted]"
             } else {
@@ -184,7 +168,15 @@ impl OverlayToolExecutor {
         ctx: ToolExecutionContext<'_>,
     ) -> Result<ToolOutcome, ToolError> {
         check_raw_tool_input(self.overlay.name(), &call.function.arguments)?;
-        let args = self.resolve_args(call, &ctx);
+        // A direct invocation or a restored approval may bypass round parsing.
+        let args = if bamboo_domain::tool_names::personal_tool_contract(self.overlay.name())
+            .is_some()
+            && ctx.pre_parsed_args.is_none()
+        {
+            bamboo_agent_core::tools::parse_tool_args(&call.function.arguments)?
+        } else {
+            self.resolve_args(call, &ctx)
+        };
         check_parsed_tool_input(self.overlay.name(), &args)?;
         if let Some(outcome) = self.check_overlay_permissions(call, &args, &ctx).await? {
             return Ok(outcome);

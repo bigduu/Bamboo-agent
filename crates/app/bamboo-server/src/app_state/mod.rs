@@ -328,6 +328,7 @@ pub struct AppState {
     pub child_completion_coordinator: Arc<bamboo_engine::ChildCompletionCoordinator>,
 
     paced_loops: Arc<paced_loop::PacedLoops>,
+    pub(crate) personal_followups: Arc<personal_followups::PersonalFollowups>,
 
     /// Spawner for the guardian adversarial-review child, injected into each run
     /// so the terminal gate can create a read-only reviewer (the engine runner
@@ -621,6 +622,7 @@ mod parent_permission_request;
 mod parent_question_outcome;
 mod parent_question_reconcile;
 mod persistence;
+pub(crate) mod personal_followups;
 pub(crate) mod planned_update;
 mod project_watcher;
 mod provider_api;

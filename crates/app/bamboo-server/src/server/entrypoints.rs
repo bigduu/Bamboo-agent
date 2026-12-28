@@ -21,7 +21,7 @@ use crate::config::{
     production_rate_limiter, require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
 use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
-use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
+use crate::routes::configure_routes;
 use crate::services::frontend_package::{
     ensure_current_frontend_dir_in, frontend_package_env_is_configured,
     has_embedded_frontend_package, resolve_frontend_package_path,
@@ -559,7 +559,7 @@ async fn run_with_static_options(
             crate::config::add_asset_cache_headers,
         ))
         .wrap(actix_web::middleware::from_fn(restrict_ingress))
-        .configure(configure_routes_with_rate_limiting);
+        .configure(configure_routes);
 
         if require_password {
             app = app.app_data(RequireAccessPassword);
@@ -623,6 +623,7 @@ async fn run_with_static_options(
         }
         (None, None) => server.await,
     };
+    app_state_for_shutdown.personal_followups.stop();
     if let Some(reconcile) = reconcile {
         reconcile.abort();
         let _ = reconcile.await;

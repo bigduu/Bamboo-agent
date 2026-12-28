@@ -117,7 +117,7 @@ impl EditTool {
     fn ensure_safe_scope(
         replace_all: bool,
         replacements: usize,
-        touched_lines: usize,
+        diff: &file_change::LineDiff<'_>,
     ) -> Result<(), ToolError> {
         if replace_all && replacements > MAX_SAFE_REPLACE_ALL_OCCURRENCES {
             return Err(ToolError::Execution(format!(
@@ -132,15 +132,20 @@ impl EditTool {
             MAX_SAFE_EDIT_SCOPE_LINES
         };
 
+        let touched_lines = diff.touched_lines();
         if touched_lines > max_scope {
+            let estimate = if diff.used_span_fallback() {
+                format!("up to {touched_lines} diff lines by conservative span")
+            } else {
+                format!("{touched_lines} diff lines")
+            };
             let guidance = if replace_all {
                 "provide a more specific old_string or use patch mode"
             } else {
-                "split the change into smaller patches or use Write for intentional full-file rewrites"
+                "split independent hunks into separate Edit calls or use Write for intentional full-file rewrites"
             };
             return Err(ToolError::Execution(format!(
-                "Edit would touch {} diff lines, exceeding the safe limit of {}; {}",
-                touched_lines, max_scope, guidance
+                "Edit would touch {estimate}, exceeding the safe limit of {max_scope}; {guidance}"
             )));
         }
 
@@ -525,7 +530,7 @@ impl Tool for EditTool {
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "The absolute path to the file to modify"
+                    "description": format!("Absolute path. Read first. Limit: {MAX_SAFE_EDIT_SCOPE_LINES} added + removed lines across all changes, except replace_all. Split larger edits into separate calls.")
                 },
                 "old_string": {
                     "type": "string",
@@ -538,7 +543,7 @@ impl Tool for EditTool {
                 "replace_all": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Legacy mode only: replace all occurrences. Do not send with patch mode."
+                    "description": format!("Legacy only. At most {MAX_SAFE_REPLACE_ALL_OCCURRENCES} matches and {MAX_SAFE_REPLACE_ALL_SCOPE_LINES} added + removed lines in total. Do not combine with patch.")
                 },
                 "patch": {
                     "type": "string",
@@ -643,9 +648,9 @@ impl Tool for EditTool {
             )?
         };
         let mode_label = if used_patch_mode { "patch" } else { "legacy" };
-        let touched_lines = file_change::touched_line_count(&content, &updated);
-
-        Self::ensure_safe_scope(requested_replace_all, replacements, touched_lines)?;
+        let diff = file_change::LineDiff::new(&content, &updated);
+        Self::ensure_safe_scope(requested_replace_all, replacements, &diff)?;
+        let touched_lines = diff.touched_lines();
 
         let mut checkpoint = file_change::create_checkpoint(path, Some(content.as_bytes())).await?;
 
@@ -675,7 +680,7 @@ impl Tool for EditTool {
             &mut checkpoint,
         )
         .await;
-        let mut payload = file_change::build_file_change_payload_value(
+        let mut payload = diff.payload(
             "Edit",
             path,
             format!(
@@ -683,8 +688,6 @@ impl Tool for EditTool {
                 file_path, mode_label, replacements
             ),
             checkpoint,
-            &content,
-            &updated,
         );
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("edit_mode".to_string(), json!(mode_label));
@@ -1888,6 +1891,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn separated_patch_blocks_count_only_the_changed_lines() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let gap = (0..100)
+            .map(|n| format!("unchanged {n}\n"))
+            .collect::<String>();
+        let before = format!("first\n{gap}last\n");
+        tokio::fs::write(file.path(), &before).await.unwrap();
+        let patch = format!(
+            "{}\n{}",
+            patch_block("first", "start"),
+            patch_block("last", "end")
+        );
+        let result = run(
+            &EditTool::new(),
+            json!({"file_path": file.path(), "patch": patch}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            format!("start\n{gap}end\n")
+        );
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(receipt["touched_lines"], 4);
+        assert_eq!(receipt["diff"]["added_lines"], 2);
+        assert_eq!(receipt["diff"]["removed_lines"], 2);
+        let diff = receipt["diff"]["unified"].as_str().unwrap();
+        assert_eq!(diff.matches("@@ -").count(), 2);
+        assert!(!diff.contains("unchanged 50"));
+    }
+
+    #[tokio::test]
+    async fn separated_replace_all_uses_the_same_diff_as_the_receipt() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let gap = "unchanged\r\n".repeat(100);
+        let before = format!("alpha\r\n{gap}alpha\r\n");
+        tokio::fs::write(file.path(), &before).await.unwrap();
+        let result = run(&EditTool::new(), json!({
+            "file_path": file.path(), "old_string": "alpha", "new_string": "beta", "replace_all": true
+        })).await.unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            before.replace("alpha", "beta")
+        );
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(receipt["touched_lines"], 4);
+        assert_eq!(receipt["diff"]["added_lines"], 2);
+        assert_eq!(receipt["diff"]["removed_lines"], 2);
+    }
+
+    #[test]
+    fn schema_reports_scope_and_occurrence_limits() {
+        let schema = EditTool::new().parameters_schema();
+        let description = |key: &str| schema["properties"][key]["description"].as_str().unwrap();
+        assert!(description("file_path").contains("120 added + removed lines"));
+        assert!(description("replace_all").contains("8 matches and 80 added + removed lines"));
+    }
+
+    #[tokio::test]
+    async fn separated_replace_all_enforces_total_limit_before_writing() {
+        for (lines, distance) in [(20, 10), (21, 10), (20, 100), (21, 100)] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let old = "old\n".repeat(lines);
+            let new = "new\n".repeat(lines);
+            let before = format!("{old}{}{old}", "gap\n".repeat(distance));
+            tokio::fs::write(file.path(), &before).await.unwrap();
+            let result = run(&EditTool::new(), json!({
+                "file_path": file.path(), "old_string": old, "new_string": new, "replace_all": true
+            })).await;
+            let after = tokio::fs::read_to_string(file.path()).await.unwrap();
+            if lines == 20 {
+                let receipt: serde_json::Value =
+                    serde_json::from_str(&result.unwrap().result).unwrap();
+                assert_eq!(receipt["touched_lines"], 80);
+                assert_eq!(after, before.replace(&old, &new));
+            } else {
+                assert!(
+                    matches!(result, Err(ToolError::Execution(msg)) if msg.contains("84 diff lines, exceeding the safe limit of 80"))
+                );
+                assert_eq!(after, before);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn edit_patch_mode_rejects_large_scope_edits() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let old_block = (0..70)
@@ -1915,7 +2003,11 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(ToolError::Execution(msg)) if msg.contains("exceeding the safe limit"))
+            matches!(result, Err(ToolError::Execution(msg)) if msg.contains("exceeding the safe limit of 120") && msg.contains("conservative span"))
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            format!("{old_block}\n")
         );
     }
 

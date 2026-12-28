@@ -13,5 +13,5 @@ mod tests;
 pub use complete::complete;
 pub use config::config;
 pub use messages::messages;
-pub(crate) use messages::selected_access_errors;
+pub(crate) use messages::selected_error_body;
 pub use models::get_models;

@@ -298,16 +298,7 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
     let baseline = state.config.read().await.clone();
     let old_handle = state.provider_registry.get("relay").expect("managed relay");
     let session_id = "host-gold-stale-managed-route";
-    let mut session = build_pending_session(
-        session_id,
-        "synthetic-call",
-        "conclusion_with_options",
-        "Continue the synthetic task?",
-        &["OK", "Need changes"],
-        true,
-        json!({"summary": "synthetic fixture"}),
-    );
-    session.model_ref = Some(bamboo_domain::ProviderModelRef::new("relay", "test-model"));
+    let mut session = relay_pending_session(session_id);
     state.save_and_cache_session(&mut session).await;
     let resume_port = AppStateResumeRef(state.clone());
     let mut expected_requests = 0usize;
@@ -341,15 +332,7 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
             );
             expected_requests += 2;
             let requests = mock.received_requests().await.unwrap();
-            assert_eq!(requests.len(), expected_requests);
-            for (request, tool) in requests[expected_requests - 2..]
-                .iter()
-                .zip(["report_gold_evaluation", "report_gold_auto_answer"])
-            {
-                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                assert_eq!(body["model"], "test-model");
-                assert_eq!(body["tools"][0]["function"]["name"], tool);
-            }
+            assert_latest_gold_requests(&requests, expected_requests);
 
             {
                 let mut current = state.config.write().await;
@@ -412,14 +395,15 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
     }
 }
 
-#[tokio::test]
-async fn gold_auto_answer_conclusion_with_options_full_loop() {
-    let temp_dir = tempfile::tempdir().expect("temp dir");
+async fn scripted_gold_state(
+    temp_dir: &tempfile::TempDir,
+    answer: &str,
+) -> (Data<AppState>, Arc<ScriptedProvider>) {
     let mut config = Config::from_data_dir(Some(temp_dir.path().to_path_buf()));
     disable_gold_router_fixture_background(&mut config);
     config.provider = "test-provider".to_string();
     config.features.provider_model_ref = true;
-    let provider = ScriptedProvider::new("ok.");
+    let provider = ScriptedProvider::new(answer);
     let provider_trait: Arc<dyn LLMProvider> = provider.clone();
     let mut app_state = AppState::new_with_provider(
         temp_dir.path().to_path_buf(),
@@ -435,23 +419,15 @@ async fn gold_auto_answer_conclusion_with_options_full_loop() {
     app_state.provider_router = Arc::new(ProviderModelRouter::new(
         app_state.provider_registry.clone(),
     ));
-    let state = Data::new(app_state);
+    (Data::new(app_state), provider)
+}
 
-    let session_id = "gold-auto-answer-conclusion-full-loop";
-    let tool_call_id = "call-conclusion";
-    let mut session = build_pending_session(
-        session_id,
-        tool_call_id,
-        "conclusion_with_options",
-        "Any other requests before I finish?",
-        &["OK", "Need changes"],
-        true,
-        json!({
-            "summary": "Core validation is complete and release is ready."
-        }),
-    );
-    state.save_and_cache_session(&mut session).await;
-
+async fn assert_resume_started(
+    state: &Data<AppState>,
+    provider: &ScriptedProvider,
+    session_id: &str,
+    expected_answer: &str,
+) -> String {
     let resume_port = AppStateResumeRef(state.clone());
     let outcome = maybe_auto_answer_pending_question(
         state.get_ref(),
@@ -466,7 +442,7 @@ async fn gold_auto_answer_conclusion_with_options_full_loop() {
             answer,
             resume_outcome,
         } => {
-            assert_eq!(answer, "OK");
+            assert_eq!(answer, expected_answer);
             match resume_outcome {
                 ResumeOutcome::Started { run_id } => run_id.clone(),
                 other => panic!("expected resume to start, got {other:?}"),
@@ -476,12 +452,20 @@ async fn gold_auto_answer_conclusion_with_options_full_loop() {
     };
 
     let resumed_status = wait_for_resume_activity(state.as_ref(), session_id).await;
-    wait_for_provider_purpose(provider.as_ref(), "agent_loop").await;
+    wait_for_provider_purpose(provider, "agent_loop").await;
     assert!(matches!(
         resumed_status,
         AgentStatus::Running | AgentStatus::Completed
     ));
+    run_id
+}
 
+async fn assert_gold_response(
+    state: &AppState,
+    session_id: &str,
+    tool_call_id: &str,
+    expected_message: &str,
+) -> Session {
     let after_respond = state
         .load_session_merged(session_id)
         .await
@@ -489,11 +473,19 @@ async fn gold_auto_answer_conclusion_with_options_full_loop() {
     assert!(after_respond.pending_question.is_none());
     assert!(after_respond.messages.iter().any(|message| {
         message.tool_call_id.as_deref() == Some(tool_call_id)
-            && message.content == "Auto-selected response (gold): OK"
+            && message.content == expected_message
             && message.tool_success == Some(true)
     }));
     assert!(!has_pending_clarification_resume(&after_respond));
+    after_respond
+}
 
+async fn assert_runner_and_release(
+    state: &AppState,
+    provider: &ScriptedProvider,
+    session_id: &str,
+    run_id: &str,
+) {
     {
         let runners = state.agent_runners.read().await;
         let runner = runners
@@ -516,31 +508,43 @@ async fn gold_auto_answer_conclusion_with_options_full_loop() {
 }
 
 #[tokio::test]
+async fn gold_auto_answer_conclusion_with_options_full_loop() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let (state, provider) = scripted_gold_state(&temp_dir, "ok.").await;
+
+    let session_id = "gold-auto-answer-conclusion-full-loop";
+    let tool_call_id = "call-conclusion";
+    let mut session = build_pending_session(
+        session_id,
+        tool_call_id,
+        "conclusion_with_options",
+        "Any other requests before I finish?",
+        &["OK", "Need changes"],
+        true,
+        json!({
+            "summary": "Core validation is complete and release is ready."
+        }),
+    );
+    state.save_and_cache_session(&mut session).await;
+
+    let run_id = assert_resume_started(&state, &provider, session_id, "OK").await;
+
+    assert_gold_response(
+        &state,
+        session_id,
+        tool_call_id,
+        "Auto-selected response (gold): OK",
+    )
+    .await;
+    assert_runner_and_release(&state, &provider, session_id, &run_id).await;
+}
+
+#[tokio::test]
 async fn gold_auto_answer_exit_plan_mode_full_loop() {
     use bamboo_domain::session::runtime_state::{PlanModeState, PlanModeStatus};
 
     let temp_dir = tempfile::tempdir().expect("temp dir");
-    let mut config = Config::from_data_dir(Some(temp_dir.path().to_path_buf()));
-    disable_gold_router_fixture_background(&mut config);
-    config.provider = "test-provider".to_string();
-    config.features.provider_model_ref = true;
-    let provider = ScriptedProvider::new("Approve (Default mode)");
-    let provider_trait: Arc<dyn LLMProvider> = provider.clone();
-    let mut app_state = AppState::new_with_provider(
-        temp_dir.path().to_path_buf(),
-        config,
-        provider_trait.clone(),
-    )
-    .await
-    .expect("app state");
-    app_state.provider_registry = Arc::new(ProviderRegistry::new(
-        HashMap::from([("test-provider".to_string(), provider_trait)]),
-        "test-provider".to_string(),
-    ));
-    app_state.provider_router = Arc::new(ProviderModelRouter::new(
-        app_state.provider_registry.clone(),
-    ));
-    let state = Data::new(app_state);
+    let (state, provider) = scripted_gold_state(&temp_dir, "Approve (Default mode)").await;
 
     let session_id = "gold-auto-answer-exit-plan-mode-full-loop";
     let tool_call_id = "call-exit-plan-mode";
@@ -564,34 +568,8 @@ async fn gold_auto_answer_exit_plan_mode_full_loop() {
     state.save_and_cache_session(&mut session).await;
     let mut event_rx = state.get_session_event_sender(session_id).await.subscribe();
 
-    let resume_port = AppStateResumeRef(state.clone());
-    let outcome = maybe_auto_answer_pending_question(
-        state.get_ref(),
-        &resume_port,
-        session_id,
-        Some(test_gold_config()),
-    )
-    .await;
-    let run_id = match &outcome {
-        GoldAutoAnswerOutcome::Applied {
-            answer,
-            resume_outcome,
-        } => {
-            assert_eq!(answer, "Approve (Default mode)");
-            match resume_outcome {
-                ResumeOutcome::Started { run_id } => run_id.clone(),
-                other => panic!("expected resume to start, got {other:?}"),
-            }
-        }
-        other => panic!("expected Gold auto-answer to apply, got {other:?}"),
-    };
-
-    let resumed_status = wait_for_resume_activity(state.as_ref(), session_id).await;
-    wait_for_provider_purpose(provider.as_ref(), "agent_loop").await;
-    assert!(matches!(
-        resumed_status,
-        AgentStatus::Running | AgentStatus::Completed
-    ));
+    let run_id =
+        assert_resume_started(&state, &provider, session_id, "Approve (Default mode)").await;
 
     timeout(Duration::from_secs(5), async {
         loop {
@@ -618,41 +596,19 @@ async fn gold_auto_answer_exit_plan_mode_full_loop() {
     .await
     .expect("expected PlanModeExited event");
 
-    let after_respond = state
-        .load_session_merged(session_id)
-        .await
-        .expect("session should exist after respond");
-    assert!(after_respond.pending_question.is_none());
-    assert!(after_respond.messages.iter().any(|message| {
-        message.tool_call_id.as_deref() == Some(tool_call_id)
-            && message.content == "Auto-selected response (gold): Approve (Default mode)"
-            && message.tool_success == Some(true)
-    }));
-    assert!(!has_pending_clarification_resume(&after_respond));
+    let after_respond = assert_gold_response(
+        &state,
+        session_id,
+        tool_call_id,
+        "Auto-selected response (gold): Approve (Default mode)",
+    )
+    .await;
     assert!(after_respond
         .agent_runtime_state
         .as_ref()
         .and_then(|runtime_state| runtime_state.plan_mode.as_ref())
         .is_none());
-
-    {
-        let runners = state.agent_runners.read().await;
-        let runner = runners
-            .get(session_id)
-            .expect("runner should exist after auto-resume start");
-        assert_eq!(runner.run_id, run_id);
-        assert!(matches!(
-            runner.status,
-            AgentStatus::Running | AgentStatus::Completed
-        ));
-    }
-
-    assert_eq!(
-        provider.request_purposes(),
-        vec!["gold_evaluation", "gold_auto_answer", "agent_loop"]
-    );
-    provider.release_agent_loop();
-    sleep(Duration::from_millis(50)).await;
+    assert_runner_and_release(&state, &provider, session_id, &run_id).await;
 }
 
 async fn wait_for_resume_activity(state: &AppState, session_id: &str) -> AgentStatus {

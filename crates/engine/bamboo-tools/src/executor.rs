@@ -47,22 +47,42 @@ fn preview_for_log(value: &str, max_chars: usize) -> String {
     preview.replace('\n', "\\n").replace('\r', "\\r")
 }
 
+/// Repaired JSON warnings contain the input twice, in the raw preview and
+/// in the repair detail. Keep both out of every executor's logs.
+pub fn private_tool_arguments(name: &str) -> bool {
+    // The legacy alias table maps spawn_session to SubAgent. Preserve the
+    // actual executor spelling even when it carries a provider namespace.
+    let name = name.rsplit("::").next().unwrap_or(name).trim();
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "browser"
+            | "browser_eval"
+            | "session_message"
+            | "session_coordination"
+            | "session_loop"
+            | "spawn_session"
+            | "spawnsession"
+            | "personal_ledger"
+            | "personal_followup"
+            | "ledger"
+            | "work_overview"
+            | "work_search"
+            | "work_inspect"
+            | "work_changes"
+            | "work_update"
+            | "work_dispatch"
+            | "work_review"
+            | "project_manager_work"
+            | "work_project_manager"
+    )
+}
+
 fn parse_warning_log_details<'a>(
     execution_name: &str,
     args_raw: &str,
     warning: &'a str,
 ) -> (String, &'a str) {
-    let canonical = canonical_tool_name(execution_name);
-    if [
-        "browser",
-        "browser_eval",
-        "session_message",
-        "session_coordination",
-        "session_loop",
-    ]
-    .iter()
-    .any(|name| canonical.eq_ignore_ascii_case(name))
-    {
+    if private_tool_arguments(execution_name) {
         // A repaired JSON warning embeds its own preview, so both strings
         // must be hidden for private browser input, peer text, or loop prompts.
         ("[redacted]".to_string(), "[redacted]")
@@ -93,7 +113,12 @@ fn approval_permission_description(
     args: &serde_json::Value,
     permission_type: crate::permission::PermissionType,
 ) -> &'static str {
-    if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
+    if canonical_tool_name(tool_name) == "personal_followup"
+        && args["action"] == "propose"
+        && permission_type == crate::permission::PermissionType::WriteFile
+    {
+        "save a follow-up proposal for the user to review"
+    } else if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
         && args.get("action").and_then(serde_json::Value::as_str) == Some("cancel")
         && permission_type == crate::permission::PermissionType::ExecuteCommand
     {
@@ -106,6 +131,9 @@ fn approval_permission_description(
 }
 
 fn approval_parameters_for_display(tool_name: &str, args: &serde_json::Value) -> serde_json::Value {
+    if canonical_tool_name(tool_name) == "personal_followup" {
+        return bamboo_agent_core::tools::tool_start_arguments_for_display(tool_name, args);
+    }
     if ["session_message", "session_coordination", "session_loop"]
         .iter()
         .any(|name| canonical_tool_name(tool_name).eq_ignore_ascii_case(name))
@@ -750,6 +778,8 @@ impl BuiltinToolExecutor {
         if ctx.plan_read_only
             && (!crate::orchestrator::plan_mode_allows_tool(&tool_name)
                 || (tool_name == "session_message" && action != Some("list_targets"))
+                || (tool_name == "personal_ledger" && action != Some("agenda"))
+                || (tool_name == "personal_followup" && action != Some("list"))
                 || (tool_name == "session_coordination" && action != Some("list_running")))
         {
             return Err(ToolError::Execution(format!(
@@ -1797,8 +1827,29 @@ mod tests {
     }
 
     #[test]
+    fn personal_followup_approval_describes_only_a_proposal_and_omits_the_goal() {
+        let args = serde_json::json!({
+            "action":"propose", "goal":"private", "source":{"kind":"ticket","ticket_id":"private"}
+        });
+        assert_eq!(
+            approval_parameters_for_display("personal_followup", &args),
+            serde_json::json!({"action":"propose"})
+        );
+        assert!(approval_permission_description(
+            "personal_followup",
+            &args,
+            crate::permission::PermissionType::WriteFile
+        )
+        .contains("proposal"));
+        assert_eq!(args["goal"], "private");
+    }
+
+    #[test]
     fn malformed_private_arguments_redact_both_log_previews() {
         for (tool_name, raw) in [
+            ("default::spawn_session", r#"{"message":"private dispatch"#),
+            ("host::PERSONAL_LEDGER", r#"{"title":"private follow-up"#),
+            ("host::PERSONAL_FOLLOWUP", r#"{"goal":"private errand"#),
             (
                 "browser",
                 r#"{"action":"type","text":"private browser input"#,

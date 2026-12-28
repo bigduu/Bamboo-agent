@@ -15,6 +15,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Use the default Supervisor conversation as Personal Bot to check a personal
+  agenda, track replies you are waiting for and manage one-off to-dos and
+  reminders. Existing conversations keep their history and title (#5129).
 - Remind the owner once at 15 minutes and deny only the unanswered invocation at 30 minutes for new server tool approvals (#4874).
 - Let the browser tool run a separate temporary Chromium process with its own tabs and login state (#4498).
 
@@ -36,6 +39,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
 
 ### Fixed
+
+- A targeted Agent Team wait can return a worker’s completed report after
+  a direct clarification when the original dispatch and answer still match (#5155).
 
 - Preserve running and accepted Work when a replaced dependency changes. Project
   Managers now use the same dependency check for Supervisor review.

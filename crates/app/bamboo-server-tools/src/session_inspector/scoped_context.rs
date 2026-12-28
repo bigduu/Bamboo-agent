@@ -135,7 +135,7 @@ async fn authorize(
         if !observed.authorized {
             return Err(error("canonical current-user target is unavailable"));
         }
-        host_discovery::require_absent_host_for_legacy_history(tool.storage.as_ref(), ctx).await?;
+        host_discovery::require_current_user_supervisor(tool.storage.as_ref(), ctx).await?;
         (
             target,
             json!({"route":"current_user", "supervisor":reference}),
@@ -181,8 +181,7 @@ async fn authorize(
                 if !observed.authorized {
                     return Err(error("Supervisor link is not authorized"));
                 }
-                host_discovery::require_absent_host_for_legacy_history(tool.storage.as_ref(), ctx)
-                    .await?;
+                host_discovery::require_current_user_supervisor(tool.storage.as_ref(), ctx).await?;
                 // The exact link epoch survives unrelated relationship/watermark
                 // writes. Scope revoke/regrant disables/increments this link.
                 (

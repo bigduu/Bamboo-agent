@@ -4368,6 +4368,11 @@ fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
 
 #[tokio::test]
 async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire() {
+    assert_file_mutation_projection(false).await;
+    assert_file_mutation_projection(true).await;
+}
+
+async fn assert_file_mutation_projection(legacy_span: bool) {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("file-change-wire", "test-model");
     session.add_message(Message::user("Update the fixture."));
@@ -4397,6 +4402,31 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
             &before,
             &after,
         );
+        if legacy_span {
+            // Sessions saved before split hunks included the entire middle
+            // twice. Keep that large stored receipt in the projection test.
+            let removed = before
+                .lines()
+                .map(|line| format!("-{line}\n"))
+                .collect::<String>();
+            let added = after
+                .lines()
+                .map(|line| format!("+{line}\n"))
+                .collect::<String>();
+            receipt["diff"]["unified"] = serde_json::json!(format!(
+                "--- a/fixture.json\n+++ b/fixture.json\n@@ -1,162 +1,162 @@\n{removed}{added}"
+            ));
+            receipt["diff"]["removed_lines"] = serde_json::json!(162);
+            receipt["diff"]["added_lines"] = serde_json::json!(162);
+        } else {
+            let diff = &receipt["diff"];
+            assert_eq!(diff["removed_lines"], 2);
+            assert_eq!(diff["added_lines"], 2);
+            let unified = diff["unified"].as_str().unwrap();
+            assert_eq!(unified.matches("@@ -").count(), 2);
+            assert!(unified.contains("-first\n+new first"));
+            assert!(unified.contains("-last\n+new last"));
+        }
         receipt["diagnostics"] = serde_json::json!({"format":"json","valid":false,"line":1});
         let mut result = Message::tool_result(call_id, receipt.to_string());
         if name == "Edit" {
@@ -4406,7 +4436,8 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
                 "\n\n<post_tool_use_feedback>\nvalidation hint\n</post_tool_use_feedback>",
             );
         }
-        assert!(result.content.matches(untouched).count() > 100);
+        let expected_context = if legacy_span { 320 } else { 6 };
+        assert_eq!(result.content.matches(untouched).count(), expected_context);
         originals.push((call_id, result.content.clone()));
         session.add_message(result);
     }
@@ -4462,7 +4493,8 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
             bamboo_config::paths::path_to_display_string(std::path::Path::new("/workspace"))
         );
         assert!(output.contains("\"valid\":false"));
-        assert!(output.contains("\"old_line_count\":162"));
+        assert_eq!(receipt["old_line_count"], 162);
+        assert_eq!(receipt["new_line_count"], 162);
         assert!(!output.contains("unified"));
         assert!(!output.contains(untouched));
         if call_id == "call_edit" {
@@ -4785,6 +4817,10 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     });
     let policy = policies.next().expect("refreshed Supervisor policy");
     assert!(policies.next().is_none());
+    assert!(policy.content.contains("Personal Bot"));
+    assert!(policy
+        .content
+        .contains("Keep personal requests here by default"));
     assert!(policy
         .content
         .contains("Do not poll the same assignment across tool rounds or turns"));
@@ -4804,6 +4840,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert!(anthropic["messages"]
         .to_string()
         .contains("Prefer Tickets for authorized deliverables"));
+    assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();
     let last = blocks.last().unwrap();

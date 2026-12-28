@@ -1739,9 +1739,20 @@ enum MetadataEdit {
 
 struct FullSaveState {
     current_main: PathBuf,
-    candidate: Session,
+    candidate: Arc<Session>,
     previous_main: Option<Session>,
     previous_sidecar: Option<Session>,
+}
+
+impl FullSaveState {
+    fn search_snapshot(&self, presentation: Option<&Session>) -> Arc<Session> {
+        // Ordinary saves already own the published history. A presentation
+        // edit can have a different visible transcript and needs its own copy.
+        match presentation {
+            Some(visible) => Arc::new(visible.clone()),
+            None => Arc::clone(&self.candidate),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2178,8 +2189,17 @@ impl SearchIndexQueue {
         revision_path: PathBuf,
         expected_revision: String,
     ) -> u64 {
+        self.enqueue_snapshot(Arc::new(session.clone()), revision_path, expected_revision)
+    }
+
+    fn enqueue_snapshot(
+        &self,
+        session: Arc<Session>,
+        revision_path: PathBuf,
+        expected_revision: String,
+    ) -> u64 {
         self.enqueue(SearchIndexMutation::Upsert {
-            session: Arc::new(session.clone()),
+            session,
             revision_path,
             expected_revision,
         })
@@ -9883,7 +9903,7 @@ impl SessionStoreV2 {
 
         Ok(Box::new(FullSaveState {
             current_main,
-            candidate: normalized,
+            candidate: Arc::new(normalized),
             previous_main,
             previous_sidecar,
         }))
@@ -9893,7 +9913,7 @@ impl SessionStoreV2 {
         save: &mut FullSaveState,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
-        let normalized = &mut save.candidate;
+        let normalized = Arc::make_mut(&mut save.candidate);
         let previous_main = &save.previous_main;
         let current_main = &save.current_main;
         root_actor_input::retain_managed_workspace_bindings(normalized, previous_main.as_ref());
@@ -10182,7 +10202,7 @@ impl SessionStoreV2 {
         edit: Option<MetadataEdit>,
     ) -> io::Result<Option<Session>> {
         let publication_started = Instant::now();
-        let persisted = &mut save.candidate;
+        let persisted = Arc::make_mut(&mut save.candidate);
         let previous_sidecar = &save.previous_sidecar;
         let previous_version = save
             .previous_main
@@ -10227,7 +10247,7 @@ impl SessionStoreV2 {
             let (main, rows) = history_log::encode_session(persisted)?;
             (main, Some(rows))
         };
-        let session = &*persisted;
+        let session = save.candidate.as_ref();
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
@@ -10267,7 +10287,7 @@ impl SessionStoreV2 {
         {
             candidate
                 .provider_transcript
-                .clone_from(&persisted.provider_transcript);
+                .clone_from(&session.provider_transcript);
         }
         let session = presentation_candidate.as_ref().unwrap_or(session);
         // A presentation-only publication does not replace runtime.json; never
@@ -10575,16 +10595,17 @@ impl SessionStoreV2 {
                     },
                 ))
         } else {
+            let snapshot = save.search_snapshot(presentation_candidate.as_ref());
             let generation =
                 self.search_index_queue
-                    .enqueue_upsert(session, revision_path, revision);
+                    .enqueue_snapshot(snapshot, revision_path, revision);
             self.publish_recent_history(&path, session).await;
             generation
         };
         stages.search_enqueue = enqueue_started.elapsed();
         let index_entry_count = self.index.read().await.sessions.len();
         self.persistence_metrics
-            .record_provider_transcript(&persisted.provider_transcript);
+            .record_provider_transcript(&save.candidate.provider_transcript);
         let total = total_started.elapsed();
         if incremental {
             tracing::debug!(
@@ -14084,6 +14105,59 @@ mod tests {
         );
         assert!(first.session_write_locks.is_empty());
         assert!(second.session_write_locks.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_search_index_shares_the_published_history_until_an_edit() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let revision = temp.path().join("session.revision");
+        fs::write(&revision, "r1").await?;
+        let mut session = session_with_history("shared-search-snapshot", 1, "run-a");
+        session.messages[0].content = "originalword".into();
+        let mut save = FullSaveState {
+            current_main: temp.path().join("session.json"),
+            candidate: Arc::new(session),
+            previous_main: None,
+            previous_sidecar: None,
+        };
+        let queue = &storage.search_index_queue;
+        queue.enqueue_snapshot(save.search_snapshot(None), revision.clone(), "r1".into());
+        {
+            // The single-threaded runtime cannot drain this job until we yield.
+            let jobs = queue.state.lock().unwrap();
+            let SearchIndexMutation::Upsert { session, .. } =
+                &jobs.pending[&save.candidate.id].mutation
+            else {
+                panic!("full save should enqueue the published snapshot");
+            };
+            assert!(Arc::ptr_eq(session, &save.candidate));
+        }
+        Arc::make_mut(&mut save.candidate).messages[0].content = "laterword".into();
+        storage.flush_search_index().await;
+        let index = storage.search_index();
+        let id = &save.candidate.id;
+        let original = index
+            .search_messages_in_session(id, "originalword", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(original.indexed_source_revision.as_deref(), Some("r1"));
+        assert_eq!(original.matches.len(), 1);
+        let later = index
+            .search_messages_in_session(id, "laterword", usize::MAX, &[], 1)
+            .await?;
+        assert!(later.matches.is_empty());
+
+        // A separate presentation candidate takes precedence over the saved buffer.
+        let mut visible = save.candidate.as_ref().clone();
+        visible.messages[0].content = "visibleword".into();
+        fs::write(&revision, "r2").await?;
+        queue.enqueue_snapshot(save.search_snapshot(Some(&visible)), revision, "r2".into());
+        storage.flush_search_index().await;
+        let edited = index
+            .search_messages_in_session(id, "visibleword", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(edited.indexed_source_revision.as_deref(), Some("r2"));
+        assert_eq!(edited.matches.len(), 1);
         Ok(())
     }
 

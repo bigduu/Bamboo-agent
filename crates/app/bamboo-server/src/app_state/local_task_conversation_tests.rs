@@ -665,13 +665,9 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     parent.title_generated = true;
     parent.add_message(Message::user("Create, inspect, then cancel one child."));
     state.storage.save_session(&parent).await.unwrap();
-    let catalog = crate::services::named_agent_catalog::discover(
-        &state,
-        &parent_id,
-        bamboo_skills::named_agents::NamedAgentLimits::default(),
-    )
-    .await
-    .expect("native entry fixture must expose its host-authored profile catalog");
+    let catalog = crate::services::named_agent_catalog::discover(&state, &parent_id)
+        .await
+        .expect("native entry fixture must expose its host-authored profile catalog");
     assert_eq!(
         catalog.metadata().status,
         bamboo_skills::named_agents::ScopedNamedAgentCatalogStatus::Available,

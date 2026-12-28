@@ -1405,9 +1405,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         Option<bamboo_engine::session_app::child_session::named_profile::ResolvedChildProfile>,
         ChildSessionError,
     > {
-        use bamboo_skills::named_agents::{
-            NamedAgentLimits, NamedAgentProfileStatus, ScopedNamedAgentCatalogStatus,
-        };
+        use bamboo_skills::named_agents::{NamedAgentProfileStatus, ScopedNamedAgentCatalogStatus};
         if name == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE
             && !self.config.read().await.features.ticket_mutation
         {
@@ -1441,7 +1439,6 @@ impl ChildSessionPort for ChildSessionAdapter {
             &durable,
             projects,
             self.session_store.bamboo_home_dir().to_path_buf(),
-            NamedAgentLimits::default(),
         )
         .await
         .map_err(|_| invalid())?;
