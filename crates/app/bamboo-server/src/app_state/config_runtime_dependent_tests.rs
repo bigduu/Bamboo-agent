@@ -610,7 +610,7 @@ async fn dependent_cancelled_commit_finishes_before_later_configuration_generati
     masking(&mut policy.data);
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-    set_generic_before_provider_publish_test_hook(dir.path(), move || {
+    BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
         committed_tx.send(()).unwrap();
         release_rx.recv().unwrap();
     });

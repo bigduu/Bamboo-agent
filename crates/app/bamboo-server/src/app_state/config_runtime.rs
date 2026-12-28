@@ -19,250 +19,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 #[cfg(test)]
-struct InitialMcpApplyTestHook {
-    before: Box<dyn FnOnce() + Send + 'static>,
-    after: Box<dyn FnOnce() + Send + 'static>,
-}
-
+mod test_hooks;
 #[cfg(test)]
-fn initial_mcp_apply_test_hooks(
-) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, InitialMcpApplyTestHook>> {
-    static HOOKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, InitialMcpApplyTestHook>>,
-    > = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_initial_mcp_apply_test_hook(
-    data_dir: &Path,
-    before: impl FnOnce() + Send + 'static,
-    after: impl FnOnce() + Send + 'static,
-) {
-    initial_mcp_apply_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            data_dir.to_path_buf(),
-            InitialMcpApplyTestHook {
-                before: Box::new(before),
-                after: Box::new(after),
-            },
-        );
-}
-
-#[cfg(test)]
-struct InitialMcpApplyTestCompletion(Option<Box<dyn FnOnce() + Send + 'static>>);
-
-#[cfg(test)]
-impl Drop for InitialMcpApplyTestCompletion {
-    fn drop(&mut self) {
-        if let Some(after) = self.0.take() {
-            after();
-        }
-    }
-}
-
-#[cfg(test)]
-fn begin_initial_mcp_apply_test_hook(data_dir: &Path) -> InitialMcpApplyTestCompletion {
-    let hook = initial_mcp_apply_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    let Some(hook) = hook else {
-        return InitialMcpApplyTestCompletion(None);
-    };
-    (hook.before)();
-    InitialMcpApplyTestCompletion(Some(hook.after))
-}
-
-#[cfg(test)]
-struct ClusterAfterCommitBeforeAdoptionTestHook {
-    expected_revision: u64,
-    hook: Box<dyn FnOnce(&Path) + Send + 'static>,
-}
-
-#[cfg(test)]
-fn cluster_after_commit_before_adoption_test_hooks() -> &'static std::sync::Mutex<
-    std::collections::HashMap<PathBuf, ClusterAfterCommitBeforeAdoptionTestHook>,
-> {
-    static HOOKS: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<PathBuf, ClusterAfterCommitBeforeAdoptionTestHook>,
-        >,
-    > = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_cluster_after_commit_before_adoption_test_hook(
-    data_dir: &Path,
-    expected_revision: u64,
-    hook: impl FnOnce(&Path) + Send + 'static,
-) {
-    cluster_after_commit_before_adoption_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            data_dir.to_path_buf(),
-            ClusterAfterCommitBeforeAdoptionTestHook {
-                expected_revision,
-                hook: Box::new(hook),
-            },
-        );
-}
-
-#[cfg(test)]
-fn run_cluster_after_commit_before_adoption_test_hook(data_dir: &Path, expected_revision: u64) {
-    let hook = {
-        let mut hooks = cluster_after_commit_before_adoption_test_hooks()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if hooks
-            .get(data_dir)
-            .is_some_and(|hook| hook.expected_revision == expected_revision)
-        {
-            hooks.remove(data_dir)
-        } else {
-            None
-        }
-    };
-    if let Some(hook) = hook {
-        (hook.hook)(data_dir);
-    }
-}
-
-#[cfg(test)]
-type CredentialCommitTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type CredentialCommitTestHooks =
-    std::sync::Mutex<std::collections::HashMap<(PathBuf, SectionId), CredentialCommitTestHook>>;
-
-#[cfg(test)]
-fn credential_after_commit_before_live_test_hooks() -> &'static CredentialCommitTestHooks {
-    static HOOKS: std::sync::OnceLock<CredentialCommitTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_credential_after_commit_before_live_test_hook(
-    data_dir: &Path,
-    section: SectionId,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    credential_after_commit_before_live_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((data_dir.to_path_buf(), section), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_credential_after_commit_before_live_test_hook(data_dir: &Path, section: SectionId) {
-    let hook = credential_after_commit_before_live_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(data_dir.to_path_buf(), section));
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type GenericBeforeEventTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type GenericBeforeEventTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, GenericBeforeEventTestHook>>;
-
-#[cfg(test)]
-fn generic_before_event_test_hooks() -> &'static GenericBeforeEventTestHooks {
-    static HOOKS: std::sync::OnceLock<GenericBeforeEventTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_generic_before_event_test_hook(data_dir: &Path, hook: impl FnOnce() + Send + 'static) {
-    generic_before_event_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_generic_before_event_test_hook(data_dir: &Path) {
-    let hook = generic_before_event_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type GenericBeforeProviderPublishTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type GenericBeforeProviderPublishTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, GenericBeforeProviderPublishTestHook>>;
-
-#[cfg(test)]
-fn generic_before_provider_publish_test_hooks() -> &'static GenericBeforeProviderPublishTestHooks {
-    static HOOKS: std::sync::OnceLock<GenericBeforeProviderPublishTestHooks> =
-        std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_generic_before_provider_publish_test_hook(
-    data_dir: &Path,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    generic_before_provider_publish_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_generic_before_provider_publish_test_hook(data_dir: &Path) {
-    let hook = generic_before_provider_publish_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type ResetAfterDeleteTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type ResetAfterDeleteTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, ResetAfterDeleteTestHook>>;
-
-#[cfg(test)]
-fn reset_after_delete_test_hooks() -> &'static ResetAfterDeleteTestHooks {
-    static HOOKS: std::sync::OnceLock<ResetAfterDeleteTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_reset_after_delete_test_hook(data_dir: &Path, hook: impl FnOnce() + Send + 'static) {
-    reset_after_delete_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_reset_after_delete_test_hook(data_dir: &Path) {
-    let hook = reset_after_delete_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
+use test_hooks::*;
 
 struct FacadeRuntimeMaterialization {
     config: Config,
@@ -607,7 +366,7 @@ async fn publish_dependent_config<T>(
             }
         }
         #[cfg(test)]
-        run_generic_before_provider_publish_test_hook(&context.app_data_dir);
+        BEFORE_PROVIDER_PUBLISH.run(&context.app_data_dir);
         *live_config = candidate.clone();
         // The registry suppresses self-write echoes, so the watcher will not
         // repair this omission: an accepted Core write must publish the policy
@@ -3935,7 +3694,7 @@ impl AppState {
             })?;
 
         #[cfg(test)]
-        run_generic_before_provider_publish_test_hook(&self.app_data_dir);
+        BEFORE_PROVIDER_PUBLISH.run(&self.app_data_dir);
         let mut provider = self.provider.write().await;
         self.provider_registry.replace_with(candidate_registry);
         *provider = new_provider;
@@ -4134,7 +3893,7 @@ impl AppState {
                 }
             }
             #[cfg(test)]
-            run_reset_after_delete_test_hook(&runtime.app_data_dir);
+            RESET_AFTER_DELETE.run(&runtime.app_data_dir);
 
             let mut new_config =
                 Config::from_data_dir_without_publish(Some(runtime.app_data_dir.clone()));
@@ -4179,7 +3938,7 @@ impl AppState {
                 );
                 #[cfg(test)]
                 if result.is_ok() {
-                    run_generic_before_event_test_hook(&data_dir);
+                    BEFORE_EVENT.run(&data_dir);
                 }
                 result
             })
@@ -4194,7 +3953,7 @@ impl AppState {
                 let result = config.save_to_dir(data_dir.clone());
                 #[cfg(test)]
                 if result.is_ok() {
-                    run_generic_before_event_test_hook(&data_dir);
+                    BEFORE_EVENT.run(&data_dir);
                 }
                 result
             })
@@ -4635,7 +4394,7 @@ impl AppState {
                         Ok((load_committed_effective_config(&data_dir)?, None))
                     };
                     #[cfg(test)]
-                    run_generic_before_event_test_hook(&data_dir);
+                    BEFORE_EVENT.run(&data_dir);
                     result
                 })
                 .await
@@ -5449,7 +5208,7 @@ impl AppState {
                     let mut provider_inputs = inputs.clone();
                     provider_inputs.verify_provider_registry(&new_config, &candidate_registry);
                     #[cfg(test)]
-                    run_generic_before_provider_publish_test_hook(&app_data_dir);
+                    BEFORE_PROVIDER_PUBLISH.run(&app_data_dir);
                     {
                         // Never hold the provider guard while acquiring the MCP
                         // reconcile guard below.
@@ -7647,7 +7406,7 @@ for line in sys.stdin:
         let baseline_seq = state.account_sink.latest_seq();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -7790,7 +7549,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let held_provider = state.provider.write().await;
         let (provider_ready_tx, provider_ready_rx) = std::sync::mpsc::channel();
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             provider_ready_tx.send(()).unwrap();
         });
 
@@ -7909,7 +7668,7 @@ for line in sys.stdin:
         drop(quiesced);
         let (reload_ready_tx, reload_ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             let _ = reload_ready_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -8028,7 +7787,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let (reload_ready_tx, reload_ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             let _ = reload_ready_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -8724,7 +8483,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let (deleted_tx, deleted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_reset_after_delete_test_hook(dir.path(), move || {
+        RESET_AFTER_DELETE.set(dir.path(), move || {
             let _ = deleted_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -8817,7 +8576,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -8887,7 +8646,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -9004,7 +8763,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -9079,7 +8838,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
