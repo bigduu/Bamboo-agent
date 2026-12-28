@@ -1,4 +1,4 @@
-use crate::error::ResponseResult;
+use crate::error::{json_error, ResponseResult};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt;
 use crate::{app_state::AppState, error::AppError};
 
 use super::clone_publication::{
-    publish_builtin_clone, validate_clone_bundle, ClonePublicationError,
+    publish_selected_workflow, validate_clone_bundle, ClonePublicationError, WorkflowPublication,
 };
 use super::types::{
     CloneWorkflowRequest, CloneWorkflowResponse, CloneWorkflowTarget, MigrateWorkflowRequest,
@@ -191,10 +191,6 @@ pub(super) struct CloneTargetScope {
     pub(super) session_guard: Option<bamboo_storage::session_merge::SessionLockGuard>,
 }
 
-fn fixed_clone_error(status: StatusCode, message: &'static str) -> HttpResponse {
-    crate::error::json_error(status, message)
-}
-
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -210,15 +206,13 @@ fn session_project_scope_error(
         | crate::project_context::ProjectWorkspaceValidationError::Store(
             bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
         )
-        | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
-            fixed_clone_error(
-                StatusCode::CONFLICT,
-                "Session Project/workspace assignment is invalid",
-            )
-        }
+        | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => json_error(
+            StatusCode::CONFLICT,
+            "Session Project/workspace assignment is invalid",
+        ),
         crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
             tracing::error!(%error, "failed to validate Workflow clone Project scope");
-            fixed_clone_error(
+            json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Workflow clone scope is unavailable",
             )
@@ -234,7 +228,7 @@ pub(super) async fn clone_target_scope(
     match target {
         CloneWorkflowTarget::User => {
             if session_id.is_some_and(|value| !value.trim().is_empty()) {
-                return Err(fixed_clone_error(
+                return Err(json_error(
                     StatusCode::BAD_REQUEST,
                     "session_id is only valid for a Project Workflow clone",
                 )
@@ -246,7 +240,7 @@ pub(super) async fn clone_target_scope(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "failed to resolve user Workflow clone store");
-                    fixed_clone_error(
+                    json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Workflow clone scope is unavailable",
                     )
@@ -264,7 +258,7 @@ pub(super) async fn clone_target_scope(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| {
-                    fixed_clone_error(
+                    json_error(
                         StatusCode::BAD_REQUEST,
                         "session_id is required for a Project Workflow clone",
                     )
@@ -277,24 +271,24 @@ pub(super) async fn clone_target_scope(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "failed to load Workflow clone Session");
-                    fixed_clone_error(
+                    json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Workflow clone scope is unavailable",
                     )
                 })?
-                .ok_or_else(|| fixed_clone_error(StatusCode::NOT_FOUND, "Session not found"))?;
+                .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found"))?;
             let project_id = match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(&session) {
                 bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
                     project_id
                 }
                 bamboo_engine::project_context::SessionProjectIdentity::Unassigned => {
-                    return Err(fixed_clone_error(
+                    return Err(json_error(
                         StatusCode::BAD_REQUEST,
                         "Project Workflow clone requires an assigned Project",
                     ).into());
                 }
                 bamboo_engine::project_context::SessionProjectIdentity::Invalid { .. } => {
-                    return Err(fixed_clone_error(
+                    return Err(json_error(
                         StatusCode::CONFLICT,
                         "Session Project/workspace assignment is invalid",
                     ).into());
@@ -303,7 +297,7 @@ pub(super) async fn clone_target_scope(
             let persisted_workspace = crate::project_context::session_workspace_override(&session);
             let project = app_state.project_store.get(&project_id).map_err(|error| {
                 tracing::warn!(%error, "assigned Project is unavailable for Workflow clone");
-                fixed_clone_error(StatusCode::CONFLICT, "Assigned Project is unavailable")
+                json_error(StatusCode::CONFLICT, "Assigned Project is unavailable")
             })?;
             // Project-home publication does not require a source checkout. If
             // the Project or Session does declare one, validate it before it
@@ -326,7 +320,7 @@ pub(super) async fn clone_target_scope(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "failed to resolve Project Workflow clone store");
-                    fixed_clone_error(
+                    json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Workflow clone scope is unavailable",
                     )
@@ -384,19 +378,19 @@ pub async fn clone_workflow(
         || payload.revision == 0
         || !valid_sha256(&payload.content_digest)
     {
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::BAD_REQUEST,
             "Workflow clone selection is invalid",
         ));
     }
     if payload.source != WorkflowSource::Builtin {
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::BAD_REQUEST,
             "Only builtin Workflows can be cloned",
         ));
     }
 
-    let mut scope = match clone_target_scope(
+    let scope = match clone_target_scope(
         app_state.get_ref(),
         payload.target,
         payload.session_id.as_deref(),
@@ -408,16 +402,16 @@ pub async fn clone_workflow(
     };
     if let Err(error) = scope.store.reload().await {
         tracing::error!(%error, "failed to reload Workflow clone source catalog");
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Workflow catalog is unavailable",
         ));
     }
     let source_catalog = combined_catalog_snapshot(&scope.store).await;
     let catalog_winner = match unique_winner(&source_catalog, &workflow_id) {
-        Ok(entry) => entry.cloned(),
+        Ok(entry) => entry,
         Err(()) => {
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::CONFLICT,
                 "Workflow catalog identity is ambiguous",
             ));
@@ -428,7 +422,7 @@ pub async fn clone_workflow(
         Ok(bundles) => bundles,
         Err(error) => {
             tracing::error!(%error, "failed to load embedded Workflow bundles");
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Builtin Workflow materialization is unavailable",
             ));
@@ -438,7 +432,7 @@ pub async fn clone_workflow(
         .into_iter()
         .find(|bundle| bundle.skill.id == workflow_id)
     else {
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Workflow clone source is not an embedded bundle",
         ));
@@ -447,7 +441,7 @@ pub async fn clone_workflow(
         Ok(entry) => entry,
         Err(error) => {
             tracing::error!(%error, "failed to rebuild builtin Workflow catalog identity");
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Builtin Workflow identity is unavailable",
             ));
@@ -456,12 +450,12 @@ pub async fn clone_workflow(
     if source_entry.revision != payload.revision
         || source_entry.content_digest != payload.content_digest
     {
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Workflow clone selection is stale or shadowed",
         ));
     }
-    let winner_is_exact_builtin = catalog_winner.as_ref().is_some_and(|entry| {
+    let winner_is_exact_builtin = catalog_winner.is_some_and(|entry| {
         entry.source == WorkflowSource::Builtin
             && entry.status == WorkflowStatus::Valid
             && entry.revision == payload.revision
@@ -475,7 +469,7 @@ pub async fn clone_workflow(
         match tokio::fs::symlink_metadata(&marker).await {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(fixed_clone_error(
+                return Ok(json_error(
                     if catalog_winner.is_some() {
                         StatusCode::CONFLICT
                     } else {
@@ -486,7 +480,7 @@ pub async fn clone_workflow(
             }
             Err(error) => {
                 tracing::error!(%error, workflow_id, "failed to inspect Workflow clone recovery marker");
-                return Ok(fixed_clone_error(
+                return Ok(json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Workflow clone publication failed",
                 ));
@@ -498,7 +492,7 @@ pub async fn clone_workflow(
             workflow_id,
             "builtin Workflow catalog identity diverged from embedded bytes"
         );
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Builtin Workflow identity is unavailable",
         ));
@@ -507,7 +501,7 @@ pub async fn clone_workflow(
         Ok(files) => files,
         Err(error) => {
             tracing::error!(%error, "failed to render builtin Workflow clone bundle");
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Builtin Workflow materialization is unavailable",
             ));
@@ -518,33 +512,27 @@ pub async fn clone_workflow(
             ?error,
             "builtin Workflow clone bundle failed publication validation"
         );
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Builtin Workflow materialization is unavailable",
         ));
     }
 
-    let trusted_root = scope.trusted_root.clone();
-    let publish_id = workflow_id.clone();
-    let publish_digest = source_entry.content_digest.clone();
-    let source_revision = source_entry.revision;
-    let session_guard = scope.session_guard.take();
-    let publication = tokio::task::spawn_blocking(move || {
-        let result = publish_builtin_clone(
-            &trusted_root,
-            &publish_id,
-            source_revision,
-            &publish_digest,
-            &files,
-        );
-        (result, session_guard)
-    })
+    let publication = publish_selected_workflow(
+        scope.trusted_root,
+        &source_entry,
+        files,
+        scope.session_guard,
+    )
     .await;
-    let (publication, _session_guard) = match publication {
+    let WorkflowPublication {
+        result: publication,
+        session_guard: _session_guard,
+    } = match publication {
         Ok(result) => result,
         Err(error) => {
             tracing::error!(%error, "Workflow clone publication task failed");
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Workflow clone publication failed",
             ));
@@ -558,14 +546,14 @@ pub async fn clone_workflow(
                 reason = message,
                 "Workflow clone publication conflict"
             );
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::CONFLICT,
                 "Workflow clone conflicts with existing target state",
             ));
         }
         Err(ClonePublicationError::Io(error)) => {
             tracing::error!(%error, workflow_id, "Workflow clone publication I/O failure");
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Workflow clone publication failed",
             ));
@@ -576,7 +564,7 @@ pub async fn clone_workflow(
                 reason = message,
                 "Workflow clone publication invariant failed"
             );
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Workflow clone publication failed",
             ));
@@ -591,7 +579,7 @@ pub async fn clone_workflow(
 
     if let Err(error) = scope.store.reload().await {
         tracing::error!(%error, workflow_id, "failed to reload published Workflow clone");
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Published Workflow catalog verification failed",
         ));
@@ -608,15 +596,15 @@ pub async fn clone_workflow(
                 workflow_id,
                 "published Workflow clone is not the exact catalog winner"
             );
-            return Ok(fixed_clone_error(
+            return Ok(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Published Workflow catalog verification failed",
             ));
         }
     };
-    let mut expected_entry = source_entry.clone();
+    let mut expected_entry = source_entry;
     expected_entry.source = scope.published_source;
-    expected_entry.content_digest.clear();
+    let source_content_digest = std::mem::take(&mut expected_entry.content_digest);
     expected_entry.last_error = None;
     expected_entry.shadowed_candidates.clear();
     let expected_digest = workflow_catalog_content_digest(
@@ -632,7 +620,7 @@ pub async fn clone_workflow(
             workflow_id,
             "published Workflow clone digest does not match embedded bytes"
         );
-        return Ok(fixed_clone_error(
+        return Ok(json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Published Workflow catalog verification failed",
         ));
@@ -644,8 +632,8 @@ pub async fn clone_workflow(
             workflow_id,
             target: payload.target,
             source_preserved: true,
-            source_revision: source_entry.revision,
-            source_content_digest: source_entry.content_digest,
+            source_revision: expected_entry.revision,
+            source_content_digest,
             published_source: published_entry.source,
             published_revision: published_entry.revision,
             published_content_digest: published_entry.content_digest.clone(),
@@ -753,10 +741,9 @@ where
         .entries
         .iter()
         .find(|entry| entry.id == workflow_id)
-        .cloned()
         .ok_or_else(|| AppError::NotFound(format!("Workflow '{workflow_id}'")))?;
     if accepted.migration_status != Some(LegacyWorkflowMigrationStatus::Available) {
-        return Ok(crate::error::json_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Workflow is not an available legacy migration source",
         ));
@@ -770,7 +757,7 @@ where
         .await
         .map_err(|_| AppError::BadRequest("Legacy workflow source is unavailable".to_string()))?;
     if selected_metadata.file_type().is_symlink() || !selected_metadata.is_file() {
-        return Ok(crate::error::json_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Legacy workflow source changed; refresh the catalog before migrating",
         ));
@@ -896,7 +883,7 @@ where
             entry.id == workflow_id && target_rank(entry.source) >= target_rank(published_source)
         })
     {
-        return Ok(crate::error::json_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Workflow migration conflicts with an existing target Skill",
         ));
@@ -909,7 +896,7 @@ where
         {
             Ok(snapshot) => snapshot,
             Err(_) => {
-                return Ok(crate::error::json_error(
+                return Ok(json_error(
                     StatusCode::CONFLICT,
                     "Legacy workflow source changed; refresh the catalog before migrating",
                 ));
@@ -919,21 +906,21 @@ where
         match bamboo_skills::legacy::legacy_markdown_source_identity(&catalog_source).await {
             Ok(identity) => identity,
             Err(_) => {
-                return Ok(crate::error::json_error(
+                return Ok(json_error(
                     StatusCode::CONFLICT,
                     "Legacy workflow source changed; refresh the catalog before migrating",
                 ));
             }
         };
     let live_digest = match bamboo_skills::legacy::legacy_markdown_catalog_content_digest(
-        &accepted,
+        accepted,
         &catalog_source,
         &workflow_id,
         &source_content,
     ) {
         Ok(digest) => digest,
         Err(_) => {
-            return Ok(crate::error::json_error(
+            return Ok(json_error(
                 StatusCode::CONFLICT,
                 "Legacy workflow source changed; refresh the catalog before migrating",
             ));
@@ -943,7 +930,7 @@ where
         || read_identity != named_identity
         || live_digest != accepted.content_digest
     {
-        return Ok(crate::error::json_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Legacy workflow source changed; refresh the catalog before migrating",
         ));
@@ -1011,7 +998,7 @@ where
             source = ?migrated.source,
             "legacy migration target request identity is inconsistent"
         );
-        return Ok(crate::error::json_error(
+        return Ok(json_error(
             StatusCode::CONFLICT,
             "Workflow migration conflicts with an existing target Skill",
         ));
@@ -1025,25 +1012,14 @@ where
             "Legacy workflow bundle validation failed"
         )));
     }
-    let publish_id = workflow_id.clone();
-    let source_revision = accepted.revision;
-    let source_digest = accepted.content_digest.clone();
-    let publication = tokio::task::spawn_blocking(move || {
-        publish_builtin_clone(
-            &trusted_root,
-            &publish_id,
-            source_revision,
-            &source_digest,
-            &prepared.files,
-        )
-    })
-    .await
-    .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
-    match publication {
+    let publication = publish_selected_workflow(trusted_root, accepted, prepared.files, None)
+        .await
+        .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+    match publication.result {
         Ok(_) => {}
         Err(ClonePublicationError::Conflict(reason)) => {
             tracing::warn!(workflow_id, reason, "legacy workflow migration conflict");
-            return Ok(crate::error::json_error(
+            return Ok(json_error(
                 StatusCode::CONFLICT,
                 "Workflow migration conflicts with an existing target Skill",
             ));
