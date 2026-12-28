@@ -7092,6 +7092,60 @@ fn clipped_result_notice_only_changes_the_provider_copy_of_host_deliveries() {
 }
 
 #[test]
+fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
+    use crate::session_app::child_session::{append_subagent_delegation_contract, dispatch_schema};
+    use bamboo_domain::CapabilityLoadingMode::StickyFallback;
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut child = Session::new_child_of(
+        "child",
+        &Session::new("root", "model"),
+        "test-model",
+        "worker",
+    );
+    child.set_subagent_type("worker");
+    child.advance_child_launch_generation().unwrap();
+    let base = append_subagent_delegation_contract("system");
+    child.add_message(Message::system(&base));
+    child.add_message(Message::user("Check independent components."));
+    let prepared = prefix_context(child.messages.clone());
+    let mut config = test_config(&base);
+    config.provider_type = Some("openai".into());
+    let catalog = [provider_visible_schema(
+        "SubAgent",
+        dispatch_schema::description(),
+        dispatch_schema::parameters(),
+    )];
+    let marker = "delegate one substantial independent branch";
+    for (depth, expected) in [(2, 1), (1, 0), (2, 1)] {
+        config.capability_observations.max_spawn_depth = Some(depth);
+        let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+            &mut child,
+            &prepared,
+            &config,
+            &catalog,
+            &catalog,
+            "test-model",
+            StickyFallback,
+            None,
+            false,
+            None,
+        );
+        let messages = envelope.ir.flatten();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.content.contains(marker))
+                .count(),
+            expected
+        );
+        assert!(messages
+            .iter()
+            .any(|m| m.content.contains(r#""SubAgent.wait":"callable""#)));
+        assert!(child.messages.iter().all(|m| !m.content.contains(marker)));
+    }
+}
+
+#[test]
 fn task_capabilities_only_move_for_a_current_root_plan_on_sticky_openai() {
     use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
 

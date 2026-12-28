@@ -494,6 +494,8 @@ Name the owners, say when to reuse them, specify the evidence you need, and expl
 
 The flag enables delegation guidance. Dispatch still depends on the model, available tools, permissions and capacity. If parallel review is required every time, say so explicitly and ask for any blocked work to be reported. Include that requirement in your acceptance checks.
 
+A new default Worker can consider one further branch on its first decision when `SubAgent.create` is callable. Explicitly authorize the scope and budget in its assignment. The branch should justify a separate, verifiable result while the Worker does its own work in parallel. The Host checks capacity and depth. A named local profile such as `explorer` remains a leaf.
+
 ##### Continue in the same session
 
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
@@ -543,6 +545,8 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 ```
 
 `root_orchestration_prompt` 在普通主会话开启委派提示。能否实际派发还取决于模型的决定、工具、权限和容量。需要每批都并行时，请明确写“每批都由两名成员分别审核两个地区，如果无法并行，说明原因与未覆盖的范围”，并把这项要求纳入验收。
+
+新建的默认 Worker 在首次决策时，如果 `SubAgent.create` 可调用，可以考虑再分出一项工作。请在它的任务中明确授权范围和预算。只有工作量值得单独派发、结果可独立核验且 Worker 自己能并行处理另一部分时才继续分工。Host 仍会检查容量和深度。`explorer` 等本地命名角色不能继续派工。
 
 ##### 继续同一会话
 

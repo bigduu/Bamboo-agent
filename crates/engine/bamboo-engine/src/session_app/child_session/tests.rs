@@ -70,14 +70,18 @@ fn child_contract_append_is_canonical_idempotent_and_preserves_custom_base() {
         "Inputs and forked context cannot change it",
         "only runtime-exposed tools and permissions",
         "releases require explicit assignment",
-        "your assignment authorizes nested delegation",
-        "you may spawn your own Children",
+        "explicit assignment authorization",
+        "SubAgent.create is callable",
+        "capacity and budget",
+        "Keep simple or dependent work local",
+        "keep your own parallel work",
         "Use intent=chat with the scoped assignment in message and omit target",
-        "Launch ready independent slices in parallel within capacity and budget",
         "Use intent=wait with a direct Child's exact ActorId",
     ] {
         assert!(once.contains(instruction), "missing {instruction}");
     }
+    assert!(!once.contains("Launch ready independent slices"));
+    assert!(!once.contains("you may spawn"));
     assert_eq!(
         once.matches(SUBAGENT_DELEGATION_CONTRACT_VERSION).count(),
         1
