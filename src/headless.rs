@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod acp;
 mod artifacts;
+mod completion;
 mod originals;
 mod prompt;
 mod routing;
@@ -598,9 +599,7 @@ async fn run_session(
         }
     };
     tokio::pin!(stop);
-    let mut stopping_since = None;
-    let mut timed_out = false;
-    let mut cancelled = false;
+    let mut completion = completion::Completion::default();
     let data = state;
     // -p / ExecuteRequest parity (#246 part A): every field `ExecuteRequest`
     // actually carries (model/provider/model_ref, skill_mode, reasoning_effort)
@@ -645,10 +644,8 @@ async fn run_session(
         }
         Ok(response) => Some(response),
         Err(expired) => {
-            timed_out = expired;
-            cancelled = true;
-            stopping_since = Some(Instant::now());
-            invocation.cancel();
+            completion.interrupt(expired);
+            completion.start_drain(&invocation);
             None
         }
     };
@@ -683,7 +680,6 @@ async fn run_session(
     // approver), prompt the operator on the terminal and submit the answer to
     // resume — we do NOT silently bypass. Repeat until the tree finishes with no
     // pending question.
-    let mut exit: Result<(), String> = Ok(());
     let mut streamed_tokens = false;
     let mut reasoning_progress = ReasoningProgress::default();
 
@@ -695,11 +691,9 @@ async fn run_session(
 
         loop {
             tokio::select! {
-                expired = &mut stop, if stopping_since.is_none() => {
-                    timed_out = expired;
-                    cancelled = true;
-                    stopping_since = Some(Instant::now());
-                    invocation.cancel();
+                expired = &mut stop, if completion.stopping_since.is_none() => {
+                    completion.interrupt(expired);
+                    completion.start_drain(&invocation);
                 }
                 ev = events.recv() => {
                     match ev {
@@ -723,15 +717,13 @@ async fn run_session(
                                     "complete" | "need_clarification" => saw_terminal = true,
                                     "cancelled" => {
                                         saw_terminal = true;
-                                        cancelled = true;
-                                        stopping_since.get_or_insert_with(Instant::now);
-                                        invocation.cancel();
+                                        completion.interrupt(false);
+                                        completion.start_drain(&invocation);
                                     }
                                     "error" => {
                                         saw_terminal = true;
-                                        stopping_since.get_or_insert_with(Instant::now);
-                                        invocation.cancel();
-                                        exit = Err(value["message"]
+                                        completion.start_drain(&invocation);
+                                        completion.error = Some(value["message"]
                                             .as_str()
                                             .unwrap_or("agent errored")
                                             .to_string());
@@ -743,7 +735,7 @@ async fn run_session(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             if !saw_terminal {
-                                exit = Err("runner event channel closed before completion".into());
+                                completion.error = Some("runner event channel closed before completion".into());
                             }
                             break;
                         },
@@ -753,7 +745,7 @@ async fn run_session(
                     // A parked root may never publish another terminal event.
                     // Give exact runners a bounded chance to finish persistence
                     // and usage accounting without resuming any parked work.
-                    if let Some(since) = stopping_since {
+                    if let Some(since) = completion.stopping_since {
                         if !invocation.active() || since.elapsed() >= Duration::from_secs(5) {
                             break;
                         }
@@ -768,8 +760,8 @@ async fn run_session(
                         use bamboo_server::app_state::AgentStatus;
                         if let Some(runner) = data.agent_runners.read().await.get(&session_id) {
                             match &runner.status {
-                                AgentStatus::Error(message) => exit = Err(message.clone()),
-                                AgentStatus::Cancelled => cancelled = true,
+                                AgentStatus::Error(message) => completion.error = Some(message.clone()),
+                                AgentStatus::Cancelled => completion.interrupt(false),
                                 _ => continue,
                             }
                             break;
@@ -788,7 +780,7 @@ async fn run_session(
 
         // Segment quiescent. Stop on error or when using machine output.
         // Otherwise resume through a pending question if one is parked, else done.
-        if cancelled || exit.is_err() || output.is_machine() {
+        if completion.stopped() || output.is_machine() {
             break 'run;
         }
         let pending = data
@@ -803,8 +795,7 @@ async fn run_session(
         let response = match before_stop(&mut stop, prompt_pending_response(&pending)).await {
             Ok(response) => response,
             Err(expired) => {
-                timed_out = expired;
-                cancelled = true;
+                completion.interrupt(expired);
                 break 'run;
             }
         };
@@ -834,8 +825,7 @@ async fn run_session(
         let resp = match before_stop(&mut stop, respond).await {
             Ok(response) => response,
             Err(expired) => {
-                timed_out = expired;
-                cancelled = true;
+                completion.interrupt(expired);
                 break 'run;
             }
         };
@@ -845,11 +835,11 @@ async fn run_session(
                 if let Some(artifacts) = terminal.artifacts.as_mut() {
                     artifacts.rejected(http.status().as_u16());
                 }
-                exit = Err(format!("respond rejected: HTTP {}", http.status()));
+                completion.error = Some(format!("respond rejected: HTTP {}", http.status()));
                 break 'run;
             }
             Err(error) => {
-                exit = Err(format!("respond failed: {error}"));
+                completion.error = Some(format!("respond failed: {error}"));
                 break 'run;
             }
         }
@@ -857,57 +847,14 @@ async fn run_session(
 
     // Machine output may leave the loop at a saved question. Determine the
     // persisted outcome before granting a successful service handoff.
-    if cancelled || exit.is_err() {
+    if completion.stopped() {
         invocation.cancel();
     }
     let final_session = data.storage.load_session(&session_id).await.ok().flatten();
     let saved = final_session.as_ref().and_then(saved_interruption);
-    cancelled |= matches!(saved, Some(RunStatus::Cancelled));
-    let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
-    if paused {
-        exit = Err("run paused for input or approval in the saved session".into());
-    }
-
-    // Finish once per invocation, after any in-process approval resumes.
-    // Keep cancellation and the original deadline live through the drain.
-    if !cancelled && exit.is_ok() {
-        match before_stop(&mut stop, invocation.finish_transient_commands()).await {
-            Ok(true) => {}
-            Ok(false) => {
-                terminal.cleanup_unconfirmed = true;
-                exit = Err("transient command cleanup unconfirmed".into());
-            }
-            Err(expired) => {
-                timed_out = expired;
-                cancelled = true;
-            }
-        }
-    }
-    if timed_out {
-        exit = Err(format!(
-            "timed out after {}s (cancelled)",
-            args.timeout_secs.unwrap_or_default()
-        ));
-    } else if cancelled && exit.is_ok() {
-        exit = Err("run cancelled".into());
-    }
-    if cancelled || exit.is_err() {
-        invocation.cancel();
-        if !invocation.drain_commands().await || invocation.active() {
-            terminal.cleanup_unconfirmed = true;
-            exit = Err(format!(
-                "{}; runner or command cleanup unconfirmed",
-                exit.err().unwrap_or_else(|| "cancelled".into())
-            ));
-        }
-    }
-    if let Some(artifacts) = terminal.artifacts.as_mut() {
-        artifacts.record_acceptance_review(
-            invocation.acceptance_guidance_after_commands(),
-            invocation.acceptance_review_after_commands(),
-            invocation.assumption_summary(),
-        );
-    }
+    let (termination, exit) = completion
+        .finish(&invocation, saved, &mut stop, args.timeout_secs, terminal)
+        .await;
     // ---- final output ----
     let final_reply = final_session.as_ref().and_then(|session| {
         session
@@ -922,15 +869,7 @@ async fn run_session(
         || terminal.recovery.is_some()
         || matches!(output, OutputMode::Protocol)
     {
-        terminal.termination = if timed_out {
-            Some(RunStatus::TimedOut)
-        } else if cancelled {
-            Some(RunStatus::Cancelled)
-        } else if paused {
-            Some(RunStatus::Paused)
-        } else {
-            None
-        };
+        terminal.termination = termination;
         if terminal.artifacts.is_some() {
             terminal.artifact_session = final_session;
         }
