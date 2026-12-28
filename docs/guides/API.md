@@ -523,6 +523,16 @@ The flag turns off ordinary delegation guidance. Permissions, Ultra mode and wor
 
 Check which inputs each member read, the evidence returned, the main session's verification and the final output format. Recheck affected inputs when evidence is missing, conflicting or stale. A dispatch receipt alone cannot establish completion. Include members, retries and failed calls when comparing cost. Retained member history can also add expense.
 
+If a sealed Worker or explorer report cannot fit the 8 KiB typed delivery limit,
+an ordinary direct parent may still see the complete short text or the report's
+summary. The notice remains unavailable with `reason=result_budget_exceeded`.
+Treat it as incomplete, unverified evidence. Some notices carry only the byte
+count and digest or just the gap. For missing details, inspect that direct
+member's result if permitted. Follow cursors, check that `current_run_final`
+is true and compare `content_sha256` with `result_sha256` when present.
+If the answer changed or cannot be checked, report the gap. Each level
+reports its own results. A grandchild report grants no new access to the Root.
+
 See the [Chat API](#create-chat-message) and [event and history examples](GETTING_STARTED.md#b-http-server--curl).
 
 #### 多批任务如何使用 Agent Team
@@ -572,6 +582,8 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 ##### 验收
 
 检查实际读取、成员报告、主会话的核对过程和最终格式。报告缺失、相互矛盾或来源已变化时，按需复核原件。单看派发回执无法确认工作已完成。比较成本时包含所有成员、重试和失败请求。复用成员也可能带来额外历史开销。
+
+Worker 或 explorer 的报告经 Host 确认来源后，若超出类型化交付的 8 KiB 预算，普通直属上级仍可能收到完整的短文本或报告中的摘要。通知保持不可用并标记 `reason=result_budget_exceeded`，其中的证据尚未核验，交付仍有缺口。有时只能收到字节数和摘要哈希，或仅收到缺口提示。需要补查时，在权限允许的范围内查看该直属成员的结果，按游标翻页，检查 `current_run_final` 为真，并在有 `result_sha256` 时核对它与 `content_sha256` 一致。结果已变化或无法核实时，应如实说明缺口。每一级独立报告，孙层报告不会给主会话增加权限。
 
 参阅 [Chat 接口](#create-chat-message) 和 [事件与会话历史示例](GETTING_STARTED.md#b-http-server--curl)。
 

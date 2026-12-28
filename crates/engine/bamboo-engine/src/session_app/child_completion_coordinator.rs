@@ -88,6 +88,8 @@ mod background_exec_stop;
 use background_exec_stop::has_background_exec_stop;
 pub use background_exec_stop::BackgroundExecStopOutcome;
 
+#[path = "child_budget_evidence.rs"]
+mod child_budget_evidence;
 #[path = "child_completion_recovery.rs"]
 mod child_completion_recovery;
 #[path = "child_notice_projection.rs"]
@@ -3091,6 +3093,15 @@ impl ChildCompletionCoordinator {
                                 &sibling_completion,
                                 budget.max_payload_bytes(),
                             );
+                            child_budget_evidence::supplement(
+                                &mut envelope,
+                                typed_result.as_ref(),
+                                &parent,
+                                &sibling,
+                                &sibling_completion,
+                                remaining_children,
+                                budget.max_payload_bytes(),
+                            );
                         }
                         if let Some((previous, _)) = previous_delivery {
                             envelope = previous;
@@ -3212,6 +3223,15 @@ impl ChildCompletionCoordinator {
                         &mut envelope,
                         child,
                         &completion,
+                        budget.max_payload_bytes(),
+                    );
+                    child_budget_evidence::supplement(
+                        &mut envelope,
+                        typed_result.as_ref(),
+                        &parent,
+                        child,
+                        &completion,
+                        remaining_children,
                         budget.max_payload_bytes(),
                     );
                 }
@@ -7684,6 +7704,7 @@ mod tests {
     include!("child_completion_background_tests.rs");
     include!("child_completion_exec_tests.rs");
     include!("child_completion_delivery_tests.rs");
+    include!("child_budget_evidence_tests.rs");
     use bamboo_domain::session::runtime_state::SuspensionState;
 
     // Exercise the exact auxiliary resolver installed by child-completion
@@ -8293,6 +8314,14 @@ mod tests {
 
     fn typed_test_child(parent: &Session, id: &str, report: &str) -> Session {
         let mut child = Session::new_child(id, &parent.id, "model", "Child");
+        install_test_packet(parent, &mut child);
+        child.add_message(Message::assistant(report, None));
+        child.set_last_run_status("completed");
+        ChildCompletionSource::prepare(&mut child, "sealed-report-run", &Default::default());
+        child
+    }
+
+    fn install_test_packet(parent: &Session, child: &mut Session) {
         let packet = bamboo_domain::ChildContextPacket {
             version: 1,
             objective: "bounded task".into(),
@@ -8307,17 +8336,13 @@ mod tests {
         let resolved = packet.resolve(parent, "bounded task").unwrap();
         let binding = bamboo_domain::ChildContextBinding::new(
             parent,
-            id,
+            &child.id,
             resolved.required_brief.clone(),
             resolved,
         )
         .unwrap();
-        binding.install(&mut child).unwrap();
+        binding.install(child).unwrap();
         child.add_message(binding.assignment_message());
-        child.add_message(Message::assistant(report, None));
-        child.set_last_run_status("completed");
-        ChildCompletionSource::prepare(&mut child, "sealed-report-run", &Default::default());
-        child
     }
 
     fn typed_test_completion(child: &Session) -> ChildCompletion {
