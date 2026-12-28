@@ -1,45 +1,24 @@
 use actix_web::{web, HttpResponse};
 
+use crate::handlers::llm_compat::models::{finish_model_list, start_model_list};
 use crate::{app_state::AppState, error::AppError};
 use bamboo_llm::providers::anthropic::{
     api_types::{AnthropicListModelsResponse, AnthropicModel},
     format_model_display_name,
 };
-use bamboo_metrics::types::ForwardStatus;
 
 pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let forward_id = uuid::Uuid::new_v4().to_string();
-    app_state.metrics_service.collector().forward_started(
-        forward_id.clone(),
-        "anthropic.models",
-        "models",
-        false,
-        chrono::Utc::now(),
-    );
+    let forward_id = start_model_list(&app_state, "anthropic.models");
 
     // Get Anthropic provider and fetch models.
     let provider = app_state.get_provider_for_endpoint("anthropic").await?;
     let model_ids = match provider.list_models().await {
         Ok(model_ids) => {
-            app_state.metrics_service.collector().forward_completed(
-                forward_id.clone(),
-                chrono::Utc::now(),
-                Some(200),
-                ForwardStatus::Success,
-                None,
-                None,
-            );
+            finish_model_list(&app_state, forward_id, None);
             model_ids
         }
         Err(error) => {
-            app_state.metrics_service.collector().forward_completed(
-                forward_id,
-                chrono::Utc::now(),
-                None,
-                ForwardStatus::Error,
-                None,
-                Some(error.to_string()),
-            );
+            finish_model_list(&app_state, forward_id, Some(error.to_string()));
             // Check if error is related to proxy auth.
             let err_msg = error.to_string();
             if err_msg.contains("proxy") || err_msg.contains("407") {

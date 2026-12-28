@@ -1,7 +1,7 @@
 use actix_web::{web, HttpResponse};
 
+use crate::handlers::llm_compat::models::{finish_model_list, start_model_list};
 use crate::{app_state::AppState, error::AppError};
-use bamboo_metrics::types::ForwardStatus;
 
 use super::types::{ListModelsResponse, Model};
 
@@ -16,14 +16,7 @@ pub(super) fn vision_target(
 }
 
 pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let forward_id = uuid::Uuid::new_v4().to_string();
-    app_state.metrics_service.collector().forward_started(
-        forward_id.clone(),
-        "openai.models",
-        "models",
-        false,
-        chrono::Utc::now(),
-    );
+    let forward_id = start_model_list(&app_state, "openai.models");
 
     // Return all catalog models from all providers in provider/model format.
     let catalog = app_state.model_catalog.get_catalog().await;
@@ -51,14 +44,7 @@ pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, 
         })
         .collect();
 
-    app_state.metrics_service.collector().forward_completed(
-        forward_id,
-        chrono::Utc::now(),
-        Some(200),
-        ForwardStatus::Success,
-        None,
-        None,
-    );
+    finish_model_list(&app_state, forward_id, None);
 
     Ok(HttpResponse::Ok().json(ListModelsResponse {
         success: true,
