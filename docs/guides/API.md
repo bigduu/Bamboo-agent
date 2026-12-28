@@ -355,6 +355,14 @@ check the evidence already delivered by members before repeating their reads. It
 still check missing or conflicting evidence and perform required verification.
 A member's report alone never authorizes a change of scope.
 
+For a subproject that justifies a second level, tell the default Worker
+exactly what it may delegate in the chat `message`. For example, "Check the
+implementation yourself. Within the same read-only scope and five-minute
+budget, you may assign one explorer to review only the regression tests.
+Return evidence from both checks and stop. If creation is unavailable,
+perform both checks yourself." This instruction grants no Host privileges.
+Respect restrictions on delegation and keep leaf assignments local.
+
 See [Agent Team across batches](#use-agent-team-across-batches) for first-turn assignments,
 continuation in the same session and returning to direct handling.
 
