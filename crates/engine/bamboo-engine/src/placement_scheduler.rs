@@ -7,13 +7,16 @@
 use bamboo_broker::BrokerClient;
 use bamboo_domain::{
     ActorPlacementClass, HostPlacementRequest, HostRegistryError, RegisteredWorkerHost,
-    WorkerHostRegistration, WorkerSlotLease,
+    WorkerHostRegistration, WorkerRunReservation, WorkerSlotLease,
 };
 use bamboo_storage::v2::FileHostRegistry;
 use chrono::{Duration, Utc};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlacementSchedulerError {
+    #[error("placement cancelled")]
+    Cancelled,
     #[error("scoped broker observation failed: {0}")]
     Broker(#[from] bamboo_broker::BrokerError),
     #[error(transparent)]
@@ -27,6 +30,40 @@ pub struct PlacementScheduler {
     registry: FileHostRegistry,
 }
 
+/// Owns capacity between selection and Actor admission. Early returns (e.g.
+/// missing checkout, lost subscription, cancellation) must return the slot.
+pub(crate) struct PendingPoolSlot {
+    registry: FileHostRegistry,
+    reservation: Option<WorkerRunReservation>,
+}
+
+impl PendingPoolSlot {
+    pub(crate) fn reservation(&self) -> &WorkerRunReservation {
+        self.reservation.as_ref().expect("live pool reservation")
+    }
+
+    pub(crate) fn into_lease(mut self) -> WorkerSlotLease {
+        self.reservation
+            .take()
+            .expect("live pool reservation")
+            .lease
+    }
+}
+
+impl Drop for PendingPoolSlot {
+    fn drop(&mut self) {
+        if let (Some(pending), Ok(runtime)) = (
+            self.reservation.take(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            let registry = self.registry.clone();
+            runtime.spawn(async move {
+                let _ = registry.release_slot(&pending.lease).await;
+            });
+        }
+    }
+}
+
 impl PlacementScheduler {
     pub fn new(registry: FileHostRegistry) -> Self {
         Self { registry }
@@ -36,14 +73,70 @@ impl PlacementScheduler {
         &self.registry
     }
 
-    /// Discover only destinations usable by the actual dispatch protocol.
-    /// Re-observation and reservation at dispatch remain mandatory.
-    pub(crate) async fn select_pool_worker(
+    /// Retry discovery only while there is no reservation, Actor claim or
+    /// delivery. Losing the last slot can race an independent parent.
+    pub(crate) async fn reserve_pool_worker(
         &self,
         query: &mut BrokerClient,
         mut request: HostPlacementRequest,
         attempt: &mut crate::external_agents::pool_decision::Attempt<'_>,
-    ) -> Result<String, PlacementSchedulerError> {
+        cancel: &CancellationToken,
+    ) -> Result<PendingPoolSlot, PlacementSchedulerError> {
+        use PlacementSchedulerError::{Cancelled, Unavailable};
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        for ms in [0, 100, 300] {
+            if ms > 0 {
+                tokio::select! { biased;
+                    _ = cancel.cancelled() => return Err(Cancelled),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+                }
+            }
+            let eligible = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(Cancelled),
+                result = tokio::time::timeout_at(deadline, self.discover(query, &mut request, attempt)) =>
+                    result.map_err(|_| Unavailable)??,
+            };
+            if !eligible.is_empty() {
+                if cancel.is_cancelled() {
+                    return Err(Cancelled);
+                }
+                // The file transaction can outlive its future. Always await
+                // the commit and take ownership before observing cancellation.
+                match self
+                    .registry
+                    .reserve_fenced_slot(request.clone(), &eligible)
+                    .await
+                {
+                    Ok(reservation) => {
+                        let pending = PendingPoolSlot {
+                            registry: self.registry.clone(),
+                            reservation: Some(reservation),
+                        };
+                        if cancel.is_cancelled() {
+                            let _ = self.registry.release_slot(&pending.into_lease()).await;
+                            return Err(Cancelled);
+                        }
+                        return Ok(pending);
+                    }
+                    Err(HostRegistryError::NoEligibleHost) => {
+                        attempt.reject(bamboo_domain::PlacementBlocker::RouteUnavailable);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if !attempt.transient() {
+                break;
+            }
+        }
+        Err(Unavailable)
+    }
+
+    async fn discover(
+        &self,
+        query: &mut BrokerClient,
+        request: &mut HostPlacementRequest,
+        attempt: &mut crate::external_agents::pool_decision::Attempt<'_>,
+    ) -> Result<Vec<RegisteredWorkerHost>, PlacementSchedulerError> {
         use bamboo_domain::{HostPlacementIntent, PlacementBlocker};
         let HostPlacementIntent::Pool { pool_id } = &request.intent else {
             return Err(PlacementSchedulerError::Unavailable);
@@ -57,9 +150,9 @@ impl PlacementScheduler {
             } else {
                 PlacementBlocker::RouteUnavailable
             });
-            return Err(PlacementSchedulerError::Unavailable);
+            return Ok(Vec::new());
         }
-        let mut selected: Option<(String, usize, u16)> = None;
+        let mut eligible = Vec::new();
         for mailbox in candidates {
             let Some(observed) = query.observe_host_capacity(&mailbox, pool_id).await? else {
                 attempt.reject(PlacementBlocker::RouteUnavailable);
@@ -83,19 +176,11 @@ impl PlacementScheduler {
                 continue;
             };
             request.now = Utc::now();
-            if !attempt.eligible(&request, &host) {
-                continue;
-            }
-            let load = host.active_slots(request.now);
-            if selected.as_ref().is_none_or(|(_, old_load, old_slots)| {
-                load * usize::from(*old_slots) < *old_load * usize::from(host.max_slots)
-            }) {
-                selected = Some((mailbox, load, host.max_slots));
+            if attempt.eligible(request, &host) {
+                eligible.push(host);
             }
         }
-        selected
-            .map(|(mailbox, _, _)| mailbox)
-            .ok_or(PlacementSchedulerError::Unavailable)
+        Ok(eligible)
     }
 
     /// Observe through a scoped broker peer and CAS the connection generation.
@@ -235,7 +320,8 @@ mod tests {
                 "allow_unscoped_project":false,"trust_zone":"trusted",
                 "workspace_labels":["clean-git"],
                 "executors":["bamboo-runtime"],"tools":tools,
-                "network_zones":["internal"],"network_isolation":true
+                "network_zones":["internal"],"network_isolation":true,
+                "allowed_permission_modes":["default"]
             });
         }
         let policy = json!({"peers":[
@@ -282,6 +368,7 @@ mod tests {
             required_tools: BTreeSet::from(["Glob".into()]),
             network_zone: Some("internal".into()),
             require_network_isolation: true,
+            effective_permission_mode: bamboo_domain::PermissionMode::Default,
             preferred_host_ref: None,
             now,
             lease_expires_at: now + Duration::seconds(20),
@@ -311,6 +398,7 @@ mod tests {
         use crate::external_agents::pool_decision::Decisions;
         use bamboo_domain::PlacementBlocker;
         let decisions = Decisions::default();
+        let cancel = CancellationToken::new();
         for restored in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut tools = vec!["Glob"];
@@ -345,7 +433,7 @@ mod tests {
             request.required_tools.insert("session_message.send".into());
             let mut attempt = decisions.begin("reviewer", "worker");
             let result = scheduler
-                .select_pool_worker(&mut parent, request.clone(), &mut attempt)
+                .reserve_pool_worker(&mut parent, request.clone(), &mut attempt, &cancel)
                 .await;
             if !restored {
                 assert!(result.is_err());
@@ -380,13 +468,15 @@ mod tests {
                 .is_err());
             } else {
                 let selected = result.unwrap();
-                assert_eq!(selected, "worker");
-                let host = scheduler
+                assert_eq!(selected.reservation().mailbox, "worker");
+                let lease = selected.into_lease();
+                let mut host = scheduler
                     .registry()
                     .inspect_host("trusted-worker")
                     .await
                     .unwrap()
                     .unwrap();
+                assert_eq!(host.slots.remove(&lease.slot).as_ref(), Some(&lease));
                 for (field, expected) in [
                     ("workspace", PlacementBlocker::Workspace),
                     ("trust", PlacementBlocker::Trust),
@@ -424,7 +514,6 @@ mod tests {
                     BTreeSet::from([PlacementBlocker::MissingTools])
                 );
 
-                let lease = scheduler.reserve(request.clone()).await.unwrap();
                 // Losing the route before a delivery receipt cannot establish execution.
                 drop(attempt);
                 let aborted = decisions.last().unwrap();
@@ -437,7 +526,7 @@ mod tests {
                 assert!(aborted.missing_tools.is_empty());
                 let mut second = decisions.begin("reviewer", "worker");
                 assert!(scheduler
-                    .select_pool_worker(&mut parent, request.clone(), &mut second)
+                    .reserve_pool_worker(&mut parent, request.clone(), &mut second, &cancel)
                     .await
                     .is_err());
                 drop(second);
@@ -456,7 +545,7 @@ mod tests {
                 .unwrap();
                 let mut departed = decisions.begin("reviewer", "worker");
                 assert!(scheduler
-                    .select_pool_worker(&mut parent, request, &mut departed)
+                    .reserve_pool_worker(&mut parent, request, &mut departed, &cancel)
                     .await
                     .is_err());
                 drop(departed);
@@ -469,6 +558,124 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_pool_denies_ineligible_mode_and_rediscovers_released_capacity() {
+        use crate::external_agents::pool_decision::Decisions;
+        use bamboo_domain::{PermissionMode, PlacementBlocker};
+        let dir = tempfile::tempdir().unwrap();
+        let (url, cert, server) = scoped_broker(dir.path(), true, &["Glob"]).await;
+        let tls = || Some(client_config_trusting_cert(&cert).unwrap());
+        let mut worker =
+            BrokerClient::connect_with_tls(&url, agent("worker", "worker"), WORKER_TOKEN, tls())
+                .await
+                .unwrap();
+        worker.subscribe_environment_lease_v1().await.unwrap();
+        let mut parent =
+            BrokerClient::connect_with_tls(&url, agent("parent", "host"), PARENT_TOKEN, tls())
+                .await
+                .unwrap();
+        wait_for_worker(&mut parent).await;
+        let registry = FileHostRegistry::new(dir.path().join("home"))
+            .await
+            .unwrap();
+        let scheduler = PlacementScheduler::new(registry.clone());
+        let decisions = Decisions::default();
+        let cancel = CancellationToken::new();
+        let mut request = placement(Utc::now());
+        request.intent = HostPlacementIntent::Pool {
+            pool_id: "worker".into(),
+        };
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert!(matches!(
+            scheduler
+                .reserve_pool_worker(
+                    &mut parent,
+                    request.clone(),
+                    &mut decisions.begin("reviewer", "worker"),
+                    &stopped
+                )
+                .await,
+            Err(PlacementSchedulerError::Cancelled)
+        ));
+        assert!(registry
+            .inspect_host("trusted-worker")
+            .await
+            .unwrap()
+            .is_none());
+        let mut denied = request.clone();
+        denied.effective_permission_mode = PermissionMode::BypassPermissions;
+        let mut attempt = decisions.begin("reviewer", "worker");
+        assert!(scheduler
+            .reserve_pool_worker(&mut parent, denied, &mut attempt, &cancel)
+            .await
+            .is_err());
+        assert!(!attempt.transient());
+        drop(attempt);
+        let decision = decisions.last().unwrap();
+        assert_eq!((decision.candidates, decision.eligible), (1, 0));
+        assert_eq!(
+            decision.blockers,
+            BTreeSet::from([PlacementBlocker::PermissionMode])
+        );
+        assert!(decision.missing_tools.is_empty() && !decision.dispatched);
+        let mut other = request.clone();
+        other.actor_id = "other".into();
+        let held = scheduler.reserve(other).await.unwrap();
+        assert_eq!(held.epoch, 1);
+        let observed = registry
+            .inspect_host("trusted-worker")
+            .await
+            .unwrap()
+            .unwrap()
+            .observed_at;
+        let mut retry = decisions.begin("reviewer", "worker");
+        // Release only after the first discovery has seen the busy slot.
+        let release = async {
+            loop {
+                let current = registry
+                    .inspect_host("trusted-worker")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if current.observed_at > observed {
+                    registry.release_slot(&held).await.unwrap();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let (reserved, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::join!(
+                scheduler.reserve_pool_worker(&mut parent, request, &mut retry, &cancel),
+                release
+            )
+        })
+        .await
+        .unwrap();
+        let pending = reserved.unwrap();
+        assert_eq!(pending.reservation().lease.epoch, 2);
+        assert!(!retry.transient());
+        drop(retry);
+        assert_eq!(decisions.last().unwrap().eligible, 1);
+        drop(pending);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !registry
+                .inspect_host("trusted-worker")
+                .await
+                .unwrap()
+                .unwrap()
+                .slots
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

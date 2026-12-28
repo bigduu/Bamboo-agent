@@ -123,6 +123,8 @@ bamboo -p "读 README.md，只返回测试命令。"
 
 需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。
 
+多台机器共用一个资源池时，可以[分别限定每台机器允许的权限模式](./docs/config-reference.md#permission-limits-for-remote-workers)。Bamboo 会先筛选符合要求的机器，再按执行槽位的占用比例分配任务。
+
 ### 让任务持续推进
 
 - **继续对话，随时补充要求。** 用 `bamboo -s SESSION_ID -p "再查一下失败的测试。"` 接续已保存的会话。运行中可[追加指令](./docs/session-guidance.md)，在下一次模型调用前或本次运行结束后处理。长对话中，默认上下文策略允许智能体从[本地历史](./docs/architecture.zh-CN.md#会话保存与恢复)查回早先的原文。

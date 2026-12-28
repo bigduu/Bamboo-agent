@@ -32,6 +32,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 - Publish scope-specific Ledger creation, update, and cancellation notices through the account stream (#3579).
 
+- Scoped worker pools support per-machine permission modes, atomic slot
+  selection across concurrent parents and bounded retries before reservation (#5253).
+
 ### Changed
 
 - Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.
