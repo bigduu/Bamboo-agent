@@ -320,56 +320,16 @@ pub(super) async fn validate_auto_execute_run_config(
             &state.workspace_resolver,
         ) {
             Ok(workspace) => workspace,
-            Err(crate::project_context::ProjectWorkspaceValidationError::Invalid {
-                code,
-                workspace,
-                message,
-            }) => {
-                let mut response = if code.starts_with("project_path_") {
-                    HttpResponse::Conflict()
-                } else {
-                    HttpResponse::BadRequest()
-                };
-                return Err(response
-                    .json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": code,
-                            "message": message
-                        },
-                        "workspace": workspace,
-                    }))
-                    .into());
-            }
-            Err(crate::project_context::ProjectWorkspaceValidationError::Conflict {
-                workspace,
-                owner_project_id,
-                session_project_id,
-            }) => {
-                return Err(HttpResponse::Conflict()
-                    .json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_workspace_conflict",
-                            "message": "Workspace belongs to another Project"
-                        },
-                        "workspace": workspace,
-                        "owner_project_id": owner_project_id,
-                        "session_project_id": session_project_id,
-                    }))
-                    .into());
-            }
-            Err(crate::project_context::ProjectWorkspaceValidationError::Store(
-                bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-            )) => return Err(crate::project_context::workspace_ambiguity_response(error).into()),
-            Err(crate::project_context::ProjectWorkspaceValidationError::Store(error)) => {
-                return Err(HttpResponse::InternalServerError()
-                    .json(serde_json::json!({
-                        "error": crate::error::error_value(format!(
-                            "failed to validate run_config.workspace_path: {error}"
-                        ))
-                    }))
-                    .into());
+            Err(error) => {
+                let response = crate::project_context::project_workspace_error_response(error)
+                    .unwrap_or_else(|error| {
+                        HttpResponse::InternalServerError().json(serde_json::json!({
+                            "error": crate::error::error_value(format!(
+                                "failed to validate run_config.workspace_path: {error}"
+                            ))
+                        }))
+                    });
+                return Err(response.into());
             }
         };
     // Keep omission durable so execution resolves the current Project path.

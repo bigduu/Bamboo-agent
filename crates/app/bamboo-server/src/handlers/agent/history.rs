@@ -19,6 +19,7 @@ use bamboo_domain::MessagePart;
 use bamboo_storage::local_chat::Transcript;
 
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 
 /// Hard cap on the number of UI-visible messages a cold (non-delta) history
 /// fetch returns, so a pathological long-running session can't return an
@@ -418,13 +419,7 @@ pub async fn handler(
         match state.storage.load_session(&session_id).await {
             Ok(Some(s)) => session = Some(s),
             Ok(None) => {
-                // Canonical nested error envelope — matches `AppError`'s shape
-                // (#251 finding 2), with `session_id` kept as a sibling field
-                // for callers that already read it off this endpoint.
-                return HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": session_id
-                }));
+                return session_not_found(&session_id);
             }
             Err(e)
                 if e.get_ref()
@@ -567,10 +562,7 @@ fn committed_history_response<T: Serialize>(
     match result {
         Ok(Some(Ok(body))) => history_response(body),
         Ok(Some(Err(error))) => error.response(session_id),
-        Ok(None) => HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })),
+        Ok(None) => session_not_found(session_id),
         Err(error) => {
             tracing::error!(%session_id, %error, "committed history page could not be read");
             if error

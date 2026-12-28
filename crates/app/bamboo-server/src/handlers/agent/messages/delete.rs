@@ -5,6 +5,7 @@ use super::shared::{
     save_and_cache_session,
 };
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 
 /// `DELETE /api/v1/sessions/{session_id}/messages/{message_id}`
 pub async fn delete_message(
@@ -18,12 +19,7 @@ pub async fn delete_message(
     }
 
     let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        // Canonical nested error envelope — matches `AppError`'s shape (#251
-        // finding 2), with `session_id` kept as a sibling field.
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
 
     let before = session.messages.len();
