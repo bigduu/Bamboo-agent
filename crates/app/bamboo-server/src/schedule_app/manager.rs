@@ -1412,9 +1412,29 @@ fn unconfigured_injected_schedule_provider(
     agent.fixed_legacy_injected_provider(&provider)
 }
 
+/// A schedule override replaces the model on the default account. Otherwise
+/// keep the complete fast (or chat) pair, including its reasoning default.
+fn schedule_target(
+    config: &bamboo_llm::Config,
+    requested: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Option<bamboo_domain::ProviderModelRef> {
+    use bamboo_domain::ProviderModelRef;
+    let mut target = match (requested, &config.defaults) {
+        (Some(model), _) => ProviderModelRef::new(config.effective_default_provider(), model),
+        (None, Some(defaults)) => defaults.fast.as_ref().unwrap_or(&defaults.chat).clone(),
+        (None, None) => ProviderModelRef::new(
+            config.effective_default_provider(),
+            bamboo_engine::model_config_helper::get_schedule_model_from_config(config).ok()?,
+        ),
+    };
+    target.reasoning_effort = effort.or(target.reasoning_effort);
+    Some(target)
+}
+
 fn resolve_run_config_from_config(
     job: &ScheduleRunJob,
-    config: &std::sync::Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
+    config: &Arc<RwLock<bamboo_llm::Config>>,
     provider_registry: &Arc<bamboo_llm::ProviderRegistry>,
     injected_agent: Option<&bamboo_engine::Agent>,
 ) -> ResolvedRunConfig {
@@ -1426,35 +1446,11 @@ fn resolve_run_config_from_config(
         ),
     };
 
-    let requested_model = schedule_override(job.run_config.model.as_deref());
-    let has_requested_model = requested_model.is_some();
-    let mut target = requested_model
-        .map(|model| {
-            bamboo_domain::ProviderModelRef::new(
-                config_snapshot.effective_default_provider(),
-                model,
-            )
-        })
-        .or_else(|| {
-            if let Some(defaults) = config_snapshot.defaults.as_ref() {
-                Some(defaults.fast.as_ref().unwrap_or(&defaults.chat).clone())
-            } else {
-                bamboo_engine::model_config_helper::get_schedule_model_from_config(&config_snapshot)
-                    .ok()
-                    .map(|model| {
-                        bamboo_domain::ProviderModelRef::new(
-                            config_snapshot.effective_default_provider(),
-                            model,
-                        )
-                    })
-            }
-        })
+    let run = &job.run_config;
+    let requested_model = schedule_override(run.model.as_deref());
+    let mut target = schedule_target(&config_snapshot, requested_model, run.reasoning_effort)
         .filter(|_| snapshot_error.is_none());
-    if let (Some(target), Some(effort)) = (target.as_mut(), job.run_config.reasoning_effort) {
-        target.reasoning_effort = Some(effort);
-    }
-    let (model_provider, model_origin, model_error, model_is_injected) = if job
-        .run_config
+    let (model_provider, model_origin, model_error, model_is_injected) = if run
         .workflow_target
         .is_some()
     {
@@ -1481,7 +1477,7 @@ fn resolve_run_config_from_config(
                     // unconfigured legacy model-only schedule. Never use it to
                     // replace a missing or rejected configured account.
                     let providers = config_snapshot.providers();
-                    let legacy_injected = has_requested_model
+                    let legacy_injected = requested_model.is_some()
                         && !config_snapshot.features.provider_model_ref
                         && config_snapshot.defaults.is_none()
                         && config_snapshot.default_provider_instance.is_none()
@@ -1492,7 +1488,7 @@ fn resolve_run_config_from_config(
                         && providers.gemini.is_none()
                         && providers.bodhi.is_none()
                         && providers.extra.is_empty();
-                    if legacy_injected && !job.run_config.auto_execute {
+                    if legacy_injected && !run.auto_execute {
                         // A model-only legacy schedule can create an inert
                         // session before any provider has been configured.
                         // No model call or provider binding is claimed here.
@@ -1518,55 +1514,47 @@ fn resolve_run_config_from_config(
             None => (None, None, snapshot_error, false),
         }
     };
-    let model = target.as_ref().map(|target| target.model.clone());
-    let provider_name = Some(
-        target
-            .as_ref()
-            .map(|target| target.provider.clone())
-            .unwrap_or_else(|| config_snapshot.effective_default_provider().to_string()),
+    // Use the resolved account key even if the global default has changed.
+    let (model, provider_name, default_effort) = match target {
+        Some(target) => (Some(target.model), target.provider, target.reasoning_effort),
+        None => (
+            None,
+            config_snapshot.effective_default_provider().to_owned(),
+            None,
+        ),
+    };
+    let model_gold_resolver = crate::app_state::host_gold_origin::managed_selection_resolver(
+        config.clone(),
+        &provider_name,
+        model_provider.as_ref(),
+        model_origin.as_ref(),
     );
-    let model_gold_resolver = provider_name.as_deref().and_then(|name| {
-        crate::app_state::host_gold_origin::managed_selection_resolver(
-            config.clone(),
-            name,
-            model_provider.as_ref(),
-            model_origin.as_ref(),
-        )
-    });
-    let provider_type = provider_name.as_deref().and_then(|name| {
-        bamboo_engine::model_config_helper::resolve_provider_type(
-            &config_snapshot,
-            name,
-            provider_registry,
-        )
-    });
-
-    let capability_provider_name = provider_name
-        .as_deref()
-        .unwrap_or(config_snapshot.effective_default_provider());
-    // Auxiliary models are global (config-derived), never session-bound.
-    let areas = bamboo_engine::model_areas::resolve_global_area_models(
+    let provider_type = bamboo_engine::model_config_helper::resolve_provider_type(
         &config_snapshot,
-        capability_provider_name,
+        &provider_name,
         provider_registry,
     );
-
-    let reasoning_effort = job
-        .run_config
-        .reasoning_effort
-        .or_else(|| match target.as_ref() {
-            Some(target) => target
-                .reasoning_effort
-                .or_else(|| config_snapshot.reasoning_effort_for_key(&target.provider)),
-            None => config_snapshot.get_reasoning_effort(),
-        });
+    // Auxiliary models are global, never session-bound.
+    let areas = bamboo_engine::model_areas::resolve_global_area_models(
+        &config_snapshot,
+        &provider_name,
+        provider_registry,
+    );
+    let reasoning_effort = run.reasoning_effort.or(default_effort).or_else(|| {
+        if model.is_some() {
+            config_snapshot.reasoning_effort_for_key(&provider_name)
+        } else {
+            config_snapshot.get_reasoning_effort()
+        }
+    });
 
     let global_default_prompt =
         bamboo_engine::prompt_defaults::read_global_default_system_prompt_template();
-    let base_system_prompt = schedule_override(job.run_config.system_prompt.as_deref())
-        .unwrap_or(&global_default_prompt);
+    let base_system_prompt = schedule_override(run.system_prompt.as_deref())
+        .map(str::to_owned)
+        .unwrap_or(global_default_prompt);
 
-    let workspace_path = schedule_override(job.run_config.workspace_path.as_deref())
+    let workspace_path = schedule_override(run.workspace_path.as_deref())
         .map(str::to_owned)
         .or_else(|| {
             config_snapshot
@@ -1574,15 +1562,14 @@ fn resolve_run_config_from_config(
                 .map(|path| bamboo_config::paths::path_to_display_string(&path))
         });
 
-    let enhance_prompt = schedule_override(job.run_config.enhance_prompt.as_deref());
+    let enhance_prompt = schedule_override(run.enhance_prompt.as_deref());
     let system_prompt = bamboo_engine::context::assemble_system_prompt(
-        base_system_prompt,
+        &base_system_prompt,
         enhance_prompt,
         workspace_path.as_deref(),
     );
 
-    let model_roster =
-        bamboo_engine::ModelRoster::from_areas(model, provider_name, provider_type, areas);
+    let model_roster = ModelRoster::from_areas(model, Some(provider_name), provider_type, areas);
 
     ResolvedRunConfig {
         model_roster,
@@ -1596,9 +1583,9 @@ fn resolve_run_config_from_config(
             None,
         ),
         system_prompt,
-        base_system_prompt: base_system_prompt.to_string(),
+        base_system_prompt,
         workspace_path,
-        lifecycle_hooks: config_snapshot.lifecycle_hooks.clone(),
+        lifecycle_hooks: config_snapshot.lifecycle_hooks,
     }
 }
 
