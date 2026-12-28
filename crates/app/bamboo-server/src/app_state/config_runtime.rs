@@ -6266,23 +6266,7 @@ impl AppState {
                         "provider credential transaction task failed: {error}"
                     ))
                 })?
-                .map_err(|error| match error {
-                    ConfigStoreError::Conflict { expected, actual } => {
-                        AppError::ConfigConflict { expected, actual }
-                    }
-                    ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                    ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                        anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                    ),
-                    ConfigStoreError::Io(error) => AppError::StorageError(error),
-                    ConfigStoreError::Json(_) => {
-                        AppError::BadRequest("configuration document is invalid".to_string())
-                    }
-                    ConfigStoreError::LegacyCredential(error) => error.into(),
-                    ConfigStoreError::Watch(error) => AppError::InternalError(anyhow::anyhow!(
-                        "configuration watch failed: {error}"
-                    )),
-                })?;
+                .map_err(map_exact_credential_store_error)?;
                 let (mut snapshot, events) = match commit {
                     Some(commit) => {
                         let mut published = live_base;
@@ -6436,23 +6420,7 @@ impl AppState {
                     "env credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
@@ -6580,25 +6548,7 @@ impl AppState {
                     "notification credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "configuration commit outcome is indeterminate: {message}"
-                    ))
-                }
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
@@ -6718,23 +6668,7 @@ impl AppState {
                     "connect credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
@@ -6859,23 +6793,7 @@ impl AppState {
                     "access-control credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
@@ -7025,23 +6943,7 @@ impl AppState {
             .map_err(|error| {
                 AppError::InternalError(anyhow::anyhow!("cluster snapshot task failed: {error}"))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             if exact.section.revision != expected_revision {
                 return Err(AppError::ConfigConflict {
                     expected: expected_revision,
@@ -7085,23 +6987,7 @@ impl AppState {
                     "cluster credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let bamboo_config::ClusterFabricTransactionCommit {
                 revision,
                 adoption,
@@ -7343,23 +7229,7 @@ impl AppState {
                     "proxy credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
