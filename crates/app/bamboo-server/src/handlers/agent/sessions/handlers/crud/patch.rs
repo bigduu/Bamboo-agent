@@ -2,6 +2,7 @@ use actix_web::{web, HttpRequest, HttpResponse, Result};
 
 use crate::app_state::ticket_application::project_manager::manager_matches;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_engine::model_config_helper::normalize_gold_config_json;
 use bamboo_engine::session_app::metadata::{MetadataError, SessionMetadataService};
 use bamboo_engine::session_app::provider_model::{
@@ -111,99 +112,9 @@ enum ConfigPatchError {
 fn project_context_error_response(
     error: bamboo_engine::project_context::ProjectContextError,
 ) -> HttpResponse {
-    use bamboo_engine::project_context::ProjectContextError;
-
-    match error {
-        ProjectContextError::WorkspaceConflict {
-            workspace,
-            owner_project_id,
-            session_project_id,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
-        ProjectContextError::AmbiguousWorkspace(error) => {
-            crate::project_context::workspace_ambiguity_response(error)
-        }
-        ProjectContextError::UnassignedWorkspaceConflict {
-            workspace,
-            owner_project_id,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": "unassigned",
-        })),
-        ProjectContextError::WorkspaceInvalid { workspace, message } => HttpResponse::BadRequest()
-            .json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "workspace_invalid",
-                    "message": message
-                },
-                "workspace": workspace,
-            })),
-        ProjectContextError::InvalidProjectIdentity { raw, message } => HttpResponse::BadRequest()
-            .json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "invalid_project_identity",
-                    "message": format!(
-                        "Session carries an invalid Project identity '{raw}': {message}"
-                    )
-                }
-            })),
-        ProjectContextError::ProjectUnavailable { project_id } => {
-            HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_unavailable",
-                    "message": "Assigned Project is unavailable"
-                },
-                "project_id": project_id,
-            }))
-        }
-        ProjectContextError::ProjectPathMissing { project_id } => {
-            HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_path_missing",
-                    "message": "Assigned Project has no configured project_path"
-                },
-                "project_id": project_id,
-            }))
-        }
-        ProjectContextError::ProjectPathUnavailable {
-            project_id,
-            project_path,
-            message,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_path_unavailable",
-                "message": message
-            },
-            "project_id": project_id,
-            "project_path": project_path,
-        })),
-        error @ (ProjectContextError::Source(_) | ProjectContextError::IdentityMismatch { .. }) => {
-            tracing::error!(%error, "failed to resolve Project context for reassignment");
-            crate::error::json_error(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to resolve Project context",
-            )
-        }
-    }
+    crate::project_context::render_project_context_error(error, |error| {
+        tracing::error!(%error, "failed to resolve Project context for reassignment");
+    })
 }
 
 /// `PATCH /api/v1/sessions/{session_id}`
@@ -240,8 +151,8 @@ pub async fn patch_session(
         SessionPatchBody::General(_) => {
             return Ok(crate::error::json_error_with_code(
                 actix_web::http::StatusCode::BAD_REQUEST,
-                "Send category as a string or null in its own PATCH request".into(),
-                Some("invalid_session_category_patch"),
+                "invalid_session_category_patch",
+                "Send category as a string or null in its own PATCH request",
             ));
         }
     };
@@ -341,10 +252,7 @@ pub async fn patch_session(
                 ))
             })?
         else {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id,
-            })));
+            return Ok(session_not_found(&session_id));
         };
 
         if session.metadata_version != expected_version {
@@ -482,49 +390,12 @@ pub async fn patch_session(
             ) {
                 Ok(workspace) => workspace,
                 Err(error) => {
-                    return Ok(match error {
-                        crate::project_context::ProjectWorkspaceValidationError::Invalid {
-                            code,
-                            workspace,
-                            message,
-                        } => {
-                            let mut response = if code.starts_with("project_path_") {
-                                HttpResponse::Conflict()
-                            } else {
-                                HttpResponse::BadRequest()
-                            };
-                            response.json(serde_json::json!({
-                                "error": {
-                                    "type": "api_error",
-                                    "code": code,
-                                    "message": message
-                                },
-                                "workspace": workspace,
-                            }))
-                        }
-                        crate::project_context::ProjectWorkspaceValidationError::Conflict {
-                            workspace,
-                            owner_project_id,
-                            session_project_id,
-                        } => HttpResponse::Conflict().json(serde_json::json!({
-                            "error": {
-                                "type": "api_error",
-                                "code": "project_workspace_conflict",
-                                "message": "Workspace belongs to another Project"
-                            },
-                            "workspace": workspace,
-                            "owner_project_id": owner_project_id,
-                            "session_project_id": session_project_id,
-                        })),
-                        crate::project_context::ProjectWorkspaceValidationError::Store(
-                            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-                        ) => crate::project_context::workspace_ambiguity_response(error),
-                        crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
-                            return Err(crate::error::json_internal_server_error(format!(
+                    return crate::project_context::project_workspace_error_response(error)
+                        .map_err(|error| {
+                            crate::error::json_internal_server_error(format!(
                                 "Failed to validate workspace Project ownership: {error}"
-                            )));
-                        }
-                    });
+                            ))
+                        });
                 }
             }
         };
@@ -688,10 +559,7 @@ pub async fn patch_session(
                 }
             }
             Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
+                return Ok(session_not_found(&id));
             }
             Err(MetadataError::VersionConflict { current, .. }) => {
                 return Ok(precondition_failed(&session_id, current));
@@ -715,10 +583,7 @@ pub async fn patch_session(
                 }
             }
             Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
+                return Ok(session_not_found(&id));
             }
             Err(MetadataError::VersionConflict { current, .. }) => {
                 return Ok(precondition_failed(&session_id, current));
@@ -761,10 +626,7 @@ pub async fn patch_session(
                 }
             }
             Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
+                return Ok(session_not_found(&id));
             }
             Err(MetadataError::VersionConflict { current, .. }) => {
                 return Ok(precondition_failed(&session_id, current));
@@ -820,10 +682,7 @@ pub async fn patch_session(
                 ))
             })?
         else {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id
-            })));
+            return Ok(session_not_found(&session_id));
         };
         #[cfg(test)]
         patch_test_hooks::pause_after_authoritative_fields(
@@ -1098,9 +957,8 @@ async fn patch_category(
     let Some(expected_version) = parse_if_match(http_req) else {
         return Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::PRECONDITION_REQUIRED,
-            "If-Match with the current session metadata_version is required for category changes"
-                .into(),
-            Some("session_category_precondition_required"),
+            "session_category_precondition_required",
+            "If-Match with the current session metadata_version is required for category changes",
         ));
     };
 
@@ -1116,19 +974,16 @@ async fn patch_category(
         Err(MetadataError::VersionConflict { current, .. }) => {
             Ok(precondition_failed(&session_id, current))
         }
-        Err(MetadataError::NotFound(_)) => Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        }))),
+        Err(MetadataError::NotFound(_)) => Ok(session_not_found(&session_id)),
         Err(MetadataError::InvalidCategory(error)) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::BAD_REQUEST,
-            error.to_string(),
-            Some("invalid_session_category"),
+            "invalid_session_category",
+            &error.to_string(),
         )),
         Err(MetadataError::CategoryRequiresRoot) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::CONFLICT,
-            MetadataError::CategoryRequiresRoot.to_string(),
-            Some("session_category_requires_root"),
+            "session_category_requires_root",
+            &MetadataError::CategoryRequiresRoot.to_string(),
         )),
         Err(MetadataError::EventQueueUnavailable(error)) => {
             Ok(crate::events::session_event_queue_unavailable(error))

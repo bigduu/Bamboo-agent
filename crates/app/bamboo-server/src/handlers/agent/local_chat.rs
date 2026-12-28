@@ -159,9 +159,8 @@ pub(crate) async fn try_send(
     if !plain_text(req) {
         return Some(crate::error::json_error_with_code(
             StatusCode::BAD_REQUEST,
-            "This chat accepts plain text. Open a new chat with the desired tools or attachments."
-                .into(),
-            Some("local_chat_unsupported_input"),
+            "local_chat_unsupported_input",
+            "This chat accepts plain text. Open a new chat with the desired tools or attachments.",
         ));
     }
     let message_id = match http.headers().get(MESSAGE_ID_HEADER) {

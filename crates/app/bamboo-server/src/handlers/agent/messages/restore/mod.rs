@@ -9,6 +9,7 @@ use super::shared::{
 };
 use super::types::RestoreSessionRequest;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 
 mod files;
 mod models;
@@ -47,10 +48,7 @@ pub async fn restore_session_state(
     }
 
     let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
     if session
         .metadata

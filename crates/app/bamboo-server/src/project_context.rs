@@ -72,34 +72,73 @@ pub(crate) fn workspace_ambiguity_response(
     }))
 }
 
+fn workspace_conflict_response(
+    workspace: &str,
+    owner_project_id: &ProjectId,
+    session_project_id: &str,
+) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::Conflict().json(serde_json::json!({
+        "error": {
+            "type": "api_error",
+            "code": "project_workspace_conflict",
+            "message": "Workspace belongs to another Project"
+        },
+        "workspace": workspace,
+        "owner_project_id": owner_project_id,
+        "session_project_id": session_project_id,
+    }))
+}
+
+pub(crate) fn project_workspace_error_response(
+    error: ProjectWorkspaceValidationError,
+) -> Result<actix_web::HttpResponse, ProjectStoreError> {
+    match error {
+        ProjectWorkspaceValidationError::Invalid {
+            code,
+            workspace,
+            message,
+        } => {
+            let mut response = if code.starts_with("project_path_") {
+                actix_web::HttpResponse::Conflict()
+            } else {
+                actix_web::HttpResponse::BadRequest()
+            };
+            Ok(response.json(serde_json::json!({
+                "error": { "type": "api_error", "code": code, "message": message },
+                "workspace": workspace,
+            })))
+        }
+        ProjectWorkspaceValidationError::Conflict {
+            workspace,
+            owner_project_id,
+            session_project_id,
+        } => Ok(workspace_conflict_response(
+            &workspace,
+            &owner_project_id,
+            &session_project_id,
+        )),
+        ProjectWorkspaceValidationError::Store(ProjectStoreError::AmbiguousWorkspace(error)) => {
+            Ok(workspace_ambiguity_response(error))
+        }
+        ProjectWorkspaceValidationError::Store(error) => Err(error),
+    }
+}
+
 pub(crate) fn session_workspace_error_response(
     error: SessionWorkspaceValidationError,
 ) -> actix_web::HttpResponse {
     match error {
         SessionWorkspaceValidationError::Invalid { workspace, message } => {
-            actix_web::HttpResponse::BadRequest().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "workspace_invalid",
-                    "message": message
-                },
-                "workspace": workspace,
-            }))
+            project_context_error_response(ProjectContextError::WorkspaceInvalid {
+                workspace,
+                message,
+            })
         }
         SessionWorkspaceValidationError::Conflict {
             workspace,
             owner_project_id,
             session_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
+        } => workspace_conflict_response(&workspace, &owner_project_id, &session_project_id),
         SessionWorkspaceValidationError::Unbound {
             workspace,
             session_project_id,
@@ -123,14 +162,7 @@ pub(crate) fn session_workspace_error_response(
             }))
         }
         SessionWorkspaceValidationError::ProjectUnavailable { project_id } => {
-            actix_web::HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_unavailable",
-                    "message": "Assigned Project is unavailable"
-                },
-                "project_id": project_id,
-            }))
+            project_context_error_response(ProjectContextError::ProjectUnavailable { project_id })
         }
         SessionWorkspaceValidationError::Store(ProjectStoreError::AmbiguousWorkspace(error)) => {
             workspace_ambiguity_response(error)
@@ -148,37 +180,28 @@ pub(crate) fn session_workspace_error_response(
 pub(crate) fn project_context_error_response(
     error: ProjectContextError,
 ) -> actix_web::HttpResponse {
+    render_project_context_error(error, |error| {
+        tracing::error!(%error, "failed to resolve Project context");
+    })
+}
+
+pub(crate) fn render_project_context_error(
+    error: ProjectContextError,
+    log_failure: impl FnOnce(&ProjectContextError),
+) -> actix_web::HttpResponse {
     match error {
         ProjectContextError::WorkspaceConflict {
             workspace,
             owner_project_id,
             session_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
-        ProjectContextError::AmbiguousWorkspace(error) => {
-            crate::project_context::workspace_ambiguity_response(error)
+        } => {
+            workspace_conflict_response(&workspace, &owner_project_id, session_project_id.as_str())
         }
+        ProjectContextError::AmbiguousWorkspace(error) => workspace_ambiguity_response(error),
         ProjectContextError::UnassignedWorkspaceConflict {
             workspace,
             owner_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": "unassigned",
-        })),
+        } => workspace_conflict_response(&workspace, &owner_project_id, "unassigned"),
         ProjectContextError::WorkspaceInvalid { workspace, message } => {
             actix_web::HttpResponse::BadRequest().json(serde_json::json!({
                 "error": {
@@ -234,7 +257,7 @@ pub(crate) fn project_context_error_response(
             "project_path": project_path,
         })),
         error @ (ProjectContextError::Source(_) | ProjectContextError::IdentityMismatch { .. }) => {
-            tracing::error!(%error, "failed to resolve Project context");
+            log_failure(&error);
             crate::error::json_error(
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to resolve Project context",

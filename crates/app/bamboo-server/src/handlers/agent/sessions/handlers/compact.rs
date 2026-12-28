@@ -139,8 +139,8 @@ pub async fn cancel_session_compaction(
 fn cancelled() -> HttpResponse {
     json_error_with_code(
         StatusCode::CONFLICT,
-        "Compaction was cancelled".into(),
-        Some("context_compaction_cancelled"),
+        "context_compaction_cancelled",
+        "Compaction was cancelled",
     )
 }
 
@@ -352,22 +352,22 @@ async fn compact_owned_session(
             activity.record_outcome("reasoning_unsupported");
             return Ok(json_error_with_code(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-                Some("context_summary_reasoning_unsupported"),
+                "context_summary_reasoning_unsupported",
+                &error.to_string(),
             ));
         }
         Err(error @ AgentError::ContextSummaryTarget { .. }) => {
             return Ok(json_error_with_code(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-                Some("context_summary_target"),
+                "context_summary_target",
+                &error.to_string(),
             ));
         }
         Err(error @ AgentError::EmptyContextSummary) => {
             return Ok(json_error_with_code(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                error.to_string(),
-                Some("context_summary_empty"),
+                "context_summary_empty",
+                &error.to_string(),
             ));
         }
         Err(error) => {
