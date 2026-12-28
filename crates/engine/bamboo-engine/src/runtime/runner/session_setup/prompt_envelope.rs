@@ -246,6 +246,9 @@ pub(crate) fn build_child_tool_guidance(
 /// runtime will continue to own the concrete delegation and inspection calls.
 const ROOT_DELEGATION_HEADER: &str = "Root delegation mode (explicitly selected for this Session):";
 
+// A named investigator cannot coordinate children of its own.
+const STANDARD_ROOT_PLANNING: &str = "Use the explorer role for a leaf check. For subprojects needing a team, start a Worker (omit role and target). Review before editing.";
+
 const ROOT_ORCHESTRATION_INTRO: &str = "Own task boundaries, ordering, progress, integration, and the final response. Give ready, independently verifiable directions or slices to parallel children within available capacity and budget. Sequence dependent work, overlapping writes, and jobs competing for the same constrained compute.";
 
 // Keep the choice stable across planning, dispatch and resumption. It neither
@@ -350,12 +353,12 @@ pub(crate) fn build_root_orchestration_context_block(
             let guidance = if session.root_orchestration_only_enabled() {
                 format!("{ULTRA_ROOT_GUIDANCE}\n\n{ROOT_DELEGATION_HEADER}\n{ROOT_ORCHESTRATION_INTRO}\n{ROOT_ORCHESTRATION_GUIDANCE}")
             } else {
-                let (intro, synthesis) = if selected_ordinary_root {
-                    (STANDARD_ROOT_ALLOCATION, STANDARD_ROOT_SYNTHESIS)
+                let (intro, planning, synthesis) = if selected_ordinary_root {
+                    (STANDARD_ROOT_ALLOCATION, STANDARD_ROOT_PLANNING, STANDARD_ROOT_SYNTHESIS)
                 } else {
-                    (ROOT_ORCHESTRATION_INTRO, ROOT_ORCHESTRATION_GUIDANCE)
+                    (ROOT_ORCHESTRATION_INTRO, ROOT_PLANNING_GUIDANCE, ROOT_ORCHESTRATION_GUIDANCE)
                 };
-                format!("{ROOT_DELEGATION_HEADER}\n{intro}\n{ROOT_PLANNING_GUIDANCE}\n{synthesis}")
+                format!("{ROOT_DELEGATION_HEADER}\n{intro}\n{planning}\n{synthesis}")
             };
             ContextBlock::new(
                 ContextBlockType::RootOrchestration,
@@ -445,7 +448,8 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     disabled.set_root_orchestration_prompt_enabled(true);
     let prompt_only = build_root_orchestration_context_block(&disabled, true).unwrap();
     assert!(!prompt_only.content.contains("Ultra Root thinking mode"));
-    assert!(prompt_only.content.contains(ROOT_PLANNING_GUIDANCE));
+    assert!(prompt_only.content.contains(STANDARD_ROOT_PLANNING));
+    assert!(!prompt_only.content.contains(ROOT_PLANNING_GUIDANCE));
 }
 
 #[cfg(test)]

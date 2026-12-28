@@ -1069,8 +1069,10 @@ in place. Named `externalAgents` profiles can serve individual roles via
 
 In an ordinary Standard session, handle quick checks locally unless the user
 requests delegation. Reuse a suitable member for related work. Named local
-profiles such as `explorer` and `implementer` are leaf roles. If a branch needs
-its own team, start a default Worker with `SubAgent` and `intent=chat`.
+profiles such as `explorer`, `reviewer` and `implementer` are leaf roles. Use
+`explorer` for a self-contained read-only investigation. If the investigation
+itself needs a team, start a default Worker with `SubAgent` and `intent=chat`.
+An existing leaf cannot become a coordinator through a follow-up.
 Omit `role` and `target` when creating this Worker.
 Explicitly authorize the scope and budget for further delegation in `message`.
 The Worker still needs permission and access to `SubAgent`. With the Root at

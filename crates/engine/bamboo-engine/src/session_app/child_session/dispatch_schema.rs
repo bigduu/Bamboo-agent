@@ -17,8 +17,8 @@ pub fn parameters() -> Value {
                 "description": concat!(
                     "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
                     "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
-                    "explorer reads without editing or delegating, implementer edits, reviewer reviews independently. ",
-                    "Roles can use shell tools when permitted by the runtime. ",
+                    "Named local roles are leaves. explorer reads only, implementer edits, reviewer reviews independently. ",
+                    "Shell access depends on runtime policy. ",
                     "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
                 )
             },
@@ -34,7 +34,7 @@ pub fn description() -> &'static str {
     concat!(
         "Delegate bounded parallel or context-heavy work to durable children. ",
         "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use role=explorer for independent read-only investigation. Handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
+        "For new children use default workers (omit role) for subprojects needing a team or handoffs. Use a fresh team_board key when authorized for handoffs. Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
         "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
@@ -403,6 +403,14 @@ mod tests {
         let mut projected = original();
         let original_len = serde_json::to_vec(&projected).unwrap().len();
         assert!(compact_read(&mut projected));
+        assert!(projected
+            .function
+            .description
+            .contains("no probes, writes or nested delegation"));
+        assert!(!projected
+            .function
+            .description
+            .contains("subprojects needing a team"));
         assert!(serde_json::to_vec(&projected).unwrap().len() * 3 < original_len * 2);
         assert_eq!(rules(projected.function.parameters), rules(parameters()));
         let mut variants = [original(), original(), original(), original()];
