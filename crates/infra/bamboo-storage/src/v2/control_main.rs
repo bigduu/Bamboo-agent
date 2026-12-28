@@ -586,6 +586,17 @@ fn read_with_watch(
     }
 }
 
+/// Admission needs the entire validated generation for both identity and
+/// execution. A cached projection can never supply its transcript.
+pub(super) async fn read_full(path: &Path) -> io::Result<Vec<u8>> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut file = open(&path, Reader::Control)?;
+        validated(&path, &mut file, Reader::Control)
+    })
+    .await?
+}
+
 pub(super) async fn read(path: &Path) -> io::Result<Arc<Vec<u8>>> {
     read_control(&CACHE, path).await
 }

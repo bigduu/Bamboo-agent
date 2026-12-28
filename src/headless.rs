@@ -390,6 +390,7 @@ async fn execute(
             terminal.termination = Some(RunStatus::Cancelled);
             return Err("run cancelled before execution".into());
         }
+        let boot_started = Instant::now();
         let owns_host = state.is_none();
         let builtin_team = owns_host
             && args.session.is_none()
@@ -412,6 +413,10 @@ async fn execute(
                     .map_err(|error| format!("boot app state: {error}"))?,
             ),
         };
+        if owns_host {
+            tracing::debug!(target: "bamboo.team_timing", phase = "host_boot",
+                elapsed_us = boot_started.elapsed().as_micros() as u64, "Headless host ready");
+        }
         let result = Box::pin(run_session(
             args,
             state.clone(),
@@ -498,6 +503,7 @@ async fn run_session(
     terminal: &mut StreamResult,
     control: &RunControl,
 ) -> Result<(), String> {
+    let setup_started = Instant::now();
     // Admit explicit CLI intent before creating/changing a session. A selected
     // provider without a default model is an error, not parent inheritance.
     terminal.enter(RunStage::ModelResolution);
@@ -965,6 +971,8 @@ async fn run_session(
     // intentionally NOT exposed as CLI flags: `ExecuteRequest` has no fields
     // for them today, and adding flags with no server-side effect would be
     // inventing behavior the API doesn't back.
+    let setup_elapsed = setup_started.elapsed();
+    let admission_started = Instant::now();
     terminal.enter(RunStage::Execute);
     let admission = Box::pin(handle_execute(
         data.clone(),
@@ -1012,6 +1020,9 @@ async fn run_session(
             None
         }
     };
+    tracing::debug!(target: "bamboo.team_timing", phase = "headless_dispatch",
+        setup_us = setup_elapsed.as_micros() as u64,
+        admission_us = admission_started.elapsed().as_micros() as u64, "Initial execution requested");
     // Retain this runner's receipt if a follow-on activation replaces the
     // live runner before the execution tree becomes quiescent.
     let runner = if let Some(response) =

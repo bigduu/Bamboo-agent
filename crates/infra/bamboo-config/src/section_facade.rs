@@ -4488,25 +4488,53 @@ pub(crate) fn check_section_layout_members(
     Ok(SectionLayoutMembers::Valid)
 }
 
-fn migrate_editable_sections(data_dir: &Path) -> ConfigStoreResult<()> {
+fn migrate_editable_sections(data_dir: &Path, fresh: bool) -> ConfigStoreResult<()> {
     crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
         crate::ensure_provider_mcp_migration_ready(data_dir)?;
         // Use the exact marker whose evidence passed under this lock.
         let Some(completion) = active_section_layout(data_dir)? else {
             return Ok(());
         };
-        for descriptor in SECTION_DESCRIPTORS
-            .iter()
-            .filter(|d| d.id.uses_plain_file())
-        {
-            let name = descriptor.file_name;
-            crate::config_store::editable::migrate(
-                &data_dir.join(name),
-                name,
-                completion.members[name].revision,
-            )?;
+        let convert = |sections: &[SectionDescriptor]| {
+            for descriptor in sections.iter().filter(|d| d.id.uses_plain_file()) {
+                let name = descriptor.file_name;
+                crate::config_store::editable::migrate(
+                    &data_dir.join(name),
+                    name,
+                    completion.members[name].revision,
+                )?;
+            }
+            Ok::<_, crate::ConfigStoreError>(())
+        };
+        if !fresh {
+            return convert(&SECTION_DESCRIPTORS);
         }
-        Ok(())
+        // Only after the split and completion ledger are durable. Each editable
+        // file has its own lock, CAS and revision record. Keep provider binding
+        // checks in the first group on this thread, and the migration lock
+        // until every group has stopped, including on an error.
+        std::thread::scope(|scope| {
+            let mut chunks = SECTION_DESCRIPTORS.chunks(SECTION_DESCRIPTORS.len().div_ceil(4));
+            let first = chunks.next().expect("core and provider sections");
+            let workers: Vec<_> = chunks
+                .map(|chunk| {
+                    let worker =
+                        std::thread::Builder::new().spawn_scoped(scope, move || convert(chunk));
+                    (chunk, worker)
+                })
+                .collect();
+            let mut result = convert(first);
+            for (chunk, worker) in workers {
+                let next = match worker {
+                    Ok(thread) => thread.join().unwrap_or_else(|_| {
+                        Err(std::io::Error::other("editable section worker panicked").into())
+                    }),
+                    Err(_) => convert(chunk),
+                };
+                result = result.and(next);
+            }
+            result
+        })
     })
 }
 
@@ -5737,8 +5765,8 @@ impl ConfigFacade {
         // A valid completion marker makes this call recovery/repair-only;
         // `migrate_config_facade_layout` branches before reading any legacy
         // root input. Without the marker it performs the one-time split.
-        migrate_config_facade_layout(data_dir)?;
-        migrate_editable_sections(data_dir)?;
+        let split = migrate_config_facade_layout(data_dir)?;
+        migrate_editable_sections(data_dir, split.activated && !split.resumed)?;
         // Classify one marker, not three independent reads. The registry
         // still revalidates under the migration lock before publication.
         let (marker, completion) = completed_marker(data_dir)?.ok_or_else(layout_not_committed)?;
@@ -16570,6 +16598,37 @@ mod editable_settings_tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn interrupted_plain_conversion_reopens_without_overwriting_an_edit() {
+        let _key = crate::encryption::set_test_encryption_key([0x52; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(migrate_config_facade_layout(root).unwrap().activated);
+        let broken = root.join(".memory.json.state");
+        fs::write(&broken, b"{").unwrap();
+        assert!(migrate_editable_sections(root, true).is_err());
+        let edited = root.join("core.json");
+        let mut raw = fs::read(&edited).unwrap();
+        assert!(serde_json::from_slice::<Value>(&raw)
+            .unwrap()
+            .get("revision")
+            .is_none());
+        raw.extend_from_slice(b"  \n");
+        fs::write(&edited, &raw).unwrap();
+        fs::remove_file(broken).unwrap();
+        ConfigFacade::open_or_migrate(root).unwrap();
+        assert_eq!(fs::read(edited).unwrap(), raw);
+        for d in SECTION_DESCRIPTORS
+            .iter()
+            .filter(|d| d.id.uses_plain_file())
+        {
+            let data: Value =
+                serde_json::from_slice(&fs::read(root.join(d.file_name)).unwrap()).unwrap();
+            assert!(data.get("revision").is_none(), "{}", d.file_name);
+            validate_section_data(d.file_name, &data).unwrap();
+        }
+    }
 
     #[test]
     fn all_public_sections_use_plain_json_and_provider_edits_survive_restart() {

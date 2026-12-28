@@ -278,6 +278,7 @@ async fn run_child_spawn_inner(
     launch_guard: Option<ChildLaunchGuard>,
     startup: Option<ChildStartup>,
 ) -> Result<(), String> {
+    let dispatch_started = std::time::Instant::now();
     let ChildLaunch { job, headless } = launch;
     // Ensure both session event streams exist.
     let parent_tx =
@@ -703,6 +704,7 @@ async fn run_child_spawn_inner(
         runner.child_watchdog_policy = Some(watchdog_policy);
     }
 
+    let prepared = dispatch_started.elapsed();
     let mut host_bound = false;
     let startup_cancel = execution_reservation.cancel_token().clone();
     let publish_running = async {
@@ -966,7 +968,13 @@ async fn run_child_spawn_inner(
     let task_backend = external_runner.clone();
     let task_session_id = session_id_clone.clone();
     let task_run_id = activation_run_id.clone();
+    let dispatched = dispatch_started.elapsed();
     let task = tokio::spawn(async move {
+        tracing::debug!(target: "bamboo.team_timing", phase = "activation_scheduled",
+            prepare_us = prepared.as_micros() as u64,
+            startup_us = dispatched.saturating_sub(prepared).as_micros() as u64,
+            queue_us = dispatch_started.elapsed().saturating_sub(dispatched).as_micros() as u64,
+            "Child execution scheduled");
         let (_headless_guard, commands) = headless_execution.unzip();
         let prior_message_ids = session.messages.iter().map(|m| m.id.clone()).collect();
         // Set the child model via the single authoritative pre-execution

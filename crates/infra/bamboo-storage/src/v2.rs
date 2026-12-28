@@ -10344,6 +10344,7 @@ impl SessionStoreV2 {
                 .as_ref()
                 .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running);
         let staging_started = Instant::now();
+        let mut birth_metadata = None;
         let (deferred_runtime, main, search) = if let Some(admission) =
             guards.resident_idle_assignment.as_ref()
         {
@@ -10454,7 +10455,31 @@ impl SessionStoreV2 {
                 self.write_default_bytes(&runtime_path, runtime_bytes, guards)
                     .await
             };
-            let (sidecar, main, search) = tokio::join!(
+            // The presentation file for a new ordinary session is independent
+            // of the transcript. Prepare its private temp file concurrently,
+            // then publish it at the existing fence after Main. A failed or
+            // cancelled save drops the staged replacement with its guards.
+            let stage_birth = async {
+                if previous_main.is_some()
+                    || mutation.is_some()
+                    || profile
+                    || !session.authority_identity.is_ordinary()
+                    || root_proof_prepared
+                    || supervisor_proof_prepared
+                {
+                    return Ok::<_, io::Error>(None);
+                }
+                Self::stage_default_write(
+                    &abs_dir.join(session_metadata::FILE_NAME),
+                    session_metadata::encode(session, None)?,
+                    None,
+                    guards,
+                    StageMode::Replace,
+                )
+                .await
+                .map(Some)
+            };
+            let (sidecar, main, search, metadata) = tokio::join!(
                 write_runtime,
                 Self::stage_default_write(&path, session_bytes, rows, guards, main_mode),
                 Self::stage_default_write(
@@ -10464,8 +10489,10 @@ impl SessionStoreV2 {
                     guards,
                     normal
                 ),
+                stage_birth,
             );
             sidecar?;
+            birth_metadata = metadata?;
             (
                 None,
                 default_actor_context::MainWrite::Staged(main?),
@@ -10552,7 +10579,11 @@ impl SessionStoreV2 {
         if let Some((path, bytes)) = profile_observation {
             self.write_default_bytes(&path, bytes, guards).await?;
         }
-        if mutation.is_some() || previous_main.is_none() {
+        if let Some(staged) = birth_metadata {
+            self.publish_staged_default(staged).await?;
+            tracing::debug!(target: "bamboo.session_persistence", phase = "birth_metadata",
+                "Published pre-staged session metadata after Main");
+        } else if mutation.is_some() || previous_main.is_none() {
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, None)?,

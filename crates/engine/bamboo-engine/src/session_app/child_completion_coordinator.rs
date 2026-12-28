@@ -2298,8 +2298,10 @@ impl ChildCompletionCoordinator {
         // double-resume race (see `parent_locks` for the full scenario). The
         // inner std::sync::Mutex is released immediately so no sync lock is
         // held across the await that follows.
+        let completion_started = std::time::Instant::now();
         let per_parent = session_resume_lock(&completion.parent_session_id);
         let _per_parent_guard = per_parent.lock().await;
+        let acquired = completion_started.elapsed();
 
         let recovering_released_wait = released_replay.is_some();
         let mut unavailable_siblings = HashSet::new();
@@ -3411,6 +3413,11 @@ impl ChildCompletionCoordinator {
         // same parent, and the state is already durably settled above).
         let resume_parent_id = parent.id.clone();
         drop(_per_parent_guard);
+        let committed = completion_started.elapsed();
+        tracing::debug!(target: "bamboo.team_timing", phase = "parent_outcome",
+            lock_us = acquired.as_micros() as u64,
+            commit_us = committed.saturating_sub(acquired).as_micros() as u64,
+            should_resume, "Parent wait transition complete");
 
         if should_resume {
             if let (Some(messenger), Some(admission)) = (messenger, child_admission) {
@@ -3442,6 +3449,9 @@ impl ChildCompletionCoordinator {
             } else {
                 self.resume_parent(resume_parent_id).await;
             }
+            tracing::debug!(target: "bamboo.team_timing", phase = "parent_wakeup",
+                activation_us = completion_started.elapsed().saturating_sub(committed).as_micros() as u64,
+                "Parent activation requested");
         }
     }
 }

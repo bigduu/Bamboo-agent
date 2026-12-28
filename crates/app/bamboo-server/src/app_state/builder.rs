@@ -262,6 +262,7 @@ impl AppState {
         // transaction must not make the server exit: retain the compatibility
         // loader's recovered/LKG view for this process so the recovery API can
         // still repair or confirm it. Healthy layouts never take that fallback.
+        let config_started = std::time::Instant::now();
         let (config, config_facade) = match bamboo_config::ConfigFacade::open_or_migrate(
             &bamboo_home_dir,
         ) {
@@ -290,6 +291,8 @@ impl AppState {
             }
         };
         config.publish_env_vars();
+        tracing::debug!(target: "bamboo.team_timing", phase = "host_config",
+            elapsed_us = config_started.elapsed().as_micros() as u64, "Host configuration loaded");
 
         // Loud, unmissable startup signal: `plugin_trust.enforcement: off`
         // silently affects EVERY future `bamboo plugin install`/`update`
@@ -551,8 +554,11 @@ impl AppState {
             max_births: inputs.config.subagents().max_child_births_per_root,
             max_activations: inputs.config.subagents().max_child_activations_per_root,
         };
+        let storage_started = std::time::Instant::now();
         let (session_store, storage) =
             init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
+        tracing::debug!(target: "bamboo.team_timing", phase = "host_storage",
+            elapsed_us = storage_started.elapsed().as_micros() as u64, "Session storage ready");
         Self::start_assembly(StorageReady {
             inputs,
             session_store,

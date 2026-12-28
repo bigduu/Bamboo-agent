@@ -18,6 +18,37 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const RECORD: &str = "actor-authority.json";
 const MARKER: &str = "actor-authority.initialized.json";
 
+#[tokio::test]
+async fn failed_child_main_does_not_publish_or_leak_staged_metadata() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().to_owned()).await?;
+    let parent = Session::new("new-root", "model");
+    store.save_session(&parent).await?;
+    let child = Session::new_child_of("new-child", &parent, "model", "Child");
+    let hook = DefaultWriteHook::install(
+        &store,
+        "session.json",
+        DurableWritePhase::BeforeReplace,
+        true,
+    );
+    hook.release();
+    let error = store.save_session(&child).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("injected default publication failure"));
+    let dir = store
+        .sessions_root_dir()
+        .join("new-root/children/new-child");
+    assert!(!dir.join("session.json").exists());
+    assert!(!dir.join(session_metadata::FILE_NAME).exists());
+    if dir.exists() {
+        for file in std::fs::read_dir(dir)? {
+            assert!(!file?.file_name().to_string_lossy().contains("durable.tmp."));
+        }
+    }
+    Ok(())
+}
+
 fn claim(id: &str) -> ActorActivationClaim {
     let now = Utc::now();
     ActorActivationClaim {

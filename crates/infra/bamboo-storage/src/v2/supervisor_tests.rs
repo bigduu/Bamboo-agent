@@ -16,6 +16,37 @@ async fn fixture() -> (SessionStoreV2, TempDir) {
 }
 
 #[tokio::test]
+async fn locked_admission_reuses_only_this_reads_validated_history() {
+    let (store, _home) = fixture().await;
+    let mut root = Session::new("admission-history", "model");
+    root.add_message(Message::user("first"));
+    store.save_session(&root).await.unwrap();
+    let read = || store.load_execution_admission_snapshot(&root.id);
+    assert_eq!(read().await.unwrap().unwrap().messages.len(), 1);
+    let mut newer = store.load_session(&root.id).await.unwrap().unwrap();
+    newer.add_message(Message::user("second"));
+    store.save_session(&newer).await.unwrap();
+    let current = read().await.unwrap().unwrap();
+    assert_eq!(
+        current.messages.last().unwrap().id,
+        newer.messages.last().unwrap().id
+    );
+    let authority = store.load_root_authority(&root.id).await.unwrap().unwrap();
+    assert!(authority.messages.is_empty());
+    let directory = store.sessions_root_dir().join(&root.id);
+    let main = directory.join("session.json");
+    let bytes = fs::read(&main).await.unwrap();
+    fs::write(&main, b"{").await.unwrap();
+    assert!(read().await.is_err());
+    fs::write(&main, bytes).await.unwrap();
+    assert_eq!(read().await.unwrap().unwrap().messages.len(), 2);
+    fs::remove_file(directory.join(RUNTIME_SIDECAR_FILE))
+        .await
+        .unwrap();
+    assert!(read().await.is_err());
+}
+
+#[tokio::test]
 async fn independent_supervisor_writers_cannot_replace_an_unclaimed_permission_answer() {
     let (first, home) = fixture().await;
     bootstrap(&first).await;
