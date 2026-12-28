@@ -34,6 +34,11 @@ use crate::runtime::execution::spawn::{
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
+mod admission;
+mod checkpoint;
+mod delivery;
+mod terminal;
+
 type HostWaitSnapshot = (
     Option<WaitingForChildrenState>,
     Option<WaitingForBashState>,
@@ -343,50 +348,12 @@ async fn run_child_spawn_inner(
     let child_tx =
         get_or_create_event_sender(&ctx.session_event_senders, &job.child_session_id).await;
 
-    // Load child session.
-    let storage = ctx.agent.storage();
-    let mut loaded = storage.load_session(&job.child_session_id).await;
-    if let Err(error) = &loaded {
-        if startup
-            .as_ref()
-            .is_some_and(|startup| startup.retry_io(&job, "load Child session", error))
-        {
-            loaded = storage.load_session(&job.child_session_id).await;
-        }
-    }
-    let mut session = match loaded {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            let error = "child session not found".to_string();
-            if startup.is_none() {
-                publish_child_completion_parts(
-                    &parent_event_publisher,
-                    ctx.completion_handler.clone(),
-                    job.parent_session_id.clone(),
-                    job.child_session_id.clone(),
-                    "error".to_string(),
-                    Some(error.clone()),
-                )
-                .await;
-            }
-            return Err(error);
-        }
-        Err(e) => {
-            let error = format!("failed to load child session: {e}");
-            if startup.is_none() {
-                publish_child_completion_parts(
-                    &parent_event_publisher,
-                    ctx.completion_handler.clone(),
-                    job.parent_session_id.clone(),
-                    job.child_session_id.clone(),
-                    "error".to_string(),
-                    Some(error.clone()),
-                )
-                .await;
-            }
-            return Err(error);
-        }
+    let launch = admission::Launch {
+        ctx: &ctx,
+        job: &job,
+        publisher: &parent_event_publisher,
     };
+    let session = launch.load(startup.as_ref()).await?;
     if startup
         .as_ref()
         .is_some_and(|startup| !startup.matches_child(&session))
@@ -423,155 +390,11 @@ async fn run_child_spawn_inner(
             ),
         )
     });
-    let reserved_activation = if let Some((reserved_run_id, exact_target)) = reserved_identity {
-        let exact_runner = ctx
-            .agent_runners
-            .read()
-            .await
-            .get(&job.child_session_id)
-            .is_some_and(|runner| {
-                runner.run_id == reserved_run_id
-                    && matches!(
-                        runner.status,
-                        crate::runtime::execution::AgentStatus::Running
-                    )
-            });
-        let exact_owner = match ctx.agent.activation_router() {
-            Some(router) => {
-                router
-                    .owns_run(&job.child_session_id, &reserved_run_id)
-                    .await
-            }
-            None => false,
-        };
-        let authorized_prefix = match ctx.agent.session_inbox() {
-            Some(inbox) => inbox
-                .inspect(&job.child_session_id)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "inspect reserved child SessionInbox {}: {error}",
-                        job.child_session_id
-                    )
-                })?
-                .activation_pending(),
-            None => false,
-        };
-        if !exact_target || !exact_runner || !exact_owner || !authorized_prefix {
-            return Err(format!(
-                "reserved child activation {} failed ownership/prefix validation for {}",
-                reserved_run_id, job.child_session_id
-            ));
-        }
-        true
-    } else {
-        false
-    };
 
-    if session.kind != SessionKind::Child {
-        let error = "spawn job child session is not kind=child".to_string();
-        // Persist the terminal status so the session index never reports this
-        // child as pending/running — a wait registered over it later (or the
-        // orphan safety net) would otherwise hang on a status that no future
-        // completion can ever advance.
-        if !reserved_activation {
-            session.set_last_run_status("error");
-            session.set_last_run_error(error.clone());
-            session.synchronize_terminal_runtime_status();
-            let _ = ctx
-                .agent
-                .persistence()
-                .save_runtime_session(&mut session)
-                .await;
-        }
-        publish_child_completion_parts(
-            &parent_event_publisher,
-            ctx.completion_handler.clone(),
-            job.parent_session_id.clone(),
-            job.child_session_id.clone(),
-            "error".to_string(),
-            Some(error.clone()),
-        )
-        .await;
-        return Err(error);
-    }
-
-    // Clear suspend leftovers from a PRIOR run (issue #546): a child that
-    // suspended (clarification/approval), was answered through the parent via
-    // `send_message`/`run`, and is now re-enqueued still carries the old
-    // `runtime.suspend_reason` + pending question — none of the re-run entry
-    // points perform respond.rs's clear. The terminal mapping below must only
-    // observe suspend state stamped by THIS run, otherwise a genuinely
-    // completed re-run is published as non-terminal "suspended" and the
-    // parent stalls until the wait lease expires.
-    let prior_suspend_reason = session.metadata.remove("runtime.suspend_reason");
-    session.clear_pending_question();
-    // The explicit queued rerun consumes the prior question/approval handoff,
-    // just as the legacy metadata path above does. A child/Bash wait and plan
-    // approval remain independently owned, and any wait created by this run is
-    // still honored by final-save below.
-    if session.last_run_status().as_deref() == Some("pending")
-        && matches!(
-            prior_suspend_reason.as_deref(),
-            Some("awaiting_clarification" | "awaiting_parent_approval")
-        )
-    {
-        if let Some(mut state) = crate::runtime::runner::state_bridge::read_runtime_state(&session)
-        {
-            if state
-                .suspension
-                .as_ref()
-                .is_none_or(|s| Some(s.reason.as_str()) == prior_suspend_reason.as_deref())
-            {
-                state.suspension = None;
-                if state.status == AgentStatusState::Suspended
-                    && state.waiting_for_children.is_none()
-                    && !state.has_background_wait()
-                {
-                    state.status = AgentStatusState::Idle;
-                }
-                crate::runtime::runner::state_bridge::write_runtime_state(&mut session, &state);
-                session.metadata.insert(
-                    "agent.runtime.state".into(),
-                    serde_json::to_string(&state).map_err(|e| e.to_string())?,
-                );
-            }
-        }
-    }
-
-    // Ensure last message is user (otherwise nothing to do).
-    let last_is_user = session
-        .messages
-        .last()
-        .map(|m| matches!(m.role, Role::User))
-        .unwrap_or(false);
-    if !last_is_user && !reserved_activation {
-        if session.last_run_status().as_deref() == Some("pending") {
-            session.cancel_child_launch_generation();
-        }
-        session.set_last_run_status("skipped");
-        session.set_last_run_error("No pending message to execute");
-        session.synchronize_terminal_runtime_status();
-        let _ = ctx
-            .agent
-            .persistence()
-            .save_runtime_session(&mut session)
-            .await;
-        ctx.sessions_cache.insert(
-            job.child_session_id.clone(),
-            Arc::new(crate::SessionSnapshot::new(session)),
-        );
-        publish_child_completion_parts(
-            &parent_event_publisher,
-            ctx.completion_handler.clone(),
-            job.parent_session_id.clone(),
-            job.child_session_id.clone(),
-            "skipped".to_string(),
-            Some("No pending message to execute".to_string()),
-        )
-        .await;
+    let reserved_activation = launch.validate_reserved(reserved_identity).await?;
+    let Some(mut session) = launch.prepare(session, reserved_activation).await? else {
         return Ok(());
-    }
+    };
 
     // Own runner and router registration as one RAII handoff before workspace
     // publication, durable running markers, launch hooks, or actor execution.
@@ -628,15 +451,8 @@ async fn run_child_spawn_inner(
             return Ok(());
         }
         let setup_error = error.to_string();
-        publish_child_completion_parts(
-            &parent_event_publisher,
-            ctx.completion_handler.clone(),
-            job.parent_session_id.clone(),
-            job.child_session_id.clone(),
-            "error".to_string(),
-            Some(setup_error.clone()),
-        )
-        .await;
+
+        launch.publish("error", &setup_error).await;
         return Err(setup_error);
     }
     // The native backend acquires its dedicated Actor writer before any
@@ -655,73 +471,49 @@ async fn run_child_spawn_inner(
     };
     let prepared_persistence = match preparation {
         Ok(prepared) => prepared,
-        Err(
-            error @ (ChildPreparationError::RootAdmissionLimit
-            | ChildPreparationError::RootActivationBudget
-            | ChildPreparationError::RootWaitCancelled),
-        ) => {
-            let reason = match error {
-                ChildPreparationError::RootActivationBudget => ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
-                ChildPreparationError::RootWaitCancelled => ROOT_WAIT_CANCELLED_MESSAGE,
-                _ => ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
-            };
-            let status = if matches!(error, ChildPreparationError::RootWaitCancelled) {
-                "cancelled"
-            } else {
-                "error"
-            };
-            let closed = match &startup {
-                Some(startup) => {
-                    startup
-                        .close_refused_launch(&ctx, &job, &session, status, reason)
-                        .await
+
+        Err(error) => {
+            if let Some((status, reason)) = admission::refusal(&error) {
+                let closed = match &startup {
+                    Some(startup) => {
+                        startup
+                            .close_refused_launch(&ctx, &job, &session, status, reason)
+                            .await
+                    }
+                    None => Ok(false),
+                };
+                execution_reservation.abandon().await;
+                if let Err(cause) = &closed {
+                    tracing::warn!(
+                        child_session_id = %session.id, %cause,
+                        "could not close refused Child launch; withholding completion"
+                    );
                 }
-                None => Ok(false),
-            };
-            execution_reservation.abandon().await;
-            if let Err(cause) = &closed {
-                tracing::warn!(child_session_id = %session.id, %cause,
-                    "could not close refused Child launch; withholding completion");
+                if matches!(closed, Ok(true)) {
+                    // A UI notice alone cannot wake the parent. Publish only after
+                    // the unstarted generation has a durable terminal outcome.
+                    drop(launch_guard);
+                    notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
+
+                    launch.publish(status, reason).await;
+                } else if let Some(startup) = startup.as_ref() {
+                    startup.notify(&ctx, &job, reason).await;
+                } else {
+                    // Reserved and direct starts have no announced generation to close.
+                    notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
+                }
+                return Err(format!("Child {} could not start. {error}", session.id));
             }
-            if matches!(closed, Ok(true)) {
-                // A UI notice alone cannot wake the parent. Publish only after
-                // the unstarted generation has a durable terminal outcome.
-                drop(launch_guard);
-                notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
-                publish_child_completion_parts(
-                    &parent_event_publisher,
-                    ctx.completion_handler.clone(),
-                    job.parent_session_id.clone(),
-                    job.child_session_id.clone(),
-                    status.to_owned(),
-                    Some(reason.to_owned()),
-                )
-                .await;
-            } else if let Some(startup) = startup.as_ref() {
-                startup.notify(&ctx, &job, reason).await;
-            } else {
-                // Reserved and direct starts have no announced generation to close.
-                notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
-            }
-            return Err(format!("Child {} could not start. {error}", session.id));
-        }
-        Err(reason) => {
             // A refusal may concern an older execution whose physical stop is
             // unknown. Report this attempt without forging a terminal Child
             // snapshot, then retain router ownership for explicit recovery.
-            ctx.external_child_runner
-                .quarantine_child_execution(&session, &run_id);
-            let (_, registration) = execution_reservation.disarm_for_execution();
-            if let Some(registration) = registration {
-                registration.quarantine().await;
-            } else if let Some(router) = ctx.agent.activation_router() {
-                router.begin_finalization(&session.id, &run_id).await;
-            }
+
+            admission::quarantine(&ctx, &session, &run_id, &mut execution_reservation).await;
             let message = publish_child_activation_blocked(
                 &parent_tx,
                 &child_tx,
                 &session.id,
-                &reason.to_string(),
+                &error.to_string(),
                 startup.is_none(),
             );
             let failure = Err(bamboo_agent_core::AgentError::LLM(message.clone()));
@@ -760,123 +552,26 @@ async fn run_child_spawn_inner(
         runner.child_watchdog_policy = Some(watchdog_policy);
     }
 
-    let mut host_bound = false;
-    let startup_cancel = execution_reservation.cancel_token().clone();
-    let publish_running = async {
-        // Backend refusal has not started this Run. Bind only after successful
-        // preparation; a binding failure uses the existing exact pre-launch
-        // cleanup path below instead of leaving an ownerless running marker.
-        let mut bound = ctx.agent.storage().begin_host_run(&session, &run_id).await;
-        if let Err(error) = &bound {
-            // This operation is idempotent for the exact Host run. Repeating
-            // it here preserves the Actor writer and cannot start a new task.
-            if local_backend
-                && !startup_cancel.is_cancelled()
-                && startup.as_ref().is_some_and(|startup| {
-                    startup.retry_io(&job, "write initial Host run checkpoint", error)
-                })
+    use checkpoint::StartFailure;
+    match checkpoint::publish(
+        &ctx,
+        &job,
+        &mut session,
+        &run_id,
+        startup.as_ref(),
+        local_backend,
+        execution_reservation.cancel_token().clone(),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(StartFailure::Local { error, panicked }) => {
+            if let Err(cleanup_error) = checkpoint::cleanup(&ctx, &session, &run_id, panicked).await
             {
-                bound = ctx.agent.storage().begin_host_run(&session, &run_id).await;
-            }
-        }
-        if let Err(error) = bound {
-            return (false, Err(error));
-        }
-        session.set_host_run_id(&run_id);
-        host_bound = true;
-        // Publish the child's process-global workspace only after this task owns
-        // both the exact runner slot and logical-session router. A rejected
-        // cross-entry caller must not overwrite a live owner's tool root or
-        // materialize a directory it was never authorized to use.
-        if let Some(ref ws) = session.workspace {
-            let stored = bamboo_agent_core::workspace_state::set_workspace(
-                &session.id,
-                std::path::PathBuf::from(ws),
-            );
-            session.workspace = Some(stored.to_string_lossy().to_string());
-        }
-
-        // Persist a running marker only after this task owns both the runner slot
-        // and the logical-session router. A distinct cross-entry collision is a
-        // synchronous setup failure and must never leave a false durable `running`
-        // state behind.
-        session.set_last_run_status("running");
-        session.clear_last_run_error();
-        let retired_pending =
-            crate::execution::ChildCompletionSource::retire_pending_delivery_for_successor(
-                &mut session,
-                &run_id,
-            );
-        let mut saved = ctx
-            .agent
-            .persistence()
-            .save_runtime_session(&mut session)
-            .await;
-        if let Err(error) = &saved {
-            if local_backend
-                && !startup_cancel.is_cancelled()
-                && startup.as_ref().is_some_and(|startup| {
-                    startup.retry_io(&job, "save Child running checkpoint", error)
-                })
-            {
-                saved = ctx
-                    .agent
-                    .persistence()
-                    .save_runtime_session(&mut session)
-                    .await;
-            }
-        }
-        (retired_pending, saved)
-    };
-    let (retired_pending, running_saved, setup_panicked) = if local_backend {
-        use futures::FutureExt;
-        match std::panic::AssertUnwindSafe(publish_running)
-            .catch_unwind()
-            .await
-        {
-            Ok((retired, saved)) => (retired, saved, false),
-            Err(_) => (
-                false,
-                Err(std::io::Error::other("local Child running setup panicked")),
-                true,
-            ),
-        }
-    } else {
-        let (retired, saved) = publish_running.await;
-        (retired, saved, false)
-    };
-    if let Err(error) = running_saved {
-        if local_backend {
-            use futures::FutureExt;
-            let cleanup = if setup_panicked {
-                // A dropped Tokio filesystem future may leave blocking work
-                // outstanding. Never turn a persistence panic into a no-work
-                // stop certificate or release this backend's Actor writer.
-                Err("startup persistence panicked; resource stop is unconfirmed".into())
-            } else {
-                std::panic::AssertUnwindSafe(
-                    ctx.external_child_runner
-                        .abandon_child_execution(&session, &run_id),
-                )
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| Err("local Child startup cleanup panicked".into()))
-            };
-            if let Err(cleanup_error) = cleanup {
-                ctx.external_child_runner
-                    .quarantine_child_execution(&session, &run_id);
-                // The backend has not established safe pre-launch cleanup.
-                // Keep the exact router owner, rather than letting reservation
-                // Drop make a replacement eligible.
-                let (_, registration) = execution_reservation.disarm_for_execution();
-                if let Some(registration) = registration {
-                    registration.quarantine().await;
-                } else if let Some(router) = ctx.agent.activation_router() {
-                    router.begin_finalization(&session.id, &run_id).await;
-                }
+                admission::quarantine(&ctx, &session, &run_id, &mut execution_reservation).await;
                 let error = bamboo_agent_core::AgentError::LLM(format!(
-                    "local Child startup outcome unknown: checkpoint failed: {error}; cleanup unconfirmed: {cleanup_error}"
-                ));
+            "local Child startup outcome unknown: checkpoint failed: {error}; cleanup unconfirmed: {cleanup_error}"
+        ));
                 let message = error.to_string();
                 let failure = Err(error);
                 finalize_runner_exact(&ctx.agent_runners, &session.id, &run_id, &failure).await;
@@ -889,11 +584,8 @@ async fn run_child_spawn_inner(
                 "Local Child running checkpoint failed before launch: {error}"
             ));
         }
-        if !host_bound
-            || error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-        {
+
+        Err(StartFailure::Unbound(error)) => {
             execution_reservation
                 .fail_child_host_startup(&error.to_string())
                 .await;
@@ -902,7 +594,8 @@ async fn run_child_spawn_inner(
             execution_reservation.abandon().await;
             return Err(format!("Child Host startup was not admitted: {error}"));
         }
-        if retired_pending {
+
+        Err(StartFailure::PendingDelivery(error)) => {
             execution_reservation
                 .fail_child_host_startup(&error.to_string())
                 .await;
@@ -1084,103 +777,25 @@ async fn run_child_spawn_inner(
                 }
             } else {
                 Err(bamboo_agent_core::AgentError::LLM(format!(
-                "No child runner matched session runtime metadata: agent_id={:?}, protocol={:?}",
-                session.metadata.get("external.agent_id"),
-                session.metadata.get("external.protocol"),
-            )))
+            "No child runner matched session runtime metadata: agent_id={:?}, protocol={:?}",
+            session.metadata.get("external.agent_id"),
+            session.metadata.get("external.protocol"),
+        )))
             };
 
-        // Actor execution owns provider I/O, but the host remains authoritative
-        // for child/Bash wait ownership. Explicit SessionInbox steering may
-        // interrupt one reasoning gate without clearing that durable wait.
-        // Reconcile the newest host control-plane state before terminal mapping
-        // so a still-armed wait re-suspends, while a concurrent completion that
-        // cleared it wins over this task's stale snapshot.
-        let durable_child = match agent.storage().load_session(&session_id_clone).await {
-            Ok(persisted) => persisted,
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session_id_clone,
-                    %error,
-                    "could not reconcile host-persisted Child control plane after actor execution; preserving in-memory state"
-                );
-                None
-            }
-        };
-        let durable_wait = durable_child.as_ref().map(host_wait_snapshot);
-        reconcile_actor_host_wait(&mut session, durable_wait, &activation_run_id);
-        // The actor frame pump may have registered a nested Host wait just
-        // before its Worker completed. Keep this Run nonterminal even if a
-        // fast grandchild already cleared that durable wait and admitted a
-        // successor. This marker is never persisted: the Host wait snapshot
-        // above alone decides which wait, if any, survives final save.
-        let nested_wait_handoff = session
-            .metadata
-            .remove("runtime.actor_nested_wait_handoff")
-            .is_some_and(|value| value == "true");
-        // The Host ACKed a canonical direct-parent question while this Run
-        // held an older Child snapshot. Read the current durable question and
-        // suspend state for this boundary; the final LockedSessionStore save
-        // repeats the reconciliation under its session lock, including a fast
-        // answer that may commit after this read. Keep the handoff marker until
-        // that save consumes it, and never let this old Run publish a terminal
-        // ChildCompletion even if the answer already cleared the pending ask.
-        let parent_question_handoff = session
-            .metadata
-            .get("runtime.actor_parent_question_handoff")
-            .is_some_and(|value| value == "true");
-        if parent_question_handoff {
-            if let Some(durable) = durable_child.as_ref() {
-                session
-                    .pending_question
-                    .clone_from(&durable.pending_question);
-                match durable.metadata.get("runtime.suspend_reason") {
-                    Some(reason) => {
-                        session
-                            .metadata
-                            .insert("runtime.suspend_reason".into(), reason.clone());
-                    }
-                    None => {
-                        session.metadata.remove("runtime.suspend_reason");
-                    }
-                }
-            }
-        }
-
-        let timeout_error = timeout_reason.read().await.clone();
-        // Phase 2: a child that suspended awaiting the PARENT's approval of a
-        // gated tool is NOT done — publish a NON-terminal "suspended" status so
-        // the parent's completion coordinator does not resume the parent
-        // prematurely. The child is resumed once the human decides, then runs to
-        // a real terminal completion that re-enters this path.
-        //
-        // Issue #84 Phase 2b: a child that suspended mid-background-Bash is
-        // likewise NOT done — it must not publish a premature terminal
-        // "completed" to its parent while a `run_in_background` shell is still
-        // running for it.
-        //
-        // Issue #546: the same holds for EVERY suspend reason — a child-parent
-        // suspending on its own grandchildren (waiting_for_children) or on a
-        // human clarification is not done either. Any non-empty suspend reason
-        // maps to the non-terminal "suspended" status (mirroring the top-level
-        // mapping in `agent_spawn`), which the completion coordinator's
-        // terminality guard leaves un-counted; the real terminal completion is
-        // published when the child later resumes and finishes.
-        let suspended_non_terminal = parent_question_handoff
-            || (result.is_ok() && (nested_wait_handoff || session.has_runtime_wait()));
-        let (status, error) = if let Some(reason) = timeout_error {
-            ("timeout".to_string(), Some(reason))
-        } else if suspended_non_terminal {
-            ("suspended".to_string(), None)
-        } else {
-            match &result {
-                Ok(_) => ("completed".to_string(), None),
-                Err(e @ bamboo_agent_core::AgentError::Cancelled) => {
-                    ("cancelled".to_string(), Some(e.to_string()))
-                }
-                Err(e) => ("error".to_string(), Some(e.to_string())),
-            }
-        };
+        let terminal::Outcome {
+            status,
+            error,
+            parent_question_handoff,
+        } = terminal::reconcile(
+            &agent,
+            &mut session,
+            &session_id_clone,
+            &activation_run_id,
+            &result,
+            &timeout_reason,
+        )
+        .await;
 
         // Preserve the cursor reached by an actual execution safe boundary.
         // Terminal cleanup never claims/acks typed work; any newer durable
@@ -1189,66 +804,7 @@ async fn run_child_spawn_inner(
             .session_inbox_admission()
             .map_or(0, |state| state.last_admitted_sequence);
 
-        // Rolling-upgrade producers may have written the legacy queue after the
-        // final provider boundary. Move those values into the durable typed
-        // inbox, but deliberately do not claim/ack them in terminal cleanup:
-        // they have not been presented to reasoning and require a successor.
-        let legacy_migration = crate::runtime::runner::state_bridge::migrate_legacy_pending_only(
-            &mut session,
-            Some(agent.storage()),
-            Some(agent.persistence()),
-            agent.session_inbox(),
-        )
-        .await;
-        let pending_boundary_generation = session
-            .session_inbox_admission()
-            .and_then(|state| state.pending_activation_generation());
-        let pending_generation = match (
-            pending_boundary_generation,
-            legacy_migration.highest_generation,
-        ) {
-            (Some(left), Some(right)) => Some(left.max(right)),
-            (left, right) => left.or(right),
-        };
-        if let (Some(generation), Some(router)) = (pending_generation, agent.activation_router()) {
-            let activation_ready = if let Some(inbox) = agent.session_inbox() {
-                match inbox
-                    .mark_activation_eligible(
-                        &session_id_clone,
-                        generation,
-                        bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
-                    )
-                    .await
-                {
-                    Ok(()) => true,
-                    Err(error) => {
-                        tracing::error!(
-                            session_id = %session_id_clone,
-                            %error,
-                            "failed to persist unadmitted SessionInbox activation watermark"
-                        );
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-            if activation_ready {
-                if let Err(error) = bamboo_domain::SessionActivationPort::request_activation(
-                    router.as_ref(),
-                    &session_id_clone,
-                    generation,
-                )
-                .await
-                {
-                    tracing::error!(
-                        session_id = %session_id_clone,
-                        %error,
-                        "failed to hand unadmitted SessionInbox generation to activation router"
-                    );
-                }
-            }
-        }
+        terminal::request_successor(&agent, &mut session, &session_id_clone).await;
 
         // Install the live publication owner before the durable terminal
         // source can be observed by the watchdog.
@@ -1293,71 +849,15 @@ async fn run_child_spawn_inner(
         // a secondary generic-save error. Only a selected broker receipt makes
         // this new durability gate authoritative for completion.
         let receipt_gated = !matches!(&broker_receipt_prepared, Ok(false));
-        let mut source_deferred = false;
-        let saved = match broker_receipt_prepared {
-            Ok(true) => {
-                match crate::execution::ChildCompletionSource::defer_for_durable_delivery(
-                    &mut session,
-                    &activation_run_id,
-                ) {
-                    Ok(deferred) => {
-                        source_deferred = deferred;
-                        let intended_status = session.last_run_status();
-                        let intended_error = session.last_run_error();
-                        let intended_runtime = session.agent_runtime_state.clone();
-                        let intended_mirror = session.metadata.get("agent.runtime.state").cloned();
-                        let retained_wait = session.has_runtime_wait();
-                        if deferred {
-                            // Status-only wait/read paths must also remain
-                            // non-terminal across a crash before proof commit.
-                            session.set_last_run_status("running");
-                            session.clear_last_run_error();
-                            if let Some(state) = session
-                                .agent_runtime_state
-                                .as_mut()
-                                .filter(|_| !retained_wait)
-                            {
-                                state.status = AgentStatusState::Running;
-                                if let Ok(raw) = serde_json::to_string(state) {
-                                    session.metadata.insert("agent.runtime.state".into(), raw);
-                                }
-                            }
-                        }
-                        let saved = agent
-                            .persistence()
-                            .checkpoint_runtime_session(&mut session)
-                            .await;
-                        if deferred {
-                            session.agent_runtime_state = intended_runtime;
-                            if let Some(raw) = intended_mirror {
-                                session.metadata.insert("agent.runtime.state".into(), raw);
-                            } else {
-                                session.metadata.remove("agent.runtime.state");
-                            }
-                            if let Some(status) = intended_status {
-                                session.set_last_run_status(status);
-                            }
-                            if let Some(error) = intended_error {
-                                session.set_last_run_error(error);
-                            } else {
-                                session.clear_last_run_error();
-                            }
-                        }
-                        saved
-                    }
-                    Err(error) => Err(std::io::Error::other(error)),
-                }
-            }
-            Ok(false) => agent.persistence().save_runtime_session(&mut session).await,
-            Err(error) => {
-                tracing::error!(
-                    session_id = %session_id_clone,
-                    %error,
-                    "Host broker receipt was not prepared; final Child save is blocked"
-                );
-                Err(std::io::Error::other(error))
-            }
-        };
+
+        let (source_deferred, saved) = delivery::save(
+            &agent,
+            &mut session,
+            &session_id_clone,
+            &activation_run_id,
+            broker_receipt_prepared,
+        )
+        .await;
         // A saved transcript alone does not prove a broker terminal. Commit
         // and read back the Host receipt before exposing any successful
         // completion source, history barrier, or runner finalization.
@@ -1380,33 +880,10 @@ async fn run_child_spawn_inner(
             // The runner publishes the pending source with an exact-snapshot
             // canonical write after proof commit. Verify that publication here;
             // a generic checkpoint could merge newer input into a stale seal.
+
             let published =
-                match crate::execution::ChildCompletionSource::publish_after_durable_delivery(
-                    &mut session,
-                    &activation_run_id,
-                ) {
-                    Ok(true) => {
-                        let expected =
-                            crate::execution::ChildCompletionSource::from_committed_session(
-                                &session,
-                            );
-                        match tokio::time::timeout(
-                            Duration::from_secs(5),
-                            agent.storage().load_session(&session_id_clone),
-                        ).await {
-                        Ok(Ok(Some(durable))) if expected.is_some()
-                            && crate::execution::ChildCompletionSource::from_committed_session(&durable) == expected => {
-                                session = durable;
-                                Ok(())
-                            }
-                        Ok(Ok(_)) => Err("Canonical Child completion source readback did not match".into()),
-                        Ok(Err(error)) => Err(format!("Canonical Child completion source readback failed: {error}")),
-                        Err(_) => Err("Canonical Child completion source readback timed out".into()),
-                    }
-                    }
-                    Ok(false) => Err("Pending Child delivery source disappeared".into()),
-                    Err(error) => Err(error),
-                };
+                delivery::publish(&agent, &mut session, &session_id_clone, &activation_run_id)
+                    .await;
             if let Err(error) = published {
                 terminal_error = Some(format!(
                     "Child completion source was not committed: {error}"
