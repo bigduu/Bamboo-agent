@@ -681,16 +681,16 @@ fn reducer_replay_is_idempotent_and_terminal_generations_never_regress() {
     fn reduce(state: &mut RunStatusState, replay: bool) {
         assert!(state.begin_server("run-one".to_string(), "2026-08-15T05:00:00Z".to_string()));
         state.tool_started("tool-one".to_string(), "read_file".to_string());
-        state.tool_lifecycle(
-            "tool-one".to_string(),
-            "read_file".to_string(),
-            "running".to_string(),
-            Some(17),
-            false,
-            true,
-            Some("reading".to_string()),
-            None,
-        );
+        state.tool_lifecycle(&RunToolStatus {
+            id: "tool-one".to_string(),
+            name: "read_file".to_string(),
+            phase: ToolRunPhase::from_lifecycle("running", false),
+            elapsed_ms: Some(17),
+            is_mutating: false,
+            auto_approved: true,
+            summary: Some("reading".to_string()),
+            error: None,
+        });
         if replay {
             assert!(!state.begin_server("run-one".to_string(), "2026-08-15T05:00:00Z".to_string()));
             state.tool_started("tool-one".to_string(), "read_file".to_string());
@@ -1269,16 +1269,16 @@ fn typed_hud_and_activity_details_are_readable_at_60_80_120_columns() {
     app.chat
         .run_status
         .tool_started("tool-ui".to_string(), "write_workspace_file".to_string());
-    app.chat.run_status.tool_lifecycle(
-        "tool-ui".to_string(),
-        "write_workspace_file".to_string(),
-        "running".to_string(),
-        Some(87),
-        true,
-        true,
-        Some("editing".to_string()),
-        None,
-    );
+    app.chat.run_status.tool_lifecycle(&RunToolStatus {
+        id: "tool-ui".to_string(),
+        name: "write_workspace_file".to_string(),
+        phase: ToolRunPhase::from_lifecycle("running", false),
+        elapsed_ms: Some(87),
+        is_mutating: true,
+        auto_approved: true,
+        summary: Some("editing".to_string()),
+        error: None,
+    });
 
     for width in [60, 80, 120] {
         let height = if width == 120 { 40 } else { 24 };

@@ -2317,72 +2317,51 @@ impl RunStatusState {
         });
     }
 
-    fn tool_finished(&mut self, id: String, succeeded: bool, detail: Option<String>) -> bool {
-        if !self.tools.iter().any(|tool| tool.id == id) {
-            if self.phase.is_terminal() {
-                return false;
+    fn tool_for_update(&mut self, id: &str, name: &str) -> Option<&mut RunToolStatus> {
+        let tool = match self.tools.iter().position(|tool| tool.id == id) {
+            Some(index) => self.tools.get_mut(index),
+            None if self.phase.is_terminal() => return None,
+            None => {
+                self.tool_started(id.to_owned(), name.to_owned());
+                self.tools.back_mut()
             }
-            self.tool_started(id.clone(), "unknown".to_string());
-        }
-        if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
-            if tool.phase.is_terminal() {
-                return false;
-            }
-            tool.phase = if succeeded {
-                ToolRunPhase::Completed
-            } else {
-                ToolRunPhase::Failed
-            };
-            if succeeded {
-                tool.summary = detail;
-            } else {
-                tool.error = detail;
-            }
-            return true;
-        }
-        false
+        };
+        tool.filter(|tool| !tool.phase.is_terminal())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn tool_lifecycle(
-        &mut self,
-        id: String,
-        name: String,
-        phase: String,
-        elapsed_ms: Option<u64>,
-        is_mutating: bool,
-        auto_approved: bool,
-        summary: Option<String>,
-        error: Option<String>,
-    ) -> bool {
-        let next_phase = ToolRunPhase::from_lifecycle(&phase, error.is_some());
-        if !self.tools.iter().any(|tool| tool.id == id) {
-            if self.phase.is_terminal() {
-                return false;
-            }
-            self.tool_started(id.clone(), name.clone());
+    fn tool_finished(&mut self, id: String, succeeded: bool, detail: Option<String>) -> bool {
+        let Some(tool) = self.tool_for_update(&id, "unknown") else {
+            return false;
+        };
+        if succeeded {
+            tool.phase = ToolRunPhase::Completed;
+            tool.summary = detail;
+        } else {
+            tool.phase = ToolRunPhase::Failed;
+            tool.error = detail;
         }
-        if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
-            if tool.phase.is_terminal() {
-                return false;
-            }
-            if self.phase.is_terminal() && !next_phase.is_terminal() {
-                return false;
-            }
-            tool.name = name;
-            tool.phase = next_phase;
-            tool.elapsed_ms = elapsed_ms.or(tool.elapsed_ms);
-            tool.is_mutating = is_mutating;
-            tool.auto_approved = auto_approved;
-            if summary.is_some() {
-                tool.summary = summary;
-            }
-            if error.is_some() {
-                tool.error = error;
-            }
-            return true;
+        true
+    }
+
+    fn tool_lifecycle(&mut self, update: &RunToolStatus) -> bool {
+        if self.phase.is_terminal() && !update.phase.is_terminal() {
+            return false;
         }
-        false
+        let Some(tool) = self.tool_for_update(&update.id, &update.name) else {
+            return false;
+        };
+        tool.name.clone_from(&update.name);
+        tool.phase = update.phase;
+        tool.elapsed_ms = update.elapsed_ms.or(tool.elapsed_ms);
+        tool.is_mutating = update.is_mutating;
+        tool.auto_approved = update.auto_approved;
+        if update.summary.is_some() {
+            tool.summary.clone_from(&update.summary);
+        }
+        if update.error.is_some() {
+            tool.error.clone_from(&update.error);
+        }
+        true
     }
 
     fn tool_token(&mut self, id: String) {
@@ -4567,12 +4546,6 @@ impl SessionUiContext {
         self.sse_epoch = self.sse_epoch.wrapping_add(1);
         self.pending_reconcile_epoch = self.pending_reconcile_epoch.wrapping_add(1);
     }
-}
-
-struct TerminalToolDisplay {
-    activity_name: String,
-    private_download: bool,
-    unresolved_browser: bool,
 }
 
 pub struct App {
@@ -10034,38 +10007,6 @@ impl App {
             .filter(|name| *name != "unknown")
     }
 
-    fn terminal_tool_display(&mut self, tool_call_id: &str) -> Option<TerminalToolDisplay> {
-        if self.chat.run_status.phase.is_terminal()
-            && !self
-                .chat
-                .run_status
-                .tools
-                .iter()
-                .any(|tool| tool.id == tool_call_id)
-        {
-            return None;
-        }
-        let activity_name = self
-            .terminal_tool_name(tool_call_id)
-            .unwrap_or(tool_call_id)
-            .to_owned();
-        let (private_download, action_known) = self
-            .find_tool_mut(tool_call_id, false)
-            .and_then(|tool| {
-                let args = serde_json::from_str::<serde_json::Value>(&tool.arguments).ok()?;
-                Some((
-                    is_browser_download_args(&tool.tool_name, &args),
-                    args.get("action").is_some_and(serde_json::Value::is_string),
-                ))
-            })
-            .unwrap_or_default();
-        Some(TerminalToolDisplay {
-            private_download,
-            unresolved_browser: is_browser_display_tool_name(&activity_name) && !action_known,
-            activity_name,
-        })
-    }
-
     fn retire_terminal_tool(&mut self, tool_call_id: &str) {
         // Replay identity applies only to the unfinished call. A provider may reuse the ID.
         self.chat.replay_tool_ids.remove(tool_call_id);
@@ -10510,125 +10451,19 @@ impl App {
                 auto_approved,
                 summary,
                 error,
-            } => {
-                let display_tool_name = tool_name_for_display(&tool_name);
-                let browser_action = self
-                    .find_tool_mut(&tool_call_id, false)
-                    .and_then(|tool| {
-                        serde_json::from_str::<serde_json::Value>(&tool.arguments).ok()
-                    })
-                    .and_then(|args| {
-                        args.get("action")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    });
-                let private_download = is_browser_display_tool_name(&tool_name)
-                    && browser_action.as_deref() == Some("download");
-                let browser_unclassified =
-                    is_browser_display_tool_name(&tool_name) && browser_action.is_none();
-                let (summary, error) = if is_browser_eval_tool_name(&tool_name) {
-                    (
-                        summary.map(|_| "Browser page JavaScript activity".to_string()),
-                        error.map(|_| "Browser page JavaScript failed".to_string()),
-                    )
-                } else if private_download {
-                    (
-                        summary.map(|_| "Browser download activity".to_string()),
-                        error.map(|_| "Browser download failed".to_string()),
-                    )
-                } else if browser_unclassified {
-                    (
-                        summary.map(|_| "Browser activity".to_string()),
-                        error.map(|_| "Browser action failed".to_string()),
-                    )
-                } else {
-                    (summary, error)
-                };
-                if !self.chat.run_status.tool_lifecycle(
-                    tool_call_id.clone(),
-                    display_tool_name.clone(),
-                    phase.clone(),
+            } => self.on_tool_lifecycle(
+                RunToolStatus {
+                    id: tool_call_id,
+                    name: tool_name,
+                    phase: ToolRunPhase::from_lifecycle(&phase, error.is_some()),
                     elapsed_ms,
                     is_mutating,
                     auto_approved,
-                    summary.clone(),
-                    error.clone(),
-                ) {
-                    return Ok(());
-                }
-                if is_browser_eval_tool_name(&tool_name) {
-                    // This identity only narrows display to fixed eval text.
-                    // An ordinary Lifecycle without ToolStart does not grant
-                    // authority to show a later terminal payload verbatim.
-                    self.chat
-                        .live_tool_names
-                        .insert(tool_call_id.clone(), display_tool_name.clone());
-                } else if self
-                    .chat
-                    .live_tool_names
-                    .get(&tool_call_id)
-                    .is_some_and(|known| known != &display_tool_name)
-                {
-                    self.chat.live_tool_names.remove(&tool_call_id);
-                }
-                let buffered_tokens = self
-                    .chat
-                    .unclassified_tool_tokens
-                    .remove(&tool_call_id)
-                    .unwrap_or_default();
-                let private_browser_output = is_browser_eval_tool_name(&tool_name)
-                    || private_download
-                    || browser_unclassified;
-                let detail = elapsed_ms
-                    .map(|elapsed| format!(" ({elapsed}ms)"))
-                    .unwrap_or_default();
-                let failure = error
-                    .as_deref()
-                    .map(|error| format!(": {error}"))
-                    .unwrap_or_default();
-                self.record_activity(
-                    ActivityKind::Tool,
-                    if error.is_some() {
-                        NoticeLevel::Error
-                    } else {
-                        NoticeLevel::Info
-                    },
-                    format!("Tool {display_tool_name} [{tool_call_id}]: {phase}{detail}{failure}"),
-                );
-                // Lifecycle phases ("begin"/"executing"/"finished"/"cancelled")
-                // are supplementary progress strings, not the UI's terminal
-                // vocabulary ("complete"/"error") — once ToolComplete/ToolError
-                // has set one of those, a later Lifecycle event must not
-                // overwrite it back to a non-terminal phase (the UI's ✓/✗ icon
-                // is keyed on those exact strings).
-                if let Some(tc) = self.find_tool_mut(&tool_call_id, true) {
-                    if tc.phase != "complete" && tc.phase != "error" {
-                        if tc.tool_name == "unknown" {
-                            tc.tool_name = display_tool_name;
-                        }
-                        if private_browser_output {
-                            tc.stream_output.clear();
-                        } else {
-                            tc.stream_output.push_str(&buffered_tokens);
-                        }
-                        tc.phase = phase;
-                        if let Some(s) = summary {
-                            tc.result = Some(s);
-                        }
-                        if let Some(e) = error {
-                            tc.error = Some(e);
-                        }
-                    }
-                } else if !private_browser_output && !buffered_tokens.is_empty() {
-                    self.chat
-                        .unclassified_tool_tokens
-                        .insert(tool_call_id.clone(), buffered_tokens);
-                }
-                self.chat.note_update();
-                // No matching entry: a Lifecycle event with no known Start is
-                // dropped (it carries only supplementary progress info, unlike
-                // Complete/Error's definitive terminal result).
-            }
+                    summary,
+                    error,
+                },
+                phase,
+            ),
             AgentEvent::ToolApprovalRequested { tool_name, .. } => {
                 if self.chat.run_status.phase.is_terminal() {
                     return Ok(());

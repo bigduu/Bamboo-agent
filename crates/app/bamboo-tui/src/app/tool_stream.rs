@@ -42,11 +42,7 @@ impl App {
             // independent UI state survive the reordering.
             tool.tool_name = display_tool_name;
             tool.arguments = arguments;
-            if private_browser_output {
-                tool.stream_output.clear();
-            } else {
-                tool.stream_output.push_str(&buffered_tokens);
-            }
+            tool.apply_buffered_output(private_browser_output, &buffered_tokens);
             if !tool.is_terminal() {
                 tool.phase = "running".to_string();
             }
@@ -68,68 +64,6 @@ impl App {
         }
         self.chat.note_update();
     }
-
-    pub(super) fn on_tool_token(&mut self, tool_call_id: String, content: String) {
-        if self.chat.run_status.phase.is_terminal() {
-            return;
-        }
-        self.chat.run_status.tool_token(tool_call_id.clone());
-        let known_name = self.terminal_tool_name(&tool_call_id).map(str::to_string);
-        let browser_action = self
-            .find_tool_mut(&tool_call_id, false)
-            .and_then(|tool| serde_json::from_str::<serde_json::Value>(&tool.arguments).ok())
-            .and_then(|args| {
-                args.get("action")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            });
-        let known_browser = known_name
-            .as_deref()
-            .is_some_and(is_browser_display_tool_name);
-        let private_download = known_browser && browser_action.as_deref() == Some("download");
-        let unresolved_browser = known_browser && browser_action.is_none();
-        let known_ordinary = known_name
-            .as_deref()
-            .is_some_and(|name| !is_browser_eval_tool_name(name))
-            && !private_download
-            && !unresolved_browser;
-        if known_name.as_deref().is_some_and(is_browser_eval_tool_name) || private_download {
-            self.chat.unclassified_tool_tokens.remove(&tool_call_id);
-            if let Some(tool) = self.find_tool_mut(&tool_call_id, false) {
-                tool.stream_output.clear();
-            }
-        } else if known_name.is_some() && !unresolved_browser {
-            if let Some(tool) = self.find_tool_mut(&tool_call_id, false) {
-                tool.stream_output.push_str(&content);
-            }
-        } else {
-            // A token with no current-round name may belong to a
-            // browser_eval whose ToolStart was delayed or lost. Keep
-            // it outside all rendered cards until a name arrives.
-            self.chat
-                .unclassified_tool_tokens
-                .entry(tool_call_id.clone())
-                .or_default()
-                .push_str(&content);
-        }
-        if self.find_tool_mut(&tool_call_id, false).is_none() {
-            self.begin_next_round_after_tools();
-            self.chat.push_tool(ToolCallDisplay {
-                id: tool_call_id,
-                tool_name: known_name.unwrap_or_else(|| "unknown".to_string()),
-                arguments: String::new(),
-                result: None,
-                stream_output: if known_ordinary {
-                    content
-                } else {
-                    String::new()
-                },
-                error: None,
-                phase: "streaming".to_string(),
-            });
-        }
-        self.chat.note_update();
-    }
 }
 
 impl ChatState {
@@ -137,6 +71,33 @@ impl ChatState {
         let block_id = tool_block_id(self.ensure_current_turn_id(), &tool.id);
         self.register_block(block_id);
         self.current_tool_calls.push(tool);
+    }
+}
+
+struct TerminalToolDisplay {
+    activity_name: String,
+    private_download: bool,
+    unresolved_browser: bool,
+}
+
+impl App {
+    fn terminal_tool_display(&mut self, id: &str) -> Option<TerminalToolDisplay> {
+        if self.chat.run_status.phase.is_terminal()
+            && !self.chat.run_status.tools.iter().any(|tool| tool.id == id)
+        {
+            return None;
+        }
+        let activity_name = self.terminal_tool_name(id).unwrap_or(id).to_owned();
+        // A download needs the recorded browser name. An unclassified
+        // browser action also stays hidden when only the event name is known.
+        let tool = self.find_tool_mut(id, false);
+        let action = tool.as_deref().and_then(ToolCallDisplay::download_action);
+        Some(TerminalToolDisplay {
+            private_download: action == Some(true)
+                && tool.is_some_and(|t| is_browser_display_tool_name(&t.tool_name)),
+            unresolved_browser: action.is_none() && is_browser_display_tool_name(&activity_name),
+            activity_name,
+        })
     }
 }
 
@@ -244,5 +205,187 @@ impl App {
             });
         }
         self.retire_terminal_tool(&id);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveOutput {
+    Text,
+    Evaluation,
+    Download,
+    BrowserWithoutAction,
+}
+
+impl LiveOutput {
+    fn classify(name: &str, tool: Option<&ToolCallDisplay>) -> Self {
+        if is_browser_eval_tool_name(name) {
+            return Self::Evaluation;
+        }
+        if !is_browser_display_tool_name(name) {
+            return Self::Text;
+        }
+        match tool.and_then(ToolCallDisplay::download_action) {
+            Some(true) => Self::Download,
+            Some(false) => Self::Text,
+            None => Self::BrowserWithoutAction,
+        }
+    }
+
+    fn labels(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Evaluation => Some((
+                "Browser page JavaScript activity",
+                "Browser page JavaScript failed",
+            )),
+            Self::Download => Some(("Browser download activity", "Browser download failed")),
+            Self::BrowserWithoutAction => Some(("Browser activity", "Browser action failed")),
+            Self::Text => None,
+        }
+    }
+}
+
+impl ToolCallDisplay {
+    /// Missing or malformed action information must stay distinct from an
+    /// ordinary browser action. Tokens may arrive before ToolStart.
+    fn download_action(&self) -> Option<bool> {
+        let args = serde_json::from_str::<serde_json::Value>(&self.arguments).ok()?;
+        Some(args.get("action")?.as_str()? == "download")
+    }
+
+    fn apply_buffered_output(&mut self, private: bool, buffered: &str) {
+        if private {
+            self.stream_output.clear();
+        } else {
+            self.stream_output.push_str(buffered);
+        }
+    }
+}
+
+impl App {
+    pub(super) fn on_tool_token(&mut self, id: String, content: String) {
+        if self.chat.run_status.phase.is_terminal() {
+            return;
+        }
+        self.chat.run_status.tool_token(id.clone());
+        let name = self.terminal_tool_name(&id).map(str::to_owned);
+        let current = self.find_tool_mut(&id, false);
+        let missing = current.is_none();
+        let output = name
+            .as_deref()
+            .map(|name| LiveOutput::classify(name, current.as_deref()));
+        match output {
+            Some(LiveOutput::Evaluation | LiveOutput::Download) => {
+                if let Some(tool) = current {
+                    tool.stream_output.clear();
+                }
+                self.chat.unclassified_tool_tokens.remove(&id);
+            }
+            Some(LiveOutput::Text) => {
+                if let Some(tool) = current {
+                    tool.stream_output.push_str(&content);
+                }
+            }
+            None | Some(LiveOutput::BrowserWithoutAction) => {
+                // Keep unclassified bytes out of rendered cards until the
+                // name and any required browser action have arrived.
+                self.chat
+                    .unclassified_tool_tokens
+                    .entry(id.clone())
+                    .or_default()
+                    .push_str(&content);
+            }
+        }
+        if missing {
+            self.begin_next_round_after_tools();
+            self.chat.push_tool(ToolCallDisplay {
+                id,
+                tool_name: name.unwrap_or_else(|| "unknown".to_string()),
+                arguments: String::new(),
+                result: None,
+                stream_output: if output == Some(LiveOutput::Text) {
+                    content
+                } else {
+                    String::new()
+                },
+                error: None,
+                phase: "streaming".to_string(),
+            });
+        }
+        self.chat.note_update();
+    }
+
+    pub(super) fn on_tool_lifecycle(&mut self, mut progress: RunToolStatus, phase: String) {
+        let output = LiveOutput::classify(
+            &progress.name,
+            self.find_tool_mut(&progress.id, false).as_deref(),
+        );
+        progress.name = tool_name_for_display(&progress.name);
+        if let Some((summary, error)) = output.labels() {
+            progress.summary = progress.summary.map(|_| summary.into());
+            progress.error = progress.error.map(|_| error.into());
+        }
+        if !self.chat.run_status.tool_lifecycle(&progress) {
+            return;
+        }
+        let RunToolStatus {
+            id,
+            name,
+            elapsed_ms,
+            summary,
+            error,
+            ..
+        } = progress;
+        // Only an eval identity can narrow the output policy. An ordinary
+        // lifecycle frame cannot authorize printing a later raw payload.
+        if output == LiveOutput::Evaluation {
+            self.chat.live_tool_names.insert(id.clone(), name.clone());
+        } else if self
+            .chat
+            .live_tool_names
+            .get(&id)
+            .is_some_and(|known| known != &name)
+        {
+            self.chat.live_tool_names.remove(&id);
+        }
+        let buffered = self
+            .chat
+            .unclassified_tool_tokens
+            .remove(&id)
+            .unwrap_or_default();
+        let detail = elapsed_ms
+            .map(|ms| format!(" ({ms}ms)"))
+            .unwrap_or_default();
+        let failure = error
+            .as_deref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        self.record_activity(
+            ActivityKind::Tool,
+            if error.is_some() {
+                NoticeLevel::Error
+            } else {
+                NoticeLevel::Info
+            },
+            format!("Tool {name} [{id}]: {phase}{detail}{failure}"),
+        );
+        if let Some(tool) = self.find_tool_mut(&id, true) {
+            // Supplementary phases must not change a terminal card's icon.
+            if !tool.is_terminal() {
+                if tool.tool_name == "unknown" {
+                    tool.tool_name = name;
+                }
+                tool.apply_buffered_output(output != LiveOutput::Text, &buffered);
+                tool.phase = phase;
+                if summary.is_some() {
+                    tool.result = summary;
+                }
+                if error.is_some() {
+                    tool.error = error;
+                }
+            }
+        } else if output == LiveOutput::Text && !buffered.is_empty() {
+            self.chat.unclassified_tool_tokens.insert(id, buffered);
+        }
+        self.chat.note_update();
     }
 }
