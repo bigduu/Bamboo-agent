@@ -68,16 +68,7 @@ impl App {
             ),
             Err(error) => self.notify(NoticeLevel::Error, format!("Delete failed: {error}")),
         }
-        let reload_origin_picker = succeeded
-            && session_picker_epoch.is_some_and(|epoch| {
-                self.session_picker.as_ref().is_some_and(|picker| {
-                    picker.epoch == epoch && matches!(picker.mode, SessionPickerMode::Browse)
-                })
-            });
-        if reload_origin_picker {
-            self.reload_session_picker();
-        }
-        self.load_tab_data();
+        self.refresh_after_session_action(succeeded, session_picker_epoch);
     }
 
     pub(super) fn on_chat_started(&mut self, turn_id: String, r: Loaded<ChatStart>) {

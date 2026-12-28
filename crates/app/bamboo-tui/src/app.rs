@@ -46,11 +46,14 @@ mod chat_stream;
 mod child_stream;
 mod permission_results;
 mod picker_input;
-use picker_input::{navigation_delta, picker_selection, FilterEdit};
 mod question_results;
 mod session_browsing;
 mod session_results;
+mod tab_results;
 mod tool_stream;
+
+use picker_input::{navigation_delta, picker_selection, FilterEdit};
+use tab_results::finish_load;
 
 #[cfg(test)]
 mod action_keymap_integration_tests;
@@ -6295,81 +6298,31 @@ impl App {
             AppEvent::WorkspaceAction(action) => self.handle_workspace_action(action),
             AppEvent::SessionsLoaded {
                 observation_epoch,
-                result: r,
-            } => {
-                if observation_epoch < self.sessions.summary_observation_epoch {
-                    return Ok(());
-                }
-                self.sessions.summary_observation_epoch = observation_epoch;
-                self.sessions.loading = false;
-                self.sessions.loop_lookup = None;
-                match r {
-                    Ok(envelope) => {
-                        self.observe_cached_summaries(&envelope.sessions, observation_epoch);
-                        let selected = self
-                            .sessions
-                            .selected
-                            .min(envelope.sessions.len().saturating_sub(1));
-                        self.sessions.select(selected);
-                        self.sessions.total = envelope.total;
-                        self.sessions.offset = envelope.offset;
-                        self.sessions.page_limit = envelope.limit;
-                        self.sessions.next_offset = envelope.next_offset;
-                        self.sessions.sessions = envelope.sessions;
-                        self.sessions.error = None;
-                    }
-                    Err(e) => self.sessions.error = Some(e),
-                }
-            }
+                result,
+            } => self.on_sessions_loaded(observation_epoch, result),
             AppEvent::SelectedSessionLoopStatusLoaded {
                 generation,
                 session_id,
                 result,
-            } => {
-                if generation == self.sessions.loop_status_generation
-                    && matches!(
-                        self.selected_session_loop_lookup(),
-                        Some(lookup)
-                            if lookup.session_id == session_id
-                                && matches!(lookup.status, SessionListLoopStatus::Loading)
-                    )
-                {
-                    self.sessions.loop_lookup = Some(SessionLoopLookup {
-                        session_id,
-                        status: match result {
-                            Ok(preview) => SessionListLoopStatus::Available(preview),
-                            Err(()) => SessionListLoopStatus::Unavailable,
-                        },
-                    });
+            } => self.on_selected_session_loop_status_loaded(generation, session_id, result),
+            AppEvent::McpServersLoaded(result) => {
+                let tab = &mut self.mcp;
+                if let Some(servers) = finish_load(&mut tab.loading, &mut tab.error, result) {
+                    tab.selected = tab.selected.min(servers.len().saturating_sub(1));
+                    tab.servers = servers;
                 }
             }
-            AppEvent::McpServersLoaded(r) => {
-                self.mcp.loading = false;
-                match r {
-                    Ok(s) => {
-                        self.mcp.selected = self.mcp.selected.min(s.len().saturating_sub(1));
-                        self.mcp.servers = s;
-                        self.mcp.error = None;
-                    }
-                    Err(e) => self.mcp.error = Some(e),
-                }
-            }
-            AppEvent::McpToolsLoaded(r) => {
-                self.mcp.loading = false;
-                match r {
-                    Ok(t) => {
-                        self.mcp.tools = t;
-                        self.mcp.error = None;
-                    }
-                    Err(e) => self.mcp.error = Some(e),
+            AppEvent::McpToolsLoaded(result) => {
+                let tab = &mut self.mcp;
+                if let Some(tools) = finish_load(&mut tab.loading, &mut tab.error, result) {
+                    tab.tools = tools;
                 }
             }
             AppEvent::SchedulesLoaded { generation, result } => {
-                if self.schedules.loading && self.schedules.catalog_generation == generation {
-                    self.schedules.loading = false;
-                    match result {
-                        Ok(schedules) => self.schedules.install_catalog(schedules),
-                        Err(error) => self.schedules.error = Some(error),
+                let tab = &mut self.schedules;
+                if tab.loading && tab.catalog_generation == generation {
+                    if let Some(schedules) = finish_load(&mut tab.loading, &mut tab.error, result) {
+                        tab.install_catalog(schedules);
                     }
                 }
             }
@@ -6401,24 +6354,16 @@ impl App {
             } => {
                 self.finish_schedule_prompt(generation, schedule_id, result);
             }
-            AppEvent::SkillsLoaded(r) => {
-                self.skills.loading = false;
-                match r {
-                    Ok(s) => {
-                        self.skills.skills = s;
-                        self.skills.error = None;
-                    }
-                    Err(e) => self.skills.error = Some(e),
+            AppEvent::SkillsLoaded(result) => {
+                let tab = &mut self.skills;
+                if let Some(skills) = finish_load(&mut tab.loading, &mut tab.error, result) {
+                    tab.skills = skills;
                 }
             }
-            AppEvent::ConfigLoaded(r) => {
-                self.config.loading = false;
-                match r {
-                    Ok(c) => {
-                        self.config.config = Some(c);
-                        self.config.error = None;
-                    }
-                    Err(e) => self.config.error = Some(e),
+            AppEvent::ConfigLoaded(result) => {
+                let tab = &mut self.config;
+                if let Some(config) = finish_load(&mut tab.loading, &mut tab.error, result) {
+                    tab.config = Some(config);
                 }
             }
             AppEvent::PermissionPolicyLoaded { epoch, result } => {
@@ -6473,80 +6418,26 @@ impl App {
                 schedule_id,
                 result,
             } => {
-                if let Some(pane) = self
-                    .schedule_runs
-                    .as_mut()
-                    .filter(|pane| pane.request_id == request_id && pane.schedule_id == schedule_id)
-                {
-                    if std::mem::take(&mut pane.refreshing) {
-                        match result {
-                            Ok(runs) => pane.install_refreshed_runs(runs),
-                            Err(error) => pane.refresh_error = Some(error),
-                        }
-                    } else if matches!(pane.content, ScheduleRunsContent::Loading) {
-                        pane.content =
-                            result.map_or_else(ScheduleRows::Failed, ScheduleRows::Loaded);
-                    }
-                    if !self.schedule_run_session_is_opening() {
-                        self.cancel_schedule_run_session_open();
-                    }
-                }
+                self.update_schedule_runs(request_id, &schedule_id, |pane| pane.finish_load(result))
             }
             AppEvent::ScheduleRunCancellationFinished {
                 request_id,
                 schedule_id,
                 run_id,
                 result,
-            } => {
-                if let Some(pane) = self
-                    .schedule_runs
-                    .as_mut()
-                    .filter(|pane| pane.request_id == request_id && pane.schedule_id == schedule_id)
-                {
-                    pane.finish_cancellation(run_id, result);
-                    if !self.schedule_run_session_is_opening() {
-                        self.cancel_schedule_run_session_open();
-                    }
-                }
-            }
+            } => self.update_schedule_runs(request_id, &schedule_id, |pane| {
+                pane.finish_cancellation(run_id, result)
+            }),
             AppEvent::ScheduleSessionsLoaded {
                 request_id,
                 schedule_id,
                 result,
-            } => {
-                if let Some(pane) = self.schedule_sessions.as_mut().filter(|pane| {
-                    pane.request_id == request_id
-                        && pane.schedule_id == schedule_id
-                        && matches!(pane.content, ScheduleSessionsContent::Loading)
-                }) {
-                    self.schedule_sessions_task = None;
-                    pane.content = result.map_or_else(ScheduleRows::Failed, ScheduleRows::Loaded);
-                }
-            }
+            } => self.on_schedule_sessions_loaded(request_id, &schedule_id, result),
             AppEvent::ActionDone {
                 outcome,
                 reload_tab,
                 session_picker_epoch,
-            } => {
-                let succeeded = outcome.is_ok();
-                match outcome {
-                    Ok(msg) => self.notify(NoticeLevel::Info, msg),
-                    Err(msg) => self.notify(NoticeLevel::Error, msg),
-                }
-                if reload_tab {
-                    let reload_origin_picker = succeeded
-                        && session_picker_epoch.is_some_and(|epoch| {
-                            self.session_picker.as_ref().is_some_and(|picker| {
-                                picker.epoch == epoch
-                                    && matches!(picker.mode, SessionPickerMode::Browse)
-                            })
-                        });
-                    if reload_origin_picker {
-                        self.reload_session_picker();
-                    }
-                    self.load_tab_data();
-                }
-            }
+            } => self.on_action_done(outcome, reload_tab, session_picker_epoch),
             AppEvent::SessionDeleted {
                 session_id,
                 result,
@@ -6555,16 +6446,7 @@ impl App {
             AppEvent::ScheduleDeleted {
                 schedule_id,
                 result,
-            } => {
-                if self.deleting_schedule_id.as_deref() == Some(schedule_id.as_str()) {
-                    self.deleting_schedule_id = None;
-                }
-                match result {
-                    Ok(()) => self.notify(NoticeLevel::Info, "Schedule deleted"),
-                    Err(error) => self.notify(NoticeLevel::Error, error),
-                }
-                self.load_tab_data();
-            }
+            } => self.on_schedule_deleted(&schedule_id, result),
             AppEvent::ChatStarted {
                 context_id: _,
                 turn_id,
@@ -6669,31 +6551,7 @@ impl App {
                 session_id,
                 plan_revision,
                 result,
-            } => {
-                if epoch != self.task_plan_epoch
-                    || self.chat.session_id.as_deref() != Some(session_id.as_str())
-                {
-                    return Ok(());
-                }
-                self.task_plan_task = None;
-                match result {
-                    Ok((tasks, plan_mode)) => {
-                        self.chat.task_progress.install_snapshot(&session_id, tasks);
-                        if self.chat.run_status.plan_revision == plan_revision {
-                            self.chat.plan_mode = plan_mode.is_some();
-                            self.chat.run_status.restore_plan(plan_mode);
-                        }
-                    }
-                    Err(error) => {
-                        self.chat
-                            .task_progress
-                            .fail_refresh(&session_id, error.clone());
-                        if self.task_plan.is_some() {
-                            self.status_message = format!("Task/plan refresh failed: {error}");
-                        }
-                    }
-                }
-            }
+            } => self.on_task_plan_snapshot_loaded(epoch, session_id, plan_revision, result),
             AppEvent::BackgroundSessionStatusesLoaded {
                 epoch,
                 observation_epoch,
