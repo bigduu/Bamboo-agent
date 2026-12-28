@@ -565,6 +565,8 @@ The flag enables delegation guidance. Dispatch still depends on the model, avail
 
 A new default Worker can consider one further branch on its first decision when `SubAgent.create` is callable. Explicitly authorize the scope and budget in its assignment. The branch should justify a separate, verifiable result while the Worker does its own work in parallel. The Host checks capacity and depth. A named local profile such as `explorer` remains a leaf.
 
+When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
+
 ##### Continue in the same session
 
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
