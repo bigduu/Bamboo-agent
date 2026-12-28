@@ -1,7 +1,7 @@
 //! Core agent execution spawning logic.
 //!
 //! Provides [`spawn_session_execution`] which handles the full lifecycle of a
-//! background agent run: spawn task → execute → finalize runner → persist session.
+//! background agent run: spawn task → execute → persist session → finalize runner.
 
 use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeSet, HashMap};
@@ -671,6 +671,56 @@ impl SessionExecutionReservation {
         }
     }
 
+    async fn report_and_abandon(self, tx: &mpsc::Sender<AgentEvent>, message: String) {
+        let _ = tx.send(AgentEvent::Error { message }).await;
+        self.abandon().await;
+    }
+
+    // Only after ensure_registered succeeds may a failure abandon this run.
+    // Admission and execution must use the very same bound persistence view.
+    async fn admit_execution(
+        &mut self,
+        agent: &Agent,
+        session: &mut Session,
+    ) -> Result<
+        (
+            Option<crate::session_activation::SessionRunOwnership>,
+            Arc<dyn bamboo_domain::RuntimeSessionPersistence>,
+        ),
+        String,
+    > {
+        if self.root_actor.is_none() && agent.persistence().root_actor_execution_required(session) {
+            let message = "Root execution route requires a bound Actor writer and event handoff";
+            tracing::warn!(session_id = %self.session_id, "{message}");
+            return Err(message.into());
+        }
+        self.bind_execution_persistence(agent, session)
+            .map_err(|error| error.to_string())?;
+        let ownership = match &self.activation {
+            SessionExecutionActivationOwnership::Registered(run) => Some(run.ownership()),
+            _ => None,
+        };
+        let persistence = self
+            .execution_persistence()
+            .unwrap_or_else(|| agent.persistence().clone());
+        if let (Some(router), Some(owner)) = (agent.activation_router(), ownership.as_ref()) {
+            if !router.bind_run_lifetime(owner, session).await {
+                return Err("registered run Session lifetime differs".into());
+            }
+        }
+        boxed_for_debug(|| {
+            crate::runtime::counted_loop::admit_registered(
+                session,
+                ownership.as_ref(),
+                agent.activation_router(),
+                persistence.as_ref(),
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok((ownership, persistence))
+    }
+
     /// Release this exact runner/router reservation before a failed startup is
     /// reported as retryable. The cleanup owns its state in a detached task so
     /// cancellation of this explicit wait cannot strand either ownership plane.
@@ -1227,6 +1277,31 @@ pub struct SessionExecutionOutcome {
     pub error: Option<String>,
 }
 
+// Persist a real status before the completion hook and history save. A
+// successful wait is still resumable and must not expose a final answer.
+fn record_run_status(session: &mut Session, result: &Result<(), AgentError>) -> bool {
+    let suspended = result.is_ok() && session.has_runtime_wait();
+    match result {
+        Ok(()) => {
+            session.set_last_run_status(if suspended { "suspended" } else { "completed" });
+            session.clear_last_run_error();
+        }
+        Err(error) => {
+            session.set_last_run_status(if error.is_cancelled() {
+                "cancelled"
+            } else {
+                "error"
+            });
+            session.set_last_run_error(error.to_string());
+        }
+    }
+    session.synchronize_terminal_runtime_status();
+    if result.is_err() || suspended {
+        session.root_final_message_candidate = None;
+    }
+    suspended
+}
+
 impl SessionExecutionOutcome {
     fn from_result(result: &Result<(), AgentError>) -> Self {
         match result {
@@ -1246,7 +1321,7 @@ impl SessionExecutionOutcome {
 
 /// Optional post-execution hook for [`spawn_session_execution`].
 ///
-/// Invoked after the runner is finalized but **before** the session is
+/// Invoked after status mapping but **before** the session is
 /// persisted, so a caller can record bespoke terminal bookkeeping (e.g. a
 /// scheduled-run status) and/or append a closing message that is then saved
 /// with the session. Receives the execution outcome plus a mutable handle to
@@ -1499,8 +1574,7 @@ pub fn spawn_session_execution_with_title_generation(
     upstream_retry: bamboo_llm::retry::UpstreamRetry,
     title_context: Option<Arc<dyn AgentSessionContext>>,
 ) {
-    let span_session_id = args.session_id.clone();
-    let session_span = tracing::info_span!("agent_execution", session_id = %span_session_id);
+    let session_span = tracing::info_span!("agent_execution", session_id = %args.session_id);
     let is_root = args.session.kind == bamboo_domain::SessionKind::Root;
     let mut outer = if is_root {
         match args
@@ -1515,13 +1589,9 @@ pub fn spawn_session_execution_with_title_generation(
                 // This new run cannot pass an obsolete/duplicate reset handoff.
                 // Abandon only its exact existing reservation; no other work.
                 tokio::spawn(async move {
-                    let _ = args
-                        .mpsc_tx
-                        .send(AgentEvent::Error {
-                            message: error.to_string(),
-                        })
+                    args.execution_reservation
+                        .report_and_abandon(&args.mpsc_tx, error.to_string())
                         .await;
-                    args.execution_reservation.abandon().await;
                 });
                 return;
             }
@@ -1621,66 +1691,13 @@ pub fn spawn_session_execution_with_title_generation(
                 );
                 return;
             }
-            if execution_reservation.root_actor.is_none()
-                && agent.persistence().root_actor_execution_required(&session)
-            {
-                let message =
-                    "Root execution route requires a bound Actor writer and event handoff";
-                tracing::warn!(%session_id, "{message}");
-                let _ = mpsc_tx
-                    .send(AgentEvent::Error {
-                        message: message.into(),
-                    })
-                    .await;
-                execution_reservation.abandon().await;
-                return;
-            }
-            // Bind before disarming: every pre-spawn and runtime checkpoint
-            // uses one private view, and binding failure abandons this runner.
-            if let Err(error) = execution_reservation.bind_execution_persistence(&agent, &session) {
-                let _ = mpsc_tx
-                    .send(AgentEvent::Error {
-                        message: error.to_string(),
-                    })
-                    .await;
-                execution_reservation.abandon().await;
-                return;
-            }
-            let ownership = match &execution_reservation.activation {
-                SessionExecutionActivationOwnership::Registered(run) => Some(run.ownership()),
-                _ => None,
-            };
-            let admission_persistence = execution_reservation
-                .execution_persistence()
-                .unwrap_or_else(|| agent.persistence().clone());
-            if let (Some(router), Some(ownership)) = (agent.activation_router(), ownership.as_ref())
-            {
-                if !router.bind_run_lifetime(ownership, &session).await {
-                    let _ = mpsc_tx
-                        .send(AgentEvent::Error {
-                            message: "registered run Session lifetime differs".into(),
-                        })
-                        .await;
-                    execution_reservation.abandon().await;
+            let (ownership, admission_persistence) = match execution_reservation.admit_execution(&agent, &mut session).await {
+                Ok(bound) => bound,
+                Err(message) => {
+                    execution_reservation.report_and_abandon(&mpsc_tx, message).await;
                     return;
                 }
-            }
-            if let Err(error) = boxed_for_debug(|| crate::runtime::counted_loop::admit_registered(
-                &mut session,
-                ownership.as_ref(),
-                agent.activation_router(),
-                admission_persistence.as_ref(),
-            ))
-            .await
-            {
-                let _ = mpsc_tx
-                    .send(AgentEvent::Error {
-                        message: error.to_string(),
-                    })
-                    .await;
-                execution_reservation.abandon().await;
-                return;
-            }
+            };
             let ordinary_resources = match (
                 ordinary_join,
                 agent.activation_router(),
@@ -1727,10 +1744,7 @@ pub fn spawn_session_execution_with_title_generation(
             } else {
                 false
             };
-            let persistence = execution_reservation
-                .execution_persistence()
-                .unwrap_or_else(|| agent.persistence().clone());
-            let agent = Arc::new(agent.with_execution_persistence(persistence));
+            let agent = Arc::new(agent.with_execution_persistence(admission_persistence));
             let activation_run_id = execution_reservation.run_id().to_string();
             if session.kind == bamboo_agent_core::SessionKind::Child {
                 // Non-HTTP resumed Child entrypoints need the same retained
@@ -1740,12 +1754,7 @@ pub fn spawn_session_execution_with_title_generation(
                     .arm_child_host_startup_inner(&agent, &session, sessions_cache.clone(), None)
                     .await
                 {
-                    let _ = mpsc_tx
-                        .send(AgentEvent::Error {
-                            message: error.to_string(),
-                        })
-                        .await;
-                    execution_reservation.abandon().await;
+                    execution_reservation.report_and_abandon(&mpsc_tx, error.to_string()).await;
                     return;
                 }
                 if let Err(error) = agent
@@ -1767,7 +1776,10 @@ pub fn spawn_session_execution_with_title_generation(
                 session.set_host_run_id(&activation_run_id);
                 session.set_last_run_status("running");
             }
-            let prior_message_ids = session.messages.iter().map(|m| m.id.clone()).collect();
+            let run = ExecutionRun {
+                id: activation_run_id,
+                prior_message_ids: session.messages.iter().map(|m| m.id.clone()).collect(),
+            };
             session.root_final_message_candidate = None;
             let cancel_token = execution_reservation.cancel_token().clone();
 
@@ -1780,7 +1792,7 @@ pub fn spawn_session_execution_with_title_generation(
                 match (agent.managed_work_runtime(), work_completion.as_ref()) {
                     (Some(runtime), Some(_)) => {
                         match boxed_for_debug(|| runtime
-                            .admit(&agent, &mut session, &activation_run_id, &model_roster))
+                            .admit(&agent, &mut session, &run.id, &model_roster))
                             .await
                         {
                             Ok(work) => (Some(work), None),
@@ -1890,7 +1902,7 @@ pub fn spawn_session_execution_with_title_generation(
                     .read()
                     .await
                     .get(&session_id)
-                    .filter(|runner| runner.run_id == activation_run_id)
+                    .filter(|runner| runner.run_id == run.id)
                     .map(|runner| Arc::clone(&runner.visible_messages))
             } else {
                 None
@@ -1909,7 +1921,7 @@ pub fn spawn_session_execution_with_title_generation(
                 .and_then(|runtime| runtime.round.last_round_id.clone());
             let result = {
                 use futures::FutureExt;
-                let run = async {
+                let execution_future = async {
                     if let Some(error) = startup_error.or(work_error) {
                         return Err(error);
                     }
@@ -1950,7 +1962,7 @@ pub fn spawn_session_execution_with_title_generation(
                         None => execution.await,
                     }
                 };
-                match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                match std::panic::AssertUnwindSafe(execution_future).catch_unwind().await {
                     Ok(result) => result,
                     Err(panic) => {
                         if let Some(work) = &work {
@@ -2014,49 +2026,10 @@ pub fn spawn_session_execution_with_title_generation(
 
             #[cfg(feature = "test-utils")]
             if result.is_ok() {
-                crate::test_utils::apply_checkpoint_fixture(&mut session, &activation_run_id).await;
+                crate::test_utils::apply_checkpoint_fixture(&mut session, &run.id).await;
             }
 
-            // Record the terminal run status on the session BEFORE persisting so
-            // the session summary reports a real `last_run_status`. Top-level
-            // sessions otherwise never set it, so summaries show
-            // `last_run_status: null`; the frontend then cannot confirm the run
-            // finished and falls back on a ~5s optimistic-settle window, leaving
-            // a phantom "thinking" indicator after the reply is already done
-            // (notably on a session's first turn). Same Ok/cancelled/error
-            // mapping `status_from_execution_result` applies to the runner.
-            //
-            // A suspended run also returns `Ok(())` but is NOT terminal: it
-            // stamped `runtime.suspend_reason` (awaiting_clarification /
-            // waiting_for_children / waiting_for_bash / awaiting_parent_approval)
-            // and will resume later (which removes the reason — see respond.rs /
-            // child_completion_coordinator). Mark it "suspended" rather than
-            // "completed" so a session waiting on the user or on children isn't
-            // reported as finished (mirrors the child path in `sdk::spawn`).
-            let suspended_non_terminal = result.is_ok() && session.has_runtime_wait();
-            match &result {
-                Ok(()) if suspended_non_terminal => {
-                    session.set_last_run_status("suspended");
-                    session.clear_last_run_error();
-                }
-                Ok(()) => {
-                    session.set_last_run_status("completed");
-                    session.clear_last_run_error();
-                }
-                Err(error) if error.is_cancelled() => {
-                    session.set_last_run_status("cancelled");
-                    session.set_last_run_error(error.to_string());
-                }
-                Err(error) => {
-                    session.set_last_run_status("error");
-                    session.set_last_run_error(error.to_string());
-                }
-            }
-
-            session.synchronize_terminal_runtime_status();
-            if result.is_err() || suspended_non_terminal {
-                session.root_final_message_candidate = None;
-            }
+            let suspended_non_terminal = record_run_status(&mut session, &result);
 
             // Bespoke terminal bookkeeping (e.g. a scheduled-run status) runs
             // here — before persistence — so any closing message the hook
@@ -2071,65 +2044,7 @@ pub fn spawn_session_execution_with_title_generation(
             let executed_admitted_generation = session
                 .session_inbox_admission()
                 .map_or(0, |state| state.last_admitted_sequence);
-            let legacy_migration =
-                crate::runtime::runner::state_bridge::migrate_legacy_pending_only(
-                    &mut session,
-                    Some(agent.storage()),
-                    Some(agent.persistence()),
-                    agent.session_inbox(),
-                )
-                .await;
-            let pending_boundary_generation = session
-                .session_inbox_admission()
-                .and_then(|state| state.pending_activation_generation());
-            let pending_generation = match (
-                pending_boundary_generation,
-                legacy_migration.highest_generation,
-            ) {
-                (Some(left), Some(right)) => Some(left.max(right)),
-                (left, right) => left.or(right),
-            };
-            if let (Some(generation), Some(router)) =
-                (pending_generation, agent.activation_router())
-            {
-                let activation_ready = if let Some(inbox) = agent.session_inbox() {
-                    match inbox
-                        .mark_activation_eligible(
-                            &session_id,
-                            generation,
-                            bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
-                        )
-                        .await
-                    {
-                        Ok(()) => true,
-                        Err(error) => {
-                            tracing::error!(
-                                session_id = %session_id,
-                                %error,
-                                "failed to persist unadmitted SessionInbox activation watermark"
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-                if activation_ready {
-                    if let Err(error) = bamboo_domain::SessionActivationPort::request_activation(
-                        router.as_ref(),
-                        &session_id,
-                        generation,
-                    )
-                    .await
-                    {
-                        tracing::error!(
-                            session_id = %session_id,
-                            %error,
-                            "failed to hand unadmitted SessionInbox generation to activation router"
-                        );
-                    }
-                }
-            }
+            request_successor(&agent, &mut session, &session_id).await;
 
             // Close the save→terminal race before the final persistence write:
             // a delivery from this point onward is coalesced for a successor
@@ -2143,8 +2058,8 @@ pub fn spawn_session_execution_with_title_generation(
             // an authoritative title writer).
             super::child_completion::ChildCompletionSource::prepare(
                 &mut session,
-                &activation_run_id,
-                &prior_message_ids,
+                &run.id,
+                &run.prior_message_ids,
             );
             let saved = save_finalized_runtime_with_inherited_child_wait(
                 agent.persistence().as_ref(),
@@ -2207,7 +2122,7 @@ pub fn spawn_session_execution_with_title_generation(
             finalize_runner_exact_with_usage(
                 &runners,
                 &session_id,
-                &activation_run_id,
+                &run.id,
                 &result,
                 Some(usage),
                 suspended_non_terminal,
@@ -2286,20 +2201,7 @@ pub fn spawn_session_execution_with_title_generation(
                     && is_root
                     && !managed_root
                     && session.authority_identity.is_ordinary()
-                    && !session.title_generated
-                    && crate::title_gen::latest_title_input_is_human(&session)
-                    && session
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|message| message.role == Role::Assistant)
-                        .is_some_and(|message| {
-                            !prior_message_ids.contains(&message.id)
-                                && message.phase == Some(MessagePhase::FinalAnswer)
-                                && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-                                && !message.compressed
-                                && !message.content.trim().is_empty()
-                        })
+                    && run.has_title_evidence(&session)
             });
             publish_final_session_cache(&sessions_cache, session, root_actor_bound, &saved);
             if let Some(context) = title_context {
@@ -2361,6 +2263,81 @@ pub fn spawn_session_execution_with_title_generation(
 }
 
 // Keep the final writer and its rejection path directly regression-testable.
+// The selected output, completion and title evidence all belong to one
+// reservation, even if a newer run has since taken over the runner slot.
+struct ExecutionRun {
+    id: String,
+    prior_message_ids: std::collections::HashSet<String>,
+}
+
+impl ExecutionRun {
+    fn has_title_evidence(&self, session: &Session) -> bool {
+        !session.title_generated
+            && crate::title_gen::latest_title_input_is_human(session)
+            && session
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::Assistant)
+                .is_some_and(|message| {
+                    !self.prior_message_ids.contains(&message.id)
+                        && message.phase == Some(MessagePhase::FinalAnswer)
+                        && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                        && !message.compressed
+                        && !message.content.trim().is_empty()
+                })
+    }
+}
+
+pub(crate) async fn request_successor(
+    agent: &crate::Agent,
+    session: &mut Session,
+    session_id: &str,
+) {
+    // Rolling-upgrade producers may have written the legacy queue after the
+    // final provider boundary. Move those values into the durable typed
+    // inbox, but deliberately do not claim/ack them in terminal cleanup:
+    // they have not been presented to reasoning and require a successor.
+    let legacy_migration = crate::runtime::runner::state_bridge::migrate_legacy_pending_only(
+        session,
+        Some(agent.storage()),
+        Some(agent.persistence()),
+        agent.session_inbox(),
+    )
+    .await;
+    let pending_boundary_generation = session
+        .session_inbox_admission()
+        .and_then(|state| state.pending_activation_generation());
+
+    let pending_generation = pending_boundary_generation.max(legacy_migration.highest_generation);
+    let (Some(generation), Some(router)) = (pending_generation, agent.activation_router()) else {
+        return;
+    };
+    let Some(inbox) = agent.session_inbox() else {
+        return;
+    };
+    if let Err(error) = inbox
+        .mark_activation_eligible(
+            session_id,
+            generation,
+            bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
+        )
+        .await
+    {
+        tracing::error!(%session_id, %error, "failed to persist unadmitted SessionInbox activation watermark");
+        return;
+    }
+    if let Err(error) = bamboo_domain::SessionActivationPort::request_activation(
+        router.as_ref(),
+        session_id,
+        generation,
+    )
+    .await
+    {
+        tracing::error!(%session_id, %error, "failed to hand unadmitted SessionInbox generation to activation router");
+    }
+}
+
 async fn save_finalized_runtime_with_inherited_child_wait(
     persistence: &dyn bamboo_domain::RuntimeSessionPersistence,
     session: &mut Session,

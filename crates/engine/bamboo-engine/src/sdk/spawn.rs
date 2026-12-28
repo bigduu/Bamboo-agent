@@ -804,7 +804,12 @@ async fn run_child_spawn_inner(
             .session_inbox_admission()
             .map_or(0, |state| state.last_admitted_sequence);
 
-        terminal::request_successor(&agent, &mut session, &session_id_clone).await;
+        crate::runtime::execution::agent_spawn::request_successor(
+            &agent,
+            &mut session,
+            &session_id_clone,
+        )
+        .await;
 
         // Install the live publication owner before the durable terminal
         // source can be observed by the watchdog.

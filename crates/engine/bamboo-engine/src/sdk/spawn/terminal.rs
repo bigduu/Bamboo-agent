@@ -116,68 +116,6 @@ fn classify(
     }
 }
 
-pub(super) async fn request_successor(
-    agent: &crate::Agent,
-    session: &mut Session,
-    session_id: &str,
-) {
-    // Rolling-upgrade producers may have written the legacy queue after the
-    // final provider boundary. Move those values into the durable typed
-    // inbox, but deliberately do not claim/ack them in terminal cleanup:
-    // they have not been presented to reasoning and require a successor.
-    let legacy_migration = crate::runtime::runner::state_bridge::migrate_legacy_pending_only(
-        session,
-        Some(agent.storage()),
-        Some(agent.persistence()),
-        agent.session_inbox(),
-    )
-    .await;
-    let pending_boundary_generation = session
-        .session_inbox_admission()
-        .and_then(|state| state.pending_activation_generation());
-
-    let pending_generation = pending_boundary_generation.max(legacy_migration.highest_generation);
-    if let (Some(generation), Some(router)) = (pending_generation, agent.activation_router()) {
-        let activation_ready = if let Some(inbox) = agent.session_inbox() {
-            match inbox
-                .mark_activation_eligible(
-                    session_id,
-                    generation,
-                    bamboo_domain::SessionActivationPolicy::InterruptSpecificWait,
-                )
-                .await
-            {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::error!(
-                        session_id = %session_id,
-                        %error,
-                        "failed to persist unadmitted SessionInbox activation watermark"
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        if activation_ready {
-            if let Err(error) = bamboo_domain::SessionActivationPort::request_activation(
-                router.as_ref(),
-                session_id,
-                generation,
-            )
-            .await
-            {
-                tracing::error!(
-                    session_id = %session_id,
-                    %error,
-                    "failed to hand unadmitted SessionInbox generation to activation router"
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
