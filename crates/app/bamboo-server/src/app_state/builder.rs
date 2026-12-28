@@ -11,6 +11,7 @@ use crate::handlers::agent::plugin::HeadlessDiscovery;
 use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
 use crate::tools::OptionalSubagentModelResolver;
 use bamboo_agent_core::storage::Storage;
+use bamboo_llm::ProviderRegistry;
 #[cfg(not(test))]
 use bamboo_memory::memory_store::{resolve_jiandu_data_root, BAMBOO_JIANDU_DATA_DIR_ENV};
 use bamboo_plugin_protocol::{NoopToolEventPublisher, ToolEventPublisher};
@@ -94,6 +95,22 @@ fn default_app_state_memory_store(
     }
 }
 
+async fn load_provider_registry(
+    config: &Config,
+    data_dir: &std::path::Path,
+) -> Arc<ProviderRegistry> {
+    let registry = match ProviderRegistry::from_config(config, data_dir.to_owned()).await {
+        Ok(registry) => registry,
+        Err(e) => {
+            tracing::error!("Failed to create provider registry: {}", e);
+            ProviderRegistry::from_config(&Config::default(), data_dir.to_owned())
+                .await
+                .expect("Cannot create even an empty provider registry")
+        }
+    };
+    Arc::new(registry)
+}
+
 async fn reconcile_startup_metrics(
     store: &SessionStoreV2,
     metrics: &MetricsService,
@@ -133,7 +150,7 @@ struct HostInputs {
     config: Config,
     provider: Arc<dyn LLMProvider>,
     boot_provider_handle_available: bool,
-    boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
+    boot_provider_registry: Option<Arc<ProviderRegistry>>,
     config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
     tool_event_publisher: Arc<dyn ToolEventPublisher>,
     memory_store: bamboo_memory::memory_store::MemoryStore,
@@ -336,22 +353,7 @@ impl AppState {
             super::config_runtime::warn_plugin_trust_enforcement_off();
         }
 
-        let provider_registry =
-            match bamboo_llm::ProviderRegistry::from_config(&config, bamboo_home_dir.clone()).await
-            {
-                Ok(registry) => Arc::new(registry),
-                Err(e) => {
-                    tracing::error!("Failed to create provider registry: {}", e);
-                    Arc::new(
-                        bamboo_llm::ProviderRegistry::from_config(
-                            &Config::default(),
-                            bamboo_home_dir.clone(),
-                        )
-                        .await
-                        .expect("Cannot create even an empty provider registry"),
-                    )
-                }
-            };
+        let provider_registry = load_provider_registry(&config, &bamboo_home_dir).await;
 
         let boot_provider_handle_available = provider_registry.get_default().is_some();
         let provider = provider_registry.get_default().unwrap_or_else(|| {
@@ -435,7 +437,7 @@ impl AppState {
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
         let provider_name = config.provider.clone();
-        let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
+        let registry = Arc::new(ProviderRegistry::new(
             std::collections::HashMap::from([(provider_name.clone(), provider.clone())]),
             provider_name,
         ));
@@ -546,7 +548,7 @@ impl AppState {
         config: Config,
         provider: Arc<dyn LLMProvider>,
         boot_provider_handle_available: bool,
-        boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
+        boot_provider_registry: Option<Arc<ProviderRegistry>>,
         config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
         tool_event_publisher: Arc<dyn ToolEventPublisher>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
@@ -813,25 +815,7 @@ impl AppState {
             registry
         } else {
             // Injection constructors keep their independent provider/registry.
-            match bamboo_llm::ProviderRegistry::from_config(
-                &config_snapshot,
-                bamboo_home_dir.clone(),
-            )
-            .await
-            {
-                Ok(registry) => Arc::new(registry),
-                Err(e) => {
-                    tracing::error!("Failed to create provider registry: {}", e);
-                    Arc::new(
-                        bamboo_llm::ProviderRegistry::from_config(
-                            &Config::default(),
-                            bamboo_home_dir.clone(),
-                        )
-                        .await
-                        .expect("Cannot create even an empty provider registry"),
-                    )
-                }
-            }
+            load_provider_registry(&config_snapshot, &bamboo_home_dir).await
         };
         if boot_provider_handle_available
             && super::config_application::boot_provider_is_complete(
