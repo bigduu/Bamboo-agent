@@ -92,6 +92,9 @@ pub enum AppError {
     #[error(transparent)]
     LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
 
+    #[error("Internal server error: MCP runtime initialization failed before commit; retaining last-known-good generation")]
+    McpInitializationFailed,
+
     #[error("Internal server error: {0}")]
     InternalError(#[from] anyhow::Error),
 
@@ -191,7 +194,9 @@ impl ResponseError for AppError {
             AppError::ProviderCreateOperationConflict => StatusCode::CONFLICT,
             AppError::ProviderCreateOperationGone => StatusCode::GONE,
             AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::McpInitializationFailed | AppError::InternalError(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::SerializationError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -200,6 +205,7 @@ impl ResponseError for AppError {
     fn error_response(&self) -> HttpResponse {
         let status_code = self.status_code();
         let code = match self {
+            AppError::McpInitializationFailed => Some("mcp_initialization_failed"),
             AppError::ProxyAuthRequired => Some("proxy_auth_required"),
             AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
             AppError::DiscussionChanged => Some("discussion_revision_conflict"),

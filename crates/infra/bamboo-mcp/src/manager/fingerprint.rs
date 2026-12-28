@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct EffectiveHeaderConfig {
     name: String,
     value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) enum EffectiveTransportConfig {
     Stdio {
         command: String,
@@ -25,7 +25,7 @@ pub(super) enum EffectiveTransportConfig {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct EffectiveServerConfig {
     transport: EffectiveTransportConfig,
     request_timeout_ms: u64,
@@ -72,6 +72,20 @@ pub(super) fn effective_server_config(config: &McpServerConfig) -> EffectiveServ
         denied_tools: config.denied_tools.clone(),
         task_tools: config.task_tools.clone(),
     }
+}
+
+/// A failed bootstrap has no runtime to compare against. Keep only a digest,
+/// never a second copy of its credentials or a remote response body.
+pub(super) fn startup_fingerprint(
+    server: &McpServerConfig,
+    proxy: Option<&str>,
+) -> Result<[u8; 32]> {
+    let proxy = match server.transport {
+        TransportConfig::StreamableHttp(_) => proxy,
+        TransportConfig::Stdio(_) => None,
+    };
+    let bytes = serde_json::to_vec(&(effective_server_config(server), proxy))?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 pub(super) fn proxy_fingerprint(config: &Config) -> Option<String> {
