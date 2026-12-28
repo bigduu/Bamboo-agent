@@ -52,14 +52,7 @@ fn log_running_server(scheme: &str, bind: &str, port: u16, addresses: &[SocketAd
     }
 }
 
-/// Whether `path` belongs to bamboo's API surface (as opposed to a SPA
-/// frontend route the static-file fallback should serve `index.html` for).
-///
-/// Used by the shared SPA fallback for desktop and production/Docker serve
-/// paths so the allow-list can't drift between them — previously each
-/// closure hand-duplicated this list and neither included `/v2/` (the pairing/
-/// device/WS-multiplex prefix), so an unmatched `/v2/*` path would silently
-/// fall through to `index.html` instead of a real 404. #251 (finding 7).
+/// Unmatched API paths must never fall through to the SPA index.
 fn is_api_path(path: &str) -> bool {
     path.starts_with("/api/")
         || path.starts_with("/v1/")
@@ -109,24 +102,13 @@ fn frontend_files(static_path: &Path) -> fs::Files {
     static_files(static_path).default_handler(fn_service(move |req: ServiceRequest| {
         let index_file = index_file.clone();
         async move {
-            if is_api_path(req.path()) {
-                return Ok(ServiceResponse::new(
-                    req.into_parts().0,
-                    HttpResponse::NotFound().finish(),
-                ));
+            if !is_api_path(req.path()) {
+                if let Ok(file) = fs::NamedFile::open(index_file) {
+                    let response = file.into_response(req.request());
+                    return Ok(req.into_response(response));
+                }
             }
-
-            let (http_req, _) = req.into_parts();
-            match fs::NamedFile::open(index_file) {
-                Ok(file) => Ok(ServiceResponse::new(
-                    http_req.clone(),
-                    file.into_response(&http_req),
-                )),
-                Err(_) => Ok(ServiceResponse::new(
-                    http_req,
-                    HttpResponse::NotFound().finish(),
-                )),
-            }
+            Ok(req.into_response(HttpResponse::NotFound().finish()))
         }
     }))
 }
