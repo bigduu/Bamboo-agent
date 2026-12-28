@@ -1064,7 +1064,7 @@ async fn renewed_pem_pair_reloads_on_the_same_listener_and_failed_reloads_keep_i
         cert_file,
         key_file,
     };
-    let (rustls, reload) = super::tls::reloadable_config_for_test(&config).unwrap();
+    let (rustls, reload) = super::tls::build_with_reload(&config).unwrap();
     let (listener, port) = test_listener();
     let server = build_h1_server(
         || {

@@ -42,7 +42,7 @@ pub(super) fn build_rustls_config(tls: &TlsConfig) -> Result<ServerConfig, Strin
     build_with_reload(tls).map(|(config, _)| config)
 }
 
-fn build_with_reload(
+pub(super) fn build_with_reload(
     tls: &TlsConfig,
 ) -> Result<(ServerConfig, Arc<reload::ReloadingCertificate>), String> {
     // Build against an explicit `ring` provider so we never rely on a process
@@ -63,13 +63,6 @@ fn build_with_reload(
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok((config, resolver))
-}
-
-#[cfg(test)]
-pub(super) fn reloadable_config_for_test(
-    tls: &TlsConfig,
-) -> Result<(ServerConfig, Arc<reload::ReloadingCertificate>), String> {
-    build_with_reload(tls)
 }
 
 /// Load the first PKCS#8, PKCS#1/RSA, or SEC1/EC private key in file order.
