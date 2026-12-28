@@ -1,13 +1,13 @@
 //! Immutable request and terminal proofs in the canonical Parent transcript.
 //! Neither record is a grant. The caller must still hold a current live scope.
+use super::parent_outcome::{self, canonical};
 use bamboo_domain::{
-    is_matching_session_message, ParentRequest, ParentRequestActivation, ParentRequestActor,
-    ParentRequestDelegation, ParentRequestKind, ParentRequestOption, ParentResolution, Session,
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionProviderMessage, PARENT_REQUEST_VERSION,
+    ParentRequest, ParentRequestActivation, ParentRequestActor, ParentRequestDelegation,
+    ParentRequestKind, ParentRequestOption, ParentResolution, Session, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionProviderMessage,
+    PARENT_REQUEST_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -37,13 +37,6 @@ fn bounded(envelope: &SessionMessageEnvelope) -> Option<()> {
     (serde_json::to_vec(envelope).ok()?.len() <= 8192
         && serde_json::to_vec(&message).ok()?.len() <= 8192)
         .then_some(())
-}
-
-fn canonical(message: &bamboo_domain::Message, envelope: &SessionMessageEnvelope) -> bool {
-    is_matching_session_message(message, envelope)
-        && envelope.to_provider_message().ok().is_some_and(|expected| {
-            serde_json::to_value(message).ok() == serde_json::to_value(expected).ok()
-        })
 }
 
 pub(super) fn bind(
@@ -278,59 +271,35 @@ async fn commit_mode(
     mode: CommitMode,
 ) -> Result<(State, bool), ()> {
     let typed = ParentRequest::from_forced_permission_envelope(request).ok_or(())?;
-    let writer = sessions
-        .bind_parent_outcome_writer(&request.target_session_id)
-        .await
-        .map_err(|_| ())?;
-    let sessions = writer.repository();
-    let wrote = AtomicBool::new(false);
-    let result = sessions
-        .persistence()
-        .mutate_runtime_session_and_publish(
-            &request.target_session_id,
-            || None,
-            |parent| {
-                let current = state(parent, request)?;
-                match (current, mode) {
-                    (State::Missing, CommitMode::Initialize) => {
-                        parent.add_message(request.to_provider_message().map_err(|_| ())?)
-                    }
-                    (State::Pending, CommitMode::Resolve(value)) => {
-                        let resolved_at = chrono::Utc::now();
-                        parent.add_message(
-                            terminal(request, value, resolved_at)
-                                .ok_or(())?
-                                .to_provider_message()
-                                .map_err(|_| ())?,
-                        );
-                        wrote.store(resolved_at < typed.deadline, Ordering::Relaxed);
-                    }
-                    (State::Pending, CommitMode::Expire)
-                        if chrono::Utc::now() >= typed.deadline =>
-                    {
-                        parent.add_message(
-                            terminal(request, false, chrono::Utc::now())
-                                .ok_or(())?
-                                .to_provider_message()
-                                .map_err(|_| ())?,
-                        )
-                    }
-                    (State::Missing, _) => return Err(()),
-                    _ => {}
-                }
-                Ok::<_, ()>(())
-            },
-            |saved| {
-                sessions.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
+    let mut wrote = false;
+    let result = parent_outcome::update_parent(sessions, &request.target_session_id, |parent| {
+        let current = state(parent, request)?;
+        match (current, mode) {
+            (State::Missing, CommitMode::Initialize) => {
+                parent.add_message(request.to_provider_message().map_err(|_| ())?)
+            }
+            (State::Pending, CommitMode::Resolve(value)) => {
+                let resolved_at = chrono::Utc::now();
+                parent.add_message(
+                    terminal(request, value, resolved_at)
+                        .ok_or(())?
+                        .to_provider_message()
+                        .map_err(|_| ())?,
                 );
-            },
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-        .ok_or(())?;
-    writer.finish().await.map_err(|_| ())?;
-    Ok((state(&result, request)?, wrote.load(Ordering::Relaxed)))
+                wrote = resolved_at < typed.deadline;
+            }
+            (State::Pending, CommitMode::Expire) if chrono::Utc::now() >= typed.deadline => parent
+                .add_message(
+                    terminal(request, false, chrono::Utc::now())
+                        .ok_or(())?
+                        .to_provider_message()
+                        .map_err(|_| ())?,
+                ),
+            (State::Missing, _) => return Err(()),
+            _ => {}
+        }
+        Ok(())
+    })
+    .await?;
+    Ok((state(&result, request)?, wrote))
 }
