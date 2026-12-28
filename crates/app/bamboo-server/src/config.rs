@@ -579,44 +579,34 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn asset_cache_headers_only_tag_hashed_assets() {
-        use actix_web::http::header::CACHE_CONTROL;
-        use actix_web::{test, web, App, HttpResponse};
+    async fn immutable_cache_headers_follow_the_asset_path_prefix() {
+        use actix_web::test;
 
         let app = test::init_service(
             App::new()
                 .wrap(actix_web::middleware::from_fn(add_asset_cache_headers))
-                .route(
-                    "/assets/main-abc123.css",
-                    web::get().to(|| async { HttpResponse::Ok().finish() }),
-                )
-                .route(
-                    "/index.html",
-                    web::get().to(|| async { HttpResponse::Ok().finish() }),
-                ),
+                .default_service(web::to(HttpResponse::Ok)),
         )
         .await;
 
-        // A hashed `/assets/*` file gets the immutable long-cache header.
-        let req = test::TestRequest::get()
-            .uri("/assets/main-abc123.css")
-            .to_request();
-        let res = test::call_service(&app, req).await;
-        assert_eq!(
-            res.headers()
-                .get(CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("public, max-age=31536000, immutable"),
-        );
-
-        // `index.html` (and anything outside `/assets/`) must stay fresh so a new
-        // deploy is picked up immediately — no long-cache header added.
-        let req = test::TestRequest::get().uri("/index.html").to_request();
-        let res = test::call_service(&app, req).await;
-        assert!(
-            res.headers().get(CACHE_CONTROL).is_none(),
-            "non-asset routes must not be long-cached"
-        );
+        let immutable = Some("public, max-age=31536000, immutable");
+        for (path, expected) in [
+            ("/assets/main-abc123.css", immutable),
+            ("/assets/plain.css", immutable),
+            ("/assets", None),
+            ("/index.html", None),
+            ("/api/v1/assets/icon.svg", None),
+        ] {
+            let req = test::TestRequest::get().uri(path).to_request();
+            let res = test::call_service(&app, req).await;
+            assert_eq!(
+                res.headers()
+                    .get(header::CACHE_CONTROL)
+                    .map(|value| value.to_str().unwrap()),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[actix_web::test]
