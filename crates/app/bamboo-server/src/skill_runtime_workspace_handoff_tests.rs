@@ -6,6 +6,7 @@
 
 use super::*;
 use bamboo_agent_core::tools::Tool;
+use bamboo_agent_core::ToolMutability;
 use bamboo_domain::ActorDirectoryPort;
 use bamboo_server_tools::project_tools::WorkspaceHandoffHook;
 use std::sync::OnceLock;
