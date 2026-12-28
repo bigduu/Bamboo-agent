@@ -2096,12 +2096,10 @@ async fn fetch_manifest_bundle(
         flatten_if_single_subdir(staging_dir).await?;
         read_and_parse_manifest(staging_dir).await?
     } else {
-        let raw = String::from_utf8(bytes).map_err(|_| {
-            PluginError::InvalidManifest(format!("manifest at '{url}' is not valid UTF-8"))
-        })?;
+        let manifest = parse_source_manifest(&bytes)?;
         tokio::fs::create_dir_all(staging_dir).await?;
-        tokio::fs::write(staging_dir.join("plugin.json"), &raw).await?;
-        PluginManifest::parse_str(&raw)?
+        tokio::fs::write(staging_dir.join("plugin.json"), &bytes).await?;
+        manifest
     };
 
     Ok(FetchedBundle {
@@ -2924,17 +2922,30 @@ fn extract_targz_sync(
 // Filesystem helpers
 // ---------------------------------------------------------------------
 
+// Only caller-supplied plugin.json is bad input. Registry/persistence JSON
+// errors keep their internal classification. Never return parser details:
+// a type mismatch can include arbitrary values from the supplied manifest.
+fn parse_source_manifest(bytes: &[u8]) -> PluginResult<PluginManifest> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| PluginError::InvalidManifest("plugin.json must be UTF-8".into()))?;
+    PluginManifest::parse_str(text).map_err(|error| match error {
+        PluginError::Json(_) => PluginError::InvalidManifest(
+            "plugin.json must contain a valid JSON plugin manifest".into(),
+        ),
+        other => other,
+    })
+}
+
 async fn read_and_parse_manifest(dir: &Path) -> PluginResult<PluginManifest> {
-    let manifest_path = dir.join("plugin.json");
-    let raw = tokio::fs::read_to_string(&manifest_path)
+    let raw = tokio::fs::read(dir.join("plugin.json"))
         .await
-        .map_err(|_| {
-            PluginError::InvalidManifest(format!(
-                "no plugin.json found at '{}'",
-                manifest_path.display()
-            ))
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                PluginError::InvalidManifest("no plugin.json found at bundle root".into())
+            }
+            _ => PluginError::Io(error),
         })?;
-    PluginManifest::parse_str(&raw)
+    parse_source_manifest(&raw)
 }
 
 /// If `dir` has no `plugin.json` of its own but contains EXACTLY one

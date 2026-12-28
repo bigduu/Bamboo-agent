@@ -121,14 +121,12 @@ async fn read_installed_package(
     // reader (boot reconcile, portable hooks, skill/workflow discovery)
     // resolves that fixed path, so a manifest elsewhere would never load.
     let manifest_path = plugin_dir.join("plugin.json");
-    let raw = tokio::fs::read_to_string(&manifest_path)
-        .await
-        .map_err(|error| {
-            PluginError::Npm(format!(
-                "`{package}` has no readable plugin.json at its package root: {error}"
-            ))
-        })?;
-    let manifest = PluginManifest::parse_str(&raw)?;
+    let raw = tokio::fs::read(&manifest_path).await.map_err(|error| {
+        PluginError::Npm(format!(
+            "`{package}` has no readable plugin.json at its package root: {error}"
+        ))
+    })?;
+    let manifest = super::parse_source_manifest(&raw)?;
     manifest.validate()?;
     manifest.check_host_version(HOST_VERSION)?;
     if manifest.version != installed_version {

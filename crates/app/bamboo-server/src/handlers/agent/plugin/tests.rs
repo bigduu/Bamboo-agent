@@ -505,6 +505,70 @@ async fn install_with_invalid_manifest_returns_400() {
     );
 }
 
+#[actix_web::test]
+async fn malformed_install_and_update_are_redacted_and_leave_live_bundles_intact() {
+    let data = tempfile::tempdir().unwrap();
+    let state = test_state(data.path()).await;
+    let app = test::init_service(plugin_test_app!(state.clone())).await;
+    let post = |uri: &str, dir: &Path| {
+        test::TestRequest::post()
+            .uri(uri)
+            .set_json(local_dir_source(dir))
+            .to_request()
+    };
+    let install = "/api/v1/plugins/install";
+    let good = post(install, &hello_plugin_example_dir());
+    assert_eq!(
+        test::call_service(&app, good).await.status(),
+        StatusCode::CREATED
+    );
+    let plugins = data.path().join("plugins");
+    let live = plugins.join("hello-plugin/plugin.json");
+    let registry = plugins.join("installed.json");
+    let previous = std::fs::read(&live).unwrap();
+    let saved = std::fs::read(&registry).unwrap();
+    let bad = data.path().join("private-source");
+    std::fs::create_dir(&bad).unwrap();
+    for (uri, bytes) in [
+        (install, b"{broken".as_slice()),
+        (
+            "/api/v1/plugins/hello-plugin/update",
+            br#"{"id": "hello-plugin", "provides": "PRIVATE_VALUE"}"#.as_slice(),
+        ),
+        (install, &[0xff][..]),
+    ] {
+        std::fs::write(bad.join("plugin.json"), bytes).unwrap();
+        let response = test::call_service(&app, post(uri, &bad)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        let message = error_message(&body);
+        assert!(message.contains("plugin.json"));
+        for secret in [
+            "PRIVATE_VALUE",
+            "private-source",
+            ".staging-",
+            "column",
+            "line ",
+        ] {
+            assert!(!body.to_string().contains(secret));
+        }
+        assert_eq!(std::fs::read(&live).unwrap(), previous);
+        assert_eq!(std::fs::read(&registry).unwrap(), saved);
+    }
+    let rejected = std::fs::read_dir(plugins)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rejected-staging-")
+        })
+        .count();
+    assert_eq!(rejected, 3);
+}
+
 // ---------------------------------------------------------------------
 // A declared mcp server id colliding with a NON-plugin ("foreign") entry
 // already in config.json -> 409 Conflict, and the user's entry is untouched.
