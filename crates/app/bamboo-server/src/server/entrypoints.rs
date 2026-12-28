@@ -164,21 +164,17 @@ fn resolve_runtime_static_dir(
         .map_err(|e| format!("Failed to prepare Bamboo frontend assets: {e}"))?;
     let frontend_dir = canonicalize_static_dir(&status.frontend_dir)?;
 
-    if status.refreshed {
-        info!(
-            "Refreshed Bamboo frontend assets at {} (version {}, hash {})",
-            frontend_dir.display(),
-            status.bundled_manifest.frontend_version,
-            status.bundled_manifest.bundle_hash
-        );
+    let action = if status.refreshed {
+        "Refreshed"
     } else {
-        info!(
-            "Using existing Bamboo frontend assets at {} (version {}, hash {})",
-            frontend_dir.display(),
-            status.bundled_manifest.frontend_version,
-            status.bundled_manifest.bundle_hash
-        );
-    }
+        "Using existing"
+    };
+    info!(
+        "{action} Bamboo frontend assets at {} (version {}, hash {})",
+        frontend_dir.display(),
+        status.bundled_manifest.frontend_version,
+        status.bundled_manifest.bundle_hash
+    );
 
     Ok(Some(frontend_dir))
 }
