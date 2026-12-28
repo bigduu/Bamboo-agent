@@ -4316,6 +4316,8 @@ fn boxed_pipeline_inner<'a>(
     ))
 }
 
+mod boundary;
+
 async fn run_pipeline_inner(
     session: &mut Session,
     event_tx: &mpsc::Sender<AgentEvent>,
@@ -4509,31 +4511,15 @@ async fn run_pipeline_inner(
             state_bridge::write_runtime_state(session, &state.runtime_state);
         }
 
-        if config
-            .hook_runner
-            .has_hooks_for(AgentHookPoint::BeforeRound)
-        {
-            let outcome = config
-                .hook_runner
-                .run_hooks(
-                    AgentHookPoint::BeforeRound,
-                    &HookPayload::Round {
-                        round: turn_counter + 1,
-                    },
-                    session,
-                    &mut state.runtime_state,
-                    Some(event_tx),
-                )
-                .await;
-            let hook_result = crate::runtime::hooks::apply_hook_outcome(
-                AgentHookPoint::BeforeRound,
-                outcome,
-                session,
-                &mut state.runtime_state,
-            );
-            state_bridge::write_runtime_state(session, &state.runtime_state);
-            hook_result?;
-        }
+        boundary::run_hook(
+            AgentHookPoint::BeforeRound,
+            turn_counter,
+            session,
+            state,
+            config,
+            event_tx,
+        )
+        .await?;
 
         // --- Turn-boundary refresh, cancellation, and prompt context ---
         // Admit durable input and refresh the current Project and ledger before
@@ -5977,46 +5963,35 @@ async fn run_pipeline_inner(
             return Err(error);
         }
 
-        // --- Handle terminal error ---
-        if let Some(error) = terminal_error {
-            // Terminal activations skip normal finalization, so mirror the
-            // just-committed runtime usage onto the Session before the outer
-            // execute boundary checkpoints it.
-            state_bridge::write_runtime_state(session, &state.runtime_state);
-            record_turn_failure(
-                state.metrics_collector.as_ref(),
-                &round_id,
-                &state.session_id,
-                session.messages.len() as u32,
-                round_activity.token_usage(),
-                &error,
-            );
-            // Early exit before the post-loop drain — abort in-flight evals so a
-            // terminal error does not leave an eval detached and spending (#347).
-            abort_in_flight_evaluations(state, event_tx, "terminal_error").await;
-            return Err(error);
-        }
-
-        let Some(outcome) = turn_outcome else {
-            let error = AgentError::LLM(format!(
-                "[{}] turn {} completed without outcome",
-                state.session_id,
-                turn_counter + 1
-            ));
-            state_bridge::write_runtime_state(session, &state.runtime_state);
-            record_turn_failure(
-                state.metrics_collector.as_ref(),
-                &round_id,
-                &state.session_id,
-                session.messages.len() as u32,
-                round_activity.token_usage(),
-                &error,
-            );
-            // Early exit before the post-loop drain — abort in-flight evals (#347).
-            abort_in_flight_evaluations(state, event_tx, "run_stopped").await;
-            return Err(error);
+        // Failure paths mirror committed usage before aborting auxiliary work.
+        let outcome = match (terminal_error, turn_outcome) {
+            (None, Some(outcome)) => outcome,
+            (error, _) => {
+                let stop_reason = if error.is_some() {
+                    "terminal_error"
+                } else {
+                    "run_stopped"
+                };
+                let error = error.unwrap_or_else(|| {
+                    AgentError::LLM(format!(
+                        "[{}] turn {} completed without outcome",
+                        state.session_id,
+                        turn_counter + 1
+                    ))
+                });
+                state_bridge::write_runtime_state(session, &state.runtime_state);
+                record_turn_failure(
+                    state.metrics_collector.as_ref(),
+                    &round_id,
+                    &state.session_id,
+                    session.messages.len() as u32,
+                    round_activity.token_usage(),
+                    &error,
+                );
+                abort_in_flight_evaluations(state, event_tx, stop_reason).await;
+                return Err(error);
+            }
         };
-
         // --- Overflow recovery state ---
         if !overflow_recovery_attempted {
             state.overflow_recovery.reset_after_stable_round();
@@ -6027,167 +6002,7 @@ async fn run_pipeline_inner(
         state.runtime_state.memory.overflow_recovery_consecutive =
             state.overflow_recovery.consecutive_recoveries as u32;
 
-        match session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-        {
-            Some("awaiting_clarification") => {
-                state.runtime_state.status = AgentStatusState::Suspended;
-                state.runtime_state.suspension = Some(SuspensionState {
-                    reason: "awaiting_clarification".to_string(),
-                    suspended_at: Utc::now(),
-                    resumable: true,
-                    hook_point: Some("AfterToolExecution".to_string()),
-                });
-            }
-            Some("awaiting_parent_approval") => {
-                // Phase 2: a CHILD suspended while its gated tool awaits the
-                // PARENT's approval. Resumable — the parent's decision sets the
-                // re-execute marker and resumes this child via the same path as
-                // `awaiting_clarification`.
-                state.runtime_state.status = AgentStatusState::Suspended;
-                state.runtime_state.suspension = Some(SuspensionState {
-                    reason: "awaiting_parent_approval".to_string(),
-                    suspended_at: Utc::now(),
-                    resumable: true,
-                    hook_point: Some("AfterToolExecution".to_string()),
-                });
-            }
-            Some("waiting_for_children") => {
-                state.runtime_state.status = AgentStatusState::Suspended;
-                state.runtime_state.suspension = Some(SuspensionState {
-                    reason: "waiting_for_children".to_string(),
-                    suspended_at: Utc::now(),
-                    resumable: true,
-                    hook_point: Some("AfterToolExecution".to_string()),
-                });
-
-                // The SubAgent adapter registers durable wait details against the
-                // persisted parent while the runner still owns this local session
-                // snapshot. Merge those details before final save so we do not
-                // clobber them when this suspended runner tears down.
-                if let Some(storage) = config.storage.as_ref() {
-                    if let Ok(Some(persisted)) = storage.load_session(&state.session_id).await {
-                        if let Some(runtime_state) = persisted.agent_runtime_state {
-                            reconcile_child_wait_at_suspend(
-                                session,
-                                &mut state.runtime_state,
-                                runtime_state.waiting_for_children,
-                            );
-                        }
-
-                        // If a very fast child completed before this suspended
-                        // parent runner finished saving, the coordinator may have
-                        // already appended a hidden runtime resume message. Preserve
-                        // it so finalization does not overwrite the pending resume.
-                        let existing_ids: std::collections::HashSet<String> = session
-                            .messages
-                            .iter()
-                            .map(|message| message.id.clone())
-                            .collect();
-                        let mut appended = 0usize;
-                        for message in persisted.messages {
-                            let hidden_runtime_resume = message
-                                .metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.get("runtime_kind"))
-                                .and_then(|value| value.as_str())
-                                // Preserve BOTH the generic child-completion resume
-                                // and the guardian review resume: a fast guardian
-                                // child can append its verdict message before this
-                                // suspended runner's final (message-overwriting)
-                                // save lands, and the verdict/findings must not be
-                                // dropped.
-                                .is_some_and(|kind| {
-                                    matches!(
-                                        kind,
-                                        "child_completion_resume" | "guardian_review_resume"
-                                    )
-                                });
-                            if hidden_runtime_resume && !existing_ids.contains(message.id.as_str())
-                            {
-                                session.messages.push(message);
-                                appended += 1;
-                            }
-                        }
-                        if appended > 0 {
-                            tracing::info!(
-                                "[{}] Preserved {} hidden child-completion resume message(s) during parent suspension save",
-                                state.session_id,
-                                appended
-                            );
-                        }
-                    }
-                }
-            }
-            Some("waiting_for_conditions") => {
-                // Already persisted with the exact observation plan. Only the
-                // condition coordinator can consume this lease.
-                state.runtime_state.status = AgentStatusState::Suspended;
-            }
-            Some("waiting_for_bash") => {
-                state.runtime_state.status = AgentStatusState::Suspended;
-                state.runtime_state.suspension = Some(SuspensionState {
-                    reason: "waiting_for_bash".to_string(),
-                    suspended_at: Utc::now(),
-                    resumable: true,
-                    hook_point: Some("AfterToolExecution".to_string()),
-                });
-
-                // Defensive mirror of the `waiting_for_children` arm: the bash
-                // suspend is single-writer (suspend_to_wait_for_bash already set
-                // and persisted `waiting_for_bash`), but load the persisted record
-                // so a concurrent/external update is never clobbered, and preserve
-                // any hidden runtime resume message the Phase 2c bash coordinator
-                // may have appended before this suspended runner's final save.
-                if let Some(storage) = config.storage.as_ref() {
-                    if let Ok(Some(persisted)) = storage.load_session(&state.session_id).await {
-                        if let Some(runtime_state) = persisted.agent_runtime_state {
-                            // Nit 1: only merge when the persisted record actually
-                            // carries a bash wait — a failed earlier persist can
-                            // leave a stale `None`, and overwriting the in-memory
-                            // `Some` with it would silently drop the wait.
-                            if runtime_state.waiting_for_bash.is_some() {
-                                state.runtime_state.waiting_for_bash =
-                                    runtime_state.waiting_for_bash;
-                            }
-                        }
-
-                        let existing_ids: std::collections::HashSet<String> = session
-                            .messages
-                            .iter()
-                            .map(|message| message.id.clone())
-                            .collect();
-                        let mut appended = 0usize;
-                        for message in persisted.messages {
-                            let hidden_runtime_resume = message
-                                .metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.get("runtime_kind"))
-                                .and_then(|value| value.as_str())
-                                .is_some_and(|kind| {
-                                    kind == crate::runtime::config::BASH_COMPLETION_RESUME_KIND
-                                });
-                            if hidden_runtime_resume && !existing_ids.contains(message.id.as_str())
-                            {
-                                session.messages.push(message);
-                                appended += 1;
-                            }
-                        }
-                        if appended > 0 {
-                            tracing::info!(
-                                "[{}] Preserved {} hidden bash-completion resume message(s) during suspension save",
-                                state.session_id,
-                                appended
-                            );
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-
+        boundary::reconcile_suspension(session, state, config).await;
         if !config.hook_runner.is_empty() {
             crate::runtime::hooks::merge_session_hook_checkpoints(
                 session,
@@ -6195,29 +6010,15 @@ async fn run_pipeline_inner(
             );
         }
 
-        if config.hook_runner.has_hooks_for(AgentHookPoint::AfterRound) {
-            let hook_outcome = config
-                .hook_runner
-                .run_hooks(
-                    AgentHookPoint::AfterRound,
-                    &HookPayload::Round {
-                        round: turn_counter + 1,
-                    },
-                    session,
-                    &mut state.runtime_state,
-                    Some(event_tx),
-                )
-                .await;
-            let hook_result = crate::runtime::hooks::apply_hook_outcome(
-                AgentHookPoint::AfterRound,
-                hook_outcome,
-                session,
-                &mut state.runtime_state,
-            );
-            state_bridge::write_runtime_state(session, &state.runtime_state);
-            hook_result?;
-        }
-
+        boundary::run_hook(
+            AgentHookPoint::AfterRound,
+            turn_counter,
+            session,
+            state,
+            config,
+            event_tx,
+        )
+        .await?;
         state_bridge::write_runtime_state(session, &state.runtime_state);
 
         sent_complete = sent_complete || outcome.sent_complete;
@@ -6320,186 +6121,24 @@ async fn run_pipeline_inner(
 
         turn_counter += 1;
 
-        // Counted loops have a hard total-round cap, including finalizer work.
-        // Do not grant an additional model summary beyond either host bound.
-        if (config.effective_counted_loop().is_some() || config.loop_control.is_some())
-            && check_run_budget_exceeded(&state.runtime_state.round, &config.run_budget).is_some()
+        match boundary::next_round(
+            session,
+            state,
+            config,
+            event_tx,
+            turn_counter,
+            budget_summary_used,
+        )
+        .await?
         {
-            crate::runtime::counted_loop::exhaust_budget(session, config).await?;
-            break;
+            boundary::NextRound::Ordinary => continue,
+            boundary::NextRound::Stop => break,
+            boundary::NextRound::RoundCapSummary => max_rounds_summary_used = true,
+            boundary::NextRound::BudgetSummary => budget_summary_used = true,
         }
-
-        // --- Guard against the per-run resource budget (issue #221) ---
-        //
-        // Checked BEFORE max_rounds so a budget trip is reported with its own
-        // reason even on a run that would also be about to hit max_rounds.
-        // Mirrors the max_rounds guard exactly: one graceful summary turn,
-        // then an unconditional stop — never a hard error, so the run stays
-        // resumable and the session's history reads like a normal completion
-        // plus a clear reason.
-        if let Some(exceeded) =
-            check_run_budget_exceeded(&state.runtime_state.round, &config.run_budget)
-        {
-            if !budget_summary_used {
-                tracing::warn!(
-                    "[{}] Run budget exceeded ({} limit={} actual={}) — granting one summary turn before stopping.",
-                    state.session_id,
-                    exceeded.kind,
-                    exceeded.limit,
-                    exceeded.actual,
-                );
-                session.metadata.insert(
-                    "runtime.completion_reason".to_string(),
-                    "budget_exceeded".to_string(),
-                );
-                session.metadata.insert(
-                    "runtime.budget_exceeded_kind".to_string(),
-                    exceeded.kind.to_string(),
-                );
-                let mut summary = Message::user(format!(
-                    "The run's resource budget ({}, limit={}, reached={}) was exceeded; the \
-                     task was stopped before completion. Stop working now and summarize your \
-                     progress so far and what remains.",
-                    exceeded.kind, exceeded.limit, exceeded.actual
-                ));
-                summary.metadata = Some(serde_json::json!({"runtime_kind": "run_budget_summary"}));
-                session.add_message(summary);
-                let _ = event_tx
-                    .send(AgentEvent::BudgetExceeded {
-                        session_id: state.session_id.clone(),
-                        kind: exceeded.kind.to_string(),
-                        limit: exceeded.limit,
-                        actual: exceeded.actual,
-                    })
-                    .await;
-                budget_summary_used = true;
-                discovery_correction_pending = None;
-                continue;
-            }
-
-            tracing::warn!(
-                "[{}] Run budget exceeded ({} limit={} actual={}) — stopping the run before completion.",
-                state.session_id,
-                exceeded.kind,
-                exceeded.limit,
-                exceeded.actual,
-            );
-            break;
-        }
-
-        // --- Guard against the run's round cap (issue #29) ---
-        //
-        // The cap is `config.run_budget.max_rounds` — `None` (the default)
-        // means UNLIMITED rounds: this guard is skipped entirely and the run
-        // ends only when the model stops calling tools, another guardrail
-        // trips, or the run is cancelled. The historical hard-coded 200 was
-        // removed in favor of this opt-in budget field.
-        //
-        // When a cap IS configured, hitting it must be DISTINGUISHABLE from a
-        // normal completion, not silent. On exhaustion we:
-        //   1. stamp `runtime.completion_reason` = "max_rounds_reached"
-        //      (mirroring the `runtime.suspend_reason` convention) so the
-        //      finalize/Complete path — and the UI reading session metadata —
-        //      can tell exhaustion apart from real success;
-        //   2. log a tracing::warn!;
-        //   3. inject a VISIBLE user-facing notification explaining the stop.
-        //
-        // Grant one final text-only summary request. The local sentinel selects
-        // a tool-free wire request and the terminal response path above.
-        if let Some(max_rounds) = config.run_budget.max_rounds {
-            if (config.effective_counted_loop().is_some() || config.loop_control.is_some())
-                && turn_counter >= max_rounds
-            {
-                crate::runtime::counted_loop::exhaust_budget(session, config).await?;
-                break;
-            }
-            if turn_counter >= max_rounds {
-                tracing::warn!(
-                    "[{}] Reached max rounds ({}) — granting one summary turn before stopping.",
-                    state.session_id,
-                    max_rounds
-                );
-                session.metadata.insert(
-                    "runtime.completion_reason".to_string(),
-                    "max_rounds_reached".to_string(),
-                );
-                // Single visible user turn that both notifies the user WHY the
-                // run stopped and prompts the model to summarize. It MUST be one
-                // message: two consecutive user messages would violate strict
-                // role alternation (Anthropic 400s on it), breaking the summary
-                // turn and the next resume. One user turn keeps alternation valid
-                // (a preceding Tool message is merged into it by the serializer).
-                let mut summary = Message::user(format!(
-                    "Reached the maximum of {0} rounds; the task was stopped before \
-                     completion. Summarize the progress, verified outputs, and remaining \
-                     work in text only. Do not call tools or claim unfinished work is complete.",
-                    max_rounds
-                ));
-                summary.metadata = Some(serde_json::json!({"runtime_kind": "max_rounds_summary"}));
-                session.add_message(summary);
-                max_rounds_summary_used = true;
-                discovery_correction_pending = None;
-                continue;
-            }
-        }
+        discovery_correction_pending = None;
     }
-
-    // Harvest results that are already ready, but never turn run finalization
-    // into a barrier on an auxiliary evaluator. Unfinished and queued work is
-    // cancelled below; generation checks still reject any completed stale
-    // snapshot before it can mutate the task list.
-    poll_completed_task_evaluation(state).await;
-    apply_completed_task_evaluation(session, event_tx, config, state).await;
-    poll_completed_gold_evaluation(state).await;
-    apply_completed_gold_evaluation(session, config, state).await;
-
-    // An explicit peer/user SessionInbox delivery may interrupt a specific
-    // child/Bash wait for one reasoning turn, but it never transfers or erases
-    // ownership of that wait. Re-read the durable control plane at terminal so
-    // a completion that cleared the wait during this run wins over the stale
-    // live snapshot; otherwise restore the suspended gate for the remaining
-    // work.
-    if !session.metadata.contains_key("runtime.suspend_reason") {
-        if let Some(storage) = config.storage.as_ref() {
-            if let Ok(Some(persisted)) = storage.load_session(&state.session_id).await {
-                if let Some(persisted_state) = persisted.agent_runtime_state {
-                    state.runtime_state.waiting_for_children = persisted_state.waiting_for_children;
-                    state.runtime_state.waiting_for_bash = persisted_state.waiting_for_bash;
-                    state.runtime_state.waiting_for_conditions =
-                        persisted_state.waiting_for_conditions;
-                }
-            }
-        }
-        let reason = if state.runtime_state.waiting_for_children.is_some() {
-            Some(("waiting_for_children", "ChildCompletion"))
-        } else if state.runtime_state.waiting_for_conditions.is_some() {
-            Some(("waiting_for_conditions", "ConditionCompletion"))
-        } else if state.runtime_state.waiting_for_bash.is_some() {
-            Some(("waiting_for_bash", "BashCompletion"))
-        } else {
-            None
-        };
-        if let Some((reason, hook_point)) = reason {
-            state.runtime_state.status = AgentStatusState::Suspended;
-            state.runtime_state.suspension = Some(SuspensionState {
-                reason: reason.to_string(),
-                suspended_at: Utc::now(),
-                resumable: true,
-                hook_point: Some(hook_point.to_string()),
-            });
-            session
-                .metadata
-                .insert("runtime.suspend_reason".to_string(), reason.to_string());
-            state_bridge::write_runtime_state(session, &state.runtime_state);
-        }
-    }
-
-    let evaluation_stop_reason = if session.metadata.contains_key("runtime.suspend_reason") {
-        "run_suspended"
-    } else {
-        "run_completed"
-    };
-    abort_in_flight_evaluations(state, event_tx, evaluation_stop_reason).await;
+    boundary::finish(session, state, config, event_tx).await;
 
     Ok(sent_complete)
 }
