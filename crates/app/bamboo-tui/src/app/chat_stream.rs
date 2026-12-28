@@ -190,46 +190,4 @@ impl App {
             }
         }
     }
-
-    pub(super) fn on_cancelled(&mut self, message: Option<String>) {
-        if self.chat.run_status.phase.is_terminal() && !self.chat.streaming {
-            return;
-        }
-        let message = message.unwrap_or_else(|| "Cancelled".to_string());
-        if let Some(session_id) = self.chat.session_id.clone() {
-            if let Some(tree) = self
-                .subagent_tree
-                .as_mut()
-                .filter(|tree| tree.contains_session(&session_id))
-            {
-                tree.apply_completed(&session_id, "cancelled", Some(message.clone()));
-            }
-        }
-        self.chat
-            .run_status
-            .finish(RunPhase::Cancelled, message.clone());
-        let terminal = if self.chat.run_status.phase == RunPhase::BudgetExceeded {
-            format!(
-                "budget exceeded: {}",
-                self.chat
-                    .run_status
-                    .terminal_reason
-                    .as_deref()
-                    .unwrap_or("configured limit reached")
-            )
-        } else {
-            message
-        };
-        self.record_activity(
-            ActivityKind::Run,
-            if self.chat.run_status.phase == RunPhase::BudgetExceeded {
-                NoticeLevel::Warn
-            } else {
-                NoticeLevel::Info
-            },
-            format!("Run terminal: {terminal}"),
-        );
-        self.status_message.clone_from(&terminal);
-        self.finish_parent_terminal(terminal);
-    }
 }

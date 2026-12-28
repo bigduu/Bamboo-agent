@@ -71,23 +71,17 @@ impl App {
             NoticeLevel::Info,
             format!("Sub-agent {child_session_id} started"),
         );
-        if let Some(parent_session_id) = self.chat.session_id.clone() {
-            if let Some(tree) = self
-                .subagent_tree
-                .as_mut()
-                .filter(|tree| tree.contains_session(&parent_session_id))
-            {
-                let resumes_suspended_child = tree
-                    .nodes
-                    .get(&child_session_id)
-                    .is_some_and(|child| child.status() == SubagentTreeStatus::Suspended);
-                tree.apply_started(
-                    &parent_session_id,
-                    &child_session_id,
-                    tree_title,
-                    fresh_start || active_in_current_turn || resumes_suspended_child,
-                );
-            }
+        if let Some((parent, tree)) = self.active_session_tree() {
+            let resumes_suspended_child = tree
+                .nodes
+                .get(&child_session_id)
+                .is_some_and(|child| child.status() == SubagentTreeStatus::Suspended);
+            tree.apply_started(
+                parent,
+                &child_session_id,
+                tree_title,
+                fresh_start || active_in_current_turn || resumes_suspended_child,
+            );
         }
         if active_in_current_turn {
             self.chat
@@ -106,14 +100,8 @@ impl App {
         status: String,
         error: Option<String>,
     ) {
-        if let Some(parent_session_id) = self.chat.session_id.as_deref() {
-            if let Some(tree) = self
-                .subagent_tree
-                .as_mut()
-                .filter(|tree| tree.contains_session(parent_session_id))
-            {
-                tree.apply_completed(&child_session_id, &status, error.clone());
-            }
+        if let Some((_, tree)) = self.active_session_tree() {
+            tree.apply_completed(&child_session_id, &status, error.clone());
         }
         self.chat
             .run_status
