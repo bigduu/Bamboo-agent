@@ -30,6 +30,15 @@ use bamboo_config::TlsConfig;
 
 mod reload;
 
+pub(super) fn http_transport(
+    tls: Option<&TlsConfig>,
+) -> Result<(&'static str, Option<ServerConfig>), String> {
+    match tls {
+        Some(tls) => Ok(("https", Some(build_rustls_config(tls)?))),
+        None => Ok(("http", None)),
+    }
+}
+
 /// Build a rustls [`ServerConfig`] from manual PEM cert/key files.
 ///
 /// Returns a descriptive `Err(String)` (never panics, never falls back to
@@ -186,7 +195,7 @@ mod tests {
             cert_file: PathBuf::from("/nonexistent/bamboo-tls/cert.pem"),
             key_file: PathBuf::from("/nonexistent/bamboo-tls/key.pem"),
         };
-        let err = build_rustls_config(&tls).expect_err("missing cert must fail");
+        let err = http_transport(Some(&tls)).expect_err("missing cert must fail");
         assert!(
             err.contains("cert_file"),
             "error should name cert_file: {err}"
@@ -333,7 +342,9 @@ mod tests {
             cert_file: cert,
             key_file: key,
         };
-        let cfg = build_rustls_config(&tls).expect("valid self-signed cert should build a config");
+        let (scheme, config) = http_transport(Some(&tls)).unwrap();
+        assert_eq!(scheme, "https");
+        let cfg = config.expect("valid self-signed cert should build a config");
         // A built config implies the ring provider was usable and the pair was accepted.
         assert!(
             !cfg.crypto_provider().cipher_suites.is_empty(),

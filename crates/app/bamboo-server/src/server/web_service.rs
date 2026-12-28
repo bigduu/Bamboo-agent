@@ -7,7 +7,7 @@ use tracing::{error, info};
 use super::entrypoints::{canonicalize_static_dir, network_app, static_files};
 use super::h1::build_h1_server;
 use super::listeners::{build_resolved_listeners, DEFAULT_WORKER_COUNT};
-use super::tls::build_rustls_config;
+use super::tls::http_transport;
 use crate::app_state::AppState;
 use crate::config::{
     build_cors, build_rate_limiter, configure_body_limits, is_loopback_bind,
@@ -126,7 +126,7 @@ impl WebService {
         let state = self.app_state.insert(app_state.clone());
         let frontend = static_dir.map(|dir| (dir, build_rate_limiter()));
         let bind_addr = bind.to_owned();
-        let rustls_config = tls.map(build_rustls_config).transpose()?;
+        let (scheme, rustls_config) = http_transport(tls)?;
         let listeners = build_resolved_listeners(bind, port)?;
         let server = if let Some((dir, rate_limiter)) = frontend {
             let factory = move || {
@@ -171,7 +171,6 @@ impl WebService {
         self.shutdown_tx = Some(shutdown_tx);
         self.server_handle = Some(server_handle);
 
-        let scheme = if tls.is_some() { "https" } else { "http" };
         info!("Web service{mode} started successfully on {scheme}://{bind}:{port}");
         Ok(())
     }

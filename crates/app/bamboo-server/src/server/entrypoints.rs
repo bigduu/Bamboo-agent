@@ -15,7 +15,7 @@ use tracing::{error, info};
 use super::h1::build_h1_server;
 use super::listeners::{build_bind_listeners, build_desktop_listeners, resolve_worker_count};
 use super::tailscale::{restrict_ingress, TailscaleAccess};
-use super::tls::build_rustls_config;
+use super::tls::http_transport;
 use crate::app_state::AppState;
 use crate::config::{
     build_cors, build_security_headers, configure_body_limits, is_loopback_bind,
@@ -245,25 +245,13 @@ pub async fn run_with_tls(
         app
     };
 
-    // Fail-fast: when TLS is configured, build the rustls config up front so a
-    // bad/missing cert refuses startup instead of silently falling back to
-    // plaintext. `None` → unchanged plaintext H1 path.
-    let rustls_cfg = match &tls {
-        Some(tls) => Some(build_rustls_config(tls)?),
-        None => None,
-    };
-
+    let (scheme, rustls_cfg) = http_transport(tls.as_ref())?;
     let listeners = build_desktop_listeners(port)?;
     let addresses = bound_addresses(&listeners)?;
 
     let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
         .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
-    let scheme = if rustls_cfg.is_some() {
-        "https"
-    } else {
-        "http"
-    };
     log_running_server(scheme, "127.0.0.1", port, &addresses);
 
     crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
@@ -459,7 +447,7 @@ async fn serve(
     require_limiter_for_nonloopback(bind, apply_rate_limit)?;
 
     let static_dir = resolve_runtime_static_dir(&bamboo_home_dir, static_dir)?;
-    let rustls_cfg = tls.as_ref().map(build_rustls_config).transpose()?;
+    let (scheme, rustls_cfg) = http_transport(tls.as_ref())?;
 
     let app_state = if matches!(mode, ServeMode::Managed { .. }) {
         AppState::new_for_managed_update(bamboo_home_dir.clone()).await
@@ -567,11 +555,6 @@ async fn serve(
     let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
         .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
-    let scheme = if rustls_cfg.is_some() {
-        "https"
-    } else {
-        "http"
-    };
     log_running_server(scheme, bind, port, &addresses);
     let native_channel = if native_scope {
         Some(
