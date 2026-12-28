@@ -169,60 +169,62 @@ pub(crate) fn json_error_with_code(
     })
 }
 
+impl AppError {
+    fn status_and_code(&self) -> (StatusCode, Option<&'static str>) {
+        match self {
+            Self::BadRequest(_) | Self::ToolExecutionError(_) => (StatusCode::BAD_REQUEST, None),
+            Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, None),
+            Self::Forbidden(_) | Self::ToolApprovalRequired(_) => (StatusCode::FORBIDDEN, None),
+            Self::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, None),
+            Self::NotFound(_) | Self::ToolNotFound(_) => (StatusCode::NOT_FOUND, None),
+            Self::ProxyAuthRequired => (
+                StatusCode::PRECONDITION_REQUIRED,
+                Some("proxy_auth_required"),
+            ),
+            Self::ConfigRecoveryPending(_) => {
+                (StatusCode::CONFLICT, Some("config_recovery_pending"))
+            }
+            Self::DiscussionChanged => (StatusCode::CONFLICT, Some("discussion_revision_conflict")),
+            Self::ConfigFieldConflict => (StatusCode::CONFLICT, Some("config_field_conflict")),
+            Self::ConfigConflict { .. } => (StatusCode::CONFLICT, Some("config_revision_conflict")),
+            Self::MagpieHostChanged => (StatusCode::CONFLICT, Some("magpie_host_changed")),
+            Self::MagpieHandoffChanged => (StatusCode::CONFLICT, Some("magpie_handoff_changed")),
+            Self::ProviderInstanceInUse { .. } => {
+                (StatusCode::CONFLICT, Some("provider_instance_in_use"))
+            }
+            Self::ProviderCreateOperationConflict => (
+                StatusCode::CONFLICT,
+                Some("provider_create_operation_conflict"),
+            ),
+            Self::ProviderCreateOperationGone => {
+                (StatusCode::GONE, Some("provider_create_operation_gone"))
+            }
+            Self::LegacyCredential(error) => (StatusCode::SERVICE_UNAVAILABLE, Some(error.code())),
+            Self::InternalError(_) | Self::StorageError(_) | Self::SerializationError(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, None)
+            }
+        }
+    }
+}
+
 impl ResponseError for AppError {
     fn status_code(&self) -> StatusCode {
-        match self {
-            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
-            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-            AppError::ToolNotFound(_) => StatusCode::NOT_FOUND,
-            AppError::ToolExecutionError(_) => StatusCode::BAD_REQUEST,
-            AppError::ToolApprovalRequired(_) => StatusCode::FORBIDDEN,
-            AppError::NotFound(_) => StatusCode::NOT_FOUND,
-            AppError::ProxyAuthRequired => StatusCode::PRECONDITION_REQUIRED,
-            AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
-            AppError::DiscussionChanged
-            | AppError::ConfigFieldConflict
-            | AppError::ConfigConflict { .. }
-            | AppError::MagpieHostChanged
-            | AppError::MagpieHandoffChanged => StatusCode::CONFLICT,
-            AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
-            AppError::ProviderCreateOperationConflict => StatusCode::CONFLICT,
-            AppError::ProviderCreateOperationGone => StatusCode::GONE,
-            AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::SerializationError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
+        self.status_and_code().0
     }
 
     fn error_response(&self) -> HttpResponse {
-        let status_code = self.status_code();
-        let code = match self {
-            AppError::ProxyAuthRequired => Some("proxy_auth_required"),
-            AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
-            AppError::DiscussionChanged => Some("discussion_revision_conflict"),
-            AppError::ConfigFieldConflict => Some("config_field_conflict"),
-            AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
-            AppError::MagpieHostChanged => Some("magpie_host_changed"),
-            AppError::MagpieHandoffChanged => Some("magpie_handoff_changed"),
-            AppError::ProviderCreateOperationConflict => Some("provider_create_operation_conflict"),
-            AppError::ProviderCreateOperationGone => Some("provider_create_operation_gone"),
-            AppError::LegacyCredential(error) => Some(error.code()),
-            AppError::ProviderInstanceInUse { reference_paths } => {
-                return HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "message": self.to_string(),
-                        "type": "api_error",
-                        "code": "provider_instance_in_use",
-                    },
-                    "reference_paths": reference_paths,
-                }));
-            }
-            _ => None,
-        };
-        json_error_with_code(status_code, self.to_string(), code)
+        let (status, code) = self.status_and_code();
+        if let Self::ProviderInstanceInUse { reference_paths } = self {
+            return HttpResponse::build(status).json(serde_json::json!({
+                "error": {
+                    "message": self.to_string(),
+                    "type": "api_error",
+                    "code": code,
+                },
+                "reference_paths": reference_paths,
+            }));
+        }
+        json_error_with_code(status, self.to_string(), code)
     }
 }
 
