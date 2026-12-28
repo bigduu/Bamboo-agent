@@ -11,7 +11,7 @@ pub(super) enum ExistingCredentials<'a> {
 }
 
 impl ExistingCredentials<'_> {
-    fn user_managed(self, reference: &CredentialRef) -> ConfigStoreResult<bool> {
+    pub(super) fn user_managed(self, reference: &CredentialRef) -> ConfigStoreResult<bool> {
         let source = match self {
             Self::Live(store) => {
                 let status = store.status_unchecked(reference)?;
@@ -109,7 +109,9 @@ impl ExtractedSecret {
     // environment or recovery value into an occupied slot is a hard conflict.
     fn check_user_replacement(&self) -> ConfigStoreResult<()> {
         let message = match self.kind {
-            ExtractedSecretKind::EnvVar => "legacy env credential target is already user-managed",
+            ExtractedSecretKind::EnvVar(_) => {
+                "legacy env credential target is already user-managed"
+            }
             ExtractedSecretKind::AccessControlRepair => {
                 "access recovery target credential is already user-managed"
             }
@@ -179,4 +181,79 @@ fn insert_precedence_secret(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(kind: ExtractedSecretKind, value: &str, generation: u64) -> ExtractedSecret {
+        ExtractedSecret {
+            credential_ref: CredentialRef::parse("sample").unwrap(),
+            value: LegacySecret::Plaintext(value.to_owned()),
+            migration_generation: generation,
+            kind,
+        }
+    }
+
+    #[test]
+    fn mcp_primary_replaces_root_but_only_masks_its_own_servers_in_backups() {
+        let authority = FacadeRootSecretAuthority {
+            mcp: true,
+            mcp_servers: BTreeSet::from(["current".to_owned()]),
+            ..Default::default()
+        };
+        let inputs = || {
+            ["current", "backup"]
+                .map(|name| sample(ExtractedSecretKind::Mcp(name.to_string()), "v", 1))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let mut root = inputs();
+        authority.discard_shadowed(&mut root, SecretDocument::Root);
+        assert!(root.is_empty());
+        let mut backup = inputs();
+        authority.discard_shadowed(&mut backup, SecretDocument::SidecarBackup);
+        assert_eq!(backup.len(), 1);
+        assert_eq!(backup[0].kind, ExtractedSecretKind::Mcp("backup".into()));
+    }
+
+    #[test]
+    fn backup_values_agree_within_one_generation_and_ignore_all_older_copies() {
+        let inputs = |a, b| {
+            vec![
+                sample(ExtractedSecretKind::Other, a, 2),
+                sample(ExtractedSecretKind::Other, b, 5),
+            ]
+        };
+        let sources = BTreeMap::new();
+        let result = resolve_compound(
+            &sources,
+            Vec::new(),
+            vec![inputs("new", "new"), inputs("stale", "older")],
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            [(CredentialRef::parse("sample").unwrap(), "new".into(), 5)]
+        );
+        assert!(resolve_compound(&sources, Vec::new(), vec![inputs("a", "b")]).is_err());
+    }
+
+    #[test]
+    fn compound_preserves_migrated_entries_while_section_migration_can_refresh_them() {
+        let key = CredentialRef::parse("sample").unwrap();
+        let sources = BTreeMap::from([(key, CredentialSource::Migrated)]);
+        let input = || vec![sample(ExtractedSecretKind::EnvVar("KEY".into()), "new", 2)];
+        assert!(resolve_compound(&sources, input(), Vec::new())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ExistingCredentials::Snapshot(&sources)
+                .resolve(input())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

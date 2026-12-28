@@ -600,47 +600,29 @@ fn mcp_document_server_ids(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<String>> 
     Ok(servers.keys().cloned().collect())
 }
 
-fn discard_shadowed_root_secrets(
-    extracted: &mut Vec<ExtractedSecret>,
-    authority: &FacadeRootSecretAuthority,
-) {
-    extracted.retain(|secret| match secret.kind {
-        ExtractedSecretKind::ProviderBuiltin => !secret
-            .provider_owner
-            .as_ref()
-            .is_some_and(|provider| authority.providers.contains(provider)),
-        ExtractedSecretKind::ProviderInstance => !authority.provider_instances,
-        ExtractedSecretKind::Mcp => !authority.mcp,
-        ExtractedSecretKind::Connect => !secret
-            .connect_owner
-            .as_ref()
-            .is_some_and(|platform| authority.connect_platforms.contains(platform)),
-        ExtractedSecretKind::AccessControl => !authority.access_control,
-        _ => true,
-    });
+#[derive(Clone, Copy)]
+enum SecretDocument {
+    Root,
+    SidecarBackup,
 }
 
-fn discard_shadowed_sidecar_backup_secrets(
-    extracted: &mut Vec<ExtractedSecret>,
-    authority: &FacadeRootSecretAuthority,
-) {
-    extracted.retain(|secret| match secret.kind {
-        ExtractedSecretKind::ProviderBuiltin => !secret
-            .provider_owner
-            .as_ref()
-            .is_some_and(|provider| authority.providers.contains(provider)),
-        ExtractedSecretKind::ProviderInstance => !authority.provider_instances,
-        ExtractedSecretKind::Mcp => !secret
-            .mcp_owner
-            .as_ref()
-            .is_some_and(|server| authority.mcp_servers.contains(server)),
-        ExtractedSecretKind::Connect => !secret
-            .connect_owner
-            .as_ref()
-            .is_some_and(|platform| authority.connect_platforms.contains(platform)),
-        ExtractedSecretKind::AccessControl => !authority.access_control,
-        _ => true,
-    });
+impl FacadeRootSecretAuthority {
+    fn discard_shadowed(&self, extracted: &mut Vec<ExtractedSecret>, origin: SecretDocument) {
+        use ExtractedSecretKind::*;
+        extracted.retain(|secret| match &secret.kind {
+            ProviderBuiltin(name) => !self.providers.contains(name),
+            ProviderInstance => !self.provider_instances,
+            Connect(platform) => !self.connect_platforms.contains(platform),
+            AccessControl => !self.access_control,
+            // A primary MCP document replaces the entire root section. Backups
+            // can still supply servers absent from that document.
+            Mcp(server) => match origin {
+                SecretDocument::Root => !self.mcp,
+                SecretDocument::SidecarBackup => !self.mcp_servers.contains(server),
+            },
+            _ => true,
+        });
+    }
 }
 
 fn scrub_mcp_credential_metadata(value: &mut Value) -> bool {
@@ -832,7 +814,7 @@ pub(crate) fn plan_facade_compound_credentials(
             .unwrap_or_else(|| original.clone());
         let metadata_changed =
             scrub_shadowed_root_credential_metadata(&mut candidate, &primary_authority)?;
-        discard_shadowed_root_secrets(&mut root_extracted, &primary_authority);
+        primary_authority.discard_shadowed(&mut root_extracted, SecretDocument::Root);
         if planned.is_some() || metadata_changed {
             primary_extracted.extend(root_extracted);
             source_overrides.insert(CONFIG_FILE.to_string(), Some(candidate.clone()));
@@ -883,10 +865,8 @@ pub(crate) fn plan_facade_compound_credentials(
                     .unwrap_or_else(|| original.clone());
                 let metadata_changed =
                     scrub_shadowed_provider_document_metadata(&mut candidate, &primary_authority)?;
-                discard_shadowed_sidecar_backup_secrets(
-                    &mut provider_extracted,
-                    &primary_authority,
-                );
+                primary_authority
+                    .discard_shadowed(&mut provider_extracted, SecretDocument::SidecarBackup);
                 if planned.is_some() || metadata_changed {
                     generation_extracted.extend(provider_extracted);
                     legacy_cleanups.push(PlannedLegacyCleanup {
@@ -914,7 +894,8 @@ pub(crate) fn plan_facade_compound_credentials(
                     .unwrap_or_else(|| original.clone());
                 let metadata_changed =
                     scrub_shadowed_mcp_document_metadata(&mut candidate, &primary_authority)?;
-                discard_shadowed_sidecar_backup_secrets(&mut mcp_extracted, &primary_authority);
+                primary_authority
+                    .discard_shadowed(&mut mcp_extracted, SecretDocument::SidecarBackup);
                 if planned.is_some() || metadata_changed {
                     generation_extracted.extend(mcp_extracted);
                     legacy_cleanups.push(PlannedLegacyCleanup {
@@ -939,10 +920,8 @@ pub(crate) fn plan_facade_compound_credentials(
                     let mut connect_extracted = Vec::new();
                     let planned =
                         plan_connect_document(original.clone(), &mut connect_extracted, 1)?;
-                    discard_shadowed_sidecar_backup_secrets(
-                        &mut connect_extracted,
-                        &primary_authority,
-                    );
+                    primary_authority
+                        .discard_shadowed(&mut connect_extracted, SecretDocument::SidecarBackup);
                     if let Some(section) = planned {
                         generation_extracted.extend(connect_extracted);
                         legacy_cleanups.push(PlannedLegacyCleanup {
@@ -968,7 +947,8 @@ pub(crate) fn plan_facade_compound_credentials(
                     1,
                     &format!("section.{suffix}"),
                 )?;
-                discard_shadowed_sidecar_backup_secrets(&mut access_extracted, &primary_authority);
+                primary_authority
+                    .discard_shadowed(&mut access_extracted, SecretDocument::SidecarBackup);
                 if let Some(section) = planned {
                     generation_extracted.extend(access_extracted);
                     legacy_cleanups.push(PlannedLegacyCleanup {
@@ -997,7 +977,7 @@ pub(crate) fn plan_facade_compound_credentials(
                     .unwrap_or_else(|| original.clone());
                 let metadata_changed =
                     scrub_shadowed_root_credential_metadata(&mut candidate, &generation_authority)?;
-                discard_shadowed_root_secrets(&mut root_extracted, &generation_authority);
+                generation_authority.discard_shadowed(&mut root_extracted, SecretDocument::Root);
                 if planned.is_some() || metadata_changed {
                     generation_extracted.extend(root_extracted);
                     legacy_cleanups.push(PlannedLegacyCleanup {
@@ -1064,24 +1044,19 @@ struct ExtractedSecret {
     value: LegacySecret,
     migration_generation: u64,
     kind: ExtractedSecretKind,
-    env_owner: Option<String>,
-    provider_owner: Option<String>,
-    mcp_owner: Option<String>,
-    connect_owner: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum ExtractedSecretKind {
     Other,
-    ProviderBuiltin,
+    ProviderBuiltin(String),
     ProviderInstance,
-    Mcp,
+    Mcp(String),
     ProxyAuth,
-    EnvVar,
-    NotificationNtfy,
-    NotificationBark,
+    EnvVar(String),
+    Notification(&'static str),
     ExternalBroker,
-    Connect,
+    Connect(String),
     AccessControl,
     /// Server-owned encrypted recovery payload for malformed legacy access
     /// data. It is never referenced by the public runtime projection.
@@ -1432,7 +1407,7 @@ pub(crate) fn preflight_provider_mcp_credential_migration(
         Some(original) => plan_facade_root_document(original, &mut root_extracted, 1, "root")?,
         None => None,
     };
-    discard_shadowed_root_secrets(&mut root_extracted, &authority);
+    authority.discard_shadowed(&mut root_extracted, SecretDocument::Root);
     extracted.extend(root_extracted);
     let credential_snapshot = credential_snapshot_bytes(data_dir)?;
     let sources = CredentialStore::migration_sources_from_snapshot(
@@ -5206,13 +5181,10 @@ fn ensure_legacy_env_extractions_are_safe(
     extracted: &[ExtractedSecret],
     prospective_documents: &[(&[u8], bool)],
 ) -> ConfigStoreResult<()> {
-    for secret in extracted
-        .iter()
-        .filter(|secret| secret.kind == ExtractedSecretKind::EnvVar)
-    {
-        let owner = secret.env_owner.as_deref().ok_or_else(|| {
-            ConfigStoreError::Validation("legacy env credential owner is missing".to_string())
-        })?;
+    for secret in extracted {
+        let ExtractedSecretKind::EnvVar(owner) = &secret.kind else {
+            continue;
+        };
         ensure_env_ref_exclusive(data_dir, secret.credential_ref.as_str(), owner)?;
         for (bytes, _) in prospective_documents {
             let value: Value = serde_json::from_slice(bytes)?;
@@ -5232,16 +5204,9 @@ fn ensure_legacy_notification_extractions_are_safe(
     extracted: &[ExtractedSecret],
     prospective_documents: &[(&[u8], bool)],
 ) -> ConfigStoreResult<()> {
-    for secret in extracted.iter().filter(|secret| {
-        matches!(
-            secret.kind,
-            ExtractedSecretKind::NotificationNtfy | ExtractedSecretKind::NotificationBark
-        )
-    }) {
-        let channel = match secret.kind {
-            ExtractedSecretKind::NotificationNtfy => "ntfy",
-            ExtractedSecretKind::NotificationBark => "bark",
-            _ => unreachable!("filtered above"),
+    for secret in extracted {
+        let ExtractedSecretKind::Notification(channel) = secret.kind else {
+            continue;
         };
         for name in [PROVIDERS_FILE, MCP_FILE, CONFIG_FILE] {
             let bytes = read_target_or_empty(&data_dir.join(name))?;
@@ -5780,11 +5745,7 @@ fn migrate_builtin_provider_credentials(
             credential_ref: reference,
             value: secret.expect("one provider credential exists"),
             migration_generation,
-            kind: ExtractedSecretKind::ProviderBuiltin,
-            env_owner: None,
-            provider_owner: Some(provider.to_string()),
-            mcp_owner: None,
-            connect_owner: None,
+            kind: ExtractedSecretKind::ProviderBuiltin(provider.to_string()),
         });
         changed = true;
     }
@@ -5831,10 +5792,6 @@ fn migrate_provider_instance_credentials(
             value: secret.expect("one provider-instance credential exists"),
             migration_generation,
             kind: ExtractedSecretKind::ProviderInstance,
-            env_owner: None,
-            provider_owner: None,
-            mcp_owner: None,
-            connect_owner: None,
         });
         changed = true;
     }
@@ -6371,10 +6328,6 @@ fn migrate_cluster_auth_field(
             value: secret,
             migration_generation,
             kind: ExtractedSecretKind::Other,
-            env_owner: None,
-            provider_owner: None,
-            mcp_owner: None,
-            connect_owner: None,
         });
     }
     Ok(had_plaintext
@@ -6857,10 +6810,6 @@ fn plan_opaque_access_control_document(
         value: LegacySecret::Plaintext(payload),
         migration_generation,
         kind: ExtractedSecretKind::AccessControlRepair,
-        env_owner: None,
-        provider_owner: None,
-        mcp_owner: None,
-        connect_owner: None,
     });
     let repaired = serde_json::json!({
         "schema_version": 1,
@@ -7000,10 +6949,6 @@ fn migrate_access_control_credentials(
             value: LegacySecret::Plaintext(verifier),
             migration_generation,
             kind: ExtractedSecretKind::AccessControl,
-            env_owner: None,
-            provider_owner: None,
-            mcp_owner: None,
-            connect_owner: None,
         });
     } else if !raw_password_present {
         let configured = previous_password_configured
@@ -7126,10 +7071,6 @@ fn migrate_access_control_credentials(
                         value: LegacySecret::Plaintext(verifier),
                         migration_generation,
                         kind: ExtractedSecretKind::AccessControl,
-                        env_owner: None,
-                        provider_owner: None,
-                        mcp_owner: None,
-                        connect_owner: None,
                     });
                 } else {
                     let configured = previous_configured
@@ -7186,10 +7127,6 @@ fn migrate_access_control_credentials(
             value: LegacySecret::Plaintext(payload),
             migration_generation,
             kind: ExtractedSecretKind::AccessControlRepair,
-            env_owner: None,
-            provider_owner: None,
-            mcp_owner: None,
-            connect_owner: None,
         });
     }
     Ok(changed)
@@ -7264,11 +7201,7 @@ fn migrate_env_vars(
                 credential_ref: reference.clone(),
                 value,
                 migration_generation,
-                kind: ExtractedSecretKind::EnvVar,
-                env_owner: Some(name.clone()),
-                provider_owner: None,
-                mcp_owner: None,
-                connect_owner: None,
+                kind: ExtractedSecretKind::EnvVar(name.clone()),
             });
         }
         changed |= had_plaintext_field
@@ -7351,15 +7284,7 @@ fn migrate_notification_credentials(
                 credential_ref: reference.clone(),
                 value: secret,
                 migration_generation,
-                kind: if channel == "ntfy" {
-                    ExtractedSecretKind::NotificationNtfy
-                } else {
-                    ExtractedSecretKind::NotificationBark
-                },
-                env_owner: None,
-                provider_owner: None,
-                mcp_owner: None,
-                connect_owner: None,
+                kind: ExtractedSecretKind::Notification(channel),
             });
         }
         changed |= had_plaintext
@@ -7487,11 +7412,7 @@ fn migrate_connect_credentials(
                     credential_ref: reference.clone(),
                     value,
                     migration_generation,
-                    kind: ExtractedSecretKind::Connect,
-                    env_owner: None,
-                    provider_owner: None,
-                    mcp_owner: None,
-                    connect_owner: Some(id.clone()),
+                    kind: ExtractedSecretKind::Connect(id.clone()),
                 });
             }
             changed |= had_plaintext
@@ -7599,10 +7520,6 @@ fn migrate_proxy_auth(
         value: LegacySecret::Plaintext(secret),
         migration_generation,
         kind: ExtractedSecretKind::ProxyAuth,
-        env_owner: None,
-        provider_owner: None,
-        mcp_owner: None,
-        connect_owner: None,
     });
     Ok(true)
 }
@@ -7774,10 +7691,6 @@ fn plan_broker_document(
                 value: secret,
                 migration_generation: minimum_generation,
                 kind: ExtractedSecretKind::ExternalBroker,
-                env_owner: None,
-                provider_owner: None,
-                mcp_owner: None,
-                connect_owner: None,
             });
         }
     } else {
@@ -7858,11 +7771,7 @@ fn migrate_mcp_transport(
                 credential_ref: reference,
                 value: value.expect("one header credential exists"),
                 migration_generation,
-                kind: ExtractedSecretKind::Mcp,
-                env_owner: None,
-                provider_owner: None,
-                mcp_owner: Some(server_id.to_string()),
-                connect_owner: None,
+                kind: ExtractedSecretKind::Mcp(server_id.to_string()),
             });
             changed = true;
         }
@@ -7930,11 +7839,7 @@ fn migrate_named_secret_map(
                 credential_ref: reference,
                 value,
                 migration_generation,
-                kind: ExtractedSecretKind::Mcp,
-                env_owner: None,
-                provider_owner: None,
-                mcp_owner: Some(server_id.to_string()),
-                connect_owner: None,
+                kind: ExtractedSecretKind::Mcp(server_id.to_string()),
             });
         }
     }
@@ -12616,10 +12521,6 @@ fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<u
             value: secret,
             migration_generation: 1,
             kind: ExtractedSecretKind::ExternalBroker,
-            env_owner: None,
-            provider_owner: None,
-            mcp_owner: None,
-            connect_owner: None,
         }])?;
         let prepared = store.prepare_migration(resolved)?;
         let added = prepared.added;
@@ -12852,34 +12753,25 @@ fn scrub_provider_instance_credentials(
             config.insert("configured".to_string(), Value::Bool(false));
         }
     }
+    let existing = ExistingCredentials::Live(store);
     let mut pending = Vec::with_capacity(extracted.len());
-    for secret in extracted.drain(..) {
-        if secret.kind == ExtractedSecretKind::EnvVar {
-            if env_clear_tombstones.contains(secret.credential_ref.as_str()) {
-                continue;
-            }
-            let status = store.status_unchecked(&secret.credential_ref)?;
-            if status.configured && status.source != crate::CredentialSource::Migrated {
-                // The live store is authoritative; the backup was already
-                // rewritten to metadata above, so never replay its stale copy.
-                continue;
-            }
-        }
-        if matches!(
-            secret.kind,
-            ExtractedSecretKind::NotificationNtfy | ExtractedSecretKind::NotificationBark
-        ) {
-            if notification_clear_tombstones.contains(secret.credential_ref.as_str()) {
-                continue;
-            }
-            let status = store.status_unchecked(&secret.credential_ref)?;
-            if status.configured && status.source != crate::CredentialSource::Migrated {
+    for secret in extracted {
+        let cleared = match secret.kind {
+            ExtractedSecretKind::EnvVar(_) => Some(env_clear_tombstones),
+            ExtractedSecretKind::Notification(_) => Some(notification_clear_tombstones),
+            _ => None,
+        };
+        if let Some(tombstones) = cleared {
+            // The backup is already metadata-only. Respect a clear or a
+            // subsequent user replacement before considering its stale value.
+            let reference = &secret.credential_ref;
+            if tombstones.contains(reference.as_str()) || existing.user_managed(reference)? {
                 continue;
             }
         }
         pending.push(secret);
     }
-    extracted = pending;
+    let mut extracted = pending;
     if let Some(instances) = object
         .get_mut("provider_instances")
         .and_then(Value::as_object_mut)
@@ -12917,10 +12809,6 @@ fn scrub_provider_instance_credentials(
                         value,
                         migration_generation: 1,
                         kind: ExtractedSecretKind::Other,
-                        env_owner: None,
-                        provider_owner: None,
-                        mcp_owner: None,
-                        connect_owner: None,
                     });
                 } else {
                     instance.remove("api_key");
@@ -12939,18 +12827,14 @@ fn scrub_provider_instance_credentials(
         }
     }
     let prospective = serde_json::to_vec(root)?;
-    ExistingCredentials::Live(store).check_proxies(
-        data_dir,
-        &extracted,
-        &[(prospective.as_slice(), true)],
-    )?;
+    existing.check_proxies(data_dir, &extracted, &[(prospective.as_slice(), true)])?;
     ensure_legacy_notification_extractions_are_safe(
         data_dir,
         &extracted,
         &[(prospective.as_slice(), true)],
     )?;
     if !extracted.is_empty() {
-        let resolved = ExistingCredentials::Live(store).resolve(extracted)?;
+        let resolved = existing.resolve(extracted)?;
         let prepared = store.prepare_migration(resolved)?;
         store.commit_migration(&prepared.bytes)?;
     }
