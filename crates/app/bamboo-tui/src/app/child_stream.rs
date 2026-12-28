@@ -141,3 +141,29 @@ impl App {
         }
     }
 }
+
+impl App {
+    fn find_subagent_mut(&mut self, child_session_id: &str) -> Option<&mut SubAgentDisplay> {
+        if let Some(index) = self
+            .chat
+            .sub_agents
+            .iter()
+            .position(|child| child.child_session_id == child_session_id)
+        {
+            return self.chat.sub_agents.get_mut(index);
+        }
+        if !self.chat.replay_child_ids.contains(child_session_id) {
+            return None;
+        }
+        self.chat.messages.iter_mut().rev().find_map(|message| {
+            message
+                .sub_agents
+                .iter_mut()
+                .find(|child| child.child_session_id == child_session_id)
+        })
+    }
+
+    pub(super) fn has_running_subagents(&self) -> bool {
+        !self.chat.active_child_ids.is_empty()
+    }
+}

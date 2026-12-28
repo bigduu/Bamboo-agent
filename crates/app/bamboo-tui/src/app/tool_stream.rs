@@ -389,3 +389,47 @@ impl App {
         self.chat.note_update();
     }
 }
+
+impl App {
+    /// Find the in-progress tool call matching `tool_call_id`. Tool events are
+    /// paired by this server-assigned id rather than list position/name so
+    /// that parallel tool calls (multiple in-flight at once) each get their
+    /// own Complete/Error/Lifecycle update instead of clobbering whichever
+    /// entry happens to be last in the list.
+    fn terminal_tool_name(&self, tool_call_id: &str) -> Option<&str> {
+        self.chat
+            .live_tool_names
+            .get(tool_call_id)
+            .map(String::as_str)
+            .filter(|name| *name != "unknown")
+    }
+
+    fn retire_terminal_tool(&mut self, tool_call_id: &str) {
+        // Replay identity applies only to the unfinished call. A provider may reuse the ID.
+        self.chat.replay_tool_ids.remove(tool_call_id);
+        self.chat.live_tool_names.remove(tool_call_id);
+        self.chat.child_start_intents.remove(tool_call_id);
+        self.chat.note_update();
+    }
+
+    fn find_tool_mut(
+        &mut self,
+        tool_call_id: &str,
+        include_terminal_current: bool,
+    ) -> Option<&mut ToolCallDisplay> {
+        if let Some(index) = self.chat.current_tool_calls.iter().position(|tool| {
+            tool.id == tool_call_id && (include_terminal_current || !tool.is_terminal())
+        }) {
+            return self.chat.current_tool_calls.get_mut(index);
+        }
+        if !self.chat.replay_tool_ids.contains(tool_call_id) {
+            return None;
+        }
+        self.chat.messages.iter_mut().rev().find_map(|message| {
+            message
+                .tool_calls
+                .iter_mut()
+                .find(|tool| tool.id == tool_call_id && !tool.is_terminal())
+        })
+    }
+}

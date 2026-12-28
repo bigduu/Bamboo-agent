@@ -191,3 +191,37 @@ impl App {
         }
     }
 }
+
+impl App {
+    /// A tool-bearing assistant message is one persisted LLM round. The next
+    /// Token/ReasoningToken belongs to the following round, so seal the tool
+    /// round before appending it; otherwise live ordering differs from the
+    /// authoritative history after resume.
+    pub(super) fn begin_next_round_after_tools(&mut self) {
+        if !self.chat.current_tool_calls.is_empty()
+            && self
+                .chat
+                .current_tool_calls
+                .iter()
+                .all(|tool| matches!(tool.phase.as_str(), "complete" | "error"))
+        {
+            self.flush_streaming_output();
+        }
+    }
+
+    fn begin_next_model_round_after_tools(&mut self) {
+        // RunnerProgress is emitted before every model round on the ordered
+        // SSE stream. A model token can also be interleaved with live tool
+        // events, so it is not by itself proof that their round ended. A
+        // changed RunnerProgress retires those identities. After reconnect,
+        // prepare_replay_reconciliation sets the count to None: without an
+        // observed round marker, remain fail-closed even if an old ToolStart
+        // and a later token share a provider call ID.
+        if self.chat.last_runner_round_count.is_none() {
+            self.chat.live_tool_names.clear();
+            self.chat.unclassified_tool_tokens.clear();
+            self.chat.replay_tool_ids.clear();
+        }
+        self.begin_next_round_after_tools();
+    }
+}
