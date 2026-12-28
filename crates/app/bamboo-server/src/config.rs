@@ -242,26 +242,19 @@ fn parse_csp_connect_src_append(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn resolve_default_csp() -> String {
-    const ENV_KEY: &str = "BAMBOO_CSP_CONNECT_SRC";
-
-    let extra_sources = std::env::var(ENV_KEY)
-        .map(|raw| parse_csp_connect_src_append(&raw))
-        .unwrap_or_default();
-
+fn resolve_csp_header_value(
+    override_value: Option<&str>,
+    connect_src: &str,
+) -> header::HeaderValue {
+    let extra_sources = parse_csp_connect_src_append(connect_src);
     if !extra_sources.is_empty() {
         info!(
-            "Extending CSP connect-src via {} with {} source(s)",
-            ENV_KEY,
+            "Extending CSP connect-src via BAMBOO_CSP_CONNECT_SRC with {} source(s)",
             extra_sources.len()
         );
     }
 
-    default_csp(&extra_sources)
-}
-
-fn resolve_csp_header_value(override_value: Option<&str>) -> header::HeaderValue {
-    let default = resolve_default_csp();
+    let default = default_csp(&extra_sources);
     let csp = override_value.unwrap_or(&default);
     match header::HeaderValue::from_str(csp) {
         Ok(v) => v,
@@ -449,7 +442,8 @@ pub(crate) fn configure_body_limits(cfg: &mut web::ServiceConfig) {
 /// ```
 pub fn build_security_headers() -> DefaultHeaders {
     let csp_override = std::env::var("BAMBOO_CSP").ok();
-    let csp_value = resolve_csp_header_value(csp_override.as_deref());
+    let connect_src = std::env::var("BAMBOO_CSP_CONNECT_SRC").unwrap_or_default();
+    let csp_value = resolve_csp_header_value(csp_override.as_deref(), &connect_src);
 
     DefaultHeaders::new()
         .add(("X-Frame-Options", "DENY"))
@@ -1143,10 +1137,18 @@ mod tests {
     }
 
     #[test]
-    fn invalid_override_falls_back_to_default() {
-        // Header values cannot contain newlines.
-        let v = resolve_csp_header_value(Some("default-src 'self'\nscript-src 'self'"));
-        let rendered = v.to_str().expect("header should be valid utf-8");
+    fn csp_prefers_the_override_then_the_extended_policy_then_the_builtin_policy() {
+        let invalid = "default-src 'self'\nscript-src 'self'";
+        let extra = "https://extra.example";
+        let policy = resolve_csp_header_value(Some("default-src 'none'"), extra);
+        assert_eq!(policy, "default-src 'none'");
+
+        let extended = resolve_csp_header_value(Some(invalid), extra);
+        assert_eq!(extended, default_csp(&[extra.to_owned()]));
+
+        let fallback = resolve_csp_header_value(Some(invalid), "bad\0source");
+        assert_eq!(fallback, default_csp(&[]));
+        let rendered = fallback.to_str().unwrap();
         assert!(rendered.contains("connect-src 'self' ws: wss:"));
         assert!(rendered.contains("http://127.0.0.1:*"));
         assert!(rendered.contains("http://localhost:*"));
