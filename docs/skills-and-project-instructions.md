@@ -110,6 +110,12 @@ linked children are not traversed. Workspace, Project, plugin, shared `~/.agents
 mode-specific paths do not gain this permission. Linked workflows are not admitted.
 Bamboo’s legacy workflow adapters never write to linked Library bundles.
 
+When linked bundles are enabled, ordinary Skill list and detail requests
+recheck the catalog even if filesystem events are delayed. These requests
+share the result of a scan for one second after it finishes. A later read
+picks up installations, edits and removals. An explicit `GET /api/v1/skills?refresh=true`
+still requests an immediate refresh.
+
 A valid opt-in Host reports `linked_bundles: "trusted_roots"` from the local install-target
 endpoint. If that exact Library directory disappears or is replaced, the Host reports
 `linked_bundles: "unavailable"` and refuses new admissions until the owner configures and
