@@ -12623,7 +12623,14 @@ async fn reconnect_recovers_a_clarification_created_during_the_sse_gap() {
         let mut event_connections = 0;
         let mut pending_requests = 0;
         let mut snapshot_requests = 0;
-        while event_connections < 2 || pending_requests < 2 || snapshot_requests < 2 {
+        let mut tasks = false;
+        let mut summary = false;
+        while event_connections < 2
+            || pending_requests < 2
+            || snapshot_requests < 2
+            || !tasks
+            || !summary
+        {
             let (mut stream, _) = listener.accept().await.unwrap();
             let path = read_test_http_path(&mut stream).await;
             if path == "/api/v1/events/sess-gap" {
@@ -12668,10 +12675,32 @@ async fn reconnect_recovers_a_clarification_created_during_the_sse_gap() {
                         ),
                     )
                     .await;
+            } else if path == "/api/v1/sessions/sess-gap/task" {
+                assert!(!tasks);
+                tasks = true;
+                respond_test_http(
+                    &mut stream,
+                    "application/json",
+                    r#"{"session_id":"sess-gap","version":7}"#,
+                )
+                .await;
+            } else if path == "/api/v1/sessions/sess-gap" {
+                assert!(!summary);
+                summary = true;
+                respond_test_http(
+                    &mut stream,
+                    "application/json",
+                    r#"{"session":{"id":"sess-gap"}}"#,
+                )
+                .await;
             } else {
                 panic!("unexpected fake-server path: {path}");
             }
         }
+        assert_eq!(
+            (event_connections, pending_requests, snapshot_requests),
+            (2, 2, 2)
+        );
     });
 
     let mut app = App::new(BambooClient::new(&base_url));
@@ -12701,19 +12730,47 @@ async fn reconnect_recovers_a_clarification_created_during_the_sse_gap() {
     .expect("SSE should reconnect after the deliberate gap");
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while app.pending_question.is_none() {
+        // The initial connection and the reconnect each reconcile questions
+        // and approvals. The reconnect also reloads the task and plan state.
+        // All three responses can arrive first.
+        let mut questions = 0;
+        let mut approvals = 0;
+        let mut plans = 0;
+        for _ in 0..5 {
             let reconciled = app_rx
                 .recv()
                 .await
                 .expect("app event channel should stay open");
-            assert!(matches!(
-                &reconciled,
-                AppEvent::PendingQuestionReconciled { session_id, .. }
-                    | AppEvent::ChildApprovalSnapshotLoaded { session_id, .. }
-                    if session_id == "sess-gap"
-            ));
+            match &reconciled {
+                AppEvent::PendingQuestionReconciled {
+                    session_id, result, ..
+                } => {
+                    assert_eq!(session_id, "sess-gap");
+                    assert!(result.is_ok());
+                    questions += 1;
+                }
+                AppEvent::ChildApprovalSnapshotLoaded {
+                    session_id, result, ..
+                } => {
+                    assert_eq!(session_id, "sess-gap");
+                    assert!(result.is_ok());
+                    approvals += 1;
+                }
+                AppEvent::TaskPlanSnapshotLoaded {
+                    session_id, result, ..
+                } => {
+                    assert_eq!(session_id, "sess-gap");
+                    let (tasks, _) = result.as_ref().expect("task and session snapshots");
+                    assert_eq!(tasks.session_id, "sess-gap");
+                    assert_eq!(tasks.version, 7);
+                    plans += 1;
+                }
+                _ => panic!("unexpected app event during reconnect"),
+            }
             app.handle_event(reconciled);
         }
+        assert_eq!((questions, approvals, plans), (2, 2, 1));
+        assert_eq!(app.chat.task_progress.version, 7);
     })
     .await
     .expect("reconnect reconciliation should recover the question");
