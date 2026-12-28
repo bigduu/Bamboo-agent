@@ -5,7 +5,7 @@ use super::init::{
     init_metrics_service, init_schedule_store, init_skill_manager,
     init_storage_with_root_child_budget, load_permission_checker, spawn_session_map_cleanup_task,
 };
-use super::tools::{build_base_tools, build_root_tools};
+use super::tools::{with_tool, BaseTools, RootTools};
 use super::*;
 use crate::handlers::agent::plugin::HeadlessDiscovery;
 use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
@@ -14,6 +14,8 @@ use bamboo_agent_core::storage::Storage;
 #[cfg(not(test))]
 use bamboo_memory::memory_store::{resolve_jiandu_data_root, BAMBOO_JIANDU_DATA_DIR_ENV};
 use bamboo_plugin_protocol::{NoopToolEventPublisher, ToolEventPublisher};
+
+mod services;
 
 async fn init_account_event_sink(
     events_dir: PathBuf,
@@ -624,23 +626,8 @@ impl AppState {
             Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
         let mutation_idempotency =
             Arc::new(super::mutation_idempotency::MutationIdempotencyStore::default());
-        match session_create_operations.prune_expired().await {
-            Ok(0) => {}
-            Ok(deleted) => tracing::info!(
-                target: "bamboo.session_create",
-                phase = "retention_cleanup",
-                outcome = "expired_pruned",
-                deleted,
-                "pruned expired session-create operation receipts"
-            ),
-            Err(error) => tracing::warn!(
-                target: "bamboo.session_create",
-                phase = "retention_cleanup",
-                outcome = "cleanup_failed",
-                error = %error,
-                "failed to prune expired session-create operation receipts"
-            ),
-        }
+
+        services::prune_session_receipts(&session_create_operations).await;
         let project_store = Arc::new(bamboo_projects::ProjectStore::open(&data_dir).map_err(
             |error| {
                 AppError::InternalError(anyhow::anyhow!(
@@ -697,67 +684,7 @@ impl AppState {
             tracing::warn!(%error, "failed to reconcile completed native Ticket results on startup");
         }
 
-        // Build one coherent configured-default/root provider pair. The process
-        // globals below intentionally remain first-registration-wins, while
-        // this AppState retains the same pair for instance-scoped Project
-        // preview and post-persistence publication (#717).
-        //
-        // The default closure reads the LIVE in-memory config, not a fresh
-        // disk-reading Config::new() (#38). `try_read` never blocks (the
-        // resolver is called from sync code); on write-lock contention it
-        // returns the last successful value rather than transiently falling
-        // back to another source.
-        let live_default_workspace: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> = {
-            let config_for_workspace = config.clone();
-            let last_known: Arc<std::sync::Mutex<Option<PathBuf>>> =
-                Arc::new(std::sync::Mutex::new(None));
-            Arc::new(move || match config_for_workspace.try_read() {
-                Ok(cfg) => {
-                    let path = cfg.get_default_work_area_path();
-                    if let Ok(mut cache) = last_known.lock() {
-                        *cache = path.clone();
-                    }
-                    path
-                }
-                Err(_) => last_known.lock().ok().and_then(|cache| cache.clone()),
-            })
-        };
-
-        // Issue #217: the root provider re-reads operator env policy on every
-        // call. Its no-override fallback is this AppState's own data directory,
-        // not the unrelated process-global bamboo_dir that another test state
-        // may have registered first.
-        let live_workspace_root: Arc<
-            dyn Fn() -> bamboo_agent_core::workspace_state::WorkspaceRootConfig + Send + Sync,
-        > = {
-            let app_data_dir = data_dir.clone();
-            Arc::new(
-                move || bamboo_agent_core::workspace_state::WorkspaceRootConfig {
-                    root: bamboo_config::paths::resolve_workspace_root_in(&app_data_dir),
-                    confine: bamboo_config::paths::workspace_confinement_enforced(),
-                },
-            )
-        };
-
-        let workspace_resolver = bamboo_agent_core::workspace_state::WorkspaceResolver::new(
-            {
-                let provider = live_default_workspace.clone();
-                move || provider()
-            },
-            {
-                let provider = live_workspace_root.clone();
-                move || provider()
-            },
-        );
-
-        bamboo_agent_core::workspace_state::set_default_workspace_provider(Box::new({
-            let provider = live_default_workspace;
-            move || provider()
-        }));
-        bamboo_agent_core::workspace_state::set_workspace_root_provider(Box::new({
-            let provider = live_workspace_root;
-            move || provider()
-        }));
+        let workspace_resolver = services::install_workspaces(&config, &data_dir);
 
         let (permission_checker, permission_section) =
             load_permission_checker(&bamboo_home_dir).await?;
@@ -808,31 +735,9 @@ impl AppState {
 
         // Initialize multi-provider registry (for features.provider_model_ref).
         let config_snapshot = config.read().await;
-        let provider_registry = if let Some(registry) = boot_provider_registry {
-            // Ordinary boot selected its provider from this exact registry.
-            registry
-        } else {
-            // Injection constructors keep their independent provider/registry.
-            match bamboo_llm::ProviderRegistry::from_config(
-                &config_snapshot,
-                bamboo_home_dir.clone(),
-            )
-            .await
-            {
-                Ok(registry) => Arc::new(registry),
-                Err(e) => {
-                    tracing::error!("Failed to create provider registry: {}", e);
-                    Arc::new(
-                        bamboo_llm::ProviderRegistry::from_config(
-                            &Config::default(),
-                            bamboo_home_dir.clone(),
-                        )
-                        .await
-                        .expect("Cannot create even an empty provider registry"),
-                    )
-                }
-            }
-        };
+
+        let provider_registry =
+            services::registry(&config_snapshot, boot_provider_registry, &bamboo_home_dir).await;
         if boot_provider_handle_available
             && super::config_application::boot_provider_is_complete(
                 &config_snapshot,
@@ -857,9 +762,7 @@ impl AppState {
         ));
 
         // Long-lived session event senders map (UI subscriptions + background tasks).
-        // Declared before `build_base_tools` (moved up from its original spot below)
-        // because the `notify` tool overlaid there needs it to broadcast onto a
-        // session's live channel — see `app_state::tools::build_base_tools`.
+        // Notify needs this channel when building the base tools.
         let session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let actor_event_hub = Arc::new(super::actor_events::ActorEventHub::default());
@@ -881,15 +784,18 @@ impl AppState {
         let ledger_schedule_bridge =
             Arc::new(crate::schedule_app::LateBoundLedgerBridge::default());
 
-        // The runtime and skill tools must share one cache-aware coordinator.
-        // Session setup publishes this run's resolved skill allowlist through it
-        // before the model can call load_skill.
-        let session_repo = bamboo_engine::SessionRepository::new(
-            sessions.clone(),
-            storage.clone(),
-            persistence.clone(),
-        )
-        .with_root_actor_directory(session_store.clone());
+        // The two repositories share cache and persistence, but each owns its
+        // own map of root writers. Construct one per scope as before.
+        let make_repository = || {
+            bamboo_engine::SessionRepository::new(
+                sessions.clone(),
+                storage.clone(),
+                persistence.clone(),
+            )
+            .with_root_actor_directory(session_store.clone())
+        };
+
+        let session_repo = make_repository();
 
         // Account-scoped durable change feed. It is initialized before the
         // Project tool surface so non-HTTP Project mutations publish the same
@@ -955,36 +861,38 @@ impl AppState {
             session_activation_router.clone(),
         );
         let official_plugins = Arc::new(crate::handlers::agent::plugin::OfficialPlugins::default());
-        let (base_tools, native_tool_ceiling) = build_base_tools(
-            config.clone(),
-            permission_checker.clone(),
-            mcp_manager.clone(),
-            skill_manager.clone(),
-            session_repo.clone(),
-            session_store.clone(),
-            storage.clone(),
-            bamboo_home_dir.clone(),
-            notification_service.clone(),
-            session_event_senders.clone(),
-            session_watchers.clone(),
-            ledger_schedule_bridge.clone(),
-            project_store.clone(),
-            account_sink.clone(),
-            workspace_resolver.clone(),
-            tool_event_publisher.clone(),
-            memory_store
+
+        let (base_tools, native_tool_ceiling) = BaseTools {
+            config: config.clone(),
+            permission_checker: permission_checker.clone(),
+            mcp_manager: mcp_manager.clone(),
+            skill_manager: skill_manager.clone(),
+            session_repo: session_repo.clone(),
+            session_store: session_store.clone(),
+            storage: storage.clone(),
+            app_data_dir: bamboo_home_dir.clone(),
+            notification_service: notification_service.clone(),
+            session_event_senders: session_event_senders.clone(),
+            session_watchers: session_watchers.clone(),
+            ledger_schedule_bridge: ledger_schedule_bridge.clone(),
+            project_store: project_store.clone(),
+            account_sink: account_sink.clone(),
+            workspace_resolver: workspace_resolver.clone(),
+            tool_event_publisher: tool_event_publisher.clone(),
+            memory_store: memory_store
                 .clone()
                 .with_interactive_activation(official_plugins.clone()),
-            session_messenger.clone(),
-            agent_runners.clone(),
-            session_activation_router.clone(),
-            Some(root_creator.caller_port()),
-            tickets.managed_work_service(),
-            diagnostics.clone(),
-            workflow_workspace_scope_guard.clone(),
-            workspace_handoffs.clone(),
-            discussions.clone(),
-        );
+            session_messenger: session_messenger.clone(),
+            agent_runners: agent_runners.clone(),
+            session_activation_router: session_activation_router.clone(),
+            root_creator: Some(root_creator.caller_port()),
+            tickets: tickets.managed_work_service(),
+            diagnostics: diagnostics.clone(),
+            workspace_scope_guard: workflow_workspace_scope_guard.clone(),
+            workspace_handoff_hook: workspace_handoffs.clone(),
+            discussions: discussions.clone(),
+        }
+        .build();
 
         // The workflow engine executes against the base tool surface. The
         // caller-facing workflow_run tool is overlaid onto the root surface
@@ -1014,63 +922,9 @@ impl AppState {
             None,
         );
 
-        // Bridge both instruction and orchestration catalog transitions onto
-        // the same durable account feed used by SSE and v2 WebSocket clients.
-        // The public Workflow Library unifies both kinds, so either namespace
-        // must invalidate clients. Catalog events are account-scoped (no
-        // session id).
-        {
-            let mut workflow_events = skill_manager.store().subscribe_workflow_catalog();
-            let account_sink = account_sink.clone();
-            tokio::spawn(async move {
-                loop {
-                    let event = match workflow_events.recv().await {
-                        Ok(event) => event,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!("Workflow catalog event bridge lagged by {skipped}");
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    };
-                    let event = match event.kind {
-                        bamboo_skills::WorkflowCatalogEventKind::Changed => {
-                            AgentEvent::WorkflowChanged {
-                                workflow_id: event.workflow_id,
-                                revision: event.revision,
-                                scope: event.scope,
-                            }
-                        }
-                        bamboo_skills::WorkflowCatalogEventKind::Invalid => {
-                            AgentEvent::WorkflowInvalid {
-                                workflow_id: event.workflow_id,
-                                revision: event.revision,
-                                scope: event.scope,
-                            }
-                        }
-                        bamboo_skills::WorkflowCatalogEventKind::Recovered => {
-                            AgentEvent::WorkflowRecovered {
-                                workflow_id: event.workflow_id,
-                                revision: event.revision,
-                                scope: event.scope,
-                            }
-                        }
-                    };
-                    account_sink.record(None, &event);
-                }
-            });
-        }
-        let (approval_registry, restart_approval_events) =
-            bamboo_engine::external_agents::live::initialize_durable_approvals(
-                data_dir.join("approvals/child-approvals-v1.json"),
-            )
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "failed to initialize durable child approvals: {error}"
-                ))
-            })?;
-        for event in restart_approval_events {
-            account_sink.record(event.session_id(), &event);
-        }
+        services::bridge_catalog(&skill_manager, &account_sink);
+
+        let approval_registry = services::restore_child_approvals(&data_dir, &account_sink)?;
 
         // Sub-agents are full agents with the full toolset (no per-role tool
         // trimming): the child tool surface is the plain base tools.
@@ -1125,6 +979,7 @@ impl AppState {
         );
         let non_http_agent = Arc::new(agent.with_host_gold_origin_resolver(host_gold_origin));
 
+        use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
         let child_completion_coordinator = Arc::new(
             bamboo_engine::ChildCompletionCoordinator::new(
                 storage.clone(),
@@ -1140,7 +995,9 @@ impl AppState {
                 Some(account_sink.inbox()),
             )
             .with_root_account_sink(account_sink.clone())
-            .with_conditions(Arc::downgrade(&(tickets.clone() as Arc<dyn bamboo_engine::session_app::child_completion_coordinator::HostConditions>)))
+            .with_conditions(Arc::downgrade(
+                &(tickets.clone() as Arc<dyn HostConditions>),
+            ))
             .with_ticket_draft_publisher(tickets.clone()),
         );
         let host_spawner = Arc::downgrade(&child_completion_coordinator);
@@ -1191,16 +1048,16 @@ impl AppState {
             .with_question_coordinator(parent_question_coordinator.clone()),
         );
         let codex_run_tokens = Arc::new(crate::codex_run_tokens::CodexRunTokenRegistry::default());
-        let external_runner =
-            bamboo_engine::external_agents::runtime::build_external_child_runner_with_native_tool_ceiling(
-                &config_snapshot,
-                config.clone(),
-                Some(approval_registry.clone()),
-                Some(parent_approval_reviewer.clone()),
-                permission_checker.permission_config(),
-                Some(codex_run_tokens.clone()),
-                native_tool_ceiling,
-            );
+        use bamboo_engine::external_agents::runtime::build_external_child_runner_with_native_tool_ceiling;
+        let external_runner = build_external_child_runner_with_native_tool_ceiling(
+            &config_snapshot,
+            config.clone(),
+            Some(approval_registry.clone()),
+            Some(parent_approval_reviewer.clone()),
+            permission_checker.permission_config(),
+            Some(codex_run_tokens.clone()),
+            native_tool_ceiling,
+        );
         external_runner.set_session_inbox_runtime(Some(
             bamboo_engine::execution::spawn::SessionInboxRuntimeBinding {
                 router: session_activation_router.clone(),
@@ -1228,76 +1085,14 @@ impl AppState {
             }
         }));
         external_runner.set_actor_event_observer(Some(actor_event_hub.clone()));
-        // Broker receipts belong only to explicitly configured legacy routes.
-        // The default local runtime must not scan/reconnect old broker receipts.
-        if config_snapshot
-            .subagents()
-            .broker
-            .as_ref()
-            .is_some_and(|broker| !broker.endpoint.trim().is_empty())
-        {
-            // Recover Host-checkpointed broker terminal receipts before launching
-            // pending children. The scan uses the physical canonical Child tree;
-            // each ACK is bound to the saved broker identity and parent mailbox.
-            // A bounded startup pass keeps an unavailable remote broker from
-            // delaying the HTTP server indefinitely. The periodic pass retries
-            // receipts left after that bound or a transient broker failure.
-            // Route configuration stays frozen at boot. Resolve only the
-            // current in-process Work service at each existing repair pass.
-            let build_broker_receipt_reconciler = {
-                let store = session_store.clone();
-                let boot_config = config_snapshot.clone();
-                let app = tickets.clone();
-                move || {
-                    bamboo_engine::external_agents::actor_adapter::BrokerTerminalReceiptReconciler::new(
-                        store.clone(),
-                        &boot_config,
-                    )
-                    .with_ticket_service(app.service().ok())
-                }
-            };
-            let broker_receipt_reconciler = build_broker_receipt_reconciler();
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                broker_receipt_reconciler.reconcile_once(),
-            )
-            .await
-            {
-                Ok(report) if report.candidates > 0 || report.blocked > 0 => {
-                    tracing::info!(
-                        candidates = report.candidates,
-                        repaired = report.repaired,
-                        blocked = report.blocked,
-                        "startup broker terminal receipt repair completed"
-                    );
-                }
-                Err(_) => tracing::warn!(
-                    "startup broker terminal receipt repair exceeded 15 seconds; pending receipts retained for periodic retry"
-                ),
-                _ => {}
-            }
-            {
-                let build_reconciler = build_broker_receipt_reconciler;
-                let shutdown = mcp_proxy_shutdown.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = shutdown.cancelled() => break,
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
-                        }
-                        let report = build_reconciler().reconcile_once().await;
-                        if report.candidates > 0 || report.blocked > 0 {
-                            tracing::info!(
-                                candidates = report.candidates,
-                                repaired = report.repaired,
-                                blocked = report.blocked,
-                                "periodic broker terminal receipt repair completed"
-                            );
-                        }
-                    }
-                });
-            }
-        }
+
+        services::reconcile_broker(
+            &config_snapshot,
+            &session_store,
+            &tickets,
+            &mcp_proxy_shutdown,
+        )
+        .await;
         let spawn_scheduler = build_spawn_scheduler(
             agent.clone(),
             child_tools,
@@ -1353,25 +1148,8 @@ impl AppState {
         );
 
         let ledger_store = account_sink.ledger_store(data_dir.clone());
-        bamboo_engine::auto_dream::spawn_auto_dream_task_with_notices(
-            bamboo_engine::auto_dream::AutoDreamContext {
-                session_store: session_store.clone(),
-                storage: storage.clone(),
-                memory: memory_store.clone(),
-                provider: provider_handle.clone(),
-                config: config.clone(),
-                provider_registry: provider_registry.clone(),
-            },
-            Some(project_context_resolver.as_ref().clone()),
-            memory_maintenance_admission.clone(),
-            ledger_store.clone(),
-            notification_relay_deps.dream_notifier(),
-        );
 
-        // Background memory "gardener": opt-in blob remediation + near-duplicate
-        // consolidation. No-op cost unless `memory.gardener_enabled` /
-        // `memory.dedup_gardener_enabled` is set; an empty prefilter makes zero LLM calls.
-        bamboo_engine::gardener::spawn_guarded_gardener_task(
+        services::spawn_maintenance(
             bamboo_engine::auto_dream::AutoDreamContext {
                 session_store: session_store.clone(),
                 storage: storage.clone(),
@@ -1381,90 +1159,28 @@ impl AppState {
                 provider_registry: provider_registry.clone(),
             },
             project_context_resolver.clone(),
-            memory_maintenance_admission.clone(),
-        );
-
-        // Background ledger gardener: expiry + record↔schedule reconciliation
-        // are deterministic and free; distillation uses the background model
-        // and no-ops without one. The bridge handle is already bound above.
-        bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
-            bamboo_engine::ledger_gardener::LedgerGardenerContext {
-                dream: bamboo_engine::auto_dream::AutoDreamContext {
-                    session_store: session_store.clone(),
-                    storage: storage.clone(),
-                    memory: memory_store.clone(),
-                    provider: provider_handle.clone(),
-                    config: config.clone(),
-                    provider_registry: provider_registry.clone(),
-                },
-                schedule_bridge: Some(ledger_schedule_bridge.clone()),
-            },
             memory_maintenance_admission,
             ledger_store,
+            ledger_schedule_bridge.clone(),
+            &notification_relay_deps,
         );
-
-        let config_for_resolver = config.clone();
-        let subagent_model_resolver: OptionalSubagentModelResolver = {
-            let registry = provider_registry.clone();
-            Some(Arc::new(
-                move |subagent_type: String| -> futures::future::BoxFuture<
-                    'static,
-                    Option<bamboo_domain::ProviderModelRef>,
-                > {
-                    let config_for_resolver = config_for_resolver.clone();
-                    let registry = registry.clone();
-                    Box::pin(async move {
-                        let config_snap = config_for_resolver.read().await.clone();
-                        bamboo_engine::model_config_helper::resolve_subagent_model_ref(
-                            &config_snap,
-                            config_snap.effective_default_provider(),
-                            &registry,
-                            &subagent_type,
-                        )
-                    })
-                },
-            ))
-        };
+        let subagent_model_resolver =
+            services::model_resolver(config.clone(), provider_registry.clone());
 
         // Config-write io-lock + the shared Remote Cluster Fabric deploy engine.
         // The engine is built once and shared by the HTTP handlers (via AppState)
         // and the `cluster` agent tool, so both use ONE worker registry.
         let config_io_lock = Arc::new(tokio::sync::Mutex::new(()));
-        let fabric_registry: crate::tools::DeployedRegistry =
-            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let fabric_bamboo_bin =
-            std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bamboo"));
-        let credential_store = Arc::new(bamboo_config::CredentialStore::open(&bamboo_home_dir));
-        let mut fabric_deployer = bamboo_server_tools::FabricDeployer::new(
-            config.clone(),
-            config_io_lock.clone(),
-            bamboo_home_dir.clone(),
-            fabric_registry,
-            fabric_bamboo_bin,
-        );
-        if let Some(facade) = config_facade.clone() {
-            let event_sink = account_sink.clone();
-            fabric_deployer = fabric_deployer.with_modular_persistence(
-                facade,
-                credential_store.clone(),
-                Arc::new(move |event| {
-                    let event_sink = event_sink.clone();
-                    let event = event.clone();
-                    Box::pin(async move {
-                        super::config_runtime::publish_registry_event(&event_sink, &event).await;
-                    })
-                }),
-            );
-        }
-        if !config_snapshot.cluster_fabric.nodes.is_empty() {
-            if let Err(error) = fabric_deployer.reconcile_stale_nodes_on_boot().await {
-                tracing::warn!(
-                    error = %error,
-                    "cluster-fabric boot reconcile failed; retaining the last adopted state"
-                );
-            }
-        }
-        let fabric_deployer = Arc::new(fabric_deployer);
+
+        let (credential_store, fabric_deployer) = services::deployer(
+            &config,
+            &config_io_lock,
+            &bamboo_home_dir,
+            config_facade.clone(),
+            &account_sink,
+            &config_snapshot,
+        )
+        .await;
         let mut cluster_runtime = cluster_runtime::ClusterRuntime::new(
             embedded_broker,
             mcp_manager.clone(),
@@ -1487,49 +1203,60 @@ impl AppState {
             fresh_sync: fresh_sync.clone(),
         });
         tickets.bind_managed_work_runs(root_run.clone());
-        let (tools, canonical_subagent_tool) = build_root_tools(
-            tools_with_task.clone(),
-            schedule_store.clone(),
-            schedule_manager.clone(),
-            session_store.clone(),
-            storage.clone(),
-            persistence.clone(),
-            session_messenger.clone(),
+
+        // The Root tool and the service adapter share Host dependencies, but
+        // their wait slots and recovery records must retain independent lifetimes.
+        let make_child_adapter = |subagent_model_resolver| {
+            Arc::new(crate::tools::ChildSessionAdapter {
+                browser: Some(browser.clone()),
+                session_store: session_store.clone(),
+                storage: storage.clone(),
+                persistence: persistence.clone(),
+                session_messenger: Some(session_messenger.clone()),
+                scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(
+                    Arc::downgrade(&spawn_scheduler),
+                ),
+                sessions_cache: sessions.clone(),
+                agent_runners: agent_runners.clone(),
+                session_event_senders: session_event_senders.clone(),
+                subagent_model_resolver,
+                config: config.clone(),
+                project_store: Some(project_store.clone()),
+                workspace_resolver: workspace_resolver.clone(),
+                parent_wait_slots: Arc::new(dashmap::DashMap::new()),
+                recovered_launches: Arc::new(dashmap::DashMap::new()),
+            })
+        };
+
+        let (tools, canonical_subagent_tool) = RootTools {
+            adapter: make_child_adapter(subagent_model_resolver.clone()),
+            schedule_store: schedule_store.clone(),
+            schedule_manager: schedule_manager.clone(),
+            session_messenger: session_messenger.clone(),
             root_creator,
             root_run,
-            spawn_scheduler.clone(),
-            sessions.clone(),
-            agent_runners.clone(),
-            session_event_senders.clone(),
-            subagent_model_resolver.clone(),
-            config.clone(),
-            provider_registry.clone(),
-            config_snapshot.subagents().broker.clone(),
-            fabric_deployer.clone(),
-            project_store.clone(),
-            workspace_resolver.clone(),
-            browser.clone(),
-            parent_approval_reviewer,
-        );
+            provider_registry: provider_registry.clone(),
+            broker: config_snapshot.subagents().broker.clone(),
+            fabric_deployer: fabric_deployer.clone(),
+            project_store: project_store.clone(),
+            parent_request_replies: parent_approval_reviewer,
+        }
+        .build(tools_with_task.clone());
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
         let editor = Arc::new(std::sync::OnceLock::new());
         let tools = crate::tools::extensions::overlay(tools, editor.clone(), skill_manager.clone());
         let tools = crate::tools::ticket_tools::overlay(tools, tickets.clone());
         let workflow_run_tool =
             Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone()));
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(
-            crate::tools::OverlayToolExecutor::new(tools, workflow_run_tool),
+        let tools = with_tool(tools, workflow_run_tool);
+        let tools = with_tool(
+            tools,
+            Arc::new(crate::tools::BrowserTool::new(browser.clone())),
         );
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
-            Arc::new(crate::tools::OverlayToolExecutor::new(
-                tools,
-                Arc::new(crate::tools::BrowserTool::new(browser.clone())),
-            ));
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
-            Arc::new(crate::tools::OverlayToolExecutor::new(
-                tools,
-                Arc::new(crate::tools::BrowserEvalTool::new(browser.clone())),
-            ));
+        let tools = with_tool(
+            tools,
+            Arc::new(crate::tools::BrowserEvalTool::new(browser.clone())),
+        );
         let paced_loops = Arc::new(super::paced_loop::PacedLoops::new(
             session_store.clone(),
             persistence.clone(),
@@ -1537,20 +1264,18 @@ impl AppState {
             session_inbox.clone(),
             child_completion_coordinator.clone(),
         ));
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
-            Arc::new(crate::tools::OverlayToolExecutor::new(
-                tools,
-                Arc::new(super::paced_loop::SessionLoopTool::new(Arc::downgrade(
-                    &paced_loops,
-                ))),
-            ));
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
-            Arc::new(crate::tools::OverlayToolExecutor::new(
-                tools,
-                Arc::new(super::paced_loop::ScheduleLoopWakeupTool::new(
-                    Arc::downgrade(&paced_loops),
-                )),
-            ));
+        let tools = with_tool(
+            tools,
+            Arc::new(super::paced_loop::SessionLoopTool::new(Arc::downgrade(
+                &paced_loops,
+            ))),
+        );
+        let tools = with_tool(
+            tools,
+            Arc::new(super::paced_loop::ScheduleLoopWakeupTool::new(
+                Arc::downgrade(&paced_loops),
+            )),
+        );
 
         child_completion_coordinator
             .set_root_tools(tools.clone())
@@ -1559,12 +1284,7 @@ impl AppState {
         let tool_factory =
             crate::tools::ToolSurfaceFactory::new(base_tools, tools_with_task, tools);
 
-        let session_repo = bamboo_engine::SessionRepository::new(
-            sessions.clone(),
-            storage.clone(),
-            persistence.clone(),
-        )
-        .with_root_actor_directory(session_store.clone());
+        let session_repo = make_repository();
 
         external_runner.set_local_child_skill_factory(Some(Arc::new(
             crate::local_child_skills::ServerChildSkillFactory::new(
@@ -1604,19 +1324,7 @@ impl AppState {
         // SessionInbox reactivation can admit an old parent request. A restart
         // cannot restore the previous process's live approval scope, so this
         // pass only records Deny terminals; it never sends a child grant.
-        let parent_permission_report = super::parent_permission_reconcile::reconcile_startup(
-            &session_store,
-            &session_repo,
-            &mcp_proxy_shutdown,
-        )
-        .await;
-        if parent_permission_report.denied > 0 || parent_permission_report.errors > 0 {
-            tracing::info!(
-                denied = parent_permission_report.denied,
-                errors = parent_permission_report.errors,
-                "reconciled direct-parent forced permission deadlines at startup"
-            );
-        }
+        services::reconcile_permissions(&session_store, &session_repo, &mcp_proxy_shutdown).await;
 
         // A Child checkpoint is the durable outbox. The first paced pass
         // begins immediately and retries stable parent Inbox delivery and
@@ -1654,24 +1362,8 @@ impl AppState {
                 notification_relay_deps,
             )
             .await;
-            if wake_report.attempted > 0
-                || wake_report.retrying > 0
-                || wake_report.blocked > 0
-                || wake_report.index_remaining > 0
-                || wake_report.wake_queue_depth > 0
-                || wake_report.terminal_blocks > 0
-            {
-                tracing::info!(
-                    checked = wake_report.checked,
-                    index_remaining = wake_report.index_remaining,
-                    wake_queue_depth = wake_report.wake_queue_depth,
-                    terminal_blocks = wake_report.terminal_blocks,
-                    attempted = wake_report.attempted,
-                    retrying = wake_report.retrying,
-                    blocked = wake_report.blocked,
-                    "started durable SessionInbox wake reconciliation"
-                );
-            }
+
+            services::log_wake_recovery(&wake_report);
         }
 
         // bamboo-connect (#452 / epic #447): drives bamboo sessions from IM
@@ -1709,25 +1401,7 @@ impl AppState {
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.
         // `Arc<ChildSessionAdapter>` also implements `GuardianSpawner`.
-        let child_adapter = Arc::new(crate::tools::ChildSessionAdapter {
-            browser: Some(browser.clone()),
-            session_store: session_store.clone(),
-            storage: storage.clone(),
-            persistence: persistence.clone(),
-            session_messenger: Some(session_messenger.clone()),
-            scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
-                &spawn_scheduler,
-            )),
-            sessions_cache: sessions.clone(),
-            agent_runners: agent_runners.clone(),
-            session_event_senders: session_event_senders.clone(),
-            subagent_model_resolver,
-            config: config.clone(),
-            project_store: Some(project_store.clone()),
-            workspace_resolver: workspace_resolver.clone(),
-            parent_wait_slots: Arc::new(dashmap::DashMap::new()),
-            recovered_launches: Arc::new(dashmap::DashMap::new()),
-        });
+        let child_adapter = make_child_adapter(subagent_model_resolver);
         workflow_runs
             .bind_child_adapter(child_adapter.clone())
             .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
@@ -1768,36 +1442,13 @@ impl AppState {
         // AFTER `set_root_tools` above so a boot-time parent resume can spawn.
         child_completion_coordinator.spawn_child_wait_watchdog_until(mcp_proxy_shutdown.clone());
 
-        // `ServiceManager` (issue #479 / epic #477 prereq): supervises
-        // long-running "service" plugins. Always constructed — fully inert
-        // until a plugin install or the boot-time reconcile below starts
-        // something — mirrors `mcp_manager`/`connect_manager`'s
-        // always-alive lifecycle.
-        // Backgrounded (mirrors `init_mcp_manager`'s background MCP
-        // bootstrap): a service that `installed.json` says should be
-        // running but isn't (the previous `bamboo serve` process, if
-        // any, died with everything it supervised) is started fresh.
-        //
-        // The `JoinHandle` is kept (not discarded) purely so tests can
-        // deterministically wait it out via
-        // `AppState::wait_for_boot_reconcile_services`. The pass shares the
-        // plugin operation lock with install/update/uninstall, so its
-        // manifest/provenance generation cannot race a newer mutation; see
-        // that method's doc comment and issue #486. Production code never
-        // awaits it; server startup is never blocked on plugin service spawns.
-        let boot_reconcile_services_handle = {
-            let service_manager = service_manager.clone();
-            let tool_event_router = tool_event_router.clone();
-            let app_data_dir = bamboo_home_dir.clone();
-            tokio::spawn(async move {
-                crate::plugin_installer::boot_reconcile_services(
-                    &app_data_dir,
-                    &service_manager,
-                    &tool_event_router,
-                )
-                .await;
-            })
-        };
+        // Never stall boot on plugin startup. Tests can wait for the locked
+        // reconciliation pass via AppState::wait_for_boot_reconcile_services (#486).
+        let boot_reconcile_services_handle = services::reconcile_services(
+            bamboo_home_dir.clone(),
+            service_manager.clone(),
+            tool_event_router.clone(),
+        );
 
         let local_chats =
             crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
