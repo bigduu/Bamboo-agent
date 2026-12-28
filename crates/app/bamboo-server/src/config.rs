@@ -793,7 +793,13 @@ mod tests {
                 .await
                 .expect("app state"),
         );
+        const CHAT_HEADERS: &str = concat!(
+            "content-type, idempotency-key, bamboo-input-id, ",
+            "bamboo-ingress-seq, bamboo-session-created-at"
+        );
         let session_id = "cors-etag-session";
+        let session_path = format!("/api/v1/sessions/{session_id}");
+        let stop_path = format!("{session_path}/stop");
         let mut session = Session::new(session_id, "model");
         state.save_and_cache_session(&mut session).await;
 
@@ -815,7 +821,7 @@ mod tests {
             let response = test::call_service(
                 &app,
                 test::TestRequest::get()
-                    .uri(&format!("/api/v1/sessions/{session_id}"))
+                    .uri(&session_path)
                     .insert_header((header::ORIGIN, origin))
                     .to_request(),
             )
@@ -864,58 +870,40 @@ mod tests {
                 );
             }
 
-            let preflight = test::call_service(
-                &app,
-                test::TestRequest::default()
-                    .method(Method::OPTIONS)
-                    .uri(&format!("/api/v1/sessions/{session_id}"))
-                    .insert_header((header::ORIGIN, origin))
-                    .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH"))
-                    .insert_header((
-                        header::ACCESS_CONTROL_REQUEST_HEADERS,
-                        "content-type, if-match",
-                    ))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(
-                preflight.status(),
-                StatusCode::OK,
-                "existing PATCH preflight behavior must remain intact for bind {bind_addr}"
-            );
-            let allowed_headers = preflight
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            assert!(
-                allowed_headers
-                    .split(',')
-                    .any(|value| value.trim().eq_ignore_ascii_case("if-match")),
-                "If-Match must remain allowed for bind {bind_addr}; allowed={allowed_headers}"
-            );
-
-            for (path, requested_headers) in [
-                ("/api/v1/chat".to_string(),
-                 "content-type, idempotency-key, bamboo-input-id, bamboo-ingress-seq, bamboo-session-created-at"),
-                (format!("/api/v1/sessions/{session_id}/stop"), "bamboo-run-id"),
+            for (method, path, requested) in [
+                ("PATCH", session_path.as_str(), "content-type, if-match"),
+                ("POST", "/api/v1/chat", CHAT_HEADERS),
+                ("POST", stop_path.as_str(), "bamboo-run-id"),
             ] {
                 let preflight = test::call_service(
                     &app,
                     test::TestRequest::default()
                         .method(Method::OPTIONS)
-                        .uri(&path)
+                        .uri(path)
                         .insert_header((header::ORIGIN, origin))
-                        .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "POST"))
-                        .insert_header((header::ACCESS_CONTROL_REQUEST_HEADERS, requested_headers))
+                        .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, method))
+                        .insert_header((header::ACCESS_CONTROL_REQUEST_HEADERS, requested))
                         .to_request(),
-                ).await;
-                assert_eq!(preflight.status(), StatusCode::OK, "receipt preflight for bind {bind_addr}");
-                let allowed = preflight.headers().get(header::ACCESS_CONTROL_ALLOW_HEADERS)
-                    .unwrap().to_str().unwrap();
-                for name in requested_headers.split(',').map(str::trim) {
-                    assert!(allowed.split(',').any(|value| value.trim().eq_ignore_ascii_case(name)),
-                        "{name} must be allowed for bind {bind_addr}: {allowed}");
+                )
+                .await;
+                assert_eq!(
+                    preflight.status(),
+                    StatusCode::OK,
+                    "{bind_addr} {method} {path}"
+                );
+                let allowed = preflight
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                for name in requested.split(',').map(str::trim) {
+                    assert!(
+                        allowed
+                            .split(',')
+                            .any(|value| value.trim().eq_ignore_ascii_case(name)),
+                        "{bind_addr} {method} {path} must allow {name}, got {allowed}"
+                    );
                 }
             }
         }
