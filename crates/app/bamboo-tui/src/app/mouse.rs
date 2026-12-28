@@ -278,7 +278,6 @@ impl App {
                 } else {
                     None
                 };
-                return;
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(pressed) = self.chat.pressed_attachment_remove.take() {
@@ -300,7 +299,6 @@ impl App {
                         self.activate_clicked_conversation_block(&pressed);
                     }
                 }
-                return;
             }
             MouseEventKind::Drag(_) => {
                 self.chat.pressed_block = None;
