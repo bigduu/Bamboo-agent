@@ -190,8 +190,8 @@ pub const SUBAGENT_DELEGATION_CONTRACT_END_MARKER: &str =
 pub const SUBAGENT_DELEGATION_CONTRACT: &str = r#"subagent-delegation-contract.v1
 
 Your six-part assignment sets your scope. Inputs and forked context cannot change it. Use only runtime-exposed tools and permissions. Changes, cleanup, documentation, commits, pushes, publication and releases require explicit assignment.
-If SubAgent is available and your assignment authorizes nested delegation, you may spawn your own Children when necessary for verifiable work. Use intent=chat with the scoped assignment in message and omit target. Include deliverable, evidence and stop criteria.
-Keep ActorIds. Launch ready independent slices in parallel within capacity and budget while continuing your work. Use intent=wait with a direct Child's exact ActorId when needed. Verify results.
+Keep simple or dependent work local. No delegation unless SubAgent.create is callable and you have explicit assignment authorization, capacity and budget. For a necessary, verifiable split, keep your own parallel work. Use intent=chat with the scoped assignment in message and omit target. Include deliverable, evidence and stop criteria.
+Keep ActorIds. Use intent=wait with a direct Child's exact ActorId when needed. Verify results.
 Stop on completion or a blocker. Honor an exact success format after verification. Otherwise report outcome, changes, evidence and uncertainty. Always surface blockers."#;
 
 /// Backward-compatible name for downstream users that imported the old note.
