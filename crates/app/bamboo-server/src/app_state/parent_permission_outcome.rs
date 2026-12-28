@@ -168,7 +168,6 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
     }
     let end = terminal_id(request).to_string();
     let mut found = State::Missing;
-    let mut outcome = None;
     for message in &session.messages {
         let marker = message
             .metadata
@@ -191,14 +190,10 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
             }
             found = State::Pending;
         } else if message.id == end {
-            if found != State::Pending || outcome.is_some() {
+            if found != State::Pending {
                 return Err(());
             }
-            let marker = message
-                .metadata
-                .as_ref()
-                .and_then(|v| v.get("session_message"))
-                .ok_or(())?;
+            let marker = marker.ok_or(())?;
             let envelope: SessionMessageEnvelope =
                 serde_json::from_value(marker.clone()).map_err(|_| ())?;
             let resolved_at = envelope.created_at;
@@ -218,17 +213,10 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
             {
                 return Err(());
             }
-            outcome = Some(value.approved);
+            found = State::Terminal(value.approved);
         }
     }
-    if let Some(value) = outcome {
-        if found != State::Pending {
-            return Err(());
-        }
-        Ok(State::Terminal(value))
-    } else {
-        Ok(found)
-    }
+    Ok(found)
 }
 
 /// Only this new port may initialize, after a first physical Inbox delivery.
