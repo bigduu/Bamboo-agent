@@ -691,7 +691,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5198 keeps section staging tests in default Config (packages-4) and
 // wait and checkpoint tests in default Storage (packages-0). The four
 // feature contexts and 22 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2b4dced77820550e4a7e5f1650480d1469ffd53597fe6f8855634e2335afb8ce";
+const FEATURE_SOURCE_SHA256 = "56221fae9ec447eaaac5398f568f3a15edbb34a23b529f98ccbee5643d98d3e7";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
