@@ -16303,3 +16303,113 @@ async fn background_sse_drain_preserves_explicit_lru_order() {
         );
     }
 }
+
+#[test]
+fn previewing_a_global_matcher_still_requires_reviewing_its_scope() {
+    use ActionId::{Activate, Cancel, InspectValue, QuickAnswer2};
+    use PermissionDecisionKind::{AllowGlobal, AllowOnce};
+    let mut app = app_with_permission(vec![AllowOnce, AllowGlobal]);
+    app.handle_permission_question_action(Some(QuickAnswer2));
+    let q = app.pending_question.as_ref().unwrap();
+    assert_eq!(q.selected, 1);
+    assert!(
+        matches!(&q.kind, ActiveQuestionKind::Permission(p) if p.stage == PermissionStage::Decision)
+    );
+
+    for action in [Activate, InspectValue, Cancel, Activate, Activate] {
+        app.handle_permission_question_action(Some(action));
+    }
+    let q = app.pending_question.as_ref().unwrap();
+    assert!(q.inspecting && !q.submitting);
+    let ActiveQuestionKind::Permission(p) = &q.kind else {
+        panic!("expected permission");
+    };
+    assert_eq!(p.reviewed_matcher, Some((AllowGlobal, 0)));
+    assert!(!p.global_scope_reviewed);
+    assert_eq!(
+        p.inspect_target,
+        Some(PermissionInspectTarget::GlobalScope { matcher_index: 0 })
+    );
+}
+
+#[test]
+fn navigation_at_the_matcher_boundary_invalidates_the_prior_review() {
+    use ActionId::{Activate, Cancel, NavigateDown, NavigateUp};
+    for arrow in [NavigateUp, NavigateDown] {
+        let mut app = app_with_permission(vec![PermissionDecisionKind::AllowGlobal]);
+        for action in [Activate, Activate, Cancel, arrow] {
+            app.handle_permission_question_action(Some(action));
+        }
+        let q = app.pending_question.as_ref().unwrap();
+        let ActiveQuestionKind::Permission(p) = &q.kind else {
+            panic!("expected permission");
+        };
+        assert_eq!(p.matcher_selected, 0);
+        assert_eq!(p.reviewed_matcher, None);
+        assert!(!p.global_scope_reviewed);
+        app.handle_permission_question_action(Some(Activate));
+        assert!(app.pending_question.as_ref().unwrap().inspecting);
+    }
+}
+
+#[test]
+fn snapshot_can_remove_a_missing_approval_only_after_its_submission_settles() {
+    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    app.chat.session_id = Some("parent".into());
+    let snapshot = |revision, approvals| AppEvent::ChildApprovalSnapshotLoaded {
+        epoch: 0,
+        session_id: "parent".into(),
+        result: Ok(child_snapshot(revision, approvals)),
+    };
+    let record = child_record(
+        "parent",
+        "child",
+        0,
+        "request",
+        4,
+        ChildApprovalState::Pending,
+    );
+    app.handle_event(snapshot(1, vec![record]));
+    let original = app.pending_question.as_ref().unwrap().identity();
+    app.pending_question.as_mut().unwrap().submitting = true;
+    app.handle_event(snapshot(2, vec![]));
+    assert!(app.pending_child_approvals.is_empty());
+    assert_eq!(app.pending_question.as_ref().unwrap().identity(), original);
+    app.pending_question.as_mut().unwrap().submitting = false;
+    app.handle_event(snapshot(3, vec![]));
+    assert!(app.pending_question.is_none());
+}
+
+#[test]
+fn child_review_is_bound_to_the_actual_resource_even_with_the_same_version() {
+    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    app.chat.session_id = Some("parent".into());
+    let snapshot = |revision, record| AppEvent::ChildApprovalSnapshotLoaded {
+        epoch: 0,
+        session_id: "parent".into(),
+        result: Ok(child_snapshot(revision, vec![record])),
+    };
+    let mut record = child_record(
+        "parent",
+        "child",
+        0,
+        "request",
+        4,
+        ChildApprovalState::Pending,
+    );
+    app.handle_event(snapshot(1, record.clone()));
+    app.handle_child_approval_action(Some(ActionId::InspectValue));
+    app.handle_child_approval_action(Some(ActionId::Cancel));
+    let reviewed = |app: &App| {
+        matches!(&app.pending_question.as_ref().unwrap().kind,
+        ActiveQuestionKind::ChildApproval(child) if child.exact_reviewed)
+    };
+    assert!(reviewed(&app));
+    app.handle_event(snapshot(2, record.clone()));
+    assert!(reviewed(&app));
+    record.resource.push_str(".other");
+    app.handle_event(snapshot(3, record));
+    assert!(!reviewed(&app));
+    app.handle_child_approval_action(Some(ActionId::Activate));
+    assert!(app.pending_question.as_ref().unwrap().inspecting);
+}
