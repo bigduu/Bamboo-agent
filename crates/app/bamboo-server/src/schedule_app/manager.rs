@@ -1486,7 +1486,7 @@ fn resolve_run_config_from_config(
     registry: &Arc<bamboo_llm::ProviderRegistry>,
     injected_agent: Option<&bamboo_engine::Agent>,
 ) -> ResolvedRunConfig {
-    let (snapshot, snapshot_error) = match config.try_read() {
+    let (mut snapshot, snapshot_error) = match config.try_read() {
         Ok(snapshot) => (snapshot.clone(), None),
         Err(_) => (
             bamboo_llm::Config::default(),
@@ -1580,7 +1580,7 @@ fn resolve_run_config_from_config(
         system_prompt,
         base_system_prompt,
         workspace_path,
-        lifecycle_hooks: snapshot.lifecycle_hooks,
+        lifecycle_hooks: std::mem::take(&mut snapshot.lifecycle_hooks),
     }
 }
 
