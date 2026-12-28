@@ -87,6 +87,9 @@ fn current_scope(
 // Project only bounded, structured facts from the owner's saved checkpoint.
 // Diagnostic notes, evidence bodies and settlement receipts stay private.
 fn saved_incident(incident: &Incident) -> Value {
+    // Current Host policy applies to both counters. Historical attempts may
+    // exceed today's limits and must retain their recorded values.
+    let policy = Policy::default();
     let phase = match incident.phase {
         Phase::Open => "open",
         Phase::Diagnosing { .. } => "diagnosing",
@@ -104,6 +107,7 @@ fn saved_incident(incident: &Incident) -> Value {
             "source_revision": incident.source_revision,
         },
         "attempts": incident.attempts,
+        "diagnostic_attempt_limit": policy.max_diagnostic_attempts,
         "blocked_reason": match &incident.phase {
             Phase::Blocked(block) => Some(block),
             _ => None,
@@ -116,6 +120,9 @@ fn saved_incident(incident: &Incident) -> Value {
             "cursor": entry.cursor,
             "source_revision": entry.source_revision,
             "deliveries": entry.deliveries,
+            // The last reservation still advances next_delivery_ms. Report the
+            // Host limit used by delivery::prepare alongside the saved count.
+            "delivery_limit": policy.max_escalation_deliveries,
             "queued": entry.queued,
             "next_delivery_ms": entry.next_delivery_ms,
         })),

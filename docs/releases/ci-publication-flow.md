@@ -30,6 +30,31 @@ The canonical feature driver runs the nine retained Planner artifact and
 recovery cases serially from its compiled default engine test binary.
 Test runs the two original API-only Clippy configurations for relevant changes.
 
+### Feature runner allocation
+
+Validation Source looks at the 20 most recent PR runs. It counts distinct dev
+PRs with queued or running CI created in the last two minutes. The current
+PR counts once. The limit stays fixed during the run. All 19
+feature shards still run and report to the same required checks.
+
+| Recent dev PRs | Concurrent feature shards per PR |
+| --- | --- |
+| 1 | 19 |
+| 2 | 14 |
+| 3 or 4 | 12 |
+| 5 or more | 9 |
+
+Manual runs and failed lookups keep all 19 slots available. The matrix
+lists the longest shards first based on median execution time across
+[five concurrent PRs](https://github.com/bigduu/Bamboo-agent/pull/5099).
+GitHub assigns runners as they become available. Only the three Bash
+summaries use the single CPU runner.
+
+To evaluate a new order, measure from the end of Validation Source to
+each shard start. The queue time reported for a job can exclude the wait
+before the matrix creates it. Also compare the last CI completion across
+the same number of concurrent PRs.
+
 ## Check a dev cut before release
 
 Use the [dev queue](../../CONTRIBUTING.md#coordinate-dev-updates) to land an
@@ -38,6 +63,12 @@ independently reviewed feature. Every push to dev starts the read-only
 records the merge, original CI run and attempt, PR, head, ordered parents and
 tested tree. A missing or failed check requires investigation. It creates no
 release ref, reserves no version and publishes nothing.
+
+For an automatic integration, the release source is the tested integration
+merge. The queue pins each member's authorized request, head and CI attempt
+in the integration commit. Both commands below report the member PRs, heads,
+CI runs and attempts alongside the proof for the combined tree. Use the
+verified dev merge as the release cut.
 
 A Markdown-only PR can pass the queue after the controller checks the full
 file list, Quick Checks, both required summaries and the expected skip of
@@ -193,9 +224,13 @@ successful output simply to consume it.
 ### Documentation on GitHub Pages
 
 The feature Documentation job runs Rustdoc once with all features and private
-items. It retains the original Pages TAR and a receipt with the tested merge,
-tree, workflow, Cargo inputs and file digests for 90 days. An earlier successful
-Documentation attempt can supply the site after a partial CI retry.
+items. It writes the [Pages archive layout](https://github.com/actions/upload-pages-artifact/blob/main/action.yml)
+with a `./` root, explicit parent directories before their children and paths
+such as `./index.html`. The receipt uses site-relative paths such as `index.html`.
+The job checks the layout and file digests before upload. It retains the
+original TAR and a receipt with the tested merge, tree, workflow, Cargo
+inputs and file digests for 90 days. An earlier successful Documentation
+attempt can supply the site after a partial CI retry.
 
 On a protected Main push, the Pages job checks the actual promotion and frozen
 tag. It uses the published `release-provenance.json` to identify the accepted
@@ -206,8 +241,11 @@ under a name unique to this deployment attempt. It repeats the source checks
 and checks the live Main tip immediately before deploying. A stale push,
 missing logs, expired upload or legacy loose-file site stops deployment.
 Keep the existing site in place. A transient error can be retried on the same
-current Main push. Missing original evidence requires a new accepted feature
-and normal release. Never rebuild documentation on Main.
+current Main push. If Pages repeatedly fails at `syncing_files`, inspect
+the original TAR with `tar -tf artifact.tar` and check the redirect with
+`tar -xOf artifact.tar ./index.html`. A malformed archive or missing original
+evidence requires a new accepted feature and normal release. Never rebuild
+or repack documentation on Main.
 
 Run `node --test --test-name-pattern='retained accepted feature site' scripts/ci-routing.test.cjs`
 to exercise the workflow contract and local archive and promotion cases.
@@ -229,6 +267,11 @@ build path. Run `node --test scripts/docker-publish.test.cjs` for the focused
 release-selection and Docker packaging contracts.
 
 ## npm CLI package
+
+The launcher includes `release-notes-v1.json` with its package name, version,
+source revision and up to 64 recent non-merge subjects since the preceding
+reachable version tag. Assembly reads local Git history at the authenticated
+source. Clients can display the notes directly from the verified tarball.
 
 [Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs on
 protected Dev. After publishing the verified desktop manifest, the consumer

@@ -90,6 +90,11 @@ pub use background_exec_stop::BackgroundExecStopOutcome;
 
 #[path = "child_completion_recovery.rs"]
 mod child_completion_recovery;
+#[path = "child_notice_projection.rs"]
+mod child_notice_projection;
+pub(crate) use child_notice_projection::compact_read_notice;
+#[cfg(test)]
+pub(crate) use tests::read_adoption::read_notice_parent;
 #[path = "child_progress.rs"]
 mod child_progress;
 use child_progress::{ProgressCheck, WaitNotice};
@@ -102,8 +107,9 @@ use child_completion_recovery::{
     ReleasedWaitEvidence,
 };
 pub(crate) use parent_work::{
-    admitted_outcome, ready_ids, released_member_event, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES,
-    PARENT_READY_IDS, PARENT_WAIT_ALL, PARENT_WORK_CONSIDERED,
+    admitted_outcome, explicit_pair_wait, ready_ids, released_member_event,
+    MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
+    PARENT_WORK_CONSIDERED,
 };
 pub use parent_work::{parent_work_before_wait, worker_parent_work};
 
@@ -608,6 +614,7 @@ fn session_provider_message(message: &Message) -> SessionProviderMessage {
             text: message.content.clone(),
             parts: message.content_parts.clone().unwrap_or_default(),
             skill_request: None,
+            root_orchestration_prompt: None,
         },
         metadata: message
             .metadata
@@ -934,7 +941,7 @@ fn child_notice_body(
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
         // the wire so even a multiline answer cannot add Host fields.
-        let hint = read_guidance(&host);
+        let hint = read_guidance(&host, remaining);
         let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
         let body = format!(
             "{}{RESULT_GUARD}\n\n{result}{RESULT_END}\n\n{hint}",
@@ -954,17 +961,24 @@ fn child_notice_body(
 
 const CHILD_LIMIT_WARNING: &str = "\n\nHost: The child reached its output limit. Treat this answer as incomplete. Verify missing details before using it.";
 
-const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
+const READ_GUIDANCE: &str = "Use this unverified reply for the part it covers. Do only the remaining work. Combine when ready. Skip duplicate Reads except for gaps, conflicts or required checks.";
 
-fn read_guidance(host: &serde_json::Value) -> &'static str {
-    // The Host alone binds the original tool-call position. Never infer
-    // assignment order from reply arrival or from the untrusted text.
-    match (host.get("call_in_batch").is_some(), host["path_in_assignment"] == true) {
-        (true, true) => "A Child Read succeeded. Use dispatch order (1-based). Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (true, false) => "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks.",
-        (false, true) => "A Child Read succeeded. Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (false, false) => READ_GUIDANCE,
-    }
+fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
+    // Dispatch order comes from the Host, never the reply or its arrival time.
+    let order = if host.get("call_in_batch").is_some() {
+        "Use dispatch order (1-based). "
+    } else {
+        ""
+    };
+    // A pending sibling makes a final-answer suggestion premature. Zero also
+    // covers background delivery without a tracked wait. A reply may cover
+    // just one part of a split with the parent and remains unverified.
+    let next = if remaining > 0 {
+        "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
+    } else {
+        READ_GUIDANCE
+    };
+    format!("A Child Read succeeded. {order}{next}")
 }
 
 fn child_resume_body(
@@ -1138,6 +1152,9 @@ fn compact_typed_read(
     message
 }
 
+const READ_RECEIPT_PREFIX: &str =
+    "Host confirms child_status and result_sha256 of the exact answer. Read receipt ";
+
 fn typed_child_notice(
     completion: &ChildCompletion,
     remaining_children: usize,
@@ -1148,7 +1165,7 @@ fn typed_child_notice(
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool(), read.as_ref()) {
-        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host).into(),
+        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host, remaining_children),
         (Some("typed_result"), Some(true), _) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true), _) => format!(
@@ -1167,7 +1184,7 @@ fn typed_child_notice(
         ),
     };
     let attribution = if let Some(evidence) = read {
-        format!("Host confirms child_status and result_sha256 of the exact answer. Read receipt {evidence}. ")
+        format!("{READ_RECEIPT_PREFIX}{evidence}. ")
     } else {
         let identity = if projection["result_sha256"].is_string() {
             "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "
@@ -2229,26 +2246,27 @@ impl ChildCompletionCoordinator {
     /// A pending sibling is only a candidate for the same safe point. Its
     /// staged, fenced, leased or superseded delivery must not authorize a join.
     /// The owner's admission cursor still advances only on a real Inbox claim.
-    async fn ready_partial_sibling(
+    async fn ready_partial_generation(
         inbox: &dyn bamboo_domain::SessionInboxPort,
         pending: &SessionMessageEnvelope,
         current: &SessionMessageEnvelope,
-    ) -> bool {
+    ) -> Option<u64> {
         if pending.id != current.id || pending.correlation_id != current.correlation_id {
-            return false;
+            return None;
         }
         inbox
             .inspect_wake_readiness(&current.target_session_id, Utc::now())
             .await
             .ok()
             .and_then(|readiness| readiness.ready)
-            .is_some_and(|candidate| {
+            .filter(|candidate| {
                 candidate.id == pending.id
                     && candidate.lease_epoch.is_none()
                     && candidate.activation_policy == SessionActivationPolicy::InterruptSpecificWait
                     && candidate.coordinator_message_policy
                         == Some(SessionActivationPolicy::InterruptSpecificWait)
             })
+            .map(|candidate| candidate.generation)
     }
 
     /// Avoid waking an idle Root for a partial result when the last
@@ -2522,7 +2540,7 @@ impl ChildCompletionCoordinator {
                     }
                 }
             } else {
-                tracing::warn!(
+                tracing::debug!(
                     parent_session_id = %completion.parent_session_id,
                     child_session_id = %completion.child_session_id,
                     "completion child is not a child of this parent; resuming with a neutral \
@@ -2805,7 +2823,7 @@ impl ChildCompletionCoordinator {
             // A Root already reasoning on this All wait may consume the last
             // sealed result at a safe point. Each sibling must be admitted
             // or independently ready for that turn under this same wait.
-            let ordinary_all = tracked_wait
+            let ordinary_result = tracked_wait
                 && !guardian_control_changed
                 && parent.kind == SessionKind::Root
                 && parent.authority_identity.is_ordinary()
@@ -2817,10 +2835,12 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .is_some_and(ordinary_child_replay_candidate)
                 && active_wait.as_ref().is_some_and(|wait| {
-                    wait.wait_for == ChildWaitPolicy::All
-                        && wait.child_session_ids.len() > 1
-                        && wait.provisional_deliveries.is_empty()
+                    wait.wait_for == ChildWaitPolicy::All && wait.provisional_deliveries.is_empty()
                 });
+            let ordinary_all = ordinary_result
+                && active_wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.child_session_ids.len() > 1);
             // For an explicit parallel Read and wait, a single successful
             // result cannot finish the task. Keep the same durable admission,
             // but let the last sibling upgrade and activate the entire batch.
@@ -2854,6 +2874,7 @@ impl ChildCompletionCoordinator {
                 SessionActivationPolicy::InterruptSpecificWait
             };
             let mut join_siblings = should_resume && ordinary_all;
+            let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
             let mut may_refresh = ordinary_all
                 && !refreshed_batch
@@ -3003,15 +3024,19 @@ impl ChildCompletionCoordinator {
                                 Some((previous, admitted))
                                     if previous.created_at >= wait.registered_at =>
                                 {
-                                    *admitted
-                                        || (may_refresh
-                                            && sibling_completion.source.is_some()
-                                            && Self::ready_partial_sibling(
-                                                sender.inbox().as_ref(),
-                                                previous,
-                                                &envelope,
-                                            )
-                                            .await)
+                                    if *admitted {
+                                        true
+                                    } else if may_refresh && sibling_completion.source.is_some() {
+                                        ready_generation = Self::ready_partial_generation(
+                                            sender.inbox().as_ref(),
+                                            previous,
+                                            &envelope,
+                                        )
+                                        .await;
+                                        ready_generation.is_some()
+                                    } else {
+                                        false
+                                    }
                                 }
                                 _ => false,
                             };
@@ -3090,8 +3115,31 @@ impl ChildCompletionCoordinator {
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
                     // Joining only allows a claim. Finalizing owners and owners
                     // without a matching lifetime still get successors.
-                    let boundary = if guardian_control_changed || (should_resume && !join_siblings)
+                    // An untracked sibling can interrupt a targeted wait. Only
+                    // its actual admission can let this active owner join.
+                    let interrupt = if should_resume
+                        && ordinary_result
+                        && !ordinary_all
+                        && previous_delivery.is_none()
+                        && replay.is_none()
+                        && completion.error.is_none()
+                        && child_final_response.is_some()
                     {
+                        self.targeted_wait_interrupt(
+                            &parent,
+                            loaded_child.as_ref(),
+                            completion.completed_at,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let boundary = if let Some(interrupt_generation) = interrupt {
+                        ChildCompletionBoundary::TargetedResult {
+                            birth: parent.created_at,
+                            interrupt_generation,
+                        }
+                    } else if guardian_control_changed || (should_resume && !join_siblings) {
                         ChildCompletionBoundary::ControlTransition
                     } else if tracked_wait
                         && completion.source.is_some()
@@ -3182,6 +3230,32 @@ impl ChildCompletionCoordinator {
                 {
                     refreshed_batch = true;
                     continue 'check_wait;
+                }
+                // Only the final, already verified publication may join the
+                // next observation. Do not include projection, control-plane
+                // changes, parent activation, or any still-running Child.
+                let _publishing = match (
+                    ready_generation,
+                    self.agent.activation_router(),
+                    explicit_pair_wait(&parent),
+                ) {
+                    (Some(generation), Some(router), Some(wait))
+                        if join_siblings
+                            && envelope
+                                .correlation_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("child_completion:")) =>
+                    {
+                        router.publishing_sibling(&parent, wait, generation)
+                    }
+                    _ => None,
+                };
+                #[cfg(test)]
+                if let Ok((entered, release)) =
+                    tests::BEFORE_CHILD_PUBLICATION.try_with(Clone::clone)
+                {
+                    entered.notify_one();
+                    release.notified().await;
                 }
                 match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
@@ -6057,6 +6131,8 @@ struct ChildWaitWatchdogState {
     registration: ChildWaitRegistration,
     wait: WaitingForChildrenState,
     force_resume_rejected: bool,
+    dead_reports: HashMap<String, ChildReplayObservation>,
+    synthetic_reports: HashSet<String>,
     replay_retries: HashMap<String, ChildReplayRetry>,
     acknowledged_replays: HashMap<String, AcknowledgedChildReplay>,
     progress_checks: HashMap<String, (ProgressCheck, tokio::time::Instant)>,
@@ -6068,6 +6144,8 @@ impl ChildWaitWatchdogState {
             registration,
             wait,
             force_resume_rejected: false,
+            dead_reports: HashMap::new(),
+            synthetic_reports: HashSet::new(),
             replay_retries: HashMap::new(),
             acknowledged_replays: HashMap::new(),
             progress_checks: HashMap::new(),
@@ -6340,18 +6418,8 @@ impl ChildCompletionCoordinator {
                 parent_session_id = %parent_id,
                 "boot reconciliation: inspecting exact Child terminal authority"
             );
-            self.synthesize_child_completion(
-                &parent_id,
-                &child_id,
-                "error",
-                Some(
-                    "orphaned by server restart: the process died while this child session \
-                     was running"
-                        .to_string(),
-                ),
-                cutoff,
-            )
-            .await;
+            self.reconcile_owned_child(&parent_id, &child_id, cutoff, true)
+                .await;
         }
 
         // (2) Re-arm the background shell backstop that died with the process.
@@ -6512,7 +6580,15 @@ impl ChildCompletionCoordinator {
         if self.runner_is_running(session_id).await {
             return None;
         }
-        let session = self.load_control_plane(session_id).await?;
+        let session = match self.storage.load_runtime_control_plane(session_id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(error) => {
+                // A transient read cannot prove that the registration changed.
+                tracing::warn!(%session_id, %error, "cannot inspect suspended session");
+                return previous;
+            }
+        };
         let runtime_state = read_runtime_state(&session);
         let suspend_reason = session
             .metadata
@@ -6552,6 +6628,8 @@ impl ChildCompletionCoordinator {
                     .await;
                 state.force_resume_rejected |= rejected_now;
                 (state.force_resume_rejected
+                    || !state.dead_reports.is_empty()
+                    || !state.synthetic_reports.is_empty()
                     || !state.replay_retries.is_empty()
                     || !state.acknowledged_replays.is_empty())
                 .then_some(state)
@@ -6579,8 +6657,8 @@ impl ChildCompletionCoordinator {
     }
 
     /// Evaluate one armed child wait against reality and act on what the
-    /// durable state proves: dead children are synthesized terminal, an
-    /// already-satisfied wait gets its lost wake replayed, an expired lease or
+    /// durable state proves. Inspect owned children, signal missing ids,
+    /// and replay a lost wake for a satisfied wait. An expired lease or
     /// empty wait force-resumes the parent.
     #[cfg(test)]
     pub(crate) async fn sweep_child_wait_for_test(
@@ -6705,12 +6783,15 @@ impl ChildCompletionCoordinator {
             child_id: String,
             status: String,
             reason: String,
-            /// `false` = the id does not name a child of THIS parent (wait ids
-            /// are model-provided and unvalidated): publish the wake but never
-            /// persist onto / cancel / finalize the named session.
-            owned: bool,
+            observation: Option<ChildReplayObservation>,
         }
 
+        state
+            .dead_reports
+            .retain(|id, _| wait.child_session_ids.contains(id));
+        state
+            .synthetic_reports
+            .retain(|id| wait.child_session_ids.contains(id));
         let mut terminal = Vec::new();
         let mut dead: Vec<DeadChild> = Vec::new();
         let mut unfinished_child = false;
@@ -6729,7 +6810,14 @@ impl ChildCompletionCoordinator {
             // (a grandchild, a foreign root). Such a session must never be
             // mutated, cancelled, or finalized here — but the parent's bogus
             // wait entry still needs a synthetic completion to clear it.
-            let control_plane = self.load_control_plane(child_id).await;
+            let control_plane = match self.storage.load_runtime_control_plane(child_id).await {
+                Ok(child) => child,
+                Err(error) => {
+                    tracing::warn!(%child_id, %error, "Child ownership unavailable; leaving wait armed");
+                    unfinished_child |= wait.wait_for == ChildWaitPolicy::All;
+                    continue;
+                }
+            };
             if let Some((child, stop)) = control_plane.as_ref().and_then(|child| {
                 UnconfirmedChildStop::observe(parent, child).map(|stop| (child, stop))
             }) {
@@ -6774,10 +6862,10 @@ impl ChildCompletionCoordinator {
             if !is_dead_child_candidate_status(status) {
                 continue;
             }
-            let owned = control_plane
+            let Some(owned_child) = control_plane
                 .as_ref()
-                .is_some_and(|cp| cp.parent_session_id.as_deref() == Some(parent_session_id));
-            if !owned {
+                .filter(|cp| cp.parent_session_id.as_deref() == Some(parent_session_id))
+            else {
                 dead.push(DeadChild {
                     child_id: child_id.clone(),
                     status: "error".to_string(),
@@ -6788,10 +6876,10 @@ impl ChildCompletionCoordinator {
                     } else {
                         "waited-on child session does not exist".to_string()
                     },
-                    owned: false,
+                    observation: None,
                 });
                 continue;
-            }
+            };
 
             // A stale index can still say "running" after its Child commits.
             // Acknowledgement can only skip a replay if fresh Child state still
@@ -6871,9 +6959,12 @@ impl ChildCompletionCoordinator {
                             reason: format!(
                                 "child runner stalled: no events for {idle_secs}s \
                                  (limit {idle_limit}s including watchdog slack); \
-                                 force-finalized by the child-wait watchdog"
+                                 requesting cancellation and checking terminal evidence"
                             ),
-                            owned: true,
+                            observation: Some(ChildReplayObservation::read(
+                                owned_child,
+                                status.unwrap_or_default(),
+                            )),
                         });
                     } else if let Some(check) = control_plane.as_ref().and_then(|child| {
                         ProgressCheck::observe(parent, wait, child, &runner, last_activity, now)
@@ -6909,7 +7000,10 @@ impl ChildCompletionCoordinator {
                                  process restart): index status {status:?} with no live \
                                  runner driving it"
                             ),
-                            owned: true,
+                            observation: Some(ChildReplayObservation::read(
+                                owned_child,
+                                status.unwrap_or_default(),
+                            )),
                         });
                     }
                 }
@@ -6919,21 +7013,36 @@ impl ChildCompletionCoordinator {
         if !dead.is_empty() {
             let mut published_synthetic_completion = false;
             for entry in dead {
-                tracing::warn!(
-                    %parent_session_id,
-                    child_session_id = %entry.child_id,
-                    status = %entry.status,
-                    reason = %entry.reason,
-                    owned = entry.owned,
-                    "child-wait watchdog: synthesizing terminal completion for dead child"
-                );
-                if entry.owned {
-                    self.synthesize_child_completion(
+                let owned = entry.observation.is_some();
+                let first = match entry.observation {
+                    Some(observed)
+                        if state.dead_reports.get(&entry.child_id) == Some(&observed) =>
+                    {
+                        false
+                    }
+                    Some(observed) => {
+                        state.dead_reports.insert(entry.child_id.clone(), observed);
+                        true
+                    }
+                    None => state.synthetic_reports.insert(entry.child_id.clone()),
+                };
+                if first {
+                    tracing::warn!(
+                        %parent_session_id,
+                        child_session_id = %entry.child_id,
+                        status = %entry.status,
+                        reason = %entry.reason,
+                        synthetic = !owned,
+                        "child-wait watchdog: checking stalled wait"
+                    );
+                }
+                if owned {
+                    // Lease expiry may permit repair even without a new observation.
+                    self.reconcile_owned_child(
                         parent_session_id,
                         &entry.child_id,
-                        &entry.status,
-                        Some(entry.reason),
                         Utc::now(),
+                        first,
                     )
                     .await;
                 } else {
@@ -6943,12 +7052,13 @@ impl ChildCompletionCoordinator {
                         &entry.child_id,
                         &entry.status,
                         Some(entry.reason),
+                        first,
                     )
                     .await;
-                    published_synthetic_completion = true;
+                    published_synthetic_completion |= first;
                 }
             }
-            // Synthetic publications re-evaluate the wait themselves. Owned
+            // New synthetic publications re-evaluate the wait themselves. Owned
             // Child reconciliation does not publish an outcome, so it cannot
             // replace replaying the terminal siblings observed in this sweep.
             if published_synthetic_completion {
@@ -7214,13 +7324,12 @@ impl ChildCompletionCoordinator {
         Ok(())
     }
 
-    async fn synthesize_child_completion(
+    async fn reconcile_owned_child(
         &self,
         parent_session_id: &str,
         child_session_id: &str,
-        status: &str,
-        error: Option<String>,
         before: chrono::DateTime<Utc>,
+        report: bool,
     ) {
         let Ok(Some(child)) = self.storage.load_session(child_session_id).await else {
             return;
@@ -7242,8 +7351,12 @@ impl ChildCompletionCoordinator {
             )
             .await
         {
-            tracing::warn!(%child_session_id, requested_status = status, ?error, %repair_error,
-                "Child terminal repair unconfirmed; no completion or Worker-stop proof published");
+            if report {
+                tracing::warn!(%child_session_id, %repair_error,
+                    "Child terminal repair unconfirmed; no completion or Worker-stop proof published");
+            } else {
+                tracing::debug!(%child_session_id, %repair_error, "Child terminal repair still pending");
+            }
         }
     }
 
@@ -7253,19 +7366,23 @@ impl ChildCompletionCoordinator {
         child_session_id: &str,
         status: &str,
         error: Option<String>,
+        broadcast: bool,
     ) {
-        self.publish_completion(
-            ChildCompletion {
-                parent_session_id: parent_session_id.into(),
-                child_session_id: child_session_id.into(),
-                status: status.into(),
-                error,
-                completed_at: Utc::now(),
-                source: None,
-            },
-            |completion| async move { self.on_child_completed(completion).await },
-        )
-        .await;
+        let completion = ChildCompletion {
+            parent_session_id: parent_session_id.into(),
+            child_session_id: child_session_id.into(),
+            status: status.into(),
+            error,
+            completed_at: Utc::now(),
+            source: None,
+        };
+        let handle = |completion| async move { self.on_child_completed(completion).await };
+        if broadcast {
+            self.publish_completion(completion, handle).await;
+        } else {
+            crate::runtime::execution::spawn::run_child_completion_handler(completion, handle)
+                .await;
+        }
     }
 
     async fn publish_completion<F>(
@@ -7538,6 +7655,11 @@ impl ChildCompletionCoordinator {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OBSERVING_CHILD_PUBLICATION: Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]
@@ -10240,6 +10362,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watchdog_rechecks_owned_child_without_repeating_synthetic_events() {
+        use std::io::{Read, Seek};
+        let (_temp, store, inbox, mut coordinator, _, launches) = completion_inbox_fixture().await;
+        let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+        Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
+        let parent_id = "watchdog-recheck";
+        let child_id = "stale-child";
+        save_waiting_test_parent(
+            &store,
+            parent_id,
+            vec![child_id.into(), "missing".into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut runtime = read_runtime_state(&parent);
+        runtime.waiting_for_children.as_mut().unwrap().registered_at -=
+            chrono::Duration::minutes(2);
+        write_runtime_state(&mut parent, &runtime);
+        parent.set_last_run_status("suspended");
+        store.save_session(&parent).await.unwrap();
+        let mut child = Session::new_child_of(child_id, &parent, "model", "Child");
+        child.set_last_run_status("running");
+        child.updated_at -= chrono::Duration::seconds(DEAD_CHILD_GRACE_SECS + 1);
+        store.save_session(&child).await.unwrap();
+
+        let mut events = crate::execution::get_or_create_event_sender(
+            &coordinator.session_event_senders,
+            parent_id,
+        )
+        .await
+        .subscribe();
+        let mut log = tempfile::tempfile().unwrap();
+        let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(StdMutex::new(log.try_clone().unwrap()))
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        let mut waits = HashMap::new();
+        for fail in [Some(child_id), None, Some(parent_id), None, None] {
+            *storage.fail_control_once.lock().unwrap() = fail.map(str::to_owned);
+            coordinator.sweep_child_waits(&mut waits).await;
+            assert!(storage.fail_control_once.lock().unwrap().is_none());
+        }
+        let mut completed = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::SubAgentCompleted {
+                child_session_id, ..
+            } = event
+            {
+                completed.push(child_session_id);
+            }
+        }
+        log.rewind().unwrap();
+        let mut output = String::new();
+        log.read_to_string(&mut output).unwrap();
+        assert_eq!(completed, ["missing"], "{output}");
+        assert_eq!(output.matches("child runner lost").count(), 1, "{output}");
+        // A missing id gets one neutral partial wake. It cannot supply a
+        // result for the owned sibling or release the parent's All wait.
+        let claims = inbox.claim(parent_id, 8).await.unwrap();
+        assert_eq!(claims.len(), 1, "{output}");
+        assert!(matches!(&claims[0].envelope.body,
+            SessionMessageBody::ChildOutcome(outcome) if outcome.child_session_id == "missing"
+            && outcome.status == "error" && outcome.result.is_none()));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(
+            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
+                .waiting_for_children
+                .is_some()
+        );
+        let saved = store.load_session(child_id).await.unwrap().unwrap();
+        assert_eq!(saved.last_run_status().as_deref(), Some("running"));
+        assert!(!ChildCompletionSource::has_source_record(&saved));
+    }
+
+    #[tokio::test]
     async fn watchdog_replays_sealed_sibling_with_stale_owned_child() {
         for policy in [
             ChildWaitPolicy::All,
@@ -10320,6 +10523,7 @@ mod tests {
         inner: Arc<bamboo_storage::SessionStoreV2>,
         history_reads: AtomicUsize,
         child_index_reads: AtomicUsize,
+        fail_control_once: StdMutex<Option<String>>,
         first_reads: std::sync::Mutex<HashMap<(String, bool), Session>>,
     }
 
@@ -10329,6 +10533,7 @@ mod tests {
                 inner,
                 history_reads: AtomicUsize::new(0),
                 child_index_reads: AtomicUsize::new(0),
+                fail_control_once: Default::default(),
                 first_reads: Default::default(),
             }
         }
@@ -10365,6 +10570,17 @@ mod tests {
         }
 
         async fn load_runtime_control_plane(&self, id: &str) -> std::io::Result<Option<Session>> {
+            if self
+                .fail_control_once
+                .lock()
+                .unwrap()
+                .take_if(|target| target == id)
+                .is_some()
+            {
+                return Err(std::io::Error::other(
+                    "transient control-plane read failure",
+                ));
+            }
             self.inner.load_runtime_control_plane(id).await
         }
 

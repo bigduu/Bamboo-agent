@@ -1,15 +1,21 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use serde::Deserialize;
-use serde_json::json;
 use tokio::time::{sleep, Duration};
+
+use super::parameter_schema;
 
 const MAX_SLEEP_SECONDS: f64 = 300.0;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 struct SleepArgs {
+    /// Seconds to sleep, can be fractional
+    #[schemars(schema_with = "parameter_schema::number")]
     seconds: f64,
+    /// Optional reason for logging
     #[serde(default)]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
 
@@ -43,21 +49,7 @@ impl Tool for SleepTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "seconds": {
-                    "type": "number",
-                    "description": "Seconds to sleep, can be fractional"
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Optional reason for logging"
-                }
-            },
-            "required": ["seconds"],
-            "additionalProperties": false
-        })
+        parameter_schema::for_arguments::<SleepArgs>()
     }
 
     async fn invoke(
@@ -107,6 +99,7 @@ impl Tool for SleepTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::time::Instant;
 
     async fn run(tool: &SleepTool, args: serde_json::Value) -> ToolResult {
@@ -196,19 +189,20 @@ mod tests {
     }
 
     #[test]
-    fn sleep_tool_parameters_schema_has_required_fields() {
+    fn sleep_tool_advertises_its_duration_limit() {
         let tool = SleepTool::new();
         assert_eq!(tool.name(), "Sleep");
         assert!(tool.description().contains("300"));
-        let schema = tool.parameters_schema();
+    }
 
-        assert_eq!(schema["type"], "object");
-        assert!(schema["properties"]["seconds"].is_object());
-        assert!(schema["properties"]["reason"].is_object());
-        assert!(schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("seconds")));
+    #[tokio::test(start_paused = true)]
+    async fn sleep_keeps_nullable_reason_and_extra_argument_compatibility() {
+        let result = run(
+            &SleepTool,
+            json!({"seconds": 0.25, "reason": null, "extra": "ignored"}),
+        )
+        .await;
+        assert_eq!(result.result, "Slept for 0.25 seconds");
     }
 
     #[tokio::test]

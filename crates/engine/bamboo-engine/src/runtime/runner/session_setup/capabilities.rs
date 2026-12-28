@@ -13,6 +13,7 @@ use bamboo_domain::{
     CapabilityLoadingMode, EffectiveCallableSet, SessionCallerReference, SessionKind,
     DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
+use bamboo_orchestration::parent_work::TeamReview;
 use bamboo_orchestration::session_capabilities::{
     Availability::{self, Blocked, Callable, Discoverable, Unavailable},
     Blocker, SessionCapabilities, SessionRole,
@@ -114,6 +115,94 @@ pub(crate) async fn round_schemas(
         }
     }
     schemas
+}
+
+/// A conditional division of reading, never a claim that the user requested
+/// a team. A discoverable tool or a follow-up-only route is insufficient.
+pub(crate) fn input_ownership_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    if routes.policy.role != SessionRole::Root
+        || config.run_budget.max_subagents == Some(0)
+        || routes.route("Read", None) != Callable
+        || routes.route("SubAgent", Some("chat")) != Callable
+    {
+        return None;
+    }
+    let schema = |name: &str| {
+        let mut tools = wire.iter().filter(|s| s.function.name == name);
+        let first = tools.next()?;
+        tools.next().is_none().then_some(&first.function.parameters)
+    };
+    let read = schema("Read")?;
+    let chat = schema("SubAgent")?;
+    if read.pointer("/properties/file_path/type")? != "string"
+        || read.get("required").is_some_and(|fields| {
+            fields
+                .as_array()
+                .is_none_or(|fields| fields.iter().any(|f| f != "file_path"))
+        })
+        || chat.pointer("/properties/message/type")? != "string"
+        || !chat
+            .pointer("/properties/intent/enum")?
+            .as_array()?
+            .iter()
+            .any(|i| i == "chat")
+        || chat.get("required").is_some_and(|fields| {
+            fields
+                .as_array()
+                .is_none_or(|fields| fields.iter().any(|f| f != "intent" && f != "message"))
+        })
+    {
+        return None;
+    }
+    Some("For clear, authorized splits requested by the user, let each owner read their inputs first. Follow user instructions. Keep necessary discovery, evidence checks and gap filling.".into())
+}
+
+/// A plain wait is useful only on the actual outgoing route. Unlike a
+/// discovery suggestion this example must be callable without another round.
+pub(crate) fn child_wait_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    if session.is_project_manager_session()
+        || !SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return None;
+    }
+    let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    if routes.policy.role != SessionRole::Root || routes.route("SubAgent", Some("wait")) != Callable
+    {
+        return None;
+    }
+    // The projected intent enum can be narrower than the eligible catalog.
+    let parameters = &wire
+        .iter()
+        .find(|tool| tool.function.name == "SubAgent")?
+        .function
+        .parameters;
+    if !parameters
+        .pointer("/properties/intent/enum")?
+        .as_array()?
+        .iter()
+        .any(|intent| intent == "wait")
+        || parameters.get("required").is_some_and(|fields| {
+            fields
+                .as_array()
+                .is_none_or(|fields| fields.iter().any(|field| field != "intent"))
+        })
+    {
+        return None;
+    }
+    Some(r#"[Runtime tool advisory] If still blocked on all unfinished children, call SubAgent once with {"intent":"wait"}. For one, add only its target."#.into())
 }
 
 struct RequestRoutes<'a> {
@@ -331,6 +420,14 @@ impl<'a> RequestRoutes<'a> {
             }
         }
         if role == SessionRole::Supervisor {
+            // Personal reads are independent of delegation. The Host checks
+            // each requested change separately.
+            for name in ["personal_ledger", "personal_followup"] {
+                let exposure = self.exposure(name, None);
+                if matches!(exposure, Callable | Discoverable) {
+                    facts[name] = json!(exposure);
+                }
+            }
             facts["main_execution"] = json!({
                 "spawn_session": self.route("spawn_session", None),
                 "session_control.create": self.route("session_control", Some("create")),
@@ -436,6 +533,7 @@ pub(crate) struct SessionGuidance {
     pub routes: Option<ContextBlock>,
     pub project: Option<ContextBlock>,
     pub team_chat_callable: bool,
+    pub root_task_visible: bool,
 }
 
 /// Current routes stay out of the durable ledger and all persisted grants.
@@ -471,7 +569,7 @@ pub(crate) fn guidance(
     let facts = routes.observation();
     let (title, mut content) = if supervisor {
         (
-            "Supervisor Delegation Routes",
+            "Personal Bot and delegation routes",
             format!("Current delegation route observation: {facts}"),
         )
     } else {
@@ -524,7 +622,9 @@ pub(crate) fn guidance(
     }
     let board_end = content.len();
     let needs_discovery = if supervisor {
-        facts["team_board"] == "discoverable"
+        ["team_board", "personal_ledger", "personal_followup"]
+            .iter()
+            .any(|name| facts[*name] == "discoverable")
     } else {
         facts
             .as_object()
@@ -548,16 +648,12 @@ pub(crate) fn guidance(
         && team_chat_callable
         && team_continuity::starts_request(session)
     {
-        let mut label = " Prior reusable_targets by launch. If related, target + message only.";
-        for member in &config.prior_team {
-            let item = format!(" {} target={}", member.role, member.target);
-            if content.len() - (board_end - board_position) + label.len() + item.len() > 768 {
-                break;
-            }
-            content.push_str(label);
-            content.push_str(&item);
-            label = "";
-        }
+        append_prior_targets(
+            &mut content,
+            &config.prior_team,
+            " Prior reusable_targets by launch.",
+            768 + (board_end - board_position),
+        );
     }
     // Keep the live capability facts and discovery instructions intact when
     // a task or project already fills most of the 768-byte guide.
@@ -571,6 +667,7 @@ pub(crate) fn guidance(
     }
     SessionGuidance {
         team_chat_callable,
+        root_task_visible: routes.policy.role == SessionRole::Root && facts.get("Task").is_some(),
         project: routes.project_guidance(),
         routes: Some(ContextBlock::new(
             if supervisor {
@@ -586,6 +683,31 @@ pub(crate) fn guidance(
     }
 }
 
+/// Fit completely copyable targets in launch order. Only trusted roles
+/// and Host-generated, decision-local handles are eligible for display.
+fn append_prior_targets(
+    content: &mut String,
+    team: &[team_continuity::TeamMember],
+    order: &str,
+    limit: usize,
+) -> bool {
+    // Each quoted value is the whole address for this decision. The role
+    // describes the member and is not part of the follow-up arguments.
+    let heading = format!("{order} Match? Copy target as-is + message only");
+    let mut label = heading.as_str();
+    let original = content.len();
+    for member in team {
+        let item = format!("\n{} \"{}\"", member.role, member.target);
+        if content.len() + label.len() + item.len() > limit {
+            break;
+        }
+        content.push_str(label);
+        content.push_str(&item);
+        label = "";
+    }
+    content.len() > original
+}
+
 fn orchestration_selected(session: &Session) -> bool {
     session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()
 }
@@ -594,7 +716,8 @@ fn orchestration_selected(session: &Session) -> bool {
 pub(crate) fn reconsider_team(
     session: &Session,
     schedule: &mut bamboo_orchestration::parent_work::TeamSchedule,
-) -> Option<bamboo_orchestration::parent_work::TeamOpportunity> {
+    prior_team: &[team_continuity::TeamMember],
+) -> Option<TeamReview> {
     let Some(list) = session
         .task_list
         .as_ref()
@@ -603,8 +726,16 @@ pub(crate) fn reconsider_team(
         *schedule = Default::default();
         return None;
     };
+    let selected = orchestration_selected(session);
+    if !prior_team.is_empty() {
+        if let Some(receipt) = team_continuity::first_plan_receipt(session) {
+            return schedule.review_plan(&list.items, selected, receipt.id);
+        }
+    }
     let release = crate::session_app::child_completion_coordinator::released_member_event(session);
-    schedule.opportunity(&list.items, orchestration_selected(session), release)
+    schedule
+        .opportunity(&list.items, selected, release)
+        .map(TeamReview::Work)
 }
 
 /// A compact conditional suggestion, never an assignment or a capacity grant.
@@ -616,20 +747,34 @@ pub(crate) fn team_advisory(
     wire: &[ToolSchema],
     mode: CapabilityLoadingMode,
 ) -> Option<String> {
-    let work = config.team_recheck.as_ref()?;
+    let review = config.team_recheck.as_ref()?;
     let list = session.task_list.as_ref()?;
     if list.session_id != session.id
         || session.is_project_manager_session()
         || !SessionCallerReference::from(session).is_ordinary_root()
-        || !work.still_matches(&list.items)
-        || !work.warrants_advice(orchestration_selected(session))
     {
         return None;
     }
     let routes = RequestRoutes::new(session, config, eligible, wire, mode);
-    (routes.policy.role == SessionRole::Root
-        && routes.route("Task", None) == Callable
-        && routes.route("SubAgent", Some("chat")) == Callable)
+    if routes.policy.role != SessionRole::Root
+        || routes.route("Task", None) != Callable
+        || routes.route("SubAgent", Some("chat")) != Callable
+    {
+        return None;
+    }
+    let work = match review {
+        TeamReview::PriorTargets { receipt_id } => {
+            let receipt = team_continuity::first_plan_receipt(session)?;
+            if !receipt.targets_only || receipt.id != receipt_id.as_str() {
+                return None;
+            }
+            let mut hint = String::from("[Team scheduling] Keep existing owners. For related follow-ups only, use SubAgent chat within scope and capacity.");
+            return append_prior_targets(&mut hint, &config.prior_team, " By launch.", 256)
+                .then_some(hint);
+        }
+        TeamReview::Work(work) => work,
+    };
+    (work.still_matches(&list.items) && work.warrants_advice(orchestration_selected(session)))
         .then(|| {
             let step = work.pending_step;
             let split = if let Some(running) = work.running_step {
@@ -639,6 +784,14 @@ pub(crate) fn team_advisory(
             } else {
                 String::new()
             };
+            // Planning can fill the capabilities guide. Use the existing
+            // one-shot advisory instead of repeating the earlier roster.
+            if !config.prior_team.is_empty() && team_continuity::first_plan_receipt(session).is_some() {
+                let mut hint = format!("[Team scheduling] Within scope and capacity, SubAgent chat for unassigned #{step}. {split}Avoid rereads.");
+                if append_prior_targets(&mut hint, &config.prior_team, " By launch.", 256) {
+                    return hint;
+                }
+            }
             format!("[Team scheduling] If authorized and within capacity, use SubAgent chat for independent work left on unassigned row #{step} if requested or worthwhile. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
         })
 }

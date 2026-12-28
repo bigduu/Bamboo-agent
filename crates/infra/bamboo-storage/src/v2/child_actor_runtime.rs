@@ -23,33 +23,16 @@ enum ProofRead {
     Full,
     Check,
     Token,
-}
-
-impl ProofRead {
-    fn main(self, path: &Path, cache: &control_main::ProofCache) -> io::Result<Session> {
-        if self == Self::Token {
-            return control_main::token_main(path).map_err(conflict);
-        }
-        if self == Self::Check {
-            return cache
-                .load(path, control_main::ProofView::CheckOnly)
-                .map_err(conflict);
-        }
-        let main = actor_transcript::regular_bytes(path).map_err(conflict)?;
-        tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
-        control_main::full_session(&main).map_err(conflict)
-    }
+    UncachedToken,
 }
 
 #[derive(Clone)]
 pub(super) struct ChildActorWriteProof {
     sessions: PathBuf,
     owner: ChildActorRuntimeWrite,
-    cache: control_main::ProofCache,
-    // A single write checks the Child and its lineage at several fences.
-    // Keep a slot per ancestor so alternating paths cannot evict each
-    // other's validated bytes. Slots die with the guard, never with a TTL.
-    ancestors: Arc<std::sync::OnceLock<Box<[control_main::ProofCache]>>>,
+    // Durable reads alternate between a child and its ancestors. Give each
+    // distance its own path-checked slot. Token forwarding needs none.
+    caches: Arc<std::sync::OnceLock<Vec<control_main::ProofCache>>>,
 }
 
 impl ChildActorWriteProof {
@@ -71,8 +54,7 @@ impl ChildActorWriteProof {
         Ok(Self {
             sessions,
             owner,
-            cache: Default::default(),
-            ancestors: Default::default(),
+            caches: Default::default(),
         })
     }
 
@@ -83,12 +65,39 @@ impl ChildActorWriteProof {
             .join(&self.owner.fence.actor_id)
     }
 
+    fn read_main(&self, path: &Path, read: ProofRead, distance: usize) -> io::Result<Session> {
+        let view = match read {
+            ProofRead::Token => return control_main::token_main(path).map_err(conflict),
+            ProofRead::UncachedToken => {
+                let main = actor_transcript::regular_bytes(path).map_err(conflict)?;
+                tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
+                return control_main::full_session(&main).map_err(conflict);
+            }
+            ProofRead::Check => control_main::ProofView::CheckOnly,
+            ProofRead::Full => control_main::ProofView::Snapshot,
+        };
+        let slots = self.caches.get_or_init(|| {
+            // A caller's depth is not a trusted allocation size. Deeper
+            // ancestors still receive a complete check via a fresh proof.
+            let depth =
+                (self.owner.spawn_depth as usize).min(bamboo_domain::MAX_HOST_SESSION_ANCESTORS);
+            (0..=depth).map(|_| Default::default()).collect()
+        });
+        slots
+            .get(distance)
+            .cloned()
+            .unwrap_or_default()
+            .load(path, view)
+            .map_err(conflict)
+    }
+
     fn pair(
+        &self,
         directory: &Path,
         read: ProofRead,
-        cache: &control_main::ProofCache,
+        distance: usize,
     ) -> io::Result<(Session, Session)> {
-        let mut main = read.main(&directory.join("session.json"), cache)?;
+        let mut main = self.read_main(&directory.join("session.json"), read, distance)?;
         let side = actor_transcript::regular_bytes(&directory.join(RUNTIME_SIDECAR_FILE))
             .map_err(conflict)?;
         let mut side: Session = actor_transcript::decode(&side).map_err(conflict)?;
@@ -159,7 +168,7 @@ impl ChildActorWriteProof {
     ) -> io::Result<(Session, Session, DateTime<Utc>)> {
         tracing::trace!(target: "bamboo.child_proof", checks = 1_u64);
         let directory = self.directory();
-        let (main, side) = Self::pair(&directory, read, &self.cache)?;
+        let (main, side) = self.pair(&directory, read, 0)?;
         self.identity(&main)?;
         self.identity(&side)?;
         let record = actor_transcript::regular_bytes(&directory.join("actor-authority.json"))
@@ -186,19 +195,10 @@ impl ChildActorWriteProof {
         }
         // Pure canonical tree reads, never an index hint or a reconstructed owner.
         let mut current = main.clone_without_transcript();
-        let chain = &entry.actor.ancestor_observations;
-        if chain.len() != self.owner.spawn_depth as usize {
+        if entry.actor.ancestor_observations.len() != self.owner.spawn_depth as usize {
             return Err(conflict("incomplete Child ancestor chain"));
         }
-        let slots = (ancestry == ProofRead::Check).then(|| {
-            self.ancestors.get_or_init(|| {
-                chain
-                    .iter()
-                    .map(|_| control_main::ProofCache::default())
-                    .collect()
-            })
-        });
-        for (level, ancestor) in chain.iter().enumerate() {
+        for (index, ancestor) in entry.actor.ancestor_observations.iter().enumerate() {
             if current.parent_session_id.as_deref() != Some(ancestor.actor_id.as_str())
                 || current.parent_created_at != Some(ancestor.session_created_at)
             {
@@ -214,10 +214,7 @@ impl ChildActorWriteProof {
                     .join("children")
                     .join(&ancestor.actor_id)
             };
-            // Token and Full bypass these caches. Even on a Check hit the
-            // file path, entire Main and committed prefixes must still match.
-            let cache = slots.map_or(&self.cache, |slots| &slots[level]);
-            let (parent, side) = Self::pair(&directory, ancestry, cache)?;
+            let (parent, side) = self.pair(&directory, ancestry, index + 1)?;
             if parent.id != ancestor.actor_id
                 || parent.created_at != ancestor.session_created_at
                 || parent.kind
@@ -291,7 +288,7 @@ impl ChildActorWriteProof {
                 .join("children")
                 .join(&self.owner.parent_session_id)
         };
-        let (parent, side) = Self::pair(&parent_dir, ProofRead::Full, &self.cache)?;
+        let (parent, side) = self.pair(&parent_dir, ProofRead::Full, 1)?;
         let parent = overlay_runtime_sidecar(parent, Some(side));
         if parent.id != self.owner.parent_session_id
             || parent.created_at != self.owner.parent_created_at
@@ -508,7 +505,7 @@ impl SessionStoreV2 {
         {
             ProofRead::Token
         } else {
-            ProofRead::Full
+            ProofRead::UncachedToken
         };
         self.publish_child_event(owner, publish, read).await
     }

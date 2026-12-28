@@ -1984,8 +1984,28 @@ mod tests {
 
     #[actix_web::test]
     async fn expired_startup_subscribe_waits_for_locked_live_reconcile() {
+        async fn next_frame(
+            queues: &mut StreamMap<String, ReceiverStream<OutFrame>>,
+        ) -> serde_json::Value {
+            let (_, frame) = tokio::time::timeout(Duration::from_secs(2), queues.next())
+                .await
+                .expect("startup frame arrives")
+                .expect("agent queue remains installed");
+            let OutFrame::Text(frame) = frame else {
+                panic!("JSON subscription must emit text frames");
+            };
+            serde_json::from_str(&frame).expect("startup frame JSON")
+        }
+
         let dir = tempdir().expect("temporary app data");
         let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        {
+            let mut config = state.config.write().await;
+            config.notifications.desktop.enabled = Some(false);
+            assert!(
+                crate::notify_sinks::attempted_channels(&config, false, "run_failed").is_empty()
+            );
+        }
         let session_id = "ws-admission-startup-race";
         let channel = format!("agent.{session_id}");
         let mut session = bamboo_agent_core::Session::new(session_id, "test-model");
@@ -2024,30 +2044,18 @@ mod tests {
         );
         drop(startup_guard);
 
-        let (_, terminal_event) = tokio::time::timeout(Duration::from_secs(2), queues.next())
-            .await
-            .expect("locked reconcile emits startup failure")
-            .expect("agent queue remains installed");
-        let OutFrame::Text(terminal_event) = terminal_event else {
-            panic!("JSON subscription must emit text frames");
-        };
-        let terminal_event: serde_json::Value =
-            serde_json::from_str(&terminal_event).expect("terminal event JSON");
+        let terminal_event = next_frame(&mut queues).await;
         assert_eq!(terminal_event["event"]["type"], "error");
         assert!(terminal_event["event"]["message"]
             .as_str()
             .is_some_and(|message| message.contains("was not started")));
 
-        let (_, terminal_control) = tokio::time::timeout(Duration::from_secs(2), queues.next())
-            .await
-            .expect("terminal control follows failure")
-            .expect("agent queue drains terminal control");
-        let OutFrame::Text(terminal_control) = terminal_control else {
-            panic!("JSON subscription must emit text frames");
-        };
-        let terminal_control: serde_json::Value =
-            serde_json::from_str(&terminal_control).expect("terminal control JSON");
-        assert_eq!(terminal_control["control"]["type"], "terminal");
+        // This subscriber witnessed a new failure on the live broadcast.
+        let notice = next_frame(&mut queues).await;
+        assert_eq!(notice["event"]["type"], "notification");
+        assert_eq!(notice["event"]["category"], "run_failed");
+        assert_eq!(notice["event"]["session_id"], session_id);
+        assert_eq!(next_frame(&mut queues).await["control"]["type"], "terminal");
 
         let stored = state
             .storage
@@ -2057,5 +2065,22 @@ mod tests {
             .expect("stored session");
         assert_eq!(stored.last_run_status().as_deref(), Some("error"));
         assert!(crate::handlers::agent::events::startup_work_id(&stored).is_none());
+
+        // Reconnecting to the stored failure must not replay the notification.
+        let mut replay = StreamMap::new();
+        let mut reconnected = HashMap::new();
+        subscribe(
+            &state,
+            &mut reconnected,
+            &mut replay,
+            0,
+            Encoding::Json,
+            &channel,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(next_frame(&mut replay).await["event"]["type"], "error");
+        assert_eq!(next_frame(&mut replay).await["control"]["type"], "terminal");
     }
 }

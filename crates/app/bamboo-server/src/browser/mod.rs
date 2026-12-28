@@ -11,6 +11,7 @@ mod launch_admission;
 mod native_host;
 #[cfg(target_os = "macos")]
 pub use native_host::init_native_browser_host;
+mod isolated;
 #[cfg(test)]
 mod lease_free_retirement_tests;
 #[cfg(test)]
@@ -153,6 +154,10 @@ pub struct BrowserManager {
 /// A cleanup record survives the final session Arc and its detached reaper.
 #[derive(Default)]
 struct BrowserLifecycle {
+    isolated: isolated::Slot,
+    // The ID lives only as long as the instance. Inspect it without waiting
+    // behind a different chat's startup or long-running tool invocation.
+    isolated_owner: Mutex<Option<Weak<str>>>,
     bounded_storage: bool,
     ephemeral_clean: bool,
     stopping: AtomicBool,
@@ -644,7 +649,14 @@ pub fn init_native_cef(socket: std::ffi::OsString, token: std::ffi::OsString) {
 fn host_command(
     lifecycle: &BrowserLifecycle,
     shared: bool,
+    isolated: bool,
 ) -> Result<(Command, Option<std::fs::File>), BrowserError> {
+    #[cfg(target_os = "macos")]
+    if isolated && (native_host::configured() || NATIVE_CEF.get().is_some()) {
+        return Err(BrowserError::Unavailable(
+            "independent Chromium unavailable on this desktop Host".into(),
+        ));
+    }
     #[cfg(target_os = "macos")]
     if native_host::configured() {
         if !shared || !lifecycle.bounded_storage || lifecycle.ephemeral_clean {
@@ -692,7 +704,7 @@ fn host_command(
     if shared {
         command.env("BAMBOO_BROWSER_HOST_PROTOCOL", "2");
         #[cfg(target_os = "macos")]
-        if let Some((socket, token)) = NATIVE_CEF.get() {
+        if let Some((socket, token)) = NATIVE_CEF.get().filter(|_| !isolated) {
             use std::io::Read;
             const MARKER: &[u8] = b"// BAMBOO_BROWSER_CEF_V1\n";
             let mut marker = [0; MARKER.len()];
@@ -708,6 +720,24 @@ fn host_command(
         }
     }
 
+    if isolated {
+        if lifecycle.bounded_storage || lifecycle.ephemeral_clean {
+            use std::io::Read;
+            const MARKER: &[u8] = b"// BAMBOO_BROWSER_CEF_V1\n// BAMBOO_BROWSER_ISOLATED_V1\n";
+            let mut marker = [0; MARKER.len()];
+            launch_admission::verify_clean_host(&script)?
+                .read_exact(&mut marker)
+                .map_err(|_| {
+                    BrowserError::Unavailable("isolated browser host incompatible".into())
+                })?;
+            if marker != MARKER {
+                return Err(BrowserError::Unavailable(
+                    "isolated browser host incompatible".into(),
+                ));
+            }
+        }
+        command.env("BAMBOO_BROWSER_ISOLATED", "1");
+    }
     command.arg(script);
     Ok((command, verified_admission_host.or(verified_clean_host)))
 }
@@ -785,15 +815,16 @@ impl BrowserSession {
         profile_lease: Option<profile::Lease>,
         lifecycle: &BrowserLifecycle,
     ) -> Result<Arc<Self>, BrowserError> {
-        Self::spawn_protocol(profile_lease, lifecycle, false).await
+        Self::spawn_protocol(profile_lease, lifecycle, false, false).await
     }
 
     async fn spawn_protocol(
         mut profile_lease: Option<profile::Lease>,
         lifecycle: &BrowserLifecycle,
         shared: bool,
+        isolated: bool,
     ) -> Result<Arc<Self>, BrowserError> {
-        let (mut command, _host_pin) = host_command(lifecycle, shared)?;
+        let (mut command, _host_pin) = host_command(lifecycle, shared, isolated)?;
         lifecycle.configure_profile(
             &mut command,
             profile_lease.as_ref().map(|lease| lease.path.as_path()),
@@ -827,6 +858,21 @@ impl BrowserSession {
         let temp_dir = create_host_temporary_directory(temporary_parent).map_err(|_| {
             BrowserError::Unavailable("unable to create browser temporary directory".into())
         })?;
+        if isolated && bounded.is_none() {
+            // Resolve the executable cache before giving Chromium a private HOME.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none_or(|path| path.is_empty()) {
+                if let Some(cache) = isolated::linux_playwright_cache(
+                    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+                    std::env::home_dir(),
+                ) {
+                    command.env("PLAYWRIGHT_BROWSERS_PATH", cache);
+                }
+            }
+            for key in ["HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+                command.env(key, temp_dir.path());
+            }
+        }
         command.env("TMPDIR", temp_dir.path());
         // Node's os.tmpdir() uses TEMP/TMP on Windows. The host also receives
         // this owned path explicitly for its download directory.
@@ -888,12 +934,13 @@ impl BrowserSession {
         let readiness = readiness?;
         let generation = session.handshake_generation.lock().unwrap().clone();
         if shared
-            && !shared::valid_handshake(
-                &readiness,
-                generation.as_deref(),
-                lifecycle.bounded_storage,
-                lifecycle.ephemeral_clean,
-            )
+            && (readiness.get("instance") != isolated.then_some(&json!("isolated"))
+                || !shared::valid_handshake(
+                    &readiness,
+                    generation.as_deref(),
+                    lifecycle.bounded_storage,
+                    lifecycle.ephemeral_clean,
+                ))
         {
             let _ = session.begin_retirement("incompatible shared browser host");
             session.terminate("incompatible shared browser host").await;
@@ -1446,6 +1493,14 @@ impl BrowserManager {
         self.lifecycle
             .ensure_writer_admission()
             .map_err(std::io::Error::other)?;
+        if self
+            .lifecycle
+            .isolated
+            .try_lock()
+            .map_or(true, |slot| slot.is_some())
+        {
+            return Ok(None);
+        }
         let owners = self.lifecycle.owners.lock().unwrap();
         if owners.iter().any(|owner| !*owner.done.borrow()) {
             return Ok(None);
@@ -1496,6 +1551,7 @@ impl BrowserManager {
                 "browser manager shut down".into(),
             ));
         }
+        self.stop_isolated(None).await?;
         let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
             .into_values()
             .collect();
@@ -1562,6 +1618,9 @@ impl BrowserManager {
     pub async fn shutdown(&self) {
         self.lifecycle.stopping.store(true, Ordering::Release);
         let _opens = self.lifecycle.opens.write().await;
+        if let Err(error) = self.stop_isolated(None).await {
+            tracing::warn!(%error, "isolated browser shutdown unconfirmed");
+        }
         let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
             .into_values()
             .collect();
@@ -1977,7 +2036,8 @@ impl BrowserManager {
         // handoff, or a failed handoff awaiting retry. Ephemeral test managers
         // have no disk authority and retain their fence for that instance.
         self.retired.lock().unwrap().insert(session_id.to_string());
-        let closed = self.close_locked(session_id).await;
+        let isolated = self.stop_isolated(Some(session_id)).await;
+        let closed = self.close_locked(session_id).await.and(isolated);
         if let Some(root) = &self.profile_root {
             // A canonical chat deletion retains account-wide data. This old
             // chat key can purge only its own legacy directory; the reserved
@@ -2032,7 +2092,7 @@ impl BrowserManager {
     }
 
     async fn sweep_idle(&self, ttl: Duration) -> usize {
-        let mut shared_closed = 0;
+        let mut shared_closed = self.sweep_isolated(ttl).await;
         if self.profile_root.is_some() {
             let candidates = self.shared.idle_candidates(ttl);
             let retirements = candidates.into_iter().map(|id| async move {
@@ -2046,7 +2106,7 @@ impl BrowserManager {
                 }
                 true
             });
-            shared_closed = futures::future::join_all(retirements)
+            shared_closed += futures::future::join_all(retirements)
                 .await
                 .into_iter()
                 .filter(|closed| *closed)

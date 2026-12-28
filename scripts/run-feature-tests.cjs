@@ -675,7 +675,20 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-4). Existing test-utils gates and additive cases are unchanged.
 // #4894 tightens the existing default Server Tools schema budget.
 // The test-utils gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "452c137a49bfaa1b4ab4d918a50a0ed910cbb680e8e3478526528116144c47d3";
+// #4955 keeps Child catalog projection in default Server Tools and its
+// regressions in Server. The test-utils gates and additive cases are unchanged.
+// #4966 reuses Root proofs and shortens old transcript lifetimes. The Storage test-utils
+// gates, four feature contexts and 22 additive cases are unchanged. The new
+// writer regressions stay with the default Storage owner (packages-0).
+// #4968 keeps detached reads under the default Engine owner (packages-3).
+// The four feature contexts and 22 additive cases are unchanged.
+// #5056 exercises conditional SkillStore reads in default Server Tools.
+// The test-utils gate and additive cases are unchanged.
+// #5126 keeps revocation tests in default Tickets (packages-0) and
+// Orchestration (packages-3). The test-utils gates and additive cases are unchanged.
+// #5174 adds ordinary parent-question regressions in Orchestration (packages-3)
+// and Server Tools (packages-4). The test-utils gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "09bc14f8769797445179781b88b528ac5a34d72232fc0de12564c2dca624ec9e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

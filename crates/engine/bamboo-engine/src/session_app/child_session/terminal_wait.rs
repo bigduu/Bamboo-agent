@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 const MAX_TARGETS: usize = 4;
 const HISTORY: usize = 64;
 
+mod clarification;
 #[cfg(test)]
 mod tests;
 
@@ -512,7 +513,12 @@ fn delivered(parent: &Session, source: &ChildCompletionSource, text: &str) -> bo
     })
 }
 
-fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Option<Value> {
+fn observation(
+    parent: &Session,
+    child: &Session,
+    launch: Option<&Launch>,
+    named: bool,
+) -> Option<Value> {
     let status = child.last_run_status()?;
     if !result_projection::observable_member(parent, child)
         || !matches!(
@@ -540,7 +546,15 @@ fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Op
     };
     // Do not attribute a retry, reused member, replacement lifetime or an
     // updated assignment to the original chat, even if the IDs coincide.
-    if !launch.is_some_and(|l| l.matches(child)) {
+    let answered = if named && launch.is_none() {
+        clarification::answered_launch(parent, child)
+    } else {
+        None
+    };
+    if !launch
+        .or(answered.as_ref())
+        .is_some_and(|l| l.matches(child))
+    {
         return fallback();
     }
     if delivered(parent, &source, text) {
@@ -621,7 +635,12 @@ pub async fn terminal_wait_observations(
         {
             continue;
         }
-        if let Some(row) = observation(parent, &child, launches.iter().find(|l| l.id == id)) {
+        if let Some(row) = observation(
+            parent,
+            &child,
+            launches.iter().find(|l| l.id == id),
+            target.is_some(),
+        ) {
             results.push(row);
         }
     }

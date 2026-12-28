@@ -180,7 +180,7 @@ fn priority_rank(priority: &TaskPriority) -> u8 {
     }
 }
 
-fn agenda_item(record: &LedgerRecord) -> AgendaItem {
+fn agenda_item(record: &LedgerRecord, now: DateTime<Utc>) -> AgendaItem {
     AgendaItem {
         id: record.id.clone(),
         scope: record.scope,
@@ -189,7 +189,7 @@ fn agenda_item(record: &LedgerRecord) -> AgendaItem {
         title: record.title.clone(),
         status: record.status,
         priority: record.priority.clone(),
-        anchor_at: record.time_anchor(),
+        anchor_at: record.agenda_at(now),
         due_at: record.time.due_at,
     }
 }
@@ -212,12 +212,13 @@ pub fn build_agenda_snapshot(
         if record.status.is_terminal() || record.is_suggestion() {
             continue;
         }
-        match record.time_anchor() {
-            Some(anchor) if anchor < now => snapshot.overdue.push(agenda_item(record)),
-            Some(anchor) if anchor < day_ahead => snapshot.today.push(agenda_item(record)),
-            Some(anchor) if anchor < horizon => snapshot.upcoming.push(agenda_item(record)),
+        let item = agenda_item(record, now);
+        match item.anchor_at {
+            Some(anchor) if anchor < now => snapshot.overdue.push(item),
+            Some(anchor) if anchor < day_ahead => snapshot.today.push(item),
+            Some(anchor) if anchor < horizon => snapshot.upcoming.push(item),
             Some(_) => {}
-            None => snapshot.undated.push(agenda_item(record)),
+            None => snapshot.undated.push(item),
         }
     }
 
@@ -1166,6 +1167,24 @@ mod tests {
 
         let audit = std::fs::read_to_string(scope_root.join("logs").join(AUDIT_LOG_FILE)).unwrap();
         assert!(audit.contains("\"action\":\"create\""));
+    }
+
+    #[test]
+    fn agenda_separates_deadlines_from_early_and_elapsed_reminders() {
+        let now = utc(2026, 7, 13, 10);
+        let early = utc(2026, 7, 13, 9);
+        let deadline = utc(2026, 7, 13, 11);
+        let mut item = todo("rec_due", "Submit", Some(deadline));
+        item.time.remind_at = vec![early];
+        assert_eq!(item.time_anchor(), Some(early));
+        let snapshot = build_agenda_snapshot(&[item.clone()], now, 7);
+        assert!(snapshot.overdue.is_empty());
+        assert_eq!(snapshot.today[0].anchor_at, Some(deadline));
+        assert!(item.is_overdue_at(utc(2026, 7, 13, 12)));
+        item.time.due_at = None;
+        assert_eq!(item.agenda_at(now), None);
+        item.time.remind_at.push(deadline);
+        assert_eq!(item.agenda_at(now), Some(deadline));
     }
 
     #[tokio::test]

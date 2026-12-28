@@ -147,6 +147,7 @@ async fn goal_restart_uses_one_expired_owned_checkpoint_and_skips_newer_input() 
         store: state.session_store.clone(),
         cutoff,
         cache: Some(state.sessions.clone()),
+        notifications: None,
         child_completion: Some(state.child_completion_coordinator.clone()),
         settled: HashMap::new(),
     };

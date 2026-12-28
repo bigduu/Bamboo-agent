@@ -190,8 +190,12 @@ async fn supervisor_identity_precedes_model_setup_and_reopens_without_rebinding(
         .unwrap();
     assert_eq!(session.created_at, birth);
     assert!(session.model.is_empty());
+    assert_eq!(session.title, "Personal Bot");
+    assert!(session.title_generated);
     // Normal Session configuration can bind the idle identity without a message.
     session.model = "selected-model".into();
+    session.title = "My existing conversation".into();
+    session.title_version += 1;
     reopened.save_session(&session).await.unwrap();
     let third = reopened
         .get_or_create_default_supervisor("another-default")
@@ -199,6 +203,12 @@ async fn supervisor_identity_precedes_model_setup_and_reopens_without_rebinding(
         .unwrap();
     assert!(!third.created);
     assert_eq!(authority(&reopened).await.model, "selected-model");
+    let current = reopened
+        .load_session(&third.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.title, "My existing conversation");
     assert_eq!(third.incarnation_id, first.incarnation_id);
 }
 

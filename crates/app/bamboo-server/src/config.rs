@@ -14,19 +14,18 @@
 //!
 //! # CORS Configuration
 //!
-//! CORS policies are automatically adjusted based on bind address:
-//! - **localhost**: Development mode with permissive CORS
-//! - **0.0.0.0**: Docker production mode (localhost only via reverse proxy)
-//! - **Custom**: Restrictive CORS for specific addresses
+//! Desktop and wildcard IPv4 binds accept local development and Tauri origins.
+//! Other binds match the origin host. All modes honor the configured allowlist.
 
 use actix_cors::Cors;
 use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::http::header;
 use actix_web::middleware::{Condition, DefaultHeaders, Next};
-use actix_web::App;
+use actix_web::{web, App};
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use tracing::info;
 use tracing::warn;
 
@@ -50,44 +49,29 @@ const DEFAULT_RATE_LIMIT_BURST: u32 = 20;
 /// than the configured trusted-hop count (so a rogue/short XFF can't inject a key).
 #[derive(Clone, Debug)]
 pub struct ClientIpKeyExtractor {
-    trust_xff: bool,
     /// Number of trusted proxies between us and the client. The real client is
     /// the `trusted_hops`-th entry from the RIGHT of `X-Forwarded-For` (each proxy
     /// appends the peer it saw as the request travels outward-to-inward).
-    trusted_hops: usize,
+    trusted_hops: Option<NonZeroUsize>,
 }
 
 impl ClientIpKeyExtractor {
     /// The default, non-spoofable peer-IP extractor.
     #[cfg(test)]
     fn peer_ip() -> Self {
-        Self {
-            trust_xff: false,
-            trusted_hops: 1,
-        }
+        Self { trusted_hops: None }
     }
 
     fn client_ip_from_xff(&self, req: &ServiceRequest) -> Option<IpAddr> {
-        let hops = self.trusted_hops.max(1);
-        // Consider EVERY `X-Forwarded-For` header line, in order, not just the
-        // first: some proxies append a second header line rather than extending
-        // the comma-joined value, and reading only the first could let an
-        // attacker-supplied line win. Flatten all lines into one ordered list of
-        // entries (client-first ... nearest-proxy-last).
-        let entries: Vec<&str> = req
-            .headers()
+        let hops = self.trusted_hops?;
+        req.headers()
             .get_all("x-forwarded-for")
-            .filter_map(|v| v.to_str().ok())
+            .filter_map(|value| value.to_str().ok())
             .flat_map(|line| line.split(','))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        // Fail closed: a header with fewer entries than the trusted hop count is
-        // not the shape a trusted proxy chain produces, so don't trust it.
-        if entries.len() < hops {
-            return None;
-        }
-        parse_forwarded_ip(entries[entries.len() - hops])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .nth_back(hops.get() - 1)
+            .and_then(parse_forwarded_ip)
     }
 }
 
@@ -96,16 +80,12 @@ impl KeyExtractor for ClientIpKeyExtractor {
     type KeyExtractionError = SimpleKeyExtractionError;
 
     fn extract(&self, req: &ServiceRequest) -> Result<Self::Key, Self::KeyExtractionError> {
-        if self.trust_xff {
-            if let Some(client) = self.client_ip_from_xff(req) {
-                return Ok(mask_ipv6_prefix(client));
-            }
-            // else: fall through to the peer IP (fail closed).
-        }
-        let ip = req.peer_addr().map(|socket| socket.ip()).ok_or_else(|| {
-            SimpleKeyExtractionError::new("Could not extract peer IP address from request")
-        })?;
-        Ok(mask_ipv6_prefix(ip))
+        self.client_ip_from_xff(req)
+            .or_else(|| req.peer_addr().map(|socket| socket.ip()))
+            .map(mask_ipv6_prefix)
+            .ok_or_else(|| {
+                SimpleKeyExtractionError::new("Could not extract peer IP address from request")
+            })
     }
 }
 
@@ -180,20 +160,19 @@ pub(crate) fn production_rate_limiter(
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_RATE_LIMIT_BURST);
 
-    let trust_xff = std::env::var("BAMBOO_RATE_LIMIT_TRUST_XFF")
-        .ok()
-        .map(|v| {
-            let t = v.trim();
-            t == "1" || t.eq_ignore_ascii_case("true")
+    let trusted_hops = std::env::var("BAMBOO_RATE_LIMIT_TRUST_XFF")
+        .is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true")
         })
-        .unwrap_or(false);
-    let trusted_hops = std::env::var("BAMBOO_RATE_LIMIT_TRUSTED_HOPS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(1);
+        .then(|| {
+            std::env::var("BAMBOO_RATE_LIMIT_TRUSTED_HOPS")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(NonZeroUsize::MIN)
+        });
 
-    if trust_xff {
+    if let Some(trusted_hops) = trusted_hops {
         warn!(
             "Rate limiter is trusting X-Forwarded-For (trusted_hops={trusted_hops}). \
              Only enable this when the server is reachable exclusively through a trusted \
@@ -201,14 +180,7 @@ pub(crate) fn production_rate_limiter(
         );
     }
 
-    let limiter = rate_limiter_config(
-        per_second,
-        burst,
-        ClientIpKeyExtractor {
-            trust_xff,
-            trusted_hops,
-        },
-    );
+    let limiter = rate_limiter_config(per_second, burst, ClientIpKeyExtractor { trusted_hops });
     if serve_frontend_assets {
         // A cold Lotus page loads many asset chunks together. Give these reads
         // their own finite burst so they cannot exhaust the API/login budget.
@@ -317,37 +289,24 @@ fn append_connect_src_sources(base_csp: &str, extra_sources: &[String]) -> Strin
         return base_csp.to_string();
     }
 
-    let connect_src_marker = "connect-src ";
-    if let Some(start) = base_csp.find(connect_src_marker) {
-        let value_start = start + connect_src_marker.len();
-        if let Some(relative_end) = base_csp[value_start..].find(';') {
-            let value_end = value_start + relative_end;
-            let existing_value = base_csp[value_start..value_end].trim();
-            let mut merged = if existing_value.is_empty() {
-                String::new()
-            } else {
-                existing_value.to_string()
-            };
+    let Some((prefix, directive)) = base_csp.split_once("connect-src ") else {
+        return base_csp.to_owned();
+    };
+    let Some((sources, suffix)) = directive.split_once(';') else {
+        return base_csp.to_owned();
+    };
 
-            for source in extra_sources {
-                if merged.split_whitespace().any(|token| token == source) {
-                    continue;
-                }
-                if !merged.is_empty() {
-                    merged.push(' ');
-                }
-                merged.push_str(source);
-            }
-
-            let mut result = String::with_capacity(base_csp.len() + merged.len() + 1);
-            result.push_str(&base_csp[..value_start]);
-            result.push_str(&merged);
-            result.push_str(&base_csp[value_end..]);
-            return result;
+    let mut merged = sources.trim().to_owned();
+    for source in extra_sources {
+        if merged.split_whitespace().any(|token| token == source) {
+            continue;
         }
+        if !merged.is_empty() {
+            merged.push(' ');
+        }
+        merged.push_str(source);
     }
-
-    base_csp.to_string()
+    format!("{prefix}connect-src {merged};{suffix}")
 }
 
 fn resolve_default_csp() -> String {
@@ -406,29 +365,19 @@ enum HostPattern {
 
 fn normalize_origin(origin: &str) -> Option<String> {
     let url = url::Url::parse(origin).ok()?;
+    origin_key(&url)
+}
 
-    let scheme = url.scheme().to_ascii_lowercase();
-    let host = url.host()?;
-    let host_str = match host {
-        url::Host::Domain(d) => d.to_ascii_lowercase(),
-        url::Host::Ipv4(v4) => v4.to_string(),
-        url::Host::Ipv6(v6) => format!("[{v6}]"),
+fn origin_key(url: &url::Url) -> Option<String> {
+    let scheme = url.scheme();
+    let host = match url.host()? {
+        url::Host::Domain(name) => name.to_ascii_lowercase(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
     };
-
-    let port = url.port();
-    let default_port = match scheme.as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    };
-    let port = match (port, default_port) {
-        (Some(p), Some(d)) if p == d => None,
-        (p, _) => p,
-    };
-
-    Some(match port {
-        Some(p) => format!("{scheme}://{host_str}:{p}"),
-        None => format!("{scheme}://{host_str}"),
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
     })
 }
 
@@ -498,62 +447,52 @@ fn parse_cors_allowlist_env() -> CorsAllowlist {
 }
 
 fn is_allowed_by_allowlist(origin: &str, allow: &CorsAllowlist) -> bool {
-    if let Some(normalized) = normalize_origin(origin) {
-        if allow.exact_origins.contains(&normalized) {
-            return true;
-        }
-    }
-
-    // Keep a strict string match fallback (covers unusual schemes like tauri://).
     if allow.exact_origins.contains(origin) {
         return true;
     }
-
-    // Try to parse a host from the origin. Origin header values are serialized origins like:
-    // - https://app.example.com
-    // - http://127.0.0.1:5173
-    // - http://[::1]:5173
-    let url = match url::Url::parse(origin) {
-        Ok(u) => u,
-        Err(_) => return false,
-    };
-
-    let host = match url.host_str() {
-        Some(h) => h.to_ascii_lowercase(),
-        None => return false,
-    };
-
-    for pat in &allow.hosts {
-        match pat {
-            HostPattern::Exact(h) => {
-                if &host == h {
-                    return true;
-                }
-            }
-            HostPattern::Suffix(suffix) => {
-                if host.ends_with(suffix) {
-                    // Ensure we only match subdomains, not the apex itself when suffix is ".example.com".
-                    // (host == "example.com" should not match ".example.com".)
-                    return true;
-                }
-            }
-        }
+    if allow.hosts.is_empty() && allow.exact_origins.is_empty() {
+        return false;
     }
-
-    false
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if !allow.exact_origins.is_empty()
+        && origin_key(&url).is_some_and(|key| allow.exact_origins.contains(&key))
+    {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    allow.hosts.iter().any(|pattern| match pattern {
+        HostPattern::Exact(name) => host == *name,
+        HostPattern::Suffix(suffix) => host.ends_with(suffix),
+    })
 }
 
-fn is_local_dev_origin(o: &str) -> bool {
-    o.starts_with("http://localhost:")
-        || o.starts_with("http://127.0.0.1:")
-        || o.starts_with("https://localhost:")
-        || o.starts_with("https://127.0.0.1:")
-        || o.starts_with("http://mac.local:")
-        || o.starts_with("https://mac.local:")
-        || o.starts_with("http://bodhi.bigduu.com:")
-        || o.starts_with("https://bodhi.bigduu.com:")
-        || o.starts_with("http://[::1]:")
-        || o.starts_with("https://[::1]:")
+fn is_local_dev_origin(origin: &str) -> bool {
+    let Some(("http" | "https", authority)) = origin.split_once("://") else {
+        return origin == "tauri://localhost";
+    };
+    authority == "tauri.localhost"
+        || [
+            "localhost:",
+            "127.0.0.1:",
+            "mac.local:",
+            "bodhi.bigduu.com:",
+            "[::1]:",
+        ]
+        .iter()
+        .any(|prefix| authority.starts_with(prefix))
+}
+
+pub(crate) fn configure_body_limits(cfg: &mut web::ServiceConfig) {
+    const MAX_JSON_BODY_BYTES: usize = 25 * 1024 * 1024;
+    const MAX_PAYLOAD_BYTES: usize = 30 * 1024 * 1024;
+
+    cfg.app_data(web::JsonConfig::default().limit(MAX_JSON_BODY_BYTES))
+        .app_data(web::PayloadConfig::new(MAX_PAYLOAD_BYTES));
 }
 
 /// Build security headers middleware for production deployments
@@ -615,163 +554,44 @@ pub async fn add_asset_cache_headers<B: MessageBody + 'static>(
     Ok(res)
 }
 
-/// Build CORS middleware based on bind address and port
-///
-/// Automatically configures CORS policy based on deployment environment:
-///
-/// # Development Mode (localhost)
-///
-/// When binding to `127.0.0.1`, `localhost`, or `::1`:
-/// - Allows all origins, methods, and headers
-/// - Suitable for local development
-/// - Safe because server is only accessible locally
-///
-/// # Docker Production Mode (0.0.0.0)
-///
-/// When binding to `0.0.0.0`:
-/// - Only allows `http://localhost:{port}`
-/// - Requires reverse proxy for external access
-/// - Restrictive CORS for security
-///
-/// # Custom Address
-///
-/// For any other bind address:
-/// - Only allows that specific address
-/// - Most restrictive configuration
-///
-/// # Arguments
-///
-/// * `bind_addr` - The address the server binds to
-/// * `port` - The port number the server listens on
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use actix_web::HttpServer;
-/// use bambooagent::server::config::build_cors;
-///
-/// let cors = build_cors("127.0.0.1", 9562);
-/// // Use cors middleware in HttpServer
-/// ```
-pub fn build_cors(bind_addr: &str, port: u16) -> Cors {
-    let allowlist = parse_cors_allowlist_env();
-
-    let cors = if bind_addr == "127.0.0.1" || bind_addr == "localhost" || bind_addr == "::1" {
-        // Development/Desktop mode. Keep origins permissive for local/Tauri callers, but do not
-        // combine wildcard `Access-Control-Allow-Origin: *` with credentialed requests. The Lotus
-        // client sends `credentials: "include"` so browsers require a concrete echoed Origin.
-        info!("CORS configured for development mode: allowing local/Tauri origins (+ optional allowlist)");
-        Cors::default()
-            .allowed_origin_fn(move |origin, _req_head| {
-                let o = match origin.to_str() {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-
-                if is_allowed_by_allowlist(o, &allowlist) {
-                    return true;
-                }
-
-                if is_local_dev_origin(o) {
-                    return true;
-                }
-
-                o == "tauri://localhost"
-                    || o == "https://tauri.localhost"
-                    || o == "http://tauri.localhost"
-            })
-            .allow_any_method()
-            .allow_any_header()
-            .supports_credentials()
-            .max_age(3600)
-    } else if bind_addr == "0.0.0.0" {
-        // Docker/sidecar mode.
-        //
-        // We still want to restrict origins to "local" callers, but ports and schemes
-        // can differ between:
-        // - Vite dev server (http://127.0.0.1:5173, http://localhost:5173)
-        // - Tauri webview (tauri://localhost, https://tauri.localhost)
-        // - Reverse proxy setups (http://localhost:{port})
-        //
-        // Accept any localhost/loopback origin (any port) and common Tauri origins.
-        info!("CORS configured for 0.0.0.0 bind: allowing localhost/loopback origins (+ optional allowlist)");
-        Cors::default()
-            .allowed_origin_fn(move |origin, _req_head| {
-                let o = match origin.to_str() {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-
-                // Explicit allowlist (for remote UI domains, etc).
-                if is_allowed_by_allowlist(o, &allowlist) {
-                    return true;
-                }
-
-                // Common local HTTP(S) dev origins (any port).
-                if is_local_dev_origin(o) {
-                    return true;
-                }
-
-                // Tauri webview origins (vary by version/config).
-                if o == "tauri://localhost"
-                    || o == "https://tauri.localhost"
-                    || o == "http://tauri.localhost"
-                {
-                    return true;
-                }
-
-                // Some setups might load the UI from the same port as the backend.
-                if o == format!("http://localhost:{port}")
-                    || o == format!("http://127.0.0.1:{port}")
-                {
-                    return true;
-                }
-
-                false
-            })
-            // This server is commonly used as a local relay for multiple upstream clients
-            // (OpenAI/Anthropic/Gemini). Avoid CORS preflight failures by not restricting methods.
-            .allow_any_method()
-            // OpenAI's official JS client sends additional `x-stainless-*` headers which would
-            // otherwise fail preflight; keep headers permissive while origin stays locked down.
-            .allow_any_header()
-            .supports_credentials()
-            .max_age(3600)
-    } else {
-        // Custom bind address - restrictive by default, but allow explicit env allowlist.
-        info!(
-            "CORS configured for custom bind address: {} (+ optional allowlist)",
-            bind_addr
-        );
-        let bind_host = bind_addr.to_ascii_lowercase();
-        let allowlist = allowlist.clone();
-        Cors::default()
-            .allowed_origin_fn(move |origin, _req_head| {
-                let o = match origin.to_str() {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-
-                if is_allowed_by_allowlist(o, &allowlist) {
-                    return true;
-                }
-
-                // Allow same-host origins (any scheme/port) for the bind address itself.
-                // This keeps the default "tight" without requiring users to enumerate ports.
-                let url = match url::Url::parse(o) {
-                    Ok(u) => u,
-                    Err(_) => return false,
-                };
-                let Some(host) = url.host_str() else {
-                    return false;
-                };
-                host.eq_ignore_ascii_case(&bind_host)
-            })
-            .allow_any_method()
-            .allow_any_header()
-            .supports_credentials()
-            .max_age(3600)
+/// Build credentialed CORS middleware. The bind address selects the default
+/// origins. `BAMBOO_CORS_ALLOW_ORIGINS` extends that set on every bind.
+/// The server port does not restrict the origin port.
+pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
+    let mut allowlist = parse_cors_allowlist_env();
+    let allow_local = match bind_addr {
+        "127.0.0.1" | "localhost" | "::1" => {
+            info!("CORS configured for development mode: allowing local/Tauri origins (+ optional allowlist)");
+            true
+        }
+        "0.0.0.0" => {
+            info!("CORS configured for 0.0.0.0 bind: allowing localhost/loopback origins (+ optional allowlist)");
+            true
+        }
+        host => {
+            info!(
+                "CORS configured for custom bind address: {} (+ optional allowlist)",
+                host
+            );
+            allowlist
+                .hosts
+                .push(HostPattern::Exact(host.to_ascii_lowercase()));
+            false
+        }
     };
+
+    let cors = Cors::default()
+        .allowed_origin_fn(move |origin, _| {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            (allow_local && is_local_dev_origin(origin))
+                || is_allowed_by_allowlist(origin, &allowlist)
+        })
+        .allow_any_method()
+        .allow_any_header()
+        .supports_credentials()
+        .max_age(3600);
 
     // Session metadata mutations use ETag as their If-Match CAS token. The
     // browser workbench also needs active tab, frame sequence, epoch, and geometry headers
@@ -975,8 +795,6 @@ mod tests {
         use actix_web::test;
         use std::net::{Ipv4Addr, SocketAddr};
 
-        // Default (trust_xff = false): a client-supplied XFF must be ignored so it
-        // can't spoof its rate-limit key on a directly-exposed server.
         let ke = ClientIpKeyExtractor::peer_ip();
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 5000);
         let req = test::TestRequest::get()
@@ -997,8 +815,7 @@ mod tests {
         // trusted_hops = 1: only the entry OUR proxy appended (rightmost) is
         // trusted; a client prepending a fake IP can't change the key.
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 1,
+            trusted_hops: NonZeroUsize::new(1),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000); // proxy
         let req = test::TestRequest::get()
@@ -1017,8 +834,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
 
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 2,
+            trusted_hops: NonZeroUsize::new(2),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
         let req = test::TestRequest::get()
@@ -1037,8 +853,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
 
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 2,
+            trusted_hops: NonZeroUsize::new(2),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
 
@@ -1070,8 +885,7 @@ mod tests {
         // (client-first ... proxy-last), so 1-hop still selects the true rightmost
         // entry authored by the nearest proxy — not the first line's value.
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 1,
+            trusted_hops: NonZeroUsize::new(1),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
         let req = test::TestRequest::get()
@@ -1196,6 +1010,8 @@ mod tests {
         for (bind_addr, origin) in [
             ("127.0.0.1", "http://127.0.0.1:1420"),
             ("0.0.0.0", "http://127.0.0.1:1420"),
+            ("localhost", "tauri://localhost"),
+            ("0.0.0.0", "https://tauri.localhost"),
             ("192.0.2.10", "http://192.0.2.10:1420"),
         ] {
             let app = test::init_service(
@@ -1457,13 +1273,14 @@ mod tests {
     #[test]
     fn connect_src_append_normalizes_explicit_origins() {
         let sources = parse_csp_connect_src_append(
-            "https://bodhi.bigduu.com:9562, http://bodhi.bigduu.com:9562/",
+            "https://bodhi.bigduu.com:9562, http://bodhi.bigduu.com:9562/, https://[::ffff:7f00:1]:443",
         );
         assert_eq!(
             sources,
             vec![
                 "https://bodhi.bigduu.com:9562".to_string(),
                 "http://bodhi.bigduu.com:9562".to_string(),
+                "https://[::ffff:127.0.0.1]".to_string(),
             ]
         );
     }

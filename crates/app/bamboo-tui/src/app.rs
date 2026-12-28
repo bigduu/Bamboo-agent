@@ -5344,6 +5344,7 @@ pub struct App {
     pub help_scroll: u16,
     pub help_max_scroll: Cell<u16>,
     pub spinner_tick: usize,
+    spinner_rendered: Cell<bool>,
     /// Startup-only "start a local server?" y/n offer; see [`ServeOffer`].
     /// Set at most once, by `run`'s initial health check, and cleared by
     /// `handle_serve_offer_key` before anything else can run — see the
@@ -5631,6 +5632,7 @@ impl App {
             help_scroll: 0,
             help_max_scroll: Cell::new(0),
             spinner_tick: 0,
+            spinner_rendered: Cell::new(false),
             serve_offer: None,
             spawned_server: None,
             pending_question: None,
@@ -6371,50 +6373,42 @@ impl App {
             }
         });
 
-        // Redraw ticker: the loop below only otherwise iterates (and redraws)
-        // when a key/mouse event or an SSE event arrives, so a long tool call
-        // with no token traffic would freeze the braille spinner and make the
-        // UI look hung. Created ONCE here (not inside the loop) so `tick()`
-        // correctly accounts for elapsed time across iterations instead of
-        // firing immediately every time.
-        let mut redraw_interval = tokio::time::interval(std::time::Duration::from_millis(120));
+        // Keep polling cached session streams and deadlines during quiet runs.
+        // A tick alone does not require transcript layout.
+        let mut redraw_interval = tokio::time::interval(Duration::from_millis(120));
+        redraw_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut background_status_interval =
             tokio::time::interval(std::time::Duration::from_secs(2));
         background_status_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // Main event loop.
         let mut bracketed_paste = false;
+        let mut changed = true;
         while self.running {
             let size = terminal.size()?;
+            changed |= (self.terminal_width, self.terminal_height) != (size.width, size.height);
             self.terminal_width = size.width;
             self.terminal_height = size.height;
-            if let Some(message) = self
-                .keymap
-                .expire(&mut self.pending_key_sequence, std::time::Instant::now())
-            {
-                self.status_message = message;
-            }
-            self.refresh_transient_status(Instant::now());
-            self.poll_sse();
-            self.spinner_tick = self.spinner_tick.wrapping_add(1);
-            let wants_paste = self.wants_bracketed_paste();
-            if wants_paste != bracketed_paste {
-                let result = if wants_paste {
-                    crossterm::execute!(terminal.backend_mut(), EnableBracketedPaste)
-                } else {
-                    crossterm::execute!(terminal.backend_mut(), DisableBracketedPaste)
-                };
-                if let Err(error) = result {
-                    if error.kind() != std::io::ErrorKind::Unsupported {
-                        return Err(error.into());
+            if self.prepare_frame(Instant::now(), changed) {
+                let wants_paste = self.wants_bracketed_paste();
+                if wants_paste != bracketed_paste {
+                    let result = if wants_paste {
+                        crossterm::execute!(terminal.backend_mut(), EnableBracketedPaste)
+                    } else {
+                        crossterm::execute!(terminal.backend_mut(), DisableBracketedPaste)
+                    };
+                    if let Err(error) = result {
+                        if error.kind() != std::io::ErrorKind::Unsupported {
+                            return Err(error.into());
+                        }
                     }
+                    bracketed_paste = wants_paste;
                 }
-                bracketed_paste = wants_paste;
+                terminal.draw(|frame| workspace.render(frame, self))?;
+                workspace.check_error()?;
             }
-            terminal.draw(|frame| workspace.render(frame, self))?;
-            workspace.check_error()?;
 
-            tokio::select! {
+            changed = tokio::select! {
                 event = event_rx.recv() => {
                     match event {
                         Some(AppEvent::Mouse(mouse))
@@ -6422,8 +6416,9 @@ impl App {
                         Some(event) => self.handle_event(event).await?,
                         None => break,
                     }
+                    true
                 }
-                _ = workspace_wake.notified() => {}
+                _ = workspace_wake.notified() => true,
                 sse_event = async {
                     if let Some(rx) = &mut self.sse_rx {
                         rx.recv().await
@@ -6435,19 +6430,49 @@ impl App {
                         if let Err(e) = self.handle_session_sse_event(event) {
                             self.notify(NoticeLevel::Error, format!("SSE error: {e}"));
                         }
+                    } else {
+                        // A closed channel would otherwise stay immediately ready.
+                        self.sse_rx = None;
                     }
+                    true
                 }
-                _ = redraw_interval.tick() => {
-                    // No new state — just a steady redraw so the spinner animates.
-                }
+                _ = redraw_interval.tick() => false,
                 _ = background_status_interval.tick() => {
                     self.refresh_evicted_session_statuses();
                     self.poll_active_loop_watch();
+                    // These views show relative ages or time-sensitive options.
+                    self.subagent_tree.is_some() || self.tab == Tab::Schedules || self.schedule_form.is_some()
                 }
-            }
+            };
         }
 
         Ok(())
+    }
+
+    pub(crate) fn spinner(&self) -> &'static str {
+        use crate::theme::BRAILLE_SPINNER;
+        self.spinner_rendered.set(true);
+        BRAILLE_SPINNER[self.spinner_tick % BRAILLE_SPINNER.len()]
+    }
+
+    fn prepare_frame(&mut self, now: Instant, mut changed: bool) -> bool {
+        if let Some(message) = self.keymap.expire(&mut self.pending_key_sequence, now) {
+            self.status_message = message;
+            changed = true;
+        }
+        changed |= self.refresh_transient_status(now);
+        changed |= self.poll_sse();
+        // Reconnects can change the HUD before any session event arrives.
+        if let Some(ready) = &mut self.sse_ready {
+            changed |= ready.borrow_and_update().has_changed();
+        }
+        // Let the previous frame request animation, without walking the history
+        // to rediscover active tools and children on every idle tick.
+        changed |= self.spinner_rendered.replace(false);
+        if changed {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        }
+        changed
     }
 
     fn open_serve_offer(&mut self, url: String) {
@@ -6460,7 +6485,7 @@ impl App {
         self.serve_offer = Some(ServeOffer { url });
     }
 
-    fn poll_sse(&mut self) {
+    fn poll_sse(&mut self) -> bool {
         let mut events: Vec<SessionSseEvent> = if let Some(rx) = &mut self.sse_rx {
             std::iter::from_fn(|| rx.try_recv().ok())
                 .take(MAX_SSE_EVENTS_PER_SUBSCRIPTION)
@@ -6483,11 +6508,13 @@ impl App {
                 );
             }
         }
+        let received = !events.is_empty();
         for event in events {
             if let Err(e) = self.handle_session_sse_event(event) {
                 self.notify(NoticeLevel::Error, format!("SSE error: {e}"));
             }
         }
+        received
     }
 
     fn discover_active_loop(&mut self) {
@@ -16836,14 +16863,14 @@ impl App {
         }
     }
 
-    fn refresh_transient_status(&mut self, now: Instant) {
+    fn refresh_transient_status(&mut self, now: Instant) -> bool {
         const STATUS_TTL: Duration = Duration::from_secs(5);
         if self.status_message != self.status_message_observed {
             self.status_message_observed
                 .clone_from(&self.status_message);
             self.status_message_expires_at =
                 (!self.status_message.is_empty()).then_some(now + STATUS_TTL);
-            return;
+            return true;
         }
         if self
             .status_message_expires_at
@@ -16852,7 +16879,9 @@ impl App {
             self.status_message.clear();
             self.status_message_observed.clear();
             self.status_message_expires_at = None;
+            return true;
         }
+        false
     }
 
     fn handle_config_key(&mut self, key: KeyEvent) {
@@ -36469,7 +36498,7 @@ mod question_tests {
                 .await
                 .unwrap();
         }
-        app.poll_sse();
+        assert!(app.prepare_frame(Instant::now(), false));
 
         assert_eq!(
             app.session_view_order.iter().cloned().collect::<Vec<_>>(),
@@ -37621,7 +37650,12 @@ mod run_status_tests {
             ConnectionStatus::Reconnecting
         );
 
+        let now = Instant::now();
+        assert!(app.prepare_frame(now, true));
+        assert!(!app.prepare_frame(now, false));
         ready_tx.send(true).unwrap();
+        assert!(app.prepare_frame(now, false));
+        assert!(!app.prepare_frame(now, false));
         assert_eq!(app.active_connection_status(), ConnectionStatus::Online);
         app.handle_session_sse_event(SessionSseEvent::TransportFailed {
             session_id: "session-net".to_string(),
@@ -37675,6 +37709,57 @@ mod run_status_tests {
     }
 
     #[test]
+    fn idle_ticks_skip_frames_until_input_or_animation() {
+        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let now = Instant::now();
+        assert!(app.prepare_frame(now, true));
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let tick = app.spinner_tick;
+        for i in 1..=50 {
+            assert!(!app.prepare_frame(now + Duration::from_millis(i * 120), false));
+        }
+        assert_eq!(app.spinner_tick, tick);
+
+        let now = now + Duration::from_secs(7);
+        app.chat.sub_agents.push(SubAgentDisplay {
+            child_session_id: "child".into(),
+            title: Some("Review".into()),
+            status: "running".into(),
+            error: None,
+        });
+        assert!(app.prepare_frame(now, true));
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        assert!(app.prepare_frame(now + Duration::from_millis(120), false));
+        app.chat.sub_agents[0].status = "completed".into();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        assert!(!app.prepare_frame(now + Duration::from_millis(240), false));
+    }
+
+    #[test]
+    fn quiet_running_hud_keeps_animating_between_events() {
+        let mut app = running_app("session-quiet", "run-quiet");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let now = Instant::now();
+        assert!(app.prepare_frame(now, true));
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        let first = terminal_text(&terminal);
+        assert!(app.prepare_frame(now + Duration::from_millis(120), false));
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+        assert_ne!(first, terminal_text(&terminal));
+    }
+
+    #[test]
     fn activity_retention_and_transient_toast_expiry_are_independent() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         app.chat.session_id = Some("session-cap".to_string());
@@ -37691,8 +37776,10 @@ mod run_status_tests {
 
         let now = Instant::now();
         app.status_message = "temporary toast".to_string();
-        app.refresh_transient_status(now);
-        app.refresh_transient_status(now + Duration::from_secs(6));
+        assert!(app.prepare_frame(now, true));
+        assert!(!app.prepare_frame(now + Duration::from_secs(4), false));
+        assert!(app.prepare_frame(now + Duration::from_secs(6), false));
+        assert!(!app.prepare_frame(now + Duration::from_secs(7), false));
         assert!(app.status_message.is_empty());
         assert_eq!(app.chat.run_status.phase, RunPhase::Starting);
         assert_eq!(app.notifications.len(), 200);

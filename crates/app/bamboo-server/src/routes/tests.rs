@@ -547,22 +547,7 @@ async fn keyword_masking_preview_uses_rust_rules_without_saving_the_draft() {
 #[actix_web::test]
 async fn browser_routes_require_access_and_an_existing_chat_session() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".into(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".into()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state.clone())
@@ -1427,38 +1412,37 @@ async fn persistence_route_reports_provider_transcript_footprints() {
     }
 }
 
-#[actix_web::test]
-async fn configure_routes_registers_expected_api_prefixes() {
-    let app = test::init_service(App::new().configure(configure_routes)).await;
+async fn assert_expected_api_prefixes(configure: fn(&mut web::ServiceConfig)) {
+    use actix_web::http::Method;
 
-    let requests = vec![
-        ("GET", "/api/v1/bootstrap"),
-        ("GET", "/api/v1/health"),
-        ("GET", "/api/v1/metrics/persistence"),
+    let app = test::init_service(App::new().configure(configure)).await;
+    for (method, uri) in [
+        (Method::GET, "/api/v1/bootstrap"),
+        (Method::GET, "/api/v1/health"),
+        (Method::GET, "/api/v1/metrics/persistence"),
         // Unversioned liveness/readiness probes (#251 finding 6).
-        ("GET", "/healthz"),
-        ("GET", "/readyz"),
-        ("POST", "/api/v1/sessions/example/project-dream/run"),
-        ("GET", "/api/v1/sessions/example/discoverable-tools"),
-        ("POST", "/api/v1/sessions/example/discoverable-tools"),
-        ("DELETE", "/api/v1/sessions/example/discoverable-tools"),
-        ("GET", "/v1/bamboo/workflows"),
-        ("GET", "/v1/bamboo/access/status"),
-        ("PUT", "/v1/bamboo/config/notifications"),
-        ("PUT", "/v1/bamboo/config/connect"),
-        ("GET", "/api/v1/plugins"),
-        ("GET", "/openai/v1/models"),
-        ("GET", "/anthropic/v1/models"),
-        ("GET", "/gemini/v1beta/models"),
-    ];
-
-    for (method, uri) in requests {
-        let req = match method {
-            "POST" => test::TestRequest::post().uri(uri).to_request(),
-            "PUT" => test::TestRequest::put().uri(uri).to_request(),
-            "DELETE" => test::TestRequest::delete().uri(uri).to_request(),
-            _ => test::TestRequest::get().uri(uri).to_request(),
-        };
+        (Method::GET, "/healthz"),
+        (Method::GET, "/readyz"),
+        (Method::POST, "/api/v1/sessions/example/project-dream/run"),
+        (Method::GET, "/api/v1/sessions/example/discoverable-tools"),
+        (Method::POST, "/api/v1/sessions/example/discoverable-tools"),
+        (
+            Method::DELETE,
+            "/api/v1/sessions/example/discoverable-tools",
+        ),
+        (Method::GET, "/v1/bamboo/workflows"),
+        (Method::GET, "/v1/bamboo/access/status"),
+        (Method::PUT, "/v1/bamboo/config/notifications"),
+        (Method::PUT, "/v1/bamboo/config/connect"),
+        (Method::GET, "/api/v1/plugins"),
+        (Method::GET, "/openai/v1/models"),
+        (Method::GET, "/anthropic/v1/models"),
+        (Method::GET, "/gemini/v1beta/models"),
+    ] {
+        let req = test::TestRequest::default()
+            .method(method.clone())
+            .uri(uri)
+            .to_request();
         let resp = test::call_service(&app, req).await;
         assert_ne!(
             resp.status(),
@@ -1466,63 +1450,25 @@ async fn configure_routes_registers_expected_api_prefixes() {
             "expected route to be registered: {method} {uri}"
         );
     }
+}
+
+#[actix_web::test]
+async fn configure_routes_registers_expected_api_prefixes() {
+    assert_expected_api_prefixes(configure_routes).await;
 }
 
 #[actix_web::test]
 async fn configure_routes_with_rate_limiting_registers_expected_api_prefixes() {
-    let app = test::init_service(App::new().configure(configure_routes_with_rate_limiting)).await;
-
-    let requests = vec![
-        ("GET", "/api/v1/bootstrap"),
-        ("GET", "/api/v1/health"),
-        ("GET", "/api/v1/metrics/persistence"),
-        // Unversioned liveness/readiness probes (#251 finding 6).
-        ("GET", "/healthz"),
-        ("GET", "/readyz"),
-        ("POST", "/api/v1/sessions/example/project-dream/run"),
-        ("GET", "/api/v1/sessions/example/discoverable-tools"),
-        ("POST", "/api/v1/sessions/example/discoverable-tools"),
-        ("DELETE", "/api/v1/sessions/example/discoverable-tools"),
-        ("GET", "/v1/bamboo/workflows"),
-        ("GET", "/v1/bamboo/access/status"),
-        ("PUT", "/v1/bamboo/config/notifications"),
-        ("PUT", "/v1/bamboo/config/connect"),
-        ("GET", "/api/v1/plugins"),
-        ("GET", "/openai/v1/models"),
-        ("GET", "/anthropic/v1/models"),
-        ("GET", "/gemini/v1beta/models"),
-    ];
-
-    for (method, uri) in requests {
-        let req = match method {
-            "POST" => test::TestRequest::post().uri(uri).to_request(),
-            "PUT" => test::TestRequest::put().uri(uri).to_request(),
-            "DELETE" => test::TestRequest::delete().uri(uri).to_request(),
-            _ => test::TestRequest::get().uri(uri).to_request(),
-        };
-        let resp = test::call_service(&app, req).await;
-        assert_ne!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "expected route to be registered: {method} {uri}"
-        );
-    }
+    assert_expected_api_prefixes(configure_routes_with_rate_limiting).await;
 }
 
-/// #251 (finding 1): every route that used to live ONLY under bare `/v1/*`
-/// (commands/settings/skills/tools/workspace/cluster) must now ALSO
-/// resolve under the canonical `/api/v1/*` prefix — proving the alias in
-/// `routes::bamboo_v1::bamboo_v1_routes` actually mounts both prefixes, not
-/// just the legacy one.
 #[actix_web::test]
 async fn bamboo_v1_routes_resolve_under_both_canonical_and_legacy_prefix() {
     let app = test::init_service(App::new().configure(configure_routes)).await;
 
-    // A representative sample spanning every route group registered by
-    // `bamboo_routes_scope` (commands / settings / skills / tools / workspace /
-    // provider-catalog / provider-instances / cluster nodes).
     let relative_paths = [
         "/commands",
+        "/commands/example/item",
         "/bamboo/workflows",
         "/bamboo/workflow-definitions/example?target=user",
         "/sessions/session/workflow-runs",
@@ -1551,68 +1497,69 @@ async fn bamboo_v1_routes_resolve_under_both_canonical_and_legacy_prefix() {
                 .insert_header((header::HOST, "localhost:9562"))
                 .to_request();
             let resp = test::call_service(&app, req).await;
-            assert_ne!(
-                resp.status(),
-                StatusCode::NOT_FOUND,
-                "expected {uri} to be registered (alias parity, #251 finding 1)"
+            assert!(
+                !matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ),
+                "GET {uri} returned {}",
+                resp.status()
             );
         }
     }
+
+    for uri in [
+        "/v1/bootstrap",
+        "/v1/sessions",
+        "/api/v1/commands/example/a/b",
+        "/v1/commands/example/a/b",
+    ] {
+        let req = test::TestRequest::get().uri(uri).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "GET {uri}");
+    }
 }
 
-/// #251 (finding 4): per-session actions (execute/events/stop/history/task/
-/// respond/child-approval) must resolve under BOTH their new canonical nested
-/// `/sessions/{id}/…` form AND their original flat `/…/{id}` form — the flat
-/// form is a permanent legacy alias to the same handler, not a breaking move.
 #[actix_web::test]
 async fn session_subresource_routes_resolve_under_nested_and_flat_alias() {
+    use actix_web::http::Method;
+
     let app = test::init_service(App::new().configure(configure_routes)).await;
-
-    // (method, nested path, flat legacy alias path)
-    let pairs: Vec<(&str, String, String)> = vec![
-        (
-            "GET",
-            "/api/v1/sessions/example/history".to_string(),
-            "/api/v1/history/example".to_string(),
-        ),
-        (
-            "GET",
-            "/api/v1/sessions/example/task".to_string(),
-            "/api/v1/task/example".to_string(),
-        ),
-        (
-            "GET",
-            "/api/v1/sessions/example/task/exists".to_string(),
-            "/api/v1/task/example/exists".to_string(),
-        ),
-        (
-            "GET",
-            "/api/v1/sessions/example/respond/pending".to_string(),
-            "/api/v1/respond/example/pending".to_string(),
-        ),
-        (
-            "POST",
-            "/api/v1/sessions/example/stop".to_string(),
-            "/api/v1/stop/example".to_string(),
-        ),
-        (
-            "POST",
-            "/api/v1/sessions/example/child-approval".to_string(),
-            "/api/v1/child-approval/example".to_string(),
-        ),
-    ];
-
-    for (method, nested, flat) in pairs {
-        for uri in [&nested, &flat] {
-            let req = match method {
-                "POST" => test::TestRequest::post().uri(uri).to_request(),
-                _ => test::TestRequest::get().uri(uri).to_request(),
-            };
+    for (method, action, flat) in [
+        (Method::GET, "execute/retry", "execute/example/retry"),
+        (Method::GET, "events", "events/example"),
+        (Method::GET, "history", "history/example"),
+        (Method::GET, "task", "task/example"),
+        (Method::GET, "task/exists", "task/example/exists"),
+        (Method::GET, "respond/pending", "respond/example/pending"),
+        (Method::POST, "respond", "respond/example"),
+        (Method::POST, "stop", "stop/example"),
+        (Method::POST, "child-approval", "child-approval/example"),
+    ] {
+        for uri in [
+            format!("/api/v1/sessions/example/{action}"),
+            format!("/api/v1/{flat}"),
+        ] {
+            let req = test::TestRequest::default()
+                .method(method.clone())
+                .uri(&uri)
+                .to_request();
             let resp = test::call_service(&app, req).await;
-            assert_ne!(
-                resp.status(),
-                StatusCode::NOT_FOUND,
-                "expected {method} {uri} to be registered (nested/alias parity, #251 finding 4)"
+            assert!(
+                !matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ),
+                "{method} {uri} returned {}",
+                resp.status()
+            );
+            let req = test::TestRequest::put().uri(&uri).to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "PUT {uri}");
+            assert_eq!(
+                resp.headers().get(header::ALLOW).unwrap(),
+                method.as_str(),
+                "PUT {uri}"
             );
         }
     }
@@ -1621,22 +1568,7 @@ async fn session_subresource_routes_resolve_under_nested_and_flat_alias() {
 #[actix_web::test]
 async fn remote_unverified_request_is_blocked_by_access_middleware() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     let req = test::TestRequest::get()
@@ -1650,22 +1582,7 @@ async fn remote_unverified_request_is_blocked_by_access_middleware() {
 #[actix_web::test]
 async fn lifecycle_hook_dry_run_is_blocked_by_access_middleware() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     for uri in ["/api/v1/bamboo/hooks/test", "/v1/bamboo/hooks/test"] {
@@ -1688,22 +1605,7 @@ async fn lifecycle_hook_dry_run_is_blocked_by_access_middleware() {
 #[actix_web::test]
 async fn workflow_run_routes_are_blocked_by_the_same_access_middleware() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
     for (method, uri) in [
         ("POST", "/api/v1/sessions/session/workflow-runs"),
@@ -1741,22 +1643,7 @@ async fn workflow_run_routes_are_blocked_by_the_same_access_middleware() {
 #[actix_web::test]
 async fn plugin_routes_are_blocked_by_the_same_access_middleware() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     let req = test::TestRequest::get()
@@ -1770,22 +1657,7 @@ async fn plugin_routes_are_blocked_by_the_same_access_middleware() {
 #[actix_web::test]
 async fn access_bootstrap_endpoints_remain_public() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     for req in [
@@ -1966,22 +1838,7 @@ async fn frontend_bootstrap_is_public_canonical_request_aware_and_secret_free() 
 #[actix_web::test]
 async fn verified_cookie_allows_remote_request_through_middleware() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     let verify_req = test::TestRequest::post()
@@ -2065,22 +1922,7 @@ async fn system_prompt_snapshot_route_returns_project_dream_over_http() {
 #[actix_web::test]
 async fn local_request_bypasses_access_middleware() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     let req = test::TestRequest::get()
@@ -2093,10 +1935,6 @@ async fn local_request_bypasses_access_middleware() {
 
 #[actix_web::test]
 async fn dev_reset_route_registered_when_dev_endpoints_enabled() {
-    // Under `cargo test` (a debug build) dev endpoints are enabled, so the route is
-    // wired and matches (non-404). In a release build with no
-    // BAMBOO_ENABLE_DEV_ENDPOINTS it is absent — the production gate is covered by
-    // `routes::agent`'s `dev_endpoints_env_gate_*` unit test.
     let app = test::init_service(App::new().configure(configure_routes)).await;
     let req = test::TestRequest::post()
         .uri("/api/v1/dev/reset")
@@ -2151,22 +1989,7 @@ async fn v2_stream_route_is_registered_and_reaches_handler() {
 #[actix_web::test]
 async fn v2_stream_upgrade_is_open_but_siblings_stay_gated() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     // Remote, no cookie/header credential. The upgrade is whitelisted, so the
@@ -2215,7 +2038,7 @@ async fn v2_stream_upgrade_is_open_but_siblings_stay_gated() {
 
 // --- v2-P2 (#181): per-device token pairing + enforcement -----------------
 
-/// The hash of password "secret" with salt `01..01` (matches the literals above).
+/// The hash of password "secret" with salt `01..01`.
 const SECRET_HASH: &str = "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d";
 const SECRET_SALT: &str = "01010101010101010101010101010101";
 
@@ -2232,17 +2055,19 @@ fn password_access_control() -> AccessControlConfig {
     }
 }
 
+async fn password_state(data_dir: &std::path::Path) -> web::Data<AppState> {
+    let state = web::Data::new(AppState::new(data_dir.to_path_buf()).await.unwrap());
+    state.config.write().await.access_control = Some(password_access_control());
+    state
+}
+
 /// `POST /v2/pair` with the correct root password issues a device token whose
 /// hash (not the plaintext) is persisted; the token then authenticates a remote
 /// request through the access middleware.
 #[actix_web::test]
 async fn v2_pair_issues_token_that_authenticates_remote_request() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state.clone())
@@ -2300,11 +2125,7 @@ async fn v2_pair_issues_token_that_authenticates_remote_request() {
 #[actix_web::test]
 async fn v2_pair_rejects_wrong_root_password() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     let req = test::TestRequest::post()
@@ -2337,11 +2158,7 @@ async fn v2_pair_requires_root_password_to_be_set() {
 #[actix_web::test]
 async fn password_change_preserves_paired_devices() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state.clone())
@@ -2427,11 +2244,7 @@ fn inject_expired_code(app_state: &AppState, code: &str) {
 #[actix_web::test]
 async fn v2_pair_code_redeems_once_and_token_authenticates() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     inject_code(&app_state, "842913", Duration::from_secs(120));
     let app = test::init_service(
         App::new()
@@ -2575,11 +2388,7 @@ async fn v2_pair_code_brute_force_guard_trips_then_recovers() {
 #[actix_web::test]
 async fn v2_devices_list_excludes_secret_material() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     inject_code(&app_state, "424242", Duration::from_secs(120));
     let app = test::init_service(
         App::new()
@@ -2723,11 +2532,7 @@ async fn v2_devices_delete_revokes_and_404s_unknown() {
 #[actix_web::test]
 async fn v2_devices_rotate_swaps_token_and_404s_unknown() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     inject_code(&app_state, "555555", Duration::from_secs(120));
     let app = test::init_service(
         App::new()
@@ -2811,11 +2616,7 @@ async fn v2_devices_rotate_swaps_token_and_404s_unknown() {
 #[actix_web::test]
 async fn v2_pair_code_requires_auth() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     let req = test::TestRequest::post()
@@ -2834,11 +2635,7 @@ async fn v2_pair_code_requires_auth() {
 #[actix_web::test]
 async fn v2_pair_code_local_issue_then_redeem() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
     // Local request → bypass → reaches the gated handler.
@@ -2887,11 +2684,7 @@ fn password_test_https_config(_: actix_web::dev::AppConfig) -> actix_web::dev::A
 #[actix_web::test]
 async fn access_verify_throttles_after_threshold_per_ip() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(map_config(
         App::new()
             .app_data(app_state.clone())
@@ -2944,11 +2737,7 @@ async fn access_verify_throttles_after_threshold_per_ip() {
 #[actix_web::test]
 async fn access_verify_success_resets_counter() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(map_config(
         App::new()
             .app_data(app_state.clone())
@@ -2998,9 +2787,17 @@ async fn access_verify_success_resets_counter() {
 #[actix_web::test]
 async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_counter() {
     let data_dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    state.config.write().await.access_control = Some(password_access_control());
-    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    let state = password_state(data_dir.path()).await;
+    // Both listeners share the same per-IP guard.
+    let https = test::init_service(map_config(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes)
+            .into_factory(),
+        password_test_https_config,
+    ))
+    .await;
+    let http = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
     let request = |password: &str| {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/access/verify")
@@ -3013,21 +2810,32 @@ async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_count
     };
     for _ in 0..3 {
         assert_eq!(
-            test::call_service(&app, request("wrong")).await.status(),
+            test::call_service(&https, request("wrong")).await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
-    let denied = test::call_service(&app, request("secret")).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert!(!denied.headers().contains_key(header::SET_COOKIE));
+
+    let wrong = test::call_service(&http, request("wrong")).await;
+    let correct = test::call_service(&http, request("secret")).await;
+    for denied in [&wrong, &correct] {
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(!denied.headers().contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(test::read_body(wrong).await, test::read_body(correct).await);
+
+    // Neither plaintext request may increment or reset the three failures.
     for _ in 0..2 {
         assert_eq!(
-            test::call_service(&app, request("wrong")).await.status(),
+            test::call_service(&https, request("wrong")).await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
+    let blocked = test::call_service(&http, request("secret")).await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key(header::RETRY_AFTER));
+    assert!(!blocked.headers().contains_key(header::SET_COOKIE));
     assert_eq!(
-        test::call_service(&app, request("wrong")).await.status(),
+        test::call_service(&https, request("secret")).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
 }
@@ -3037,11 +2845,7 @@ async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_count
 #[actix_web::test]
 async fn access_verify_loopback_is_never_throttled() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state.clone())
@@ -3071,11 +2875,7 @@ async fn access_verify_loopback_is_never_throttled() {
 #[actix_web::test]
 async fn v2_pair_root_password_throttles_after_threshold() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state.clone())
@@ -3113,11 +2913,7 @@ async fn v2_pair_root_password_throttles_after_threshold() {
 #[actix_web::test]
 async fn root_password_throttle_does_not_block_code_path() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    {
-        let mut config = app_state.config.write().await;
-        config.access_control = Some(password_access_control());
-    }
+    let app_state = password_state(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state.clone())

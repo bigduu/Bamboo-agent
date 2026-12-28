@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn compact_wait_explains_how_to_wait_for_ci_on_one_revision() {
+    let schema = parameters_schema();
+    let until = &schema["properties"]["until"];
+    let guide = until["properties"]["conditions"]["description"]
+        .as_str()
+        .expect("the model needs the CI wait shape before its first call");
+    for term in [
+        "intent=wait",
+        "poll",
+        "ci_passed",
+        "target=PR number",
+        "repository=owner/repo",
+        "head=40 lowercase hex",
+        "base=branch",
+    ] {
+        assert!(guide.contains(term), "missing CI wait detail: {term}");
+    }
+    let example = json!({
+        "deadline_ms": 900000,
+        "repository": "team/app",
+        "head": "a".repeat(40),
+        "base": "dev",
+        "conditions": [{"kind": "ci_passed", "target": "42"}]
+    });
+    let wait = normalize(json!({"intent":"wait","until":example})).unwrap();
+    assert_eq!(wait.args["action"], "wait");
+    assert!(wait.args.get("child_session_ids").is_none());
+    for (field, value) in example.as_object().unwrap() {
+        assert_eq!(wait.args["until"][field], *value);
+    }
+    assert!(normalize(json!({"intent":"wait","target":"42","until":example})).is_err());
+    let mut missing_head = example;
+    missing_head.as_object_mut().unwrap().remove("head");
+    assert!(normalize(json!({"intent":"wait","until":missing_head})).is_err());
+}
+
+#[test]
 fn compact_wait_routes_to_the_existing_native_wait_without_launching() {
     for (input, expected) in [
         (
@@ -68,6 +105,28 @@ fn compact_wait_rejects_non_child_targets_with_bounded_command_guidance() {
                 if reason.contains("direct Child") && reason.contains("write_stdin")
                     && !reason.contains("private")
         ));
+    }
+}
+
+#[test]
+fn compact_wait_invalid_shape_shows_valid_syntax_without_retrying() {
+    for args in [
+        json!({"intent":"wait","target":["private","also-private"]}),
+        json!({"intent":"wait","message":"private"}),
+        json!({"intent":"wait","wait_for":"any"}),
+        json!({"intent":"wait","role":"private"}),
+    ] {
+        assert!(matches!(normalize(args),
+            Err(ToolError::InvalidArguments(reason))
+            if reason.contains(r#"{"intent":"wait","target":"#) && !reason.contains("private")));
+    }
+    for args in [
+        json!({"intent":"wait","target":"a","until":{}}),
+        json!({"intent":"wait","action":"wait"}),
+        json!({"intent":"chat","target":["a","b"]}),
+    ] {
+        assert!(matches!(normalize(args),
+            Err(ToolError::InvalidArguments(reason)) if !reason.contains(r#"{"intent":"wait""#)));
     }
 }
 

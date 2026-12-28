@@ -56,7 +56,13 @@ function assertRouting(source) {
   assert.match(job(source, "native-feature-tests"), /os: \[windows-2025, macos-26-intel\]/);
   const shards = job(source, "feature-shards");
   assert.match(shards, /fail-fast: false\n      matrix:\n        shard:/);
-  assert.deepEqual([...shards.matchAll(/^          - ([a-z0-9-]+)$/gm)].map(match => match[1]), require("./run-feature-tests.cjs").FEATURE_SHARDS);
+  const order = [...shards.matchAll(/^          - ([a-z0-9-]+)$/gm)].map(match => match[1]);
+  assert.deepEqual([...order].sort(), [...require("./run-feature-tests.cjs").FEATURE_SHARDS].sort());
+  assert.deepEqual(order.slice(0, 4), ["server-other", "agent-tests-1", "server-app-state", "agent-tests-0"]);
+  assert.ok(shards.includes("max-parallel: ${{ fromJSON(needs.validation-source.outputs.shard_parallelism || '19') }}"));
+  for (const id of ["test", "feature-tests", "e2e-test"]) {
+    assert.match(job(source, id), /^    runs-on: ubuntu-slim$/m);
+  }
   assert.match(shards, /BAMBOO_FEATURE_SHARD: \$\{\{ matrix.shard \}\}/);
   const aggregate = job(source, "feature-tests");
   assert.match(aggregate, /needs: \[validation-source, feature-shards, arm64-feature\]/);
@@ -104,10 +110,46 @@ test("feature CI owns tests and quality once; main has only read-only promotion"
     ["needs.validation-source.outputs.feature == 'true'", "always()"],
     ["run: node scripts/run-feature-tests.cjs", "run: cargo test"],
     ["          - agent-tests-0\n", ""],
+    ["          - packages-1\n", "          - packages-0\n"],
+    ["          - server-other\n", "          - server-other\n          - server-other\n"],
     ["shard: [host, profile, shared, other]", "shard: [host, profile, shared]"],
     ["if: matrix.shard != 'other'", "if: matrix.shard == 'other'"],
     ["run: cargo fmt --all -- --check", "run: true"],
   ]) assert.throws(() => assertRouting(ci.replace(before, after)));
+});
+
+test("concurrent dev PRs share runners without limiting solo CI", t => {
+  const source = job(ci, "validation-source");
+  assert.ok(source.includes("shard_parallelism: ${{ steps.runners.outputs.limit }}"));
+  const step = source.split("      - name: Share feature runners across concurrent PRs\n")[1];
+  assert.match(step, /if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only == 'false'/);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-runners-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const output = path.join(directory, "output");
+  const repository = "owner/repo";
+  const run = number => ({
+    event: "pull_request", repository: { full_name: repository }, status: "in_progress",
+    created_at: new Date().toISOString(), pull_requests: [{ number, base: { ref: "dev" } }],
+  });
+  const check = (runs, expected, status = 0) => {
+    fs.writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", [
+      'timeout() { test "$1" = 5s && test "$2" = gh && test "$3" = api || return 99; cat; return "$STATUS"; }',
+      script(step),
+    ].join("\n")], {
+      encoding: "utf8", input: JSON.stringify({ workflow_runs: runs }),
+      env: { ...process.env, PR_NUMBER: "1", GITHUB_REPOSITORY: repository, GITHUB_OUTPUT: output, STATUS: String(status) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, "utf8"), "limit=" + expected + "\n");
+  };
+  check([run(1), run(1), { ...run(2), status: "completed" }, { ...run(3), created_at: "2020-01-01T00:00:00Z" }], 19);
+  check([{ ...run(2), status: "queued" }], 14);
+  check([run(1), run(2), run(3)], 12);
+  check([run(1), run(2), run(3), run(4)], 12);
+  check([run(1), run(2), run(3), run(4), run(5)], 9);
+  check([run(2)], 19, 1);
+  check(null, 19);
 });
 
 test("ARM64 frontend failure retains both output streams and fails the job", t => {
@@ -382,6 +424,29 @@ test("documentation routing uses the actual merge and never skips embedded Markd
   const mixed = classify(beforeRename, git("rev-parse", "HEAD"), "--github-output");
   assert.equal(mixed.status, 0, mixed.stderr);
   assert.match(mixed.stdout, /^release_replay=full$/m);
+
+  const baseOfBatch = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "combined-scope");
+  for (const file of [
+    "Cargo.lock",
+    "crates/infra/bamboo-storage/src/v2/host_root_create.rs",
+    "crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs",
+    "crates/core/bamboo-domain/src/observer_subscription.rs",
+    "scripts/release-cargo-upload.cjs",
+  ]) fs.appendFileSync(path.join(directory, file), "batch change\n");
+  git("commit", "-qam", "combine five independent changes");
+  git("checkout", "-q", "main");
+  git("merge", "--no-ff", "-qm", "batch", "combined-scope");
+  const batch = classify(baseOfBatch, git("rev-parse", "HEAD"), "--github-output");
+  assert.equal(batch.status, 0, batch.stderr);
+  const outputs = Object.fromEntries(batch.stdout.trim().split("\n").map(line => line.split("=")));
+  assert.equal(outputs.docs_only, "false");
+  assert.equal(outputs.release_replay, "full");
+  assert.equal(outputs.cargo_preflight, "true");
+  assert.equal(outputs.observer_e2e, "true");
+  assert.deepEqual(JSON.parse(outputs.targeted_tests).sort(), [
+    "jiandu-registry", "observer-lint", "planner-lint", "release-cargo-isolation", "root-birth-lint",
+  ]);
 
   const manual = classify("--manual");
   assert.equal(manual.status, 0, manual.stderr);
@@ -686,4 +751,48 @@ test("automatic Docker releases restore cache without attempting a read-only exp
   });
   assert.equal(select("workflow_run"), "");
   assert.equal(select("workflow_dispatch"), "type=gha,mode=max,scope=linux/amd64,ignore-error=true");
+});
+
+test("Bamboo Review accepts PR comment requests and manual dispatches only", () => {
+  const workflow = read(".github/workflows/bamboo-review.yml");
+  const triggers = workflow.split("\non:\n")[1].split("\npermissions:")[0];
+  assert.deepEqual([...triggers.matchAll(/^  (\w+):/gm)].map(m => m[1]).sort(), ["issue_comment", "workflow_dispatch"]);
+  assert.match(triggers, /issue_comment:\n +types: \[created\]/);
+  const review = job(workflow, "review");
+  const gate = review.match(/if: >-\n +\$\{\{ ([\s\S]*?) \}\}/)[1];
+  const request = { body: "@bamboo review", user: { login: "alice" } };
+  const pr = { number: 42, pull_request: {} };
+  function route(event_name, issue = {}, comment = request, inputs = {}) {
+    const evaluate = expr => runInNewContext(expr, {
+      github: { event_name, event: { issue, comment } }, inputs, contains: (body, text) => body.includes(text),
+    });
+    if (!evaluate(gate)) return null;
+    const value = pattern => evaluate(review.match(pattern)[1]);
+    return [value(/pr: \$\{\{ (.+) \}\}/), value(/group: bamboo-review-\$\{\{ (.+) \}\}/), value(/requester: \$\{\{ (.+) \}\}/)];
+  }
+  assert.deepEqual(route("issue_comment", pr), [42, 42, "alice"]);
+  assert.deepEqual(route("workflow_dispatch", {}, {}, { pr: 73 }), [73, 73, ""]);
+  assert.equal(route("issue_comment", { number: 42 }), null);
+  assert.equal(route("issue_comment", pr, { body: "Looks good" }), null);
+});
+
+test("runner sharing expires stale PRs and ignores unrelated workflow activity", () => {
+  const { shardLimit } = require("./ci-shard-limit.cjs");
+  const now = Date.parse("2026-09-01T00:00:00Z");
+  const repo = "owner/project";
+  const active = {
+    repository: { full_name: repo }, event: "pull_request", status: "queued",
+    created_at: new Date(now - 120_000).toISOString(),
+    pull_requests: [{ number: 2, base: { ref: "dev" } }],
+  };
+  const noise = [
+    { ...active, created_at: new Date(now - 120_001).toISOString() },
+    { ...active, created_at: new Date(now + 1).toISOString() },
+    { ...active, event: "workflow_dispatch" },
+    { ...active, repository: { full_name: "another/project" } },
+    { ...active, pull_requests: [{ number: 3, base: { ref: "main" } }] },
+    { ...active, pull_requests: [{ number: 4, state: "closed", base: { ref: "dev" } }] },
+  ];
+  assert.equal(shardLimit(noise, 1, repo, now), 19);
+  assert.equal(shardLimit([...noise, active, active], 1, repo, now), 14);
 });

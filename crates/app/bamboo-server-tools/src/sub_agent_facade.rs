@@ -216,7 +216,7 @@ pub(super) fn parameters_schema() -> Value {
                 "description":"Writable Root wait, no target. Host tracks delegated Project Workers. Copy Manager list wait_condition or inspect ticket_changed/worker_changed. Mode any wakes on change/revocation. Check all decisions before rewaiting. Ticket/approval needs board authority. Only authorized Supervisors/Project Managers observe ticket_accepted and Ticket-only approval_resolved/question_answered. Ticket delivery needs acceptance. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base, CI, reviews and approval for current revision.",
                 "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Existing task for delivery=true. Keep commitments until verified."},"checkout":{"type":"string","description":"Workspace-relative path."},"repository":{"type":"string","description":"Include GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
-                    "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
+                    "conditions":{"type":"array","description":"Use intent=wait alone, no polling. For ci_passed use target=PR number, repository=owner/repo, head=40 lowercase hex, base=branch.","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
                         "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}}));
     properties.extend(fields);
     schema
@@ -226,7 +226,18 @@ pub(super) use child_session::dispatch_schema::description;
 
 /// Must run before launch-owner classification. Only legacy calls retain the
 /// previous missing-action → create behavior.
-pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
+pub(super) fn normalize(args: Value) -> Result<NormalizedCall, ToolError> {
+    let example = bamboo_tools::permission::tool_permissions::subagent_wait_example(&args);
+    normalize_request(args).map_err(|error| match error {
+        ToolError::InvalidArguments(mut reason) if !example.is_empty() => {
+            reason.push_str(example);
+            ToolError::InvalidArguments(reason)
+        }
+        other => other,
+    })
+}
+
+fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
     if !args.is_object() {
         return Err(invalid("SubAgent arguments must be an object"));
     }
@@ -1608,6 +1619,23 @@ mod tests {
         ] {
             assert!(normalize(args.clone()).is_err(), "{args}");
         }
+    }
+
+    #[test]
+    fn unreachable_task_quorum_explains_the_conflict_before_waiting() {
+        let mut request = json!({"intent": "wait", "until": {
+            "deadline_ms": 5000, "mode": "quorum", "quorum": 2,
+            "conditions": [
+                {"kind":"task_completed", "target":"proof"},
+                {"kind":"task_ready", "target":"proof"}
+            ]
+        }});
+        let error = normalize(request.clone()).err().expect("impossible quorum");
+        assert!(error
+            .to_string()
+            .contains("a task cannot be both ready and completed"));
+        request["until"]["quorum"] = json!(1);
+        assert!(normalize(request).is_ok());
     }
 
     #[test]

@@ -1,0 +1,50 @@
+name: Schedule dev merges
+on:
+  workflow_run:
+    workflows: [Request dev merge, CI, Dev source]
+    types: [completed]
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  checks: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+concurrency:
+  group: bamboo-dev-schedule
+  cancel-in-progress: false
+
+jobs:
+  schedule:
+    if: >-
+      github.repository == 'bigduu/Bamboo-agent' && github.ref == 'refs/heads/dev' &&
+      github.ref_protected && github.run_attempt == 1 && vars.BAMBOO_QUEUE_CLIENT_ID != '' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository)
+    environment:
+      name: bamboo-dev-queue
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.BAMBOO_QUEUE_CLIENT_ID }}
+          private-key: ${{ secrets.BAMBOO_QUEUE_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Reconcile authorized pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BAMBOO_QUEUE_TOKEN: ${{ steps.app.outputs.token }}
+          BAMBOO_QUEUE_CLIENT_ID: ${{ vars.BAMBOO_QUEUE_CLIENT_ID }}
+        run: node scripts/dev-queue.cjs --schedule

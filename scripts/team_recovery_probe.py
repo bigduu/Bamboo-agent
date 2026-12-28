@@ -405,7 +405,7 @@ class Probe:
             if session.get("parent_session_id") != root.name or session.get("id") != actor:
                 continue
             history = transcript(child, session)
-            reads, _ = evidence(child, history, workspace=workspace)
+            reads, _, _ = evidence(child, history, workspace=workspace)
             for name in reads.keys() & expected.keys():
                 owners[name].add(actor)
                 meta = session.get("metadata", {})

@@ -222,20 +222,11 @@ where
 /// clone (the limiter is behind an `Arc`) so the SAME bucket state is reused
 /// across every `App` factory invocation (actix spins up one `App` per
 /// worker thread) — mirrors `actix_governor::GovernorConfig`.
+#[derive(Clone)]
 pub struct RateLimiterConfig<K: KeyExtractor> {
     limiter: Arc<ManagedKeyedLimiter<K::Key>>,
     frontend_asset_limiter: Option<Arc<ManagedKeyedLimiter<K::Key>>>,
     key_extractor: K,
-}
-
-impl<K: KeyExtractor> Clone for RateLimiterConfig<K> {
-    fn clone(&self) -> Self {
-        Self {
-            limiter: self.limiter.clone(),
-            frontend_asset_limiter: self.frontend_asset_limiter.clone(),
-            key_extractor: self.key_extractor.clone(),
-        }
-    }
 }
 
 impl<K: KeyExtractor> RateLimiterConfig<K> {
@@ -248,41 +239,40 @@ impl<K: KeyExtractor> RateLimiterConfig<K> {
     /// `finish()` returning `None` did — callers clamp beforehand (see
     /// `config::rate_limiter_config`).
     pub fn new(period: Duration, burst_size: u32, key_extractor: K) -> Self {
-        let burst = NonZeroU32::new(burst_size).expect("burst_size must be non-zero");
-        let quota = Quota::with_period(period)
-            .expect("period must be non-zero")
-            .allow_burst(burst);
         Self {
-            limiter: Arc::new(ManagedKeyedLimiter::new(
-                GovernorRateLimiter::keyed(quota),
-                KEYED_STATE_CLEANUP_EVERY_REQUESTS,
-            )),
+            limiter: Self::shared_limiter(period, burst_size),
             frontend_asset_limiter: None,
             key_extractor,
         }
     }
 
     pub(crate) fn with_frontend_asset_quota(mut self, period: Duration, burst_size: u32) -> Self {
-        self.frontend_asset_limiter =
-            Some(Self::new(period, burst_size, self.key_extractor.clone()).limiter);
+        self.frontend_asset_limiter = Some(Self::shared_limiter(period, burst_size));
         self
+    }
+
+    fn shared_limiter(period: Duration, burst_size: u32) -> Arc<ManagedKeyedLimiter<K::Key>> {
+        let burst = NonZeroU32::new(burst_size).expect("burst_size must be non-zero");
+        let quota = Quota::with_period(period)
+            .expect("period must be non-zero")
+            .allow_burst(burst);
+        Arc::new(ManagedKeyedLimiter::new(
+            GovernorRateLimiter::keyed(quota),
+            KEYED_STATE_CLEANUP_EVERY_REQUESTS,
+        ))
     }
 }
 
 /// Rate-limiting middleware factory — mirrors `actix_governor::Governor`.
 pub struct RateLimit<K: KeyExtractor> {
-    limiter: Arc<ManagedKeyedLimiter<K::Key>>,
-    frontend_asset_limiter: Option<Arc<ManagedKeyedLimiter<K::Key>>>,
-    key_extractor: K,
+    config: RateLimiterConfig<K>,
 }
 
 impl<K: KeyExtractor> RateLimit<K> {
     /// Create a new middleware factory from a shared [`RateLimiterConfig`].
     pub fn new(config: &RateLimiterConfig<K>) -> Self {
         Self {
-            limiter: config.limiter.clone(),
-            frontend_asset_limiter: config.frontend_asset_limiter.clone(),
-            key_extractor: config.key_extractor.clone(),
+            config: config.clone(),
         }
     }
 }
@@ -302,18 +292,14 @@ where
     fn new_transform(&self, service: S) -> Self::Future {
         ready(Ok(RateLimitMiddleware {
             service: Rc::new(service),
-            limiter: self.limiter.clone(),
-            frontend_asset_limiter: self.frontend_asset_limiter.clone(),
-            key_extractor: self.key_extractor.clone(),
+            config: self.config.clone(),
         }))
     }
 }
 
 pub struct RateLimitMiddleware<S, K: KeyExtractor> {
     service: Rc<S>,
-    limiter: Arc<ManagedKeyedLimiter<K::Key>>,
-    frontend_asset_limiter: Option<Arc<ManagedKeyedLimiter<K::Key>>>,
-    key_extractor: K,
+    config: RateLimiterConfig<K>,
 }
 
 impl<S, B, K> Service<ServiceRequest> for RateLimitMiddleware<S, K>
@@ -329,7 +315,8 @@ where
     forward_ready!(service);
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
-        let key = match self.key_extractor.extract(&req) {
+        let config = &self.config;
+        let key = match config.key_extractor.extract(&req) {
             Ok(key) => key,
             Err(err) => {
                 // Matches actix-governor's non-permissive extraction-failure
@@ -342,11 +329,12 @@ where
         let limiter = if matches!(*req.method(), Method::GET | Method::HEAD)
             && req.path().starts_with("/assets/")
         {
-            self.frontend_asset_limiter
+            config
+                .frontend_asset_limiter
                 .as_ref()
-                .unwrap_or(&self.limiter)
+                .unwrap_or(&config.limiter)
         } else {
-            &self.limiter
+            &config.limiter
         };
         match limiter.check_key(&key) {
             Ok(_) => {
@@ -446,21 +434,22 @@ mod tests {
         let config = RateLimiterConfig::new(Duration::from_secs(60), 1, FixedKeyExtractor(key));
         let cloned = config.clone();
         let middleware = RateLimit::new(&cloned);
+        let limiter = &middleware.config.limiter;
 
         assert!(Arc::ptr_eq(&config.limiter, &cloned.limiter));
-        assert!(Arc::ptr_eq(&config.limiter, &middleware.limiter));
+        assert!(Arc::ptr_eq(&config.limiter, limiter));
         assert!(config.limiter.check_key(&key).is_ok());
         assert!(
             cloned.limiter.check_key(&key).is_err(),
             "clones must share the same per-key bucket"
         );
-        assert_eq!(middleware.limiter.key_count(), 1);
+        assert_eq!(limiter.key_count(), 1);
         assert_eq!(
-            middleware.limiter.requests_since_cleanup(),
+            limiter.requests_since_cleanup(),
             2,
             "the cleanup request counter must be shared with the limiter state"
         );
-        assert_eq!(middleware.limiter.completed_cleanup_count(), 0);
+        assert_eq!(limiter.completed_cleanup_count(), 0);
 
         let clock = FakeRelativeClock::default();
         let quota = Quota::with_period(Duration::from_millis(100))
@@ -590,6 +579,36 @@ mod tests {
         assert_eq!(cleanup_calls.load(Ordering::Relaxed), 2);
         assert_eq!(schedule.completed_cleanups.load(Ordering::Relaxed), 2);
         assert_eq!(schedule.requests_since_cleanup.load(Ordering::Relaxed), 0);
+    }
+
+    #[actix_web::test]
+    async fn apps_share_separate_quotas_for_asset_reads_and_api_requests() {
+        let period = Duration::from_secs(60);
+        let key = FixedKeyExtractor(Ipv4Addr::LOCALHOST.into());
+        let config = RateLimiterConfig::new(period, 1, key).with_frontend_asset_quota(period, 2);
+        let app = || {
+            App::new()
+                .wrap(RateLimit::new(&config))
+                .default_service(web::to(|| async { Resp::Ok().finish() }))
+        };
+        let first = test::init_service(app()).await;
+        let second = test::init_service(app()).await;
+
+        let asset = "/assets/app.js";
+        let throttled = HttpStatusCode::TOO_MANY_REQUESTS;
+        for (app, method, path, expected) in [
+            (&first, Method::GET, asset, HttpStatusCode::OK),
+            (&second, Method::HEAD, asset, HttpStatusCode::OK),
+            (&first, Method::GET, asset, throttled),
+            (&second, Method::POST, asset, HttpStatusCode::OK),
+            (&first, Method::GET, "/api", throttled),
+        ] {
+            let req = test::TestRequest::default()
+                .method(method)
+                .uri(path)
+                .to_request();
+            assert_eq!(test::call_service(app, req).await.status(), expected);
+        }
     }
 
     #[actix_web::test]

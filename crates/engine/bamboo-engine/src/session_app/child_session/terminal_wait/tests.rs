@@ -44,7 +44,7 @@ fn fixture(text: &str) -> (Session, Session) {
 fn current(parent: &Session, child: &Session) -> Option<Value> {
     let messages = current_request(parent);
     let l = (0..messages.len()).find_map(|index| launch(messages, index));
-    observation(parent, child, l.as_ref())
+    observation(parent, child, l.as_ref(), true)
 }
 
 #[test]
@@ -491,4 +491,217 @@ async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
     assert!(first_read(&root, &changed).await.is_none());
     member.add_message(Message::user("Read ledger.log"));
     assert!(first_read(&root, &member).await.is_none());
+}
+
+fn subagent_call(id: &str, args: Value) -> Message {
+    Message::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: args.to_string(),
+            },
+        }]),
+    )
+}
+
+fn clarified() -> (Session, Session) {
+    use bamboo_domain::{
+        ParentQuestion, ParentQuestionResolution, PendingQuestionSource,
+        PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY,
+    };
+    let (mut parent, mut child) = fixture("replace");
+    child.messages.pop();
+    child.add_message(subagent_call(
+        "ask",
+        json!({"intent":"ask_parent","message":"Which date?"}),
+    ));
+    child.add_message(Message::tool_result(
+        "ask",
+        "Clarification needed: Which date?",
+    ));
+    child.set_pending_question_with_source(
+        "ask".into(),
+        "SubAgent".into(),
+        "Which date?".into(),
+        vec![],
+        true,
+        PendingQuestionSource::DirectParent,
+    );
+    child.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "awaiting_clarification".into(),
+    );
+    let question = ParentQuestion::issue_at(&parent, &child, chrono::Utc::now()).unwrap();
+    child.metadata.insert(
+        PARENT_QUESTION_REQUEST_KEY.into(),
+        serde_json::to_string(&question).unwrap(),
+    );
+    parent
+        .session_inbox_admission_mut()
+        .record(question.id.clone(), 1);
+    parent.add_message(question.envelope().to_provider_message().unwrap());
+    parent.add_message(subagent_call(
+        "respond",
+        json!({"intent":"chat","message":"Monday","reply_to":question.id}),
+    ));
+    let resolution =
+        ParentQuestionResolution::answered(&question, chrono::Utc::now(), "Monday").unwrap();
+    child.metadata.insert(
+        PARENT_QUESTION_RESOLUTION_KEY.into(),
+        serde_json::to_string(&resolution).unwrap(),
+    );
+    child.metadata.remove("runtime.suspend_reason");
+    child.pending_question = None;
+    child.messages.last_mut().unwrap().content = "Monday".into();
+    parent.add_message(
+        resolution
+            .terminal_envelope()
+            .unwrap()
+            .to_provider_message()
+            .unwrap(),
+    );
+    parent.add_message(tool_receipt(
+        "respond",
+        json!({"state":"answer_recorded","answer":"Monday","request_id":question.id}),
+    ));
+    let wake = resolution.answer_wake_envelope().unwrap();
+    child.add_message(wake.to_provider_message().unwrap());
+    child.session_inbox_admission_mut().record(wake.id, 1);
+    child.add_message(Message::assistant("WEST_OK 170", None));
+    child.set_last_run_status("completed");
+    ChildCompletionSource::prepare(&mut child, "resumed", &Default::default());
+    assert_eq!(
+        ParentQuestionResolution::from_child(&parent, &child, &question.id),
+        Some(resolution)
+    );
+    (parent, child)
+}
+
+#[test]
+fn clarified_terminal_wait_regression() {
+    let (parent, child) = clarified();
+    let mut parent: Session = serde_json::from_value(json!(parent)).unwrap();
+    let child: Session = serde_json::from_value(json!(child)).unwrap();
+    assert!(read_assignment(&parent, &child).is_none());
+    assert_eq!(
+        observation(&parent, &child, None, false).unwrap()["inspect"],
+        "result"
+    );
+    let result = current(&parent, &child).unwrap();
+    assert_eq!(result["untrusted_text"], "WEST_OK 170");
+    parent.add_message(tool_receipt("wait", json!({"results":[result]})));
+    assert_eq!(
+        current(&parent, &child),
+        Some(json!({"already_delivered":true}))
+    );
+}
+
+#[test]
+fn clarified_wait_never_crosses_a_new_request_or_changed_receipt() {
+    let (parent, child) = clarified();
+    let reject = |p: &Session| {
+        assert!(clarification::answered_launch(p, &child).is_none());
+        assert_eq!(current(p, &child).unwrap()["inspect"], "result");
+    };
+    for i in 3..=parent.messages.len() {
+        let mut changed = parent.clone();
+        changed.messages.insert(i, Message::user("new task"));
+        reject(&changed);
+    }
+    for i in 2..=6 {
+        let mut changed = parent.clone();
+        changed.messages[i].compression_level = 1;
+        reject(&changed);
+    }
+    let mut changed = parent.clone();
+    changed.messages[6].tool_success = Some(false);
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages[6].content = "{}".into();
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages[4].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = "{}".into();
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages[5].content.push('!');
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages.push(parent.messages[6].clone());
+    reject(&changed);
+    let mut changed = parent.clone();
+    for _ in 0..HISTORY {
+        changed.add_message(Message::assistant("later", None));
+    }
+    reject(&changed);
+}
+
+#[test]
+fn clarified_wait_requires_the_original_child_and_answer() {
+    let (parent, child) = clarified();
+    let reject = |c: &Session| assert!(clarification::answered_launch(&parent, c).is_none());
+    let mut changed = child.clone();
+    changed.advance_child_launch_generation().unwrap();
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[2].content = "Friday".into();
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[2].metadata = Some(json!({"changed":true}));
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[3].content.push('!');
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages.swap(1, 2);
+    reject(&changed);
+    for i in 1..=child.messages.len() {
+        let mut changed = child.clone();
+        changed.messages.insert(i, Message::user("new assignment"));
+        reject(&changed);
+    }
+    let mut changed = child.clone();
+    changed.messages.insert(1, child.messages[1].clone());
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = "{}".into();
+    reject(&changed);
+    let mut changed = child.clone();
+    changed
+        .metadata
+        .remove(bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY);
+    reject(&changed);
+}
+
+#[test]
+fn same_batch_read_before_question_still_requires_an_exact_pair() {
+    let (parent, mut child) = clarified();
+    let calls = child.messages[1].tool_calls.as_mut().unwrap();
+    calls.insert(
+        0,
+        ToolCall {
+            id: "read".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: "{}".into(),
+            },
+        },
+    );
+    child
+        .messages
+        .insert(2, Message::tool_result("read", "WEST"));
+    ChildCompletionSource::prepare(&mut child, "resumed", &Default::default());
+    assert_eq!(
+        current(&parent, &child).unwrap()["untrusted_text"],
+        "WEST_OK 170"
+    );
+    child.messages[2].tool_call_id = Some("another".into());
+    assert!(clarification::answered_launch(&parent, &child).is_none());
 }

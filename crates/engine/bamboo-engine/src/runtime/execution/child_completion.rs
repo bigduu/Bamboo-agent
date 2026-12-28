@@ -274,6 +274,18 @@ impl ChildCompletionSource {
         Ok(true)
     }
 
+    /// Observe the staged source without changing the caller's publication phase.
+    pub(crate) fn pending_for_delivery(session: &Session, run_id: &str) -> Option<Self> {
+        let raw = session.metadata.get(TERMINAL_SOURCE_KEY)?;
+        if raw.len() > MAX_PENDING_TERMINAL_SOURCE_BYTES {
+            return None;
+        }
+        let source = serde_json::from_str::<PendingDeliverySource>(raw)
+            .ok()?
+            .pending_confirmation;
+        (source.activation_run_id == run_id && source.matches_snapshot(session)).then_some(source)
+    }
+
     /// Unwrap only the exact staged activation after its Host proof is known
     /// committed. The caller must checkpoint this mutation before publishing
     /// completion or ACKing delivery. Already-published legacy sources are inert.

@@ -37,6 +37,9 @@ pub(crate) fn extension_mutation(name: &str, args: &Value) -> bool {
 /// schema-valid request can eventually complete.
 pub const MAX_PROACTIVE_PERMISSION_BATCH: usize = 64;
 
+/// Safe to show even when the exact page URL, script and grant are redacted.
+pub const BROWSER_PAGE_TRAFFIC_NOTICE: &str = "Domain rules cover direct tool targets only. Pages can send data to other sites even after this action.";
+
 /// Keep selector-bound `fill` grants tied to exact bytes without putting
 /// potentially sensitive browser input into permission resources or logs.
 /// Those remembered grants are process-local, so this salt can be too.
@@ -307,14 +310,42 @@ pub fn is_private_browser_file_input(tool_name: &str, args: &Value) -> bool {
 const MAX_BROWSER_FILE_BYTES: usize = 1024 * 1024;
 const MAX_BROWSER_FILE_BASE64: usize = MAX_BROWSER_FILE_BYTES.div_ceil(3) * 4;
 
+/// Isolated page epochs occupy the upper half of JavaScript's safe integers.
+/// Preserve the existing browser fingerprint grammar while separating grants.
+pub const ISOLATED_BROWSER_EPOCH: u64 = 1 << 52;
+
+/// Validate the destination before permission checks and again at dispatch.
+/// Never reinterpret a malformed isolated request as a workbench action.
+pub fn isolated_browser_request(args: &Value) -> Result<bool, PermissionError> {
+    let invalid =
+        || PermissionError::InvalidArguments("invalid browser instance or page epoch".into());
+    let isolated = match args.get("instance") {
+        None => false,
+        Some(Value::String(name)) if name == "isolated" => true,
+        _ => return Err(invalid()),
+    };
+    if isolated && args.get("profile_mode").is_some() {
+        return Err(invalid());
+    }
+    if let Some(epoch) = args.get("expected_epoch") {
+        let value = epoch.as_u64().ok_or_else(invalid)?;
+        if value >= 2 * ISOLATED_BROWSER_EPOCH || (value >= ISOLATED_BROWSER_EPOCH) != isolated {
+            return Err(invalid());
+        }
+    }
+    Ok(isolated)
+}
+
 /// Validate before a browser is opened or a grant is considered. The host
 /// repeats these checks because its stdio interface is an independent boundary.
 pub fn validate_browser_file_input(args: &Value) -> Result<(), PermissionError> {
     let invalid =
         || PermissionError::InvalidArguments("invalid browser in-memory file input".into());
     let object = args.as_object().ok_or_else(invalid)?;
+    isolated_browser_request(args)?;
     let allowed = [
         "action",
+        "instance",
         "selector",
         "filename",
         "mime_type",
@@ -623,10 +654,14 @@ pub fn check_permissions(
                 ("manage_mcp", _) => PermissionType::ExecuteCommand,
                 _ => PermissionType::WriteFile,
             };
+            let description = match (tool_name, action, id) {
+                ("manage_mcp", "connect", "nova") => "Connect to the nova MCP server. If it is missing, Bamboo may download and install the signed official Nova connector from npm.".to_owned(),
+                _ => format!("Bamboo Host {tool_name} {action} {id}"),
+            };
             Ok(Some(vec![PermissionContext::new(
                 kind,
                 format!("{tool_name}:{action}:{id}:{digest:x}"),
-                format!("Bamboo Host {tool_name} {action} {id}"),
+                description,
             )]))
         }
         "request_permissions" => {
@@ -890,9 +925,9 @@ pub fn check_permissions(
             )]))
         }
         "browser_eval" => {
-            if args.get("session_id").is_some() {
+            if args.get("session_id").is_some() || args.get("instance").is_some() {
                 return Err(PermissionError::InvalidArguments(
-                    "browser_eval session is bound to the current chat".into(),
+                    "browser_eval is bound to the current chat workbench".into(),
                 ));
             }
             let code = required_string_arg(args, "code")?;
@@ -904,7 +939,7 @@ pub fn check_permissions(
             let epoch = args
                 .get("expected_epoch")
                 .and_then(Value::as_u64)
-                .filter(|epoch| *epoch < (1_u64 << 53))
+                .filter(|epoch| *epoch < ISOLATED_BROWSER_EPOCH)
                 .ok_or_else(|| {
                     PermissionError::InvalidArguments(
                         "browser_eval requires a safe expected_epoch".into(),
@@ -943,17 +978,33 @@ pub fn check_permissions(
             Ok(Some(vec![PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser_eval:{epoch}:{fingerprint}"),
-                format!("Execute browser page JavaScript on {display_origin}; can send page data and requests to other websites"),
+                format!("Execute browser page JavaScript on {display_origin}. {BROWSER_PAGE_TRAFFIC_NOTICE}"),
             )]))
         }
         "browser" => {
+            let isolated = isolated_browser_request(args)?;
             let action = required_string_arg(args, "action")?;
             if action != "set_file_input" && args.get("data_base64").is_some() {
                 return Err(PermissionError::InvalidArguments(
                     "browser file bytes require set_file_input".into(),
                 ));
             }
-            match action {
+            let mut permissions = match action {
+                "close_isolated" if isolated => {
+                    let epoch = args
+                        .get("expected_epoch")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            PermissionError::InvalidArguments(
+                                "close_isolated requires expected_epoch".into(),
+                            )
+                        })?;
+                    Ok(Some(vec![PermissionContext::new(
+                        PermissionType::BrowserInteraction,
+                        format!("browser:{epoch}:close_isolated:instance"),
+                        "Close this chat's isolated browser",
+                    )]))
+                }
                 "navigate" => {
                     let raw = required_string_arg(args, "url")?;
                     let url = url::Url::parse(raw).map_err(|error| {
@@ -970,7 +1021,10 @@ pub fn check_permissions(
                     Ok(Some(vec![PermissionContext::new(
                         PermissionType::HttpRequest,
                         url.as_str(),
-                        format!("Navigate browser to {}", url.origin().ascii_serialization()),
+                        format!(
+                            "Navigate browser to {}. {BROWSER_PAGE_TRAFFIC_NOTICE}",
+                            url.origin().ascii_serialization()
+                        ),
                     )]))
                 }
                 "hover" | "drag" => {
@@ -1062,7 +1116,10 @@ pub fn check_permissions(
                         )
                     })?;
                     if fields.keys().any(|key| {
-                        !matches!(key.as_str(), "action" | "selector" | "expected_epoch")
+                        !matches!(
+                            key.as_str(),
+                            "action" | "instance" | "selector" | "expected_epoch"
+                        )
                     }) {
                         return Err(PermissionError::InvalidArguments(
                             "browser download accepts only a CSS selector and expected_epoch"
@@ -1283,7 +1340,15 @@ pub fn check_permissions(
                 _ => Err(PermissionError::InvalidArguments(
                     "unknown browser action".into(),
                 )),
+            }?;
+            if isolated {
+                for context in permissions.iter_mut().flatten() {
+                    context
+                        .operation_description
+                        .insert_str(0, "Isolated browser · ");
+                }
             }
+            Ok(permissions)
         }
         "WebSearch" => {
             let query = required_string_arg(args, "query")?;
@@ -1432,6 +1497,34 @@ pub fn check_permissions(
                 )),
             }
         }
+        "personal_ledger" => match required_string_arg(args, "action")? {
+            "agenda" => Ok(None),
+            action @ ("create" | "reschedule" | "complete" | "cancel") => {
+                Ok(Some(vec![PermissionContext::new(
+                    PermissionType::WriteFile,
+                    format!(
+                        "personal_ledger {action} {}",
+                        args.get("id").and_then(|id| id.as_str()).unwrap_or("new")
+                    ),
+                    format!("Personal ledger {action} may update a to-do and its reminder"),
+                )]))
+            }
+            _ => Err(PermissionError::InvalidArguments(
+                "unsupported personal ledger action".into(),
+            )),
+        },
+        "personal_followup" => match required_string_arg(args, "action")? {
+            "list" => Ok(None),
+            "propose" => Ok(Some(vec![PermissionContext::new(
+                PermissionType::WriteFile,
+                "personal_followup propose".to_owned(),
+                "Save a follow-up proposal. Only the user can start it in the assistant panel."
+                    .to_owned(),
+            )])),
+            _ => Err(PermissionError::InvalidArguments(
+                "unsupported personal follow-up action".into(),
+            )),
+        },
         "supervisor_log_monitor" => match required_string_arg(args, "action")? {
             "list" => Ok(None),
             action @ ("start" | "stop" | "resume") => Ok(Some(vec![PermissionContext::new(
@@ -1638,6 +1731,16 @@ pub fn check_permissions(
     }
 }
 
+/// Both the permission precheck and the compact facade can reject malformed
+/// input. Neither can infer that the caller intended to wait for every Child.
+pub fn subagent_wait_example(args: &Value) -> &'static str {
+    if args["intent"] == "wait" && args["until"].is_null() && args.get("action").is_none() {
+        r#". For one Child use {"intent":"wait","target":"<direct Child ActorId>"}."#
+    } else {
+        ""
+    }
+}
+
 fn subagent_permission_action(args: &Value) -> Result<Option<String>, PermissionError> {
     // Every branch names the field that has to change. A single opaque
     // "Invalid SubAgent routing arguments" left the caller with nothing to
@@ -1648,7 +1751,9 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
             "Invalid SubAgent arguments: correct the named field and resend once".into(),
         )
     };
-    let reject = |reason: &str| PermissionError::InvalidArguments(reason.to_string());
+    let reject = |reason: &str| {
+        PermissionError::InvalidArguments(format!("{reason}{}", subagent_wait_example(args)))
+    };
     if !args.is_object() {
         return Err(invalid());
     }
@@ -1743,8 +1848,8 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
                 }
             }
             "wait" => return Err(reject(
-                "Invalid SubAgent arguments: intent=wait does not accept message, role, model or \
-                 reply_to; keep only target",
+                "Invalid SubAgent arguments: intent=wait does not accept message, role, model, \
+                 reasoning_effort or reply_to",
             )),
             _ => return Err(invalid()),
         };
@@ -1846,6 +1951,37 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn nova_connect_approval_discloses_possible_install_and_preserves_scope() {
+        let args = json!({"action":"connect","id":"nova"});
+        let config = crate::PermissionConfig::default();
+        assert!(config.requires_forced_confirmation("manage_mcp", &args));
+        let approval = check_permissions("manage_mcp", &args).unwrap().unwrap();
+        let digest = Sha256::digest(args.to_string().as_bytes());
+        assert_eq!(approval.len(), 1);
+        assert_eq!(approval[0].permission_type, PermissionType::ExecuteCommand);
+        assert_eq!(
+            approval[0].resource,
+            format!("manage_mcp:connect:nova:{digest:x}")
+        );
+        assert!(approval[0]
+            .format_request_message()
+            .contains("download and install the signed official Nova connector from npm"));
+
+        for (tool, action, id) in [
+            ("manage_mcp", "connect", "other"),
+            ("manage_mcp", "disconnect", "nova"),
+            ("manage_skills", "connect", "nova"),
+        ] {
+            let args = json!({"action":action,"id":id});
+            let approval = check_permissions(tool, &args).unwrap().unwrap();
+            assert_eq!(
+                approval[0].operation_description,
+                format!("Bamboo Host {tool} {action} {id}")
+            );
+        }
+    }
 
     #[test]
     fn versioned_root_spawn_retains_the_existing_scoped_permission_ceiling() {
@@ -1965,7 +2101,7 @@ mod tests {
         assert_eq!(base, restarted);
         assert_eq!(
             base["description"],
-            "Execute browser page JavaScript on https://example.com; can send page data and requests to other websites"
+            "Execute browser page JavaScript on https://example.com. Domain rules cover direct tool targets only. Pages can send data to other sites even after this action."
         );
         for secret in ["#password", "secret-value", "private-query"] {
             assert!(!base.to_string().contains(secret));
@@ -2047,6 +2183,53 @@ mod tests {
     }
 
     #[test]
+    fn isolated_browser_permissions_reject_cross_instance_replay() {
+        let epoch = ISOLATED_BROWSER_EPOCH + 17;
+        for action in ["click", "close_isolated"] {
+            let request = json!({"instance":"isolated", "action":action,"selector":"#apply","expected_epoch":epoch});
+            let permissions = check_permissions("browser", &request).unwrap().unwrap();
+            assert_eq!(
+                permissions[0].permission_type,
+                PermissionType::BrowserInteraction
+            );
+            assert!(permissions[0]
+                .resource
+                .starts_with(&format!("browser:{epoch}:{action}:")));
+            assert!(permissions[0].operation_description.contains("Isolated"));
+            let mut workbench = request.clone();
+            workbench.as_object_mut().unwrap().remove("instance");
+            assert!(check_permissions("browser", &workbench).is_err());
+            let mut stale = request;
+            stale["expected_epoch"] = json!(17);
+            assert!(check_permissions("browser", &stale).is_err());
+        }
+        for request in [
+            json!({"instance":"isolated","code":"1","expected_epoch":17,"expected_url":"https://example.test/"}),
+            json!({"instance":null,"code":"1","expected_epoch":17,"expected_url":"about:blank"}),
+            json!({"code":"1","expected_epoch":epoch,"expected_url":"about:blank"}),
+        ] {
+            assert!(matches!(
+                check_permissions("browser_eval", &request),
+                Err(PermissionError::InvalidArguments(_))
+            ));
+        }
+        let url = "https://example.test/isolated";
+        let nav = json!({"instance":"isolated","action":"navigate","url":url});
+        let permission = check_permissions("browser", &nav).unwrap().unwrap();
+        assert_eq!(permission[0].permission_type, PermissionType::HttpRequest);
+        assert_eq!(permission[0].resource, url);
+        for invalid in [
+            json!({"instance":"other","action":"tabs"}),
+            json!({"instance":null,"action":"snapshot"}),
+            json!({"instance":"isolated","action":"tabs","profile_mode":"shared"}),
+            json!({"instance":"isolated","action":"close_isolated"}),
+            json!({"instance":"isolated","action":"navigate","url":"file:///private"}),
+        ] {
+            assert!(check_permissions("browser", &invalid).is_err());
+        }
+    }
+
+    #[test]
     fn browser_navigation_and_interaction_use_distinct_scoped_permissions() {
         let navigation = check_permissions(
             "browser",
@@ -2056,6 +2239,9 @@ mod tests {
         .unwrap();
         assert_eq!(navigation[0].permission_type, PermissionType::HttpRequest);
         assert_eq!(navigation[0].resource, "http://127.0.0.1:53495/");
+        assert!(navigation[0]
+            .operation_description
+            .contains("direct tool targets only"));
 
         let click = check_permissions(
             "browser",
@@ -3554,6 +3740,23 @@ mod tests {
     }
 
     #[test]
+    fn subagent_compact_wait_invalid_shape_gives_a_named_wait_example() {
+        for args in [
+            json!({"intent":"wait","message":"private"}),
+            json!({"intent":"wait","target":["private","also-private"]}),
+            json!({"intent":"wait","role":"private"}),
+        ] {
+            assert!(matches!(check_permissions("SubAgent",&args),
+                Err(PermissionError::InvalidArguments(reason))
+                if reason.contains(r#"{"intent":"wait","target":"#) && !reason.contains("private")));
+        }
+        assert!(
+            matches!(check_permissions("SubAgent", &json!({"intent":"wait","until":{},"message":"bad"})),
+            Err(PermissionError::InvalidArguments(reason)) if !reason.contains(r#"{"intent":"wait""#))
+        );
+    }
+
+    #[test]
     fn subagent_compact_wait_preserves_legacy_wait_permission_without_launch_routing() {
         for args in [
             json!({"intent":"wait"}),
@@ -4050,6 +4253,39 @@ mod tests {
 
         let read = check_permissions("session_note", &json!({"action": "read"})).unwrap();
         assert!(read.is_none());
+    }
+
+    #[test]
+    fn personal_ledger_checks_every_mutation_and_rejects_unknown_actions() {
+        assert!(
+            check_permissions("personal_ledger", &json!({"action":"agenda"}))
+                .unwrap()
+                .is_none()
+        );
+        for action in ["create", "reschedule", "complete", "cancel"] {
+            let checks = check_permissions("personal_ledger", &json!({"action":action}))
+                .unwrap()
+                .unwrap();
+            assert_eq!(checks[0].permission_type, PermissionType::WriteFile);
+        }
+        assert!(check_permissions("personal_ledger", &json!({"action":"upsert"})).is_err());
+    }
+
+    #[test]
+    fn personal_followup_only_permits_listing_and_saving_proposals() {
+        let name = "personal_followup";
+        assert!(check_permissions(name, &json!({"action":"list"}))
+            .unwrap()
+            .is_none());
+        let proposal = check_permissions(name, &json!({"action":"propose","goal":"private"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proposal[0].permission_type, PermissionType::WriteFile);
+        assert_eq!(proposal[0].resource, "personal_followup propose");
+        for action in ["resume", "start", "signal", "configure", "pause", "remove"] {
+            assert!(check_permissions(name, &json!({"action":action})).is_err());
+        }
+        assert!(check_permissions(name, &json!({})).is_err());
     }
 
     #[test]

@@ -15,6 +15,12 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Use the default Supervisor conversation as Personal Bot to check a personal
+  agenda, track replies you are waiting for and manage one-off to-dos and
+  reminders. Existing conversations keep their history and title (#5129).
+- Remind the owner once at 15 minutes and deny only the unanswered invocation at 30 minutes for new server tool approvals (#4874).
+- Let the browser tool run a separate temporary Chromium process with its own tabs and login state (#4498).
+
 - Validate up to five reviewed, non-overlapping dev PRs in one integration PR and show the member commits in the release source.
 
 - Require queue admission for dev pull requests and bind it to the reviewed head, dev revision, and CI attempt.
@@ -25,6 +31,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Changed
 
+- Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.
 - New OpenAI setups and the Docker example use `gpt-6.3-astra`. Unpinned
   OpenAI accounts use Responses for this model so agent tools work on the
   first request (#3918).
@@ -33,7 +40,13 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
-- Preserve the dev queue position during review of a newly synchronized PR.
+- A targeted Agent Team wait can return a worker’s completed report after
+  a direct clarification when the original dispatch and answer still match (#5155).
+
+- Preserve running and accepted Work when a replaced dependency changes. Project
+  Managers now use the same dependency check for Supervisor review.
+
+- Keep a synchronized dev PR at the front during review and through long CI runs once reviewed.
 
 - Explain MCP initialization failures with bounded, credential-free diagnostics
   and distinguish partial runtime reloads from pre-commit rejection (#4230).

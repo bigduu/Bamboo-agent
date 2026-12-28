@@ -806,11 +806,12 @@ pub(super) async fn execute_admitted_tool_calls(
         && execution.session.authority_identity.is_ordinary();
     let call_batch = if execution.frame.config.persistence.is_some()
         && (ordinary_root
-            || execution
-                .tool_calls
-                .iter()
-                .any(|call| resolve(&call.function.name).as_deref() == Some("SubAgent")))
-    {
+            || execution.tool_calls.iter().any(|call| {
+                resolve(&call.function.name).as_deref().is_some_and(|name| {
+                    name == "SubAgent"
+                        || bamboo_domain::tool_names::personal_tool_contract(name).is_some()
+                })
+            })) {
         bamboo_agent_core::tools::context::AssistantToolCallBatch::capture_checkpointed(
             execution.session,
             execution.tool_calls,
@@ -1292,6 +1293,8 @@ async fn execute_round_tool_calls_inner(
 
 #[cfg(test)]
 mod tests {
+    mod child_question;
+
     use super::{
         execute_round_tool_calls, is_shared_read, legacy_effective_callable_set,
         noninteractive_admission, RoundToolExecution, RoundToolExecutionResult,

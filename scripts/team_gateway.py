@@ -139,7 +139,14 @@ class Meter:
                 exhausted=self.exhausted,
             )
 
-    def reserve(self, notices=None):
+    def prepare_trial(self, exe, work, data, env):
+        """Optional setup in the synthetic home, before the CLI clock starts."""
+
+    def trial_metrics(self, start):
+        return {}
+
+    def reserve(self, message=None):
+        notices = root_notices(message, self.root_prompt) if isinstance(message, dict) else None
         with self.lock:
             if len(self.observations) >= self.limit:
                 self.exhausted = True
@@ -219,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         if not isinstance(message, dict) or message.get("model") != meter.model:
             return self.send_error(400)
-        index = meter.reserve(root_notices(message, meter.root_prompt))
+        index = meter.reserve(message)
         if index is None:
             return self.send_error(400, "Trial request cap reached")
         try:

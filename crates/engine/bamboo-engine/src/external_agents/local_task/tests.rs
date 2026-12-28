@@ -2496,6 +2496,15 @@ async fn assert_parent_resumed(harness: &Harness) {
 
 #[tokio::test]
 async fn production_local_child_completion_resumes_waiting_parent_through_canonical_inbox() {
+    verify_parent_completion(false).await;
+}
+
+#[tokio::test]
+async fn production_local_restart_recovers_a_lost_callback_after_child_publication_once() {
+    verify_parent_completion(true).await;
+}
+
+async fn verify_parent_completion(restart: bool) {
     let home = tempfile::tempdir().unwrap();
     let mut control = ProviderControl::new();
     let mut harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
@@ -2504,6 +2513,10 @@ async fn production_local_child_completion_resumes_waiting_parent_through_canoni
         .await;
     arm_parent_wait(&mut harness, &child).await;
 
+    if restart {
+        // Simulate losing the process after publication but before parent notification.
+        harness.ctx.completion_handler = None;
+    }
     // The actual local Child, rather than a fabricated completion event,
     // produces the result consumed by the real coordinator and Root Agent.
     harness.launch(&child).await.unwrap();
@@ -2514,6 +2527,37 @@ async fn production_local_child_completion_resumes_waiting_parent_through_canoni
     assert_eq!(id, child.id);
     assert_eq!(status, "completed", "{error:?}");
 
+    if restart {
+        let parent_id = harness.parent.id.clone();
+        let saved = harness.assert_terminal(&child, "completed").await;
+        assert_eq!(harness.inbox.inspect(&parent_id).await.unwrap().pending, 0);
+        harness.runner.shutdown().await.unwrap();
+        drop(harness);
+        harness = Harness::open(home.path(), &parent_id, control.provider.clone(), 1).await;
+        let wait = harness
+            .parent
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .waiting_for_children
+            .clone()
+            .unwrap();
+        for _ in 0..2 {
+            harness
+                .coordinator
+                .sweep_child_wait_at_for_test(
+                    &parent_id,
+                    wait.clone(),
+                    wait.registered_at + chrono::Duration::minutes(2),
+                )
+                .await;
+        }
+        let after = harness.assert_terminal(&child, "completed").await;
+        assert_eq!(
+            crate::execution::ChildCompletionSource::from_committed_session(&after),
+            crate::execution::ChildCompletionSource::from_committed_session(&saved)
+        );
+    }
     let parent_call = control.next().await;
     assert_eq!(parent_call.process_id, std::process::id());
     assert!(!parent_call.sees("private native child assignment"));

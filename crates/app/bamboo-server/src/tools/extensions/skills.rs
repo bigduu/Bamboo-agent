@@ -149,10 +149,11 @@ impl Tool for ManageSkills {
         let editor = self.editor.get().ok_or_else(|| failed("Host not ready"))?;
         let store = self.manager.store();
         let _guard = self.writes.lock().await;
-        store
-            .reload()
-            .await
-            .map_err(|_| failed("Skill discovery failed"))?;
+        match action {
+            "list" | "status" => store.refresh_current().await,
+            _ => store.reload().await,
+        }
+        .map_err(|_| failed("Skill discovery failed"))?;
         let disabled = editor.config.read().await.disabled_skill_ids();
         let fields = args.as_object().ok_or_else(|| invalid("Expected object"))?;
         if action == "list" {

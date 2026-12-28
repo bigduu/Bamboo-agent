@@ -3,10 +3,7 @@
 use std::time::Duration;
 
 use actix_web::{
-    body::{EitherBody, MessageBody},
-    dev::{ServiceRequest, ServiceResponse},
-    http::{header, Method, StatusCode},
-    middleware::Next,
+    http::{header, StatusCode},
     web, Error, HttpRequest, HttpResponse,
 };
 use bamboo_domain::TokenUsage;
@@ -50,7 +47,7 @@ fn response_body(run_id: &str, text: &str, finished: bool, usage: Option<TokenUs
     body
 }
 
-fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
+pub(crate) fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
     let name = match status {
         StatusCode::UNAUTHORIZED => "UNAUTHENTICATED",
         StatusCode::FORBIDDEN => "PERMISSION_DENIED",
@@ -86,18 +83,6 @@ pub(super) fn invalid_body() -> HttpResponse {
             Some("unsupported_bamboo_activation_body"),
             "Selected Gemini completion requires URL model=bamboo-agent, empty contents or one user content with empty parts, and optional empty tools",
         ))
-}
-
-pub(crate) async fn selected_access_errors<B: MessageBody + 'static>(
-    request: ServiceRequest,
-    next: Next<B>,
-) -> Result<ServiceResponse<EitherBody<B>>, Error> {
-    let path = request.path();
-    let selected = request.method() == Method::POST
-        && path.starts_with("/gemini/v1beta/models/")
-        && (path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent"))
-        && activation::completion_requested(request.request());
-    activation::format_selected_access_errors(request, next, selected, error_body).await
 }
 
 fn frame(body: Value) -> Bytes {
@@ -174,23 +159,13 @@ pub(super) async fn complete(
             .streaming(stream(observation, run.run_id.clone()));
     }
 
-    let mut updates = Box::pin(observation.updates(false));
-    let result = updates
-        .next()
-        .await
-        .unwrap_or(Err(UNAVAILABLE))
-        .and_then(|snapshot| {
-            check_finish(&snapshot)?;
-            let text = visible_text(&snapshot);
-            Ok(response_body(
-                &run.run_id,
-                &text,
-                true,
-                snapshot.provider_usage,
-            ))
-        });
-    match result {
-        Ok(body) => response(&run, StatusCode::OK).json(body),
+    match observation.finished().await {
+        Ok(snapshot) => response(&run, StatusCode::OK).json(response_body(
+            &run.run_id,
+            &visible_text(&snapshot),
+            true,
+            snapshot.provider_usage,
+        )),
         Err(error) => response(&run, error.status).json(output_error(error)),
     }
 }

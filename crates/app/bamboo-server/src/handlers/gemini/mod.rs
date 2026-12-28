@@ -9,7 +9,7 @@ mod stream;
 pub use config::config;
 pub use generate::generate_content;
 pub use models::list_models;
-pub(crate) use selected::selected_access_errors;
+pub(crate) use selected::error_body as selected_error_body;
 pub use stream::stream_generate_content;
 
 #[cfg(test)]

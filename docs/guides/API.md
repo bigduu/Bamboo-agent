@@ -27,8 +27,9 @@ Open the persistent, independent `bamboo-default-supervisor` Session without
 appending a message or starting a run. No request body is required. This owner
 endpoint uses the atomic Supervisor bootstrap port; concurrent clicks and
 reopening after restart return the same `session_id` and `incarnation_id`.
-Existing messages, model selection and birth identity are preserved. Clients
-can then read the normal Session detail and history endpoints.
+New Sessions start with the title **Personal Bot**. Existing titles, messages,
+model selection and birth identity are preserved. Clients can then read the
+normal Session detail and history endpoints.
 
 ```json
 {
@@ -49,6 +50,64 @@ credentials cannot create or open this authority.
 This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
+
+Show Personal Bot conversation starters only with verified owner access and
+the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
+support for the conversation tool. Current session policy and permissions
+still apply. Older hosts can continue to open the same conversation.
+
+### Personal follow-ups
+
+Require `supervisor.personal_followups.v1` and an existing default Supervisor.
+Local bypass or authenticated owner access is required for all three routes.
+Worker credentials and finite Host scopes are denied. These private responses
+must never be cached. Older servers can still serve the normal conversation.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/v1/personal/followups/status` | Counts `unread`, `proposed`, `active`, and a `paused` flag. No personal text. |
+| `GET /api/v1/personal/followups` | Owner snapshot with `revision`, `paused`, nullable `settings` and `next_brief_at`, `watches` and `reports`. |
+| `POST /api/v1/personal/followups/actions` | Apply one owner decision and return the new snapshot. |
+
+Pass the snapshot's `expected_revision` as a string on every POST. For example,
+to follow a single existing Work ticket, replace both identifiers with the
+values for this owner.
+
+```json
+{
+  "action": "start",
+  "expected_revision": "1ab498fb-e029-4f69-a74c-29849a7e3976",
+  "goal": "Tell me when the Windows build is ready for review.",
+  "source": { "kind": "ticket", "ticket_id": "work-17" },
+  "timezone": "Asia/Shanghai",
+  "language": "en"
+}
+```
+
+- `configure` accepts `settings` with IANA `timezone`, `language`, and local
+  `morning`, `evening`, `quiet_from` and `quiet_until` in `HH:MM` or null.
+  Enable one or both briefs outside quiet hours. Use null for both quiet
+  bounds to disable the quiet period. Both briefing times may also be null.
+- `start` accepts a goal of 1–500 characters and exactly one source. Use
+  `{"kind":"agenda"}`, `{"kind":"ticket","ticket_id":"…"}` or
+  `{"kind":"inbox"}`. On the first start or resume, supply the device time
+  zone and language if settings are absent. Defaults are UTC and `auto`.
+- `pause`, `resume` and `remove` take a watch `id`. Resume starts a reviewed
+  proposal or renews an expired watch for seven days. Removing a watch deletes
+  its reports too. No action edits the original task. `pause_all` and
+  `resume_all` only affect global admission. Relaunch requires explicit resume.
+- `signal` takes the `id` of an active inbox watch, an `event_id` of 1–128
+  characters and `text` of 1–2000 characters supplied by the owner. The
+  latest 128 event IDs are deduplicated per watch. There is no public webhook.
+  Raw updates are process-local. The model can summarize them in saved reports.
+- `ack` takes an array of report `ids` to mark as read. Watch times are UTC
+  RFC 3339 or null. A watch can be `proposed`, `active`, `paused`, `failed`,
+  `expired` or `completed`. The global pause overrides individual states.
+
+On 409 reload and review the new state. A 403 may deny a specific source
+while owner reads, pause and removal remain available. On uncertain delivery
+refresh the snapshot before deciding whether to act again. Never automatically
+retry a write. See [check scope, limits and lifetime](../supervisor-identity.md#briefs-and-follow-ups).
 
 ### Ledger todos
 
@@ -291,6 +350,9 @@ covers child planning, progress checks, correction, scope control, and final
 evidence. Child sessions do not receive it. This prompt choice does not change
 tool permissions.
 
+See [Agent Team across batches](#use-agent-team-across-batches) for first-turn assignments,
+continuation in the same session and returning to direct handling.
+
 The `session_message` tool accepts optional `delivery_intent` on send/reply:
 `queue_only` admits durable input without starting an idle/finalizing receiver;
 `trigger_turn` permits activation through the existing router. Both explicit
@@ -315,9 +377,11 @@ permissions and Skill eligibility. Setting a Goal does not explicitly select
 any Skill. The separate Goal evaluator receives no Skill tools. Replaying a
 saved Goal prompt cannot grant discovery access to a new run.
 
-The trusted default Supervisor uses its own delegation policy in both
-Standard and Ultra. It can use Work tools with current Work authority and
-scoped Session management through the installed Host ports. Its independent-Root followup
+The trusted default Supervisor handles conversation, drafts and the
+[personal agenda](../supervisor-identity.md#personal-bot) directly in both
+Standard and Ultra. It delegates implementation. It can use Work tools with
+current Work authority and scoped Session management through the installed
+Host ports. Its independent-Root followup
 requires an explicitly attached target in current authorized Project/lifetime
 scope. The Supervisor prefers eligible Work for deliverables that need durable
 tracking or acceptance. For assignments routed to independent Sessions, it lists
@@ -405,6 +469,106 @@ and has a 256 KiB limit. Attachments retain their original content. Once the
 consumer checkpoints and acknowledges the input, it becomes visible in history.
 Subscribe to `stream_url` after submission. A fast reply that completed before
 subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
+
+#### Use Agent Team across batches
+
+[简体中文](#多批任务如何使用-agent-team)
+
+Use a team when each part can be checked independently. For example, two members can review separate regions while the main session checks the accounting rule and adds the totals. A single short file, steps that depend on one another, or edits to the same lines usually work better in one session.
+
+##### Assign the first batch
+
+Name the owners, say when to reuse them, specify the evidence you need, and explain when to check the original files. You can use the message directly in an ordinary Root session. HTTP clients send these examples to `POST /api/v1/chat`. They assume a configured default model and readable input files in the active workspace.
+
+```json
+{
+  "root_orchestration_prompt": true,
+  "message": "For this batch send two SubAgents in parallel, one per region. Reuse each region's member in later batches when possible. Ask for the source, filter, subtotal and any gaps. Check their reports and combine them. Reopen an input for missing or conflicting evidence, changed data or a requested recheck. Batch 1 has east1.txt and west1.txt. Read only these files. Sum amount for status=paid in each, ignoring void. Reply only with RESULT=east,west,total using three integers."
+}
+```
+
+The flag enables delegation guidance. Dispatch still depends on the model, available tools, permissions and capacity. If parallel review is required every time, say so explicitly and ask for any blocked work to be reported. Include that requirement in your acceptance checks.
+
+##### Continue in the same session
+
+Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
+
+```json
+{
+  "session_id": "REPLACE_WITH_SESSION_ID",
+  "message": "Use Task to plan both independent checks and the final sum, then complete batch 2. Read only east2.txt and west2.txt. Sum amount for status=paid in each, ignoring void. Reply only with RESULT=east,west,total using three integers."
+}
+```
+
+Refer to members by responsibility. A temporary address from a past tool call can expire, even after a planning step. Describe changed scope and request a fresh reviewer when independence matters.
+
+##### Return to direct handling
+
+```json
+{
+  "session_id": "REPLACE_WITH_SESSION_ID",
+  "root_orchestration_prompt": false,
+  "message": "Handle this only in the current session without delegating new work. State the last batch's filter in one sentence."
+}
+```
+
+The flag turns off ordinary delegation guidance. Permissions, Ultra mode and work already in progress are separate controls.
+
+##### Check delivery
+
+Check which inputs each member read, the evidence returned, the main session's verification and the final output format. Recheck affected inputs when evidence is missing, conflicting or stale. A dispatch receipt alone cannot establish completion. Include members, retries and failed calls when comparing cost. Retained member history can also add expense.
+
+See the [Chat API](#create-chat-message) and [event and history examples](GETTING_STARTED.md#b-http-server--curl).
+
+#### 多批任务如何使用 Agent Team
+
+[English](#use-agent-team-across-batches)
+
+适合把工作分成互不依赖且可单独验收的部分。比如两名成员各查一个地区的账单，主会话核对口径并汇总。只有一份短文件、第二步依赖第一步，或多人需要同时改同一段代码时，主会话直接做通常更简单。
+
+##### 首批约定分工
+
+在普通主会话中写清每个成员的范围、后续如何复用、报告要带哪些证据，以及何时需要核对原件。用户可以直接使用下面的消息。接入方可把 JSON 发给 `POST /api/v1/chat`。示例假定已配置默认模型，当前工作区内有对应账单且允许读取。
+
+```json
+{
+  "root_orchestration_prompt": true,
+  "message": "本批请用 SubAgent 并行派两名成员各自只读一份账单，你负责汇总。两位成员分别负责东区和西区，后续批次优先复用负责同一区域的成员。请他们简要报告来源、筛选条件、分项数值和未解决的问题。你核对两份报告并汇总。遇到证据缺失、冲突、材料变化或另有复核要求时，查对应原件。其余情况不重复读已经核清的文件。第1批。独立账单 east1.txt 与 west1.txt。分别求 status=paid 的 amount 之和，忽略 void。只读本批文件。只回答 RESULT=东区和,西区和,总和，替换为三个整数。"
+}
+```
+
+`root_orchestration_prompt` 在普通主会话开启委派提示。能否实际派发还取决于模型的决定、工具、权限和容量。需要每批都并行时，请明确写“每批都由两名成员分别审核两个地区，如果无法并行，说明原因与未覆盖的范围”，并把这项要求纳入验收。
+
+##### 继续同一会话
+
+等本批完成，使用返回的 `session_id` 替换占位符。后续消息省略委派选项就会沿用原选择。下例只要求规划和交付，模型仍能自行决定是否派工。
+
+```json
+{
+  "session_id": "REPLACE_WITH_SESSION_ID",
+  "message": "先用 Task 规划本批两项彼此独立的审核和依赖两项完成的汇总，再完成本批任务。第2批。独立账单 east2.txt 与 west2.txt。分别求 status=paid 的 amount 之和，忽略 void。只读本批文件。只回答 RESULT=东区和,西区和,总和，替换为三个整数。"
+}
+```
+
+保留相同范围有助于老成员接续。换地区或换任务时注明变更，需要独立复查时明确提出。用职责指代成员，避免粘贴上次工具调用的临时地址。临时地址可能在一次规划操作后就失效。
+
+##### 改为直接处理
+
+```json
+{
+  "session_id": "REPLACE_WITH_SESSION_ID",
+  "root_orchestration_prompt": false,
+  "message": "这一批仅由当前会话处理，不派发新任务。请用一句话说明上批的筛选条件。"
+}
+```
+
+`false` 关闭普通委派提示。工具权限、Ultra 选择和已开始的工作各自独立。需要限制工具时，使用相应的权限设置。
+
+##### 验收
+
+检查实际读取、成员报告、主会话的核对过程和最终格式。报告缺失、相互矛盾或来源已变化时，按需复核原件。单看派发回执无法确认工作已完成。比较成本时包含所有成员、重试和失败请求。复用成员也可能带来额外历史开销。
+
+参阅 [Chat 接口](#create-chat-message) 和 [事件与会话历史示例](GETTING_STARTED.md#b-http-server--curl)。
 
 #### Review a JSON reply correction
 
@@ -1383,6 +1547,18 @@ For Jiandu, `truncate=true` permits 1–8 strings of up to 4096 bytes each and
 keeps the first 64 tokens including special tokens. At most four batches
 may be running or queued. Additional requests return HTTP 429. Loading or
 encoding failures return HTTP 503.
+
+### Patrol attempt limits
+
+The owner-only `POST /api/v1/tickets/patrol/status` read returns a saved
+incident under `checkpoint.incident` when one exists. Its `attempts` count
+tracks diagnostic attempts. The current Host policy supplies
+`diagnostic_attempt_limit`. The separate `escalation.deliveries` count has its
+own `escalation.delivery_limit`.
+
+Treat missing limits on older Hosts as unknown. Saved counts can exceed
+today's limits. A count alone cannot establish that another attempt will run,
+that an escalation arrived, or that the Work recovered.
 
 ## Typical Workflow
 

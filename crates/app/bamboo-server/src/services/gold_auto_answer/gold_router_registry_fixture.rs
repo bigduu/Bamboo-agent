@@ -60,7 +60,7 @@ impl LLMProvider for GoldRouterCapture {
     }
 }
 
-fn differing_router_pending_session(id: &str) -> Session {
+fn relay_pending_session(id: &str) -> Session {
     let mut session = build_pending_session(
         id,
         "synthetic-call",
@@ -72,6 +72,18 @@ fn differing_router_pending_session(id: &str) -> Session {
     );
     session.model_ref = Some(bamboo_domain::ProviderModelRef::new("relay", "test-model"));
     session
+}
+
+fn assert_latest_gold_requests(requests: &[wiremock::Request], expected_count: usize) {
+    assert_eq!(requests.len(), expected_count);
+    for (request, tool) in requests[expected_count - 2..]
+        .iter()
+        .zip(["report_gold_evaluation", "report_gold_auto_answer"])
+    {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["tools"][0]["function"]["name"], tool);
+    }
 }
 
 fn disable_gold_router_fixture_background(config: &mut Config) {
@@ -109,7 +121,7 @@ async fn host_gold_auto_answer_preserves_self_managed_router_override() {
     state.provider_router = Arc::new(ProviderModelRouter::new(router_registry));
     let state = Data::new(state);
     let id = "gold-different-unmanaged-router";
-    let mut session = differing_router_pending_session(id);
+    let mut session = relay_pending_session(id);
     state.save_and_cache_session(&mut session).await;
     let resume = AppStateResumeRef(state.clone());
 
@@ -220,7 +232,7 @@ async fn host_gold_auto_answer_checks_router_managed_config_before_both_consumer
     assert!(!Arc::ptr_eq(&state.provider_registry, &router_registry));
     let state = Data::new(state);
     let id = "gold-different-managed-router";
-    let mut session = differing_router_pending_session(id);
+    let mut session = relay_pending_session(id);
     state.save_and_cache_session(&mut session).await;
     let resume = AppStateResumeRef(state.clone());
     let valid = timeout(
@@ -235,15 +247,7 @@ async fn host_gold_auto_answer_checks_router_managed_config_before_both_consumer
         "{valid:?}"
     );
     let requests = mock.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 2);
-    for (request, tool) in requests
-        .iter()
-        .zip(["report_gold_evaluation", "report_gold_auto_answer"])
-    {
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body["model"], "test-model");
-        assert_eq!(body["tools"][0]["function"]["name"], tool);
-    }
+    assert_latest_gold_requests(&requests, 2);
     assert!(wrong.requests().is_empty());
 
     state

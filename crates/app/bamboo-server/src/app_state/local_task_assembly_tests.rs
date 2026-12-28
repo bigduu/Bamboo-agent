@@ -70,6 +70,7 @@ async fn native_app_state_never_connects_reachable_stale_broker_or_creates_worke
     let mut config = Config::default();
     config.subagents_mut().fabric_dir = Some(stale_fabric.to_string_lossy().into());
     config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
+        tls_ca_cert: None,
         endpoint,
         token: "unused-local-test-token".into(),
         token_encrypted: None,

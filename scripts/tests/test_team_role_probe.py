@@ -24,7 +24,7 @@ class RoleProbeTest(unittest.TestCase):
             (root/"children"/"child").mkdir(parents=True)
             messages = [dict(role="user", metadata=meta)]
             with (patch("team_handoff_check.transcript", return_value=messages),
-                  patch("team_handoff_check.evidence", return_value=({"east.txt":True}, {}))):
+                  patch("team_handoff_check.evidence", return_value=({"east.txt":True}, {}, True))):
                 def rejected():
                     return rejected_reports(root, [event], root, {"east.txt":1})["rejected"]
 

@@ -34,11 +34,10 @@ mod official_nova;
 mod tests;
 
 pub use api_types::{InstallPluginRequest, InstalledPluginView, PluginListResponse};
-pub(crate) use bootstrap::Release as OfficialRelease;
 pub use bootstrap::{
-    official_release, start_headless_plugins, start_headless_plugins_for_turn,
-    start_official_plugins,
+    official_release, start_headless_plugins, start_official_plugins, HeadlessDiscovery,
 };
+pub(crate) use bootstrap::{OfficialPlugins, Release as OfficialRelease};
 pub use handlers::{
     install_plugin, list_plugins, plugin_hooks, remove_plugin, review_plugin_hooks, update_plugin,
 };

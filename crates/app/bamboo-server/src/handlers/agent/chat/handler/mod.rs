@@ -98,6 +98,22 @@ async fn save_and_cache_session_locked(
         })
 }
 
+/// The owned consumer replaces all System messages with one leading prompt.
+/// Compare the composed result, including any Project refresh, on both paths.
+fn changed_root_chat_prompt<'a>(
+    session: &'a bamboo_domain::Session,
+    original: &[bamboo_domain::Message],
+) -> Option<&'a str> {
+    use bamboo_domain::Role;
+    let desired = session.messages.iter().find(|m| m.role == Role::System)?;
+    let unchanged = original.split_first().is_some_and(|(first, rest)| {
+        first.role == Role::System
+            && first.content == desired.content
+            && !rest.iter().any(|m| m.role == Role::System)
+    });
+    (!unchanged).then_some(desired.content.as_str())
+}
+
 fn publish_committed_chat(state: &web::Data<AppState>, session: &bamboo_agent_core::Session) {
     if let Some(message) = session.messages.last() {
         state.account_sink.record(
@@ -440,6 +456,13 @@ async fn submit_actor(
     }
 }
 
+fn delegation_control_conflict() -> HttpResponse {
+    crate::error::json_error(
+        actix_web::http::StatusCode::CONFLICT,
+        "Change Root delegation guidance in an ordinary chat message before using a control command",
+    )
+}
+
 async fn handle_chat(
     state: web::Data<AppState>,
     req: web::Json<ChatRequest>,
@@ -465,9 +488,9 @@ async fn handle_chat(
     #[cfg(test)]
     let finish_preparation = begin(barrier, Phase::Preparation);
     let loop_command = paced_loop::parse_chat_command(&req.message);
+    let goal_command = parse_goal_command(&req.message);
     if req.expected_root_mode.is_some()
-        && (matches!(loop_command, Some(LoopChatInput::Control(_)))
-            || parse_goal_command(&req.message).is_some())
+        && (matches!(loop_command, Some(LoopChatInput::Control(_))) || goal_command.is_some())
     {
         return crate::error::json_error(
             actix_web::http::StatusCode::BAD_REQUEST,
@@ -476,6 +499,28 @@ async fn handle_chat(
     }
     let loop_prompt = match loop_command {
         Some(LoopChatInput::Control(command)) => {
+            // Controls have no queued User turn to carry a change. Keep
+            // explicit repeats of the current value compatible.
+            if let (Ok(id), Some(requested)) = (
+                paced_loop::validate_chat_request(&req),
+                req.root_orchestration_prompt,
+            ) {
+                match state.storage.load_session(id).await {
+                    Ok(Some(current))
+                        if current.accepts_queued_root_delegation()
+                            && current.root_orchestration_prompt_enabled() != requested =>
+                    {
+                        return delegation_control_conflict();
+                    }
+                    Err(error) => {
+                        return crate::error::json_error(
+                            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                            format!("Cannot verify Root delegation guidance: {error}"),
+                        )
+                    }
+                    _ => {}
+                }
+            }
             return paced_loop::handle_chat_command(&state, &req, command).await;
         }
         Some(LoopChatInput::Natural) => {
@@ -680,7 +725,7 @@ async fn handle_chat(
         "[{}] Chat requested: message_len={}, is_goal_command={}, image_count={}",
         session_id,
         req.message.len(),
-        parse_goal_command(&req.message).is_some(),
+        goal_command.is_some(),
         req.images.as_ref().map(|i| i.len()).unwrap_or(0),
     );
     let config_snapshot = state.config.read().await.clone();
@@ -955,10 +1000,59 @@ async fn handle_chat(
     } else {
         None
     };
+    // Once an Actor owns the context, only its exact human input checkpoint
+    // can rotate both lanes. A stable ID already selects the Inbox before
+    // first activation: bind its choice there from the first delivery, even
+    // for the current value. Retrying across activation must keep one digest.
+    let ordinary = authoritative_session.as_ref().map_or_else(
+        || {
+            session_id != bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+                && !input.root_orchestration_only.unwrap_or(false)
+        },
+        |session| session.accepts_queued_root_delegation(),
+    );
+    if ordinary
+        && root_input_messages.is_some()
+        && goal_command.is_some()
+        && input.root_orchestration_prompt.is_some_and(|choice| {
+            authoritative_session
+                .as_ref()
+                .is_some_and(|session| session.root_orchestration_prompt_enabled() != choice)
+        })
+    {
+        return delegation_control_conflict();
+    }
+    let queued_delegation = if ordinary
+        && (root_input_messages.is_some() || req.message_id.is_some())
+        && goal_command.is_none()
+        && delivery.task_retry().is_none()
+    {
+        input.root_orchestration_prompt.take()
+    } else {
+        None
+    };
     let workflow_metadata_checkpoint =
         WorkflowMetadataCheckpoint::capture(authoritative_session.as_ref());
     let root_tool_authority_checkpoint =
         RootToolAuthorityCheckpoint::capture(authoritative_session.as_ref());
+    // Only this fresh chat can use the failure seen under the persistence
+    // lock. Delivery to an already-running session may hand off much later.
+    let failed_turn = if matches!(
+        delivery,
+        super::turn::Delivery::Start {
+            task_retry: None,
+            ..
+        }
+    ) && root_input_messages.is_some()
+        && req.message_id.is_none()
+        && !loop_prompt
+    {
+        authoritative_session
+            .as_ref()
+            .and_then(bamboo_engine::config::FailedTurn::capture)
+    } else {
+        None
+    };
     let authoritative_workspace_present = authoritative_session.as_ref().is_some_and(|session| {
         session.workspace_path_meta().is_some()
             && session
@@ -1125,6 +1219,26 @@ async fn handle_chat(
     }
     #[cfg(test)]
     finish_refresh();
+    // Referenced User inputs enter the Inbox before the final save. They
+    // cannot switch to the RuntimeInstruction wrapper without changing their
+    // receipt identity. Reject before even the base prompt metadata is saved.
+    if req.expected_root_mode.is_none()
+        && delivery.task_retry().is_none()
+        && ingress::has_input_references(&req)
+        && root_input_messages
+            .as_ref()
+            .is_some_and(|original| changed_root_chat_prompt(&session, original).is_some())
+        && parse_goal_command(&req.message).is_none()
+    {
+        return HttpResponse::Conflict().json(serde_json::json!({
+            "error": {
+                "type": "api_error",
+                "code": "root_chat_prompt_conflict",
+                "message": "This Root cannot change its system prompt in a referenced turn. Keep the current prompt or send the change separately without message_id, thread_id, in_reply_to or correlation_id.",
+            },
+            "session_id": session_id,
+        }));
+    }
     // A plain follow-up must not revoke a live Native Source before its input
     // is admitted. Compare after Project-default resolution, before the first
     // save or hook. Idle legacy paths may still be repaired without resolving
@@ -1268,7 +1382,7 @@ async fn handle_chat(
     #[cfg(test)]
     finish_hooks();
     // ---- Goal command interception ----
-    if let Some(goal_cmd) = parse_goal_command(&req.message) {
+    if let Some(goal_cmd) = goal_command {
         tracing::debug!(
             "[{}] Chat intercepted as /goal command: {:?}",
             session_id,
@@ -1361,15 +1475,8 @@ async fn handle_chat(
         source_scope_guard
     };
 
-    let native_skills = crate::skill_runtime::registered_main(&session)
-        && [
-            &req.message_id,
-            &req.thread_id,
-            &req.in_reply_to,
-            &req.correlation_id,
-        ]
-        .into_iter()
-        .all(Option::is_none);
+    let native_skills =
+        crate::skill_runtime::registered_main(&session) && !ingress::has_input_references(&req);
     let queue_root_input = root_input_messages.is_some();
     let metadata_before_input = session.metadata.clone();
     let runtime_metadata_before_input = session.runtime_metadata.clone();
@@ -1393,6 +1500,7 @@ async fn handle_chat(
             &effective_message,
             http_request,
             first_chat.as_deref_mut(),
+            queued_delegation,
         )
         .await
     };
@@ -1495,6 +1603,7 @@ async fn handle_chat(
                 },
                 parts: message.content_parts.unwrap_or_default(),
                 skill_request,
+                root_orchestration_prompt: queued_delegation,
             });
         Some(envelope)
     } else {
@@ -1607,39 +1716,24 @@ async fn handle_chat(
         if let (Some(envelope), Some(original)) =
             (queued_input.take(), root_input_messages.as_ref())
         {
-            let desired = session
-                .messages
-                .iter()
-                .find(|message| message.role == bamboo_domain::Role::System);
-            let original_prompts: Vec<_> = original
-                .iter()
-                .filter(|message| message.role == bamboo_domain::Role::System)
-                .collect();
-            let prompt_changed = desired.is_some_and(|desired| {
-                original_prompts.len() != 1
-                    || original_prompts[0].content != desired.content
-                    || original
-                        .first()
-                        .is_none_or(|message| message.role != bamboo_domain::Role::System)
-            });
-            queued_input = Some(if prompt_changed {
-                match envelope
-                    .with_root_chat_prompt(desired.expect("changed prompt").content.clone())
-                {
-                    Ok(envelope) => envelope,
-                    Err(error) => {
-                        if let Some(staging) = staging.as_mut() {
-                            staging.release().await;
+            queued_input = Some(
+                if let Some(prompt) = changed_root_chat_prompt(&session, original) {
+                    match envelope.with_root_chat_prompt(prompt.to_owned()) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            if let Some(staging) = staging.as_mut() {
+                                staging.release().await;
+                            }
+                            return crate::error::json_error(
+                                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Invalid Root chat prompt: {error}"),
+                            );
                         }
-                        return crate::error::json_error(
-                            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Invalid Root chat prompt: {error}"),
-                        );
                     }
-                }
-            } else {
-                envelope
-            });
+                } else {
+                    envelope
+                },
+            );
             // All default ingress saves retain canonical Main. The owned
             // consumer publishes prompt + typed turn + cursor together.
             session.messages = original.clone();
@@ -1689,6 +1783,7 @@ async fn handle_chat(
         ingress_receipt.as_ref(),
         replay,
         Some(admitted_birth),
+        failed_turn,
     )
 }
 
@@ -1697,6 +1792,7 @@ fn created_chat_response(
     receipt: Option<&bamboo_domain::SessionInboxReceipt>,
     replay: bool,
     admitted_birth: Option<chrono::DateTime<chrono::Utc>>,
+    failed_turn: Option<bamboo_engine::config::FailedTurn>,
 ) -> HttpResponse {
     super::turn::Admission::ready(
         ChatResponse {
@@ -1709,6 +1805,7 @@ fn created_chat_response(
         },
         replay,
         admitted_birth,
+        failed_turn,
     )
 }
 
@@ -1882,7 +1979,7 @@ async fn handle_goal_command(
         }),
     };
     if should_resume {
-        super::turn::Admission::ready(chat, false, None)
+        super::turn::Admission::ready(chat, false, None, None)
     } else {
         HttpResponse::Ok().json(chat)
     }

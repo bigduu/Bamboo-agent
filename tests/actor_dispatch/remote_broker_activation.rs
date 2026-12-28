@@ -1633,6 +1633,7 @@ async fn fixture(scenario: Scenario) {
         )
     });
     spec.bus = Some(BusEndpoint {
+        tls_ca_cert: None,
         endpoint: url.clone(),
         token: WORKER.into(),
     });

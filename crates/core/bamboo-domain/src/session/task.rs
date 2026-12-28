@@ -440,8 +440,12 @@ impl TaskList {
                 output.push_str(&format!(" [{}]", tags.join(" | ")));
             }
 
+            let description = item.description.trim();
             if matches!(item.status, TaskItemStatus::InProgress) {
-                if let Some(active_form) = item.effective_active_form() {
+                if let Some(active_form) = item
+                    .effective_active_form()
+                    .filter(|value| value.trim() != description)
+                {
                     output.push_str(&format!(
                         "\n    Active: {}",
                         truncate_for_prompt(active_form, 160)
@@ -482,7 +486,7 @@ impl TaskList {
 
             let notes = item.notes.trim();
             let active_form = item.active_form.as_deref().map(str::trim);
-            if !notes.is_empty() && Some(notes) != active_form {
+            if !notes.is_empty() && notes != description && Some(notes) != active_form {
                 output.push_str(&format!("\n    Notes: {}", truncate_for_prompt(notes, 160)));
             }
         }

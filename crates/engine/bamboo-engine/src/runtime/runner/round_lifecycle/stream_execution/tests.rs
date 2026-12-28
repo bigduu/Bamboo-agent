@@ -30,7 +30,11 @@ use chrono::Utc;
 
 use super::super::PromptMemoryExposureFrame;
 
+mod child_notice;
+mod input_ownership;
 mod lesson_exposure;
+mod selected_root_prefix;
+mod task_snapshot_position;
 
 #[tokio::test]
 async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
@@ -1361,7 +1365,14 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
 #[tokio::test]
 async fn team_reassessment_is_optional_and_never_persisted() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
-    for (reserve, direct) in [(0, false), (0, true), (4096, true)] {
+    for (reserve, direct, batch_wait) in [
+        (0, false, false),
+        (0, true, false),
+        (4096, true, false),
+        (0, false, true),
+        (0, true, true),
+        (4096, true, true),
+    ] {
         let mut session = Session::new("team-budget", "test-model");
         session.add_message(Message::user("original request"));
         let original_messages = session.messages.clone();
@@ -1390,6 +1401,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
         config.team_recheck = crate::runtime::runner::session_setup::capabilities::reconsider_team(
             &session,
             &mut Default::default(),
+            &[],
         );
         let prepared_context = PreparedContext {
             messages: vec![Message::system("system"), session.messages[0].clone()],
@@ -1408,6 +1420,12 @@ async fn team_reassessment_is_optional_and_never_persisted() {
             &tools,
             "test-model",
         );
+        let marker = if batch_wait {
+            config.team_recheck = None;
+            "all unfinished children"
+        } else {
+            "[Team scheduling]"
+        };
         let llm = mock_llm(vec![LLMChunk::Done]);
         let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
         let footprint = llm_dyn
@@ -1431,7 +1449,10 @@ async fn team_reassessment_is_optional_and_never_persisted() {
                 provider_name: None,
                 provider_type: None,
                 reasoning_effort: None,
-                output_limit_recovery: None,
+                output_limit_recovery: batch_wait.then_some(super::RoundRecoveryPolicy {
+                    child_batch_wait: true,
+                    ..Default::default()
+                }),
                 // Make the dispatch-fit and final-window limits identical.
                 budget: &TokenBudget::with_safety_margin(
                     baseline_usage.input_tokens + 128 + reserve,
@@ -1455,7 +1476,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|message| message.content.contains("[Team scheduling]")),
+                .any(|message| message.content.contains(marker)),
             reserve > 0
         );
         assert_eq!(session.model_context_state, expected.model_context_state);
@@ -4348,6 +4369,11 @@ fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
 
 #[tokio::test]
 async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire() {
+    assert_file_mutation_projection(false).await;
+    assert_file_mutation_projection(true).await;
+}
+
+async fn assert_file_mutation_projection(legacy_span: bool) {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("file-change-wire", "test-model");
     session.add_message(Message::user("Update the fixture."));
@@ -4377,6 +4403,31 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
             &before,
             &after,
         );
+        if legacy_span {
+            // Sessions saved before split hunks included the entire middle
+            // twice. Keep that large stored receipt in the projection test.
+            let removed = before
+                .lines()
+                .map(|line| format!("-{line}\n"))
+                .collect::<String>();
+            let added = after
+                .lines()
+                .map(|line| format!("+{line}\n"))
+                .collect::<String>();
+            receipt["diff"]["unified"] = serde_json::json!(format!(
+                "--- a/fixture.json\n+++ b/fixture.json\n@@ -1,162 +1,162 @@\n{removed}{added}"
+            ));
+            receipt["diff"]["removed_lines"] = serde_json::json!(162);
+            receipt["diff"]["added_lines"] = serde_json::json!(162);
+        } else {
+            let diff = &receipt["diff"];
+            assert_eq!(diff["removed_lines"], 2);
+            assert_eq!(diff["added_lines"], 2);
+            let unified = diff["unified"].as_str().unwrap();
+            assert_eq!(unified.matches("@@ -").count(), 2);
+            assert!(unified.contains("-first\n+new first"));
+            assert!(unified.contains("-last\n+new last"));
+        }
         receipt["diagnostics"] = serde_json::json!({"format":"json","valid":false,"line":1});
         let mut result = Message::tool_result(call_id, receipt.to_string());
         if name == "Edit" {
@@ -4386,7 +4437,8 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
                 "\n\n<post_tool_use_feedback>\nvalidation hint\n</post_tool_use_feedback>",
             );
         }
-        assert!(result.content.matches(untouched).count() > 100);
+        let expected_context = if legacy_span { 320 } else { 6 };
+        assert_eq!(result.content.matches(untouched).count(), expected_context);
         originals.push((call_id, result.content.clone()));
         session.add_message(result);
     }
@@ -4442,7 +4494,8 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
             bamboo_config::paths::path_to_display_string(std::path::Path::new("/workspace"))
         );
         assert!(output.contains("\"valid\":false"));
-        assert!(output.contains("\"old_line_count\":162"));
+        assert_eq!(receipt["old_line_count"], 162);
+        assert_eq!(receipt["new_line_count"], 162);
         assert!(!output.contains("unified"));
         assert!(!output.contains(untouched));
         if call_id == "call_edit" {
@@ -4624,6 +4677,16 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
         .filter(|message| message.content.contains("context_type: root_orchestration"))
         .collect::<Vec<_>>();
     assert_eq!(first_blocks.len(), 1);
+    for choice in [
+        "Before reading, choose who does each part.",
+        "Follow user constraints.",
+        "Work alone on simple tasks.",
+        "When useful and allowed, split independent checks with one child or launch several in parallel.",
+        "Respect capacity and budget.",
+        "Sequence dependencies and conflicts.",
+    ] {
+        assert_eq!(first_blocks[0].content.matches(choice).count(), 1, "{choice}");
+    }
     assert!(first_blocks[0].content.contains("explorer role"));
     assert!(first_blocks[0]
         .content
@@ -4765,6 +4828,10 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     });
     let policy = policies.next().expect("refreshed Supervisor policy");
     assert!(policies.next().is_none());
+    assert!(policy.content.contains("Personal Bot"));
+    assert!(policy
+        .content
+        .contains("Keep personal requests here by default"));
     assert!(policy
         .content
         .contains("Do not poll the same assignment across tool rounds or turns"));
@@ -4784,6 +4851,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert!(anthropic["messages"]
         .to_string()
         .contains("Prefer Tickets for authorized deliverables"));
+    assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();
     let last = blocks.last().unwrap();
@@ -7015,6 +7083,99 @@ fn clipped_result_notice_only_changes_the_provider_copy_of_host_deliveries() {
     assert!(!wire.iter().any(|m| m.content.contains("partial-number-21")));
     assert!(session.messages[0].content.contains("partial-number-214"));
     assert_eq!(prepared.messages[0].content, clipped);
+}
+
+#[test]
+fn task_capabilities_only_move_for_a_current_root_plan_on_sticky_openai() {
+    use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let root = Session::new("plan-owner", "test-model");
+    let catalog = [provider_visible_schema(
+        "Task",
+        "task",
+        serde_json::json!({}),
+    )];
+    let discovery = [bamboo_domain::discovery_control_fallback_schema()];
+    let placement =
+        |mut session: Session, provider: &str, permission, mode, wire: &[ToolSchema]| {
+            let now = chrono::Utc::now();
+            session.set_task_list(TaskList {
+                session_id: session.id.clone(),
+                created_at: now,
+                updated_at: now,
+                title: "Plan".into(),
+                items: vec![TaskItem {
+                    id: "step".into(),
+                    ..Default::default()
+                }],
+            });
+            session.add_message(Message::user("visible request"));
+            let prepared = prefix_context(session.messages.clone());
+            let mut config = test_config("system");
+            config.provider_type = Some(provider.into());
+            config.permission_mode = permission;
+            config.capability_observations.max_spawn_depth = Some(2);
+            let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+                &mut session,
+                &prepared,
+                &config,
+                &catalog,
+                wire,
+                "test-model",
+                mode,
+                None,
+                false,
+                Some("[Team scheduling] current suggestion"),
+            );
+            let messages = envelope.ir.flatten();
+            let index = |needle: &str| {
+                messages
+                    .iter()
+                    .position(|m| m.content.contains(needle))
+                    .unwrap()
+            };
+            let guide = index("Current Session capabilities: ");
+            let user = index("visible request");
+            let advice = index("[Team scheduling] current suggestion");
+            assert!(advice > user);
+            (
+                guide > advice,
+                messages[guide].content.contains("expected_version"),
+            )
+        };
+    assert_eq!(
+        placement(root.clone(), "openai", None, StickyFallback, &catalog),
+        (true, true)
+    );
+    assert_eq!(
+        placement(root.clone(), "openai", None, StickyFallback, &discovery),
+        (false, false)
+    );
+    assert_eq!(
+        placement(
+            root.clone(),
+            "openai",
+            Some(bamboo_domain::PermissionMode::Plan),
+            StickyFallback,
+            &catalog
+        ),
+        (false, false)
+    );
+    assert!(!placement(root.clone(), "openai", None, Progressive, &catalog).0);
+    assert_eq!(
+        placement(root.clone(), "openai", None, LegacyFullCatalog, &catalog),
+        (false, true)
+    );
+    assert_eq!(
+        placement(root.clone(), "copilot", None, StickyFallback, &catalog),
+        (false, true)
+    );
+    let child = Session::new_child_of("child", &root, "test-model", "Worker");
+    assert_eq!(
+        placement(child, "openai", None, StickyFallback, &catalog),
+        (false, true)
+    );
 }
 
 #[test]

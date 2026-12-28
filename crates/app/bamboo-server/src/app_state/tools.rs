@@ -166,7 +166,11 @@ pub(super) fn build_base_tools(
     );
     let with_ledger: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
         with_memory,
-        ledger_tool,
+        ledger_tool.clone(),
+    ));
+    let with_ledger: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_ledger,
+        Arc::new(bamboo_server_tools::ledger::PersonalLedgerTool(ledger_tool)),
     ));
 
     let with_skills = crate::tools::assemble_legacy_skill_tools(
@@ -443,16 +447,16 @@ pub(super) fn build_root_tools(
     // The adapter satisfies both ports the tool depends on (`ChildSessionPort`
     // for session lifecycle, `SubagentResolutionPort` for subagent_type config).
     // The model catalog enables `action=list_models` + explicit `create.model`.
-    let sub_agent_tool = Arc::new(
-        crate::tools::SubAgentTool::new(adapter.clone(), adapter.clone())
-            .with_model_catalog(Arc::new(crate::tools::RegistryModelCatalog::new(
-                provider_registry,
-            )))
-            .with_parent_request_replies(parent_request_replies),
-    );
-    let tools_with_sub_agent: Arc<dyn ToolExecutor> = Arc::new(
-        crate::tools::OverlayToolExecutor::native_subagent(base_tools, sub_agent_tool.clone()),
-    );
+    let sub_agent_tool = crate::tools::SubAgentTool::new(adapter.clone(), adapter.clone())
+        .with_model_catalog(Arc::new(crate::tools::RegistryModelCatalog::new(
+            provider_registry,
+        )))
+        .with_parent_request_replies(parent_request_replies);
+    let tools_with_sub_agent: Arc<dyn ToolExecutor> =
+        Arc::new(crate::tools::OverlayToolExecutor::native_subagent(
+            base_tools,
+            Arc::new(sub_agent_tool.clone()),
+        ));
 
     // Root sessions can manage schedules via `scheduler`.
     // Background schedule runs intentionally use `tools_for_schedules` above and therefore
@@ -505,6 +509,7 @@ pub(super) fn build_root_tools(
                 tools_with_control,
                 Arc::new(
                     crate::tools::AskAgentTool::new(b.endpoint.clone(), b.token.clone())
+                        .with_tls_ca_cert(b.tls_ca_cert.clone())
                         .with_deployments(fabric_deployer.registry(), session_store.clone())
                         .with_messenger(session_messenger),
                 ),
@@ -524,6 +529,7 @@ pub(super) fn build_root_tools(
                             fabric_deployer.registry(),
                             config.clone(),
                         )
+                        .with_tls_ca_cert(b.tls_ca_cert)
                         .with_actor_store(session_store)
                         .with_child_port(adapter),
                     ),
@@ -537,7 +543,9 @@ pub(super) fn build_root_tools(
         }
         _ => tools_with_control,
     };
-    (tools, sub_agent_tool)
+    // Only the canonical tool passed to Child runners gets the Child schema.
+    // The Root overlay and coordinator keep the full catalog.
+    (tools, Arc::new(sub_agent_tool.for_child_catalog()))
 }
 
 #[cfg(test)]

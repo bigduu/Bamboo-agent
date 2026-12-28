@@ -1,6 +1,8 @@
 //! The production Supervisor tool, Inbox/Actor and Root resource owner.
 use super::*;
 
+#[path = "ci_wait.rs"]
+mod ci_wait;
 #[path = "manager_decisions.rs"]
 mod manager_decisions;
 #[path = "parallel_children.rs"]

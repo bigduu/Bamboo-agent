@@ -74,6 +74,26 @@ pub(super) fn acquire_chat(root: &Path, session_id: &str) -> Result<ChatLease, B
     })
 }
 
+const ISOLATED: &str = "browser-isolated-v1";
+
+pub(super) struct IsolatedRoot {
+    pub(super) profiles: PathBuf,
+    _slot: ProfileLock,
+}
+
+/// One fixed storage budget and one writer per account, including other Hosts.
+pub(super) fn isolated_root(root: &Path) -> Result<IsolatedRoot, BrowserError> {
+    let primary = root_directory(root, true)?.ok_or_else(unavailable)?;
+    let data = primary.parent().ok_or_else(unavailable)?.join(ISOLATED);
+    private_directory(&data)?;
+    sync_directory(data.parent().ok_or_else(unavailable)?)?;
+    let slot = lock_file(&data.join(".slot.lock")).map_err(|_| BrowserError::Busy)?;
+    Ok(IsolatedRoot {
+        profiles: data.join("browser-profiles"),
+        _slot: slot,
+    })
+}
+
 pub(super) fn acquire_shared(root: &Path) -> Result<Lease, BrowserError> {
     acquire_key(root, &shared_key(), false)
 }
@@ -487,6 +507,7 @@ fn admission_gate(root: &Path, exclusive: bool) -> Result<ProfileLock, BrowserEr
 pub(super) struct ResetGate {
     primary: VolumeGate,
     recovery: Option<VolumeGate>,
+    isolated: Option<VolumeGate>,
 }
 
 struct VolumeGate {
@@ -498,10 +519,15 @@ struct VolumeGate {
 
 impl ResetGate {
     pub(super) fn finish_storage(&self) -> Result<(), BrowserError> {
-        if let Some(recovery) = &self.recovery {
-            purge_all(&recovery.root)?;
+        for extra in self.recovery.iter().chain(self.isolated.iter()) {
+            purge_all(&extra.root)?;
         }
-        for volume in self.recovery.iter().chain(std::iter::once(&self.primary)) {
+        for volume in self
+            .recovery
+            .iter()
+            .chain(self.isolated.iter())
+            .chain(std::iter::once(&self.primary))
+        {
             let mut storage = volume.storage.lock().unwrap();
             if let Some(owner) = storage.as_mut() {
                 owner.finish()?;
@@ -518,18 +544,30 @@ pub(super) fn begin_reset(root: &Path) -> Result<ResetGate, BrowserError> {
         .as_deref()
         .map(lock_volume)
         .transpose()?;
-    // Check BOTH writer domains before starting either reset journal.
-    for volume in std::iter::once(&mut primary).chain(recovery.iter_mut()) {
+    let mut isolated = extra_root(&primary.root, ISOLATED)?
+        .as_deref()
+        .map(lock_volume)
+        .transpose()?;
+    // Check all writer domains before starting any reset journal.
+    for volume in std::iter::once(&mut primary)
+        .chain(recovery.iter_mut())
+        .chain(isolated.iter_mut())
+    {
         *volume.storage.get_mut().unwrap() = super::storage::reset::Owner::prepare(&volume.root)?;
     }
-    Ok(ResetGate { primary, recovery })
+    Ok(ResetGate {
+        primary,
+        recovery,
+        isolated,
+    })
 }
 
 fn recovery_root(primary: &Path) -> Result<Option<PathBuf>, BrowserError> {
-    let data = primary
-        .parent()
-        .ok_or_else(unavailable)?
-        .join(CLEAN_RECOVERY);
+    extra_root(primary, CLEAN_RECOVERY)
+}
+
+fn extra_root(primary: &Path, name: &str) -> Result<Option<PathBuf>, BrowserError> {
+    let data = primary.parent().ok_or_else(unavailable)?.join(name);
     match std::fs::symlink_metadata(&data) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(unavailable()),
@@ -541,7 +579,7 @@ fn recovery_root(primary: &Path) -> Result<Option<PathBuf>, BrowserError> {
 }
 
 /// A restarted desktop has no in-memory records of its predecessor's writers.
-/// Check both admission gates and their durable fences without starting a
+/// Check all admission gates and their durable fences without starting a
 /// reset, preparing storage, or creating an unused profile root.
 #[cfg(target_os = "macos")]
 pub(super) fn verify_writer_shutdown(root: &Path) -> Result<(), BrowserError> {
@@ -552,8 +590,10 @@ pub(super) fn verify_writer_shutdown(root: &Path) -> Result<(), BrowserError> {
             .transpose()
     };
     let _primary = lock_existing(root)?;
-    if let Some(secondary) = recovery_root(root)? {
-        let _recovery = lock_existing(&secondary)?;
+    for name in [CLEAN_RECOVERY, ISOLATED] {
+        if let Some(secondary) = extra_root(root, name)? {
+            let _secondary = lock_existing(&secondary)?;
+        }
     }
     Ok(())
 }

@@ -169,7 +169,10 @@ async fn load_session_from_state_or_storage(
 }
 
 fn dream_memory_store(state: &AppState) -> MemoryStore {
-    state.memory_store.clone()
+    state
+        .memory_store
+        .clone()
+        .with_interactive_activation(state.official_plugins.clone())
 }
 
 /// `POST /api/v1/sessions/{session_id}/project-dream/run`

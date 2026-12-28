@@ -93,7 +93,7 @@ def rejected_reports(root, events, workspace, expected):
     rejected = []
     for child in (root / "children").glob("*"):
         if child.name in failed:
-            reads, _ = evidence(child, workspace=workspace)
+            reads, _, _ = evidence(child, workspace=workspace)
             rejected.extend(reads.keys() & expected.keys())
     return dict(rejected=sorted(rejected))
 

@@ -304,6 +304,26 @@ pub(super) fn tool_result(value: serde_json::Value) -> Result<ToolResult, ToolEr
     })
 }
 
+fn parent_question_result(
+    child: &bamboo_domain::Session,
+    question: &str,
+) -> Result<ToolResult, ToolError> {
+    if bamboo_orchestration::session_capabilities::has_parent_question_record(child) {
+        return Ok(ToolResult::text(
+            false,
+            "Your question was not sent. This member cannot send another question. \
+             Continue only if you have enough information for this assignment. \
+             Otherwise report what is missing.",
+        ));
+    }
+    let result = serde_json::to_string(&bamboo_agent_core::AgenticToolResult::NeedClarification {
+        question: question.to_owned(),
+        options: None,
+    })
+    .map_err(|_| ToolError::Execution("ask_parent question cannot be encoded".into()))?;
+    Ok(ToolResult::text(true, result))
+}
+
 fn bounded_child_result(view: &str, value: serde_json::Value) -> Result<ToolResult, ToolError> {
     let result = tool_result(value)?;
     let limit = if view == "full_result" {
@@ -657,6 +677,8 @@ pub struct SubAgentTool {
     /// through launch/rollback. Two calls for the same child must not both
     /// observe an absent wait and later undo each other's registration.
     synchronous_launch_locks: SynchronousLaunchLocks,
+    /// Presentation only. Invocation checks the live caller independently.
+    child_catalog: bool,
     /// Per-run, read-only canonical Host path for a logical Worker Child.
     owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String, bool)>,
     forwarded_parent_work: bool,
@@ -676,6 +698,7 @@ impl SubAgentTool {
             resolver,
             catalog: None,
             synchronous_launch_locks: Arc::new(DashMap::new()),
+            child_catalog: false,
             owned_tree_host: None,
             forwarded_parent_work: false,
             parent_work_recheck: Arc::default(),
@@ -690,6 +713,12 @@ impl SubAgentTool {
         self
     }
 
+    /// Select the built-in Child catalog without changing the shared Host ports.
+    pub fn for_child_catalog(mut self) -> Self {
+        self.child_catalog = true;
+        self
+    }
+
     /// Bind only this run's active logical Child to the Host's canonical tree.
     pub fn with_owned_tree_host(
         mut self,
@@ -699,7 +728,7 @@ impl SubAgentTool {
     ) -> Self {
         self.owned_tree_host = Some((bridge, actor_id, forwarded_idle_drafts));
         self.parent_work_recheck = Arc::default();
-        self
+        self.for_child_catalog()
     }
 
     pub fn with_forwarded_parent_work(mut self, enabled: bool) -> Self {
@@ -764,10 +793,8 @@ pub fn subagent_tool_description() -> &'static str {
     facade::description()
 }
 
-/// The `SubAgent` parameters schema. Exposed standalone (mirroring
-/// [`subagent_tool_description`]) so a nested worker's SubAgent proxy advertises
-/// the IDENTICAL schema to its own LLM — no drift between the real tool and the
-/// proxy.
+/// Full Root parameters. Both local and Host-routed Child catalogs derive
+/// from this schema and omit only writable Root condition waits.
 pub fn subagent_parameters_schema() -> serde_json::Value {
     facade::parameters_schema()
 }
@@ -783,7 +810,14 @@ impl Tool for SubAgentTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        subagent_parameters_schema()
+        let mut schema = subagent_parameters_schema();
+        if self.child_catalog {
+            schema["properties"]
+                .as_object_mut()
+                .expect("SubAgent parameters have named properties")
+                .retain(|name, _| name != "until");
+        }
+        schema
     }
 
     async fn invoke(
@@ -1070,15 +1104,9 @@ impl Tool for SubAgentTool {
             let question = args["question"]
                 .as_str()
                 .ok_or_else(|| ToolError::Execution("ask_parent question is missing".into()))?;
-            let result =
-                serde_json::to_string(&bamboo_agent_core::AgenticToolResult::NeedClarification {
-                    question: question.to_owned(),
-                    options: None,
-                })
-                .map_err(|_| {
-                    ToolError::Execution("ask_parent question cannot be encoded".into())
-                })?;
-            return Ok(ToolOutcome::Completed(ToolResult::text(true, result)));
+            return Ok(ToolOutcome::Completed(parent_question_result(
+                &child, question,
+            )?));
         }
         if projection == Some(Projection::ParentRequestReply) {
             let caller = ctx.session_id().ok_or_else(|| {
@@ -2591,6 +2619,94 @@ impl SubAgentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_question_slot_preserves_the_first_answer_and_exact_replay() {
+        use bamboo_agent_core::tools::{tool_result_requires_suspension, try_parse_agentic_result};
+        use bamboo_domain::{
+            session::{FunctionCall, PendingQuestionSource, ToolCall},
+            Message, ParentQuestion, ParentQuestionResolution, Session,
+            PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY,
+        };
+
+        let root = Session::new("root", "model");
+        let mut child = Session::new_child_of("member", &root, "model", "review");
+        child.advance_child_launch_generation().unwrap();
+        let question = "Which entry?";
+        let answer = "private synthetic answer";
+        let first = parent_question_result(&child, question).unwrap();
+        assert!(tool_result_requires_suspension(&first));
+        child.messages.push(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "ask".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: json!({"intent":"ask_parent","message":question}).to_string(),
+                },
+            }]),
+        ));
+        child.messages.push(Message::tool_result_with_status(
+            "ask",
+            format!("Clarification needed: {question}"),
+            true,
+        ));
+        child.set_pending_question_with_source(
+            "ask".into(),
+            "SubAgent".into(),
+            question.into(),
+            vec![],
+            true,
+            PendingQuestionSource::DirectParent,
+        );
+        child.metadata.insert(
+            "runtime.suspend_reason".into(),
+            "awaiting_clarification".into(),
+        );
+        let request = ParentQuestion::issue_at(&root, &child, chrono::Utc::now()).unwrap();
+        let resolution =
+            ParentQuestionResolution::answered(&request, request.issued_at, answer).unwrap();
+        child.metadata.insert(
+            PARENT_QUESTION_REQUEST_KEY.into(),
+            serde_json::to_string(&request).unwrap(),
+        );
+        child.metadata.insert(
+            PARENT_QUESTION_RESOLUTION_KEY.into(),
+            serde_json::to_string(&resolution).unwrap(),
+        );
+        child.pending_question = None;
+        child.metadata.remove("runtime.suspend_reason");
+        child.messages.last_mut().unwrap().content = answer.into();
+
+        for (reuse, next) in [
+            (false, question),
+            (false, "Which date?"),
+            (true, "Which bill?"),
+        ] {
+            if reuse {
+                child.advance_child_launch_generation().unwrap();
+            }
+            let denied = parent_question_result(&child, next).unwrap();
+            assert!(!denied.success);
+            assert!(try_parse_agentic_result(&denied).is_none());
+            assert!(!denied.result.contains(answer) && !denied.result.contains(next));
+            assert!(denied.result.contains("missing"));
+            assert_eq!(
+                ParentQuestionResolution::from_child(&root, &child, &request.id).as_ref(),
+                Some(&resolution)
+            );
+        }
+        let fresh = Session::new_child_of("fresh", &root, "model", "review");
+        assert!(tool_result_requires_suspension(
+            &parent_question_result(&fresh, question).unwrap()
+        ));
+        for key in [PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY] {
+            let mut damaged = child.clone();
+            damaged.metadata.remove(key);
+            assert!(!parent_question_result(&damaged, question).unwrap().success);
+        }
+    }
 
     #[test]
     fn partition_wait_targets_drops_only_known_terminal_ids() {

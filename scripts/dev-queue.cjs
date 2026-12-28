@@ -4,6 +4,7 @@
 const { execFileSync } = require("node:child_process");
 const { FEATURE_CHECKS, githubRead } = require("./release-source.cjs");
 const batches = require("./dev-batch.cjs");
+const scheduler = require("./dev-schedule.cjs");
 const repo = "bigduu/Bamboo-agent";
 const sha = /^[a-f0-9]{40}$/;
 const reviewHoldMs = 30 * 60 * 1000;
@@ -16,6 +17,7 @@ const query = `query {
       nodes {
         number state createdAt baseRefName headRef { target { oid } } headRefName headRefOid
         headRepository { nameWithOwner }
+        author { __typename login }
         isDraft reviewDecision mergeable mergeStateStatus
         reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
         latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
@@ -27,7 +29,7 @@ const query = `query {
             contexts(first: 100) {
               pageInfo { hasNextPage }
               nodes {
-                ... on CheckRun { id name status conclusion externalId checkSuite { app { databaseId } } }
+                ... on CheckRun { id name status conclusion completedAt externalId checkSuite { app { databaseId } } }
                 ... on StatusContext { context state }
               }
             }
@@ -62,10 +64,11 @@ function queueCheck(rollup) {
     if (outcome !== "SUCCESS") return {};
   }
   const gate = result("Dev queue");
-  if (gate?.conclusion === "SUCCESS") return { grant: gate.externalId };
   const full = FEATURE_CHECKS.map(result);
   const fullChecks = full.every(c => c.id && c.conclusion === "SUCCESS") ? batches.digest(full.map(c => c.id)) : undefined;
-  return { fullChecks, missingGate: !checks.some(c => c.name === "Dev queue" || c.context === "Dev queue") };
+  if (gate?.conclusion === "SUCCESS") return { grant: gate.externalId, grantedAt: Date.parse(gate.completedAt), fullChecks };
+  return { fullChecks, greenAt: Math.max(...full.map(c => Date.parse(c.completedAt))),
+    missingGate: !checks.some(c => c.name === "Dev queue" || c.context === "Dev queue") };
 }
 
 function snapshot(response) {
@@ -80,14 +83,15 @@ function snapshot(response) {
       throw new Error(`Stale head for #${pr.number}. Read the queue again.`);
     }
     const parents = commit?.parents?.nodes;
-    const age = now - Date.parse(commit?.committedDate);
+    const committedAt = Date.parse(commit?.committedDate);
+    const age = now - committedAt;
     const changes = complete(pr.latestOpinionatedReviews).some((r) => r.state === "CHANGES_REQUESTED");
     return {
       number: pr.number, createdAt: pr.createdAt, state: pr.state, base: pr.baseRefName,
-      repo: owner, branch: pr.headRefName, head, draft: pr.isDraft,
+      repo: owner, branch: pr.headRefName, head, draft: pr.isDraft, author: pr.author,
       batch: batches.parse(pr.headRefName, commit?.message),
       reviewExpired: age >= reviewHoldMs,
-      freshSync: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0 && age < reviewHoldMs,
+      syncedAt: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0 ? committedAt : undefined,
       labels: complete(pr.labels).map((label) => label.name.toLowerCase()),
       unresolved: pr.reviewThreads?.pageInfo?.hasNextPage !== false ||
         !pr.reviewThreads.nodes?.every((thread) => thread.isResolved === true),
@@ -100,23 +104,35 @@ function snapshot(response) {
   return { dev: dev.target.oid, prs };
 }
 
-function gh(...args) {
+function callGitHub(env, ...args) {
   const input = typeof args.at(-1) === "object" ? JSON.stringify(args.pop()) : undefined;
   return execFileSync("gh", ["api", "--hostname", "github.com", ...args], {
-    input, encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024,
+    input, env, encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024,
   });
 }
 
-function github(request = gh) {
+function gh(...args) {
+  return callGitHub(process.env, ...args);
+}
+
+function github(request = gh, write = request) {
   return {
+    serverEnabled: request === gh ? () => {
+      const page = githubRead("actions/variables?per_page=100");
+      if (page.total_count !== page.variables.length) throw new Error("Incomplete server configuration");
+      return page.variables.some(v => v.name === "BAMBOO_QUEUE_CLIENT_ID" && v.value);
+    } : undefined,
+    enqueue: (number, head) => JSON.parse(request("--method", "POST",
+      `repos/${repo}/actions/workflows/dev-request.yml/dispatches`, "-H", "X-GitHub-Api-Version: 2026-03-10",
+      "-f", "ref=dev", "-f", `inputs[number]=${number}`, "-f", `inputs[head]=${head}`)),
     read: () => snapshot(JSON.parse(request("graphql", "-f", `query=${query}`))),
     wait: (seconds, message) => {
       console.error(message);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
     },
-    verify: (candidate) => require("./dev-source.cjs").verifyCandidate(candidate),
+    verify: (candidate, options) => require("./dev-source.cjs").verifyCandidate(candidate, options),
     get: request === gh ? githubRead : route => JSON.parse(request(`repos/${repo}/${route}`)),
-    post: (route, payload) => JSON.parse(request("--method", "POST", `repos/${repo}/${route}`, "--input", "-", payload)),
+    post: (route, payload) => JSON.parse(write("--method", "POST", `repos/${repo}/${route}`, "--input", "-", payload)),
     dispatch: ({ number, head, dev }) => JSON.parse(request("--method", "POST",
       `repos/${repo}/actions/workflows/dev-queue.yml/dispatches`, "-H", "X-GitHub-Api-Version: 2026-03-10",
       "-f", "ref=dev", "-f", `inputs[number]=${number}`, "-f", `inputs[head]=${head}`, "-f", `inputs[dev]=${dev}`)),
@@ -125,7 +141,7 @@ function github(request = gh) {
       `repos/${repo}/check-runs`, "-f", "name=Dev queue", "-f", `head_sha=${head}`,
       "-f", "status=completed", "-f", "conclusion=success", "-f", `external_id=${externalId}`,
       "-f", `details_url=https://github.com/${repo}/actions/runs/${run}`)),
-    merge: (number, head) => JSON.parse(request("--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
+    merge: (number, head) => JSON.parse(write("--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
       "-f", "merge_method=merge", "-f", `sha=${head}`)),
     commit: (id) => JSON.parse(request(`repos/${repo}/git/commits/${id}`)),
     update: (number, head) => request("--method", "PUT", `repos/${repo}/pulls/${number}/update-branch`,
@@ -133,7 +149,7 @@ function github(request = gh) {
   };
 }
 
-function classify(pr) {
+function classify(pr, generated = false) {
   const skip = (reason) => ({ action: "skip", reason });
   if (pr.state !== "OPEN" || pr.base !== "dev" || pr.repo !== repo || pr.draft !== false) {
     return skip("requires an open, same-repo, non-draft dev PR");
@@ -147,9 +163,11 @@ function classify(pr) {
   }
   if (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") return skip("conflicts");
   if (["FAILURE", "ERROR"].includes(pr.checks)) return skip("checks failed");
-  if (pr.labels.includes("review:needed") || !pr.labels.includes("review:agent") ||
+  if (pr.labels.includes("review:needed") || (!generated && !pr.labels.includes("review:agent")) ||
       ![null, "APPROVED"].includes(pr.review)) {
-    if (pr.freshSync && !pr.grant) return { action: "hold", reason: "awaiting review after dev sync" };
+    if (pr.syncedAt !== undefined && !pr.reviewExpired && !pr.grant) {
+      return { action: "hold", reason: "awaiting review after dev sync" };
+    }
     return skip("awaiting review");
   }
 
@@ -171,18 +189,22 @@ function classify(pr) {
   return skip(`merge state ${pr.mergeState}`);
 }
 
-function selectQueue({ dev, prs }) {
+function selectQueue({ dev, prs, server }) {
   if (!sha.test(dev)) throw new Error("Missing or invalid dev SHA.");
   const priority = ["ready", "granted", "reserved", "admit", "validating", "hold", "sync", "skip"];
-  const rank = pr => priority.indexOf(pr.freshSync && ["hold", "validating", "admit"].includes(pr.action)
-    ? "reserved" : pr.action);
+  const tier = pr => {
+    const validating = pr.action === "validating" || pr.action === "admit";
+    const held = pr.action === "hold" && !pr.reviewExpired;
+    return pr.syncedAt !== undefined && (held || validating) ? "reserved" : pr.action;
+  };
   const sorted = prs.map((pr) => {
     if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !sha.test(pr.head) ||
         !Number.isFinite(Date.parse(pr.createdAt))) throw new Error("Invalid PR identity.");
-    return { ...pr, ...classify(pr) };
-  }).sort((a, b) => rank(a) - rank(b) ||
+    return { ...pr, ...classify(pr, server && scheduler.generated(pr)) };
+  }).sort((a, b) => priority.indexOf(tier(a)) - priority.indexOf(tier(b)) ||
+    (tier(a) === "reserved" ? b.syncedAt - a.syncedAt : 0) ||
     Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
-  const rows = batches.prioritize(dev, sorted);
+  const rows = server ? scheduler.order(dev, sorted, server) : batches.prioritize(dev, sorted);
   const first = rows[0];
   return { front: first && first.action !== "skip" ? first : null, rows };
 }
@@ -193,7 +215,9 @@ function status({ front, rows }, dev) {
   for (const row of rows) {
     const turn = row === front ? row.action : row.action === "skip" ? "skip" : `wait for #${front.number}`;
     lines.push(`#${row.number}  ${turn}  ${row.reason}  ${row.head}`);
-    if (row.batch && row.reason === "checks failed") {
+    if (row.batch && row.reason === "checks failed" && row.batch.requests) {
+      lines.push("  The server will try a smaller eligible group.");
+    } else if (row.batch && row.reason === "checks failed") {
       const pins = row.batch.members.map(m => m.number + ":" + m.head);
       const first = pins.slice(0, Math.ceil(pins.length / 2));
       lines.push(first.length === 1
@@ -256,14 +280,14 @@ function admissionRun(api, dev, id) {
 function requestAdmission(api, dev, { number, head, branch }) {
   const { workflow_run_id: id } = api.dispatch({ number, head, dev });
   if (!Number.isSafeInteger(id) || id < 1) throw new Error("Dispatch unconfirmed. Inspect Dev queue before retrying.");
-  for (let poll = 0; poll < 120; poll++) {
+  for (let poll = 0; poll < (api.scheduled ? 36 : 120); poll++) {
     api.wait(5, `Waiting for Dev queue run ${id}.`);
     if (!admissionRun(api, dev, id)) continue;
     const fresh = api.read();
     const { front, rows } = selectQueue(fresh);
     const leader = rows.find(pr => pr.number === number);
     if (fresh.dev !== dev || leader?.head !== head || leader.branch !== branch) throw new Error("Queue changed during admission.");
-    if (["hold", "validating"].includes(leader.action)) continue;
+    if (["hold", "validating", "granted"].includes(leader.action)) continue;
     if (leader !== front) throw new Error("Queue changed during admission.");
     if (leader.action === "ready") return applyTurn(api, dev, leader, id);
   }
@@ -302,7 +326,7 @@ function applyTurn(api, dev, pr, runId) {
   }
   const candidate = { number, head, dev };
   if (action === "admit") candidate.admission = true;
-  const proof = action === "sync" ? null : api.verify(candidate);
+  const proof = action === "sync" ? null : api.verify(candidate, { actions: api.scheduled === true });
   if (action !== "sync" && (!sha.test(proof?.tree) || !sha.test(proof?.tested) ||
       !Number.isSafeInteger(proof?.runId) || proof.runId < 1 ||
       !Number.isSafeInteger(proof.attempt) || proof.attempt < 1)) throw new Error("Missing CI proof.");
@@ -353,17 +377,38 @@ function applyTurn(api, dev, pr, runId) {
 }
 
 function run(argv, api = github(), env = process.env) {
-  if (argv[0] === "--batch") return batches.create(argv.slice(1), api, selectQueue);
-  if (argv[0] === "--admit") return admit(argv, api, env);
   const [flag, number, head] = argv;
   if (argv.length === 1 && flag === "--help") return usage;
-  if (argv.length && (argv.length !== 3 || !["--sync", "--land"].includes(flag) || !/^[1-9]\d*$/.test(number) ||
+  if (flag === "--admit") {
+    if (env.BAMBOO_QUEUE_CLIENT_ID) api = scheduler.authorized(api, env);
+    return admit(argv, api, env);
+  }
+  if (argv.length === 1 && flag === "--schedule") {
+    return scheduler.schedule(api, env, selectQueue, (server, dev, pr) =>
+      pr.action === "admit" ? requestAdmission(server, dev, pr) : applyTurn(server, dev, pr));
+  }
+  if (flag === "--batch") {
+    if (api.serverEnabled?.()) throw new Error("Submit each reviewed head with --land for server batching");
+    return batches.create(argv.slice(1), api, selectQueue);
+  }
+  if (argv.length && (argv.length !== 3 || !["--sync", "--register", "--land"].includes(flag) || !/^[1-9]\d*$/.test(number) ||
       !Number.isSafeInteger(Number(number)) || !sha.test(head))) throw new Error(usage);
 
+  if (flag === "--register") return scheduler.register(api, env, Number(number), head, classify);
+  if (api.serverEnabled?.()) {
+    if (flag === "--land") return scheduler.submit(api, Number(number), head, classify);
+    api = scheduler.authorized(api);
+  }
   if (flag === "--land") return land(Number(number), head, api);
   const initial = api.read();
   const queue = selectQueue(initial);
   if (!argv.length) return status(queue, initial.dev);
+  if (initial.server) {
+    const row = queue.rows.find(p => p.number === Number(number) && p.head === head);
+    if (row?.reason !== scheduler.syncReason) throw new Error("The server integrates reviewed changes. Use --land instead.");
+    api.update(row.number, head);
+    return "Requested a fresh sync. Review and submit the new head separately.";
+  }
   if (queue.front?.action !== "sync" || queue.front.number !== Number(number) || queue.front.head !== head) {
     throw new Error(`#${number} at ${head} is not next to sync.\n${status(queue, initial.dev)}`);
   }
@@ -374,7 +419,12 @@ module.exports = { selectQueue, run, github };
 
 if (require.main === module) {
   try {
-    console.log(run(process.argv.slice(2)));
+    const args = process.argv.slice(2);
+    const { BAMBOO_QUEUE_TOKEN } = process.env;
+    delete process.env.BAMBOO_QUEUE_TOKEN;
+    const write = (...params) => callGitHub({ ...process.env, GH_TOKEN: BAMBOO_QUEUE_TOKEN }, ...params);
+    const api = args[0] === "--schedule" ? github(gh, write) : github();
+    console.log(run(args, api, { ...process.env, BAMBOO_QUEUE_TOKEN }));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

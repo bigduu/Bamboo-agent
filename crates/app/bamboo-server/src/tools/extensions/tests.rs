@@ -66,6 +66,72 @@ async fn extensions_are_root_only_and_gate_changes_before_execution() {
 const MARKDOWN: &str =
     "---\nname: demo\ndescription: Explain a demo\n---\nUse the demo reference.\n";
 
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_management_reads_reuse_publication_but_detect_external_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::new(temp.path().join("host")).await.unwrap();
+    // Own a separate store without a watcher. Only the management reads
+    // below can publish changes to this catalog.
+    let manager = Arc::new(SkillManager::with_config(bamboo_skills::SkillStoreConfig {
+        skills_dir: temp.path().join("catalog/skills"),
+        project_dir: None,
+        active_mode: None,
+    }));
+    let store = manager.store();
+    store.initialize().await.unwrap();
+    let tool = skills::ManageSkills {
+        manager: manager.clone(),
+        editor: Arc::new(OnceLock::from(McpEditor::from(&state))),
+        writes: Default::default(),
+    };
+    let demo = store.skills_dir().join("demo");
+    std::fs::create_dir_all(&demo).unwrap();
+    let file = demo.join("SKILL.md");
+    std::fs::write(&file, MARKDOWN).unwrap();
+    // Without native watches the store needs the initial ctime tick
+    // to pass before it can reuse a publication.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    // An unchanged rebuild also retains the old publication. Count actual
+    // discovery starts, using the first read as a positive control.
+    let log = temp.path().join("discovery.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    use tracing::instrument::WithSubscriber;
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let list = || {
+        run(&tool, json!({"action":"list","query":"Explain a demo"}))
+            .with_subscriber(dispatch.clone())
+    };
+    let status =
+        || run(&tool, json!({"action":"status","id":"demo"})).with_subscriber(dispatch.clone());
+    let discoveries = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .matches("Reloading skills from disk")
+            .count()
+    };
+    assert_eq!(list().await["skills"][0]["id"], "demo");
+    let warm = discoveries();
+    assert!(warm > 0);
+    let (listed, inspected) = tokio::join!(list(), status());
+    assert_eq!(listed["skills"][0]["id"], "demo");
+    assert_eq!(inspected["valid"], true);
+    assert_eq!(discoveries() - warm, 0);
+
+    std::fs::write(
+        &file,
+        MARKDOWN.replace("Explain a demo", "Show a different example"),
+    )
+    .unwrap();
+    assert_eq!(list().await["skills"], json!([]));
+    assert!(discoveries() > warm);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(status().await["discovered"], false);
+}
+
 #[tokio::test]
 async fn skills_publish_verify_replace_and_retain_previous_without_overwriting() {
     let temp = tempfile::tempdir().unwrap();
@@ -168,12 +234,7 @@ async fn skills_publish_verify_replace_and_retain_previous_without_overwriting()
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_publishes_live_aliases_retains_last_good_on_failure_and_removes() {
-    let temp = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp.path().into()).await.unwrap();
-    let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
-    let root = state.tools_for(ToolSurface::Root);
+fn echo_server() -> (&'static str, &'static str) {
     let script = r#"import json, sys
 for line in sys.stdin:
     req=json.loads(line)
@@ -201,6 +262,94 @@ for line in sys.stdin:
                 .is_ok_and(|o| o.status.success())
         })
         .unwrap();
+    (python, script)
+}
+
+#[tokio::test]
+async fn nova_requires_a_writable_explicit_connect_and_active_bootstrap() {
+    let temp = tempfile::tempdir().unwrap();
+    // Constructing AppState alone does not opt into official plugin installs.
+    let state = AppState::new(temp.path().into()).await.unwrap();
+    let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
+    let status = json!({"action":"status","id":"nova"});
+    let connect = json!({"action":"connect","id":"nova"});
+    assert_eq!(run(&tool, status.clone()).await["configured"], false);
+    assert_eq!(tool.classify(&connect), ToolClass::MUTATING_SERIAL);
+    let mut read_only = ctx();
+    read_only.plan_read_only = true;
+    assert!(tool.invoke(connect.clone(), read_only).await.is_err());
+    assert!(matches!(
+        tool.invoke(
+            json!({"action":"connect","id":"nova","url":"https://example.com"}),
+            ctx()
+        )
+        .await,
+        Err(ToolError::InvalidArguments(_))
+    ));
+    assert!(tool.invoke(connect, ctx()).await.is_err());
+    assert_eq!(run(&tool, status).await["configured"], false);
+    assert!(!temp.path().join("plugins/installed.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_nova_connect_uses_existing_custom_server_for_root_and_http() {
+    use actix_web::{test, web, App};
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::new(temp.path().into()).await.unwrap();
+    let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
+    let root = state.tools_for(ToolSurface::Root);
+    let (python, script) = echo_server();
+    let add =
+        json!({"action":"add","id":"nova","command":python,"args":["-c",script],"enabled":false});
+    assert_eq!(run(&tool, add).await["enabled"], false);
+    let status = json!({"action":"status","id":"nova"});
+    assert_eq!(run(&tool, status.clone()).await["enabled"], false);
+
+    let connect = json!({"action":"connect","id":"nova"});
+    // Even the bypass flag must not silently enable a disabled server.
+    let mut context = ToolExecutionContext::none("extension-test");
+    context.session_id = Some("extension-session");
+    context.bypass_permissions = true;
+    let call = ToolCall {
+        id: "extension-test".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "manage_mcp".into(),
+            arguments: connect.to_string(),
+        },
+    };
+    let result = root.execute_with_context_outcome(&call, context).await;
+    assert!(!matches!(result, Ok(ToolOutcome::Completed(ref r)) if r.success));
+    assert_eq!(run(&tool, status.clone()).await["enabled"], false);
+
+    let reply = run(&tool, connect).await;
+    assert_eq!(reply["tool_count"], 1, "{reply}");
+    let alias = reply["tools"][0].as_str().unwrap();
+    assert!(root.list_tools().iter().any(|t| t.function.name == alias));
+    run(&tool, json!({"action":"disconnect","id":"nova"})).await;
+    let app = test::init_service(App::new().app_data(web::Data::new(state)).route(
+        "/mcp/servers/{id}/connect",
+        web::post().to(crate::handlers::agent::mcp::connect_server),
+    ))
+    .await;
+    let request = test::TestRequest::post()
+        .uri("/mcp/servers/nova/connect")
+        .to_request();
+    let response: Value = test::call_and_read_body_json(&app, request).await;
+    assert_eq!(response["status"], "ready", "{response}");
+    assert_eq!(response["tool_count"], 1, "{response}");
+    assert_eq!(run(&tool, status).await["tools"], reply["tools"]);
+    assert!(!temp.path().join("plugins/installed.json").exists());
+    run(&tool, json!({"action":"remove","id":"nova"})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_publishes_live_aliases_retains_last_good_on_failure_and_removes() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::new(temp.path().into()).await.unwrap();
+    let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
+    let root = state.tools_for(ToolSurface::Root);
+    let (python, script) = echo_server();
     for bad in [
         json!({"action":"add","id":"demo","command":"unused","env":{"TOKEN":"canary"}}),
         json!({"action":"add","id":"demo","url":"https://example.invalid/?token=canary"}),

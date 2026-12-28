@@ -10,20 +10,29 @@ const batches = require('./dev-batch.cjs')
 const sha = /^[a-f0-9]{40}$/
 const positive = id => Number.isSafeInteger(id) && id > 0
 
-function protectedDev(read) {
-  const branch = read('branches/dev')
+function checkedTip(branch) {
   assert.equal(branch.name, 'dev')
   assert.equal(branch.protected, true)
   assert.match(branch.commit.sha, sha)
   return branch.commit.sha
 }
 
-function reviewState(number) {
+function protectedDev(read) {
+  return checkedTip(read('branches/dev'))
+}
+
+function queryReview(query, number) {
+  return JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', 'graphql',
+    '-f', 'query=' + query, '-F', 'number=' + number], { timeout: 30000, encoding: 'utf8' }))
+}
+
+function reviewState(number, actions, graphql) {
+  const classic = actions ? '' : 'branchProtectionRule { requiresStrictStatusChecks requiredStatusChecks { context app { databaseId } } }'
   const query = `query($number:Int!) {
     repository(owner:"bigduu", name:"Bamboo-agent") {
       ref(qualifiedName:"refs/heads/dev") {
         target { oid }
-        branchProtectionRule { requiresStrictStatusChecks requiredStatusChecks { context app { databaseId } } }
+        ${classic}
       }
       pullRequest(number:$number) {
         headRefOid
@@ -31,8 +40,7 @@ function reviewState(number) {
       }
     }
   }`
-  const response = JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', 'graphql',
-    '-f', 'query=' + query, '-F', 'number=' + number], { timeout: 30000, encoding: 'utf8' }))
+  const response = graphql(query, number)
   assert.ok(!response.errors?.length, 'Incomplete GitHub review state')
   return response.data.repository
 }
@@ -93,7 +101,10 @@ function assertQueueRules(read) {
     parameters.allowed_merge_methods[0] === 'merge'), 'Dev must require reviewed merge commits')
 }
 
-function verifyCandidate({ number, head, dev, admission = false }, { read = githubRead, log, review = reviewState } = {}) {
+function verifyCandidate({ number, head, dev, admission = false }, {
+  read = githubRead, log, actions = false, graphql = queryReview,
+  review = number => reviewState(number, actions, graphql),
+} = {}) {
   assert.ok(positive(number))
   assert.match(head, sha)
   assert.match(dev, sha)
@@ -118,7 +129,24 @@ function verifyCandidate({ number, head, dev, admission = false }, { read = gith
   }
   const { ref, pullRequest } = review(number)
   assert.equal(ref.target.oid, dev)
-  if (ref.branchProtectionRule !== null) {
+  if (actions) {
+    const branch = read('branches/dev')
+    assert.equal(checkedTip(branch), dev)
+    // The branch summary is required. A ruleset-only branch may omit its
+    // classic status policy, but malformed evidence must never mean absent.
+    const { protection } = branch
+    assert.ok(protection && typeof protection === 'object' && !Array.isArray(protection),
+      'Missing dev protection summary')
+    if (Object.hasOwn(protection, 'enabled')) assert.equal(protection.enabled, true)
+    if (Object.hasOwn(protection, 'required_status_checks')) {
+      const required = protection.required_status_checks
+      assert.ok(Array.isArray(required?.checks), 'Incomplete dev status checks')
+      for (const name of FEATURE_CHECKS.slice(1)) {
+        assert.ok(required.checks.some(c => c.context === name && c.app_id === 15368),
+          'Missing Actions check ' + name)
+      }
+    }
+  } else if (ref.branchProtectionRule !== null) {
     const rule = ref.branchProtectionRule
     assert.equal(rule.requiresStrictStatusChecks, true)
     for (const name of FEATURE_CHECKS.slice(1)) {

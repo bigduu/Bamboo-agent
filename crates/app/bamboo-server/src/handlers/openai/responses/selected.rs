@@ -3,10 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use actix_web::{
-    body::{EitherBody, MessageBody},
-    dev::{ServiceRequest, ServiceResponse},
-    http::{header, Method, StatusCode},
-    middleware::Next,
+    http::{header, StatusCode},
     web, Error, HttpRequest, HttpResponse,
 };
 use bamboo_engine::runtime::execution::visible_messages::SelectedRunOutputSnapshot;
@@ -33,7 +30,7 @@ use super::super::types::{
 };
 use super::{output::build_output_items, stream::events};
 
-fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
+pub(crate) fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
     let kind = match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
         StatusCode::FORBIDDEN => "permission_error",
@@ -51,16 +48,6 @@ pub(super) fn invalid_body() -> HttpResponse {
             Some("unsupported_bamboo_activation_body"),
             "Selected Responses completion requires model=bamboo-agent, empty input and optional empty tools and stream",
         ))
-}
-
-pub(crate) async fn selected_responses_access_errors<B: MessageBody + 'static>(
-    request: ServiceRequest,
-    next: Next<B>,
-) -> Result<ServiceResponse<EitherBody<B>>, Error> {
-    let selected = request.method() == Method::POST
-        && request.path() == "/openai/v1/responses"
-        && activation::completion_requested(request.request());
-    activation::format_selected_access_errors(request, next, selected, error_body).await
 }
 
 #[derive(Serialize)]
@@ -300,17 +287,11 @@ pub(super) async fn complete(
             .content_type("text/event-stream")
             .streaming(stream(observation, projection));
     }
-    let mut updates = Box::pin(observation.updates(false));
-    let result = updates
-        .next()
-        .await
-        .unwrap_or(Err(UNAVAILABLE))
-        .and_then(|snapshot| {
-            check_finish(&snapshot)?;
-            Ok(projection.completed(projection.output(visible_text(&snapshot)), &snapshot))
-        });
-    match result {
-        Ok(body) => response(&run, StatusCode::OK).json(body),
+    match observation.finished().await {
+        Ok(snapshot) => {
+            let output = projection.output(visible_text(&snapshot));
+            response(&run, StatusCode::OK).json(projection.completed(output, &snapshot))
+        }
         Err(error) => response(&run, error.status).json(error_body(
             error.status,
             Some(error.code),

@@ -171,7 +171,7 @@ impl RecordTime {
     }
 
     /// The earliest actionable timestamp (due, start, or reminder) — the sort
-    /// key for the by-time index and agenda views. `ends_at` alone never
+    /// key for the by-time index. `ends_at` alone never
     /// anchors: a record with only an end is not actionable by itself.
     pub fn anchor(&self) -> Option<DateTime<Utc>> {
         let mut anchor: Option<DateTime<Utc>> = None;
@@ -195,6 +195,9 @@ impl RecordTime {
 /// plan that survives sessions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RecordRelations {
+    /// The person or dependency the user is waiting on. Never a delivery target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -206,7 +209,10 @@ pub struct RecordRelations {
 
 impl RecordRelations {
     pub fn is_empty(&self) -> bool {
-        self.parent_id.is_none() && self.depends_on.is_empty() && self.related.is_empty()
+        self.waiting_for.is_none()
+            && self.parent_id.is_none()
+            && self.depends_on.is_empty()
+            && self.related.is_empty()
     }
 }
 
@@ -378,14 +384,22 @@ impl LedgerRecord {
         self.time.anchor()
     }
 
-    /// Whether the record is open work that is past its anchor time.
+    /// An early reminder is not a deadline. A reminder-only item falls back
+    /// to its next alert and becomes undated once all alerts have passed.
+    pub fn agenda_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.time.due_at.or(self.time.starts_at).or_else(|| {
+            self.time
+                .remind_at
+                .iter()
+                .copied()
+                .filter(|at| *at >= now)
+                .min()
+        })
+    }
+
+    /// Whether open work is past its deadline or start time.
     pub fn is_overdue_at(&self, now: DateTime<Utc>) -> bool {
-        !self.status.is_terminal()
-            && self
-                .time
-                .due_at
-                .or(self.time.starts_at)
-                .is_some_and(|at| at < now)
+        !self.status.is_terminal() && self.agenda_at(now).is_some_and(|at| at < now)
     }
 }
 

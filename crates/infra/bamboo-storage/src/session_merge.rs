@@ -2696,45 +2696,27 @@ impl LockedSessionStore {
         let _guard = self.acquire_lock(&session.id).await;
         let latest = self.storage.load_session(&session.id).await?;
 
-        // This context update belongs to the exact input, not the ordinary
-        // append-only runner snapshot. A durable typed turn is already proof
-        // of its first checkpoint: reconciling its lost ACK must not replay an
-        // old prompt over a subsequent committed prompt.
-        let input_prompt = match input.as_ref() {
-            Some((_, claim))
-                if !latest.as_ref().is_some_and(|durable| {
-                    durable.messages.iter().any(|message| {
-                        bamboo_domain::is_matching_session_message(message, &claim.claim.envelope)
-                    })
-                }) =>
-            {
-                claim
-                    .claim
-                    .envelope
-                    .root_chat_prompt()
-                    .map_err(std::io::Error::other)?
-                    .map(str::to_owned)
-            }
-            _ => None,
-        };
-
         if let Some(latest) = latest.as_ref() {
             merge_checkpoint_base(session, latest)?;
         }
+        let apply_chat = |session: &mut Session, durable: Option<&Session>| {
+            if let Some((_, claim)) = input.as_ref() {
+                apply_root_chat_input(
+                    session,
+                    durable,
+                    &claim.claim.envelope,
+                    self.root_actor_writer.is_some(),
+                )?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        apply_chat(session, latest.as_ref())?;
 
         // The merged session owns everything needed for publication. Release
         // the durable transcript before the writer loads its own snapshots.
         drop(latest);
         let mut retries = 0;
         let result = loop {
-            if let Some(prompt) = input_prompt.as_deref() {
-                session
-                    .messages
-                    .retain(|message| message.role != bamboo_domain::Role::System);
-                session
-                    .messages
-                    .insert(0, bamboo_domain::Message::system(prompt));
-            }
             let result = boxed_for_debug(|| {
                 self.save_session_rebasing_task_conflicts_with_input(
                     session,
@@ -2761,6 +2743,7 @@ impl LockedSessionStore {
                 break result;
             };
             reconcile_runtime_checkpoint(session, &durable)?;
+            apply_chat(session, Some(&durable))?;
             retries += 1;
         };
         if may_publish_runtime_result(&result) {
@@ -3823,6 +3806,58 @@ fn ensure_conversation_generation_is_current(
         })
 }
 
+// Only a newly admitted exact input can change either prompt. Recheck after
+// rebasing: a lost ACK for an older input must not replay its choices.
+fn apply_root_chat_input(
+    session: &mut Session,
+    durable: Option<&Session>,
+    envelope: &bamboo_domain::SessionMessageEnvelope,
+    has_root_writer: bool,
+) -> std::io::Result<()> {
+    let selection = envelope
+        .root_chat_delegation()
+        .map_err(std::io::Error::other)?;
+    let conflict = || {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            bamboo_domain::SessionAuthorityConflict("Root chat delegation context changed".into()),
+        )
+    };
+    if let Some(saved) = durable.filter(|saved| {
+        saved.messages.iter().any(|message| {
+            message.id == envelope.id.as_str()
+                && bamboo_domain::is_matching_session_message(message, envelope)
+        })
+    }) {
+        if selection.is_some()
+            && saved.root_orchestration_prompt_enabled()
+                != session.root_orchestration_prompt_enabled()
+        {
+            return Err(conflict());
+        }
+        return Ok(());
+    }
+    if let Some(enabled) = selection {
+        if !has_root_writer
+            || envelope.target_session_id != session.id
+            || !session.accepts_queued_root_delegation()
+            || !durable.is_some_and(Session::accepts_queued_root_delegation)
+        {
+            return Err(conflict());
+        }
+        session.set_root_orchestration_prompt_enabled(enabled);
+    }
+    if let Some(prompt) = envelope.root_chat_prompt().map_err(std::io::Error::other)? {
+        session
+            .messages
+            .retain(|message| message.role != bamboo_domain::Role::System);
+        session
+            .messages
+            .insert(0, bamboo_domain::Message::system(prompt));
+    }
+    Ok(())
+}
+
 /// A provider-bound ledger checkpoint must never silently substitute a newer or
 /// conflicting disk ledger after the request body was prepared. Reject it so
 /// the engine can roll back the in-memory candidate and retry from a fresh
@@ -4762,6 +4797,37 @@ mod tests {
     use crate::v2::{RuntimeTaskTransactionFault, SessionStoreV2};
     use bamboo_domain::{session::types::Session, PermissionMode};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn root_chat_delegation_ignores_a_lost_ack_after_a_newer_choice() {
+        use bamboo_domain::{SessionMessageBody, SessionMessageEnvelope};
+        let original = Session::new("root", "model");
+        let mut turn = SessionMessageEnvelope::user_input("root", "first");
+        let SessionMessageBody::Content(content) = &mut turn.body else {
+            unreachable!()
+        };
+        content.root_orchestration_prompt = Some(true);
+        let turn = turn.with_root_chat_prompt("System one".into()).unwrap();
+        let mut runner = original.clone();
+        runner.add_message(turn.to_provider_message().unwrap());
+        assert!(apply_root_chat_input(&mut runner, Some(&original), &turn, false).is_err());
+        assert!(!runner.root_orchestration_prompt_enabled());
+        apply_root_chat_input(&mut runner, Some(&original), &turn, true).unwrap();
+        assert!(runner.root_orchestration_prompt_enabled());
+        assert_eq!(runner.messages[0].content, "System one");
+        let mut newer = runner.clone();
+        newer.set_root_orchestration_prompt_enabled(false);
+        newer.messages[0] = bamboo_domain::Message::system("System two");
+        newer.set_task_list_version_meta("2");
+        adopt_durable_task_control_plane(&mut runner, &newer);
+        assert!(runner.root_orchestration_prompt_enabled());
+        assert_eq!(runner.task_list_version_meta().as_deref(), Some("2"));
+        assert!(apply_root_chat_input(&mut runner, Some(&newer), &turn, true).is_err());
+        let mut ack = newer.clone();
+        apply_root_chat_input(&mut ack, Some(&newer), &turn, true).unwrap();
+        assert!(!ack.root_orchestration_prompt_enabled());
+        assert_eq!(ack.messages[0].content, "System two");
+    }
 
     #[test]
     fn root_publication_requires_one_owner_checked_committed_snapshot() {

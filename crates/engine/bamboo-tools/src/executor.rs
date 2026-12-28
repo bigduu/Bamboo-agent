@@ -18,6 +18,7 @@ enum PermissionPass {
 }
 
 use crate::guide::{context::GuideBuildContext, EnhancedPromptBuilder, ToolGuide};
+use crate::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use crate::permission::{check_permissions, PermissionChecker, PermissionError};
 use crate::tools::{
     EditTool, ExecCommandTool, ExitPlanModeTool, GetFileInfoTool, GlobTool, GrepTool,
@@ -46,22 +47,42 @@ fn preview_for_log(value: &str, max_chars: usize) -> String {
     preview.replace('\n', "\\n").replace('\r', "\\r")
 }
 
+/// Repaired JSON warnings contain the input twice, in the raw preview and
+/// in the repair detail. Keep both out of every executor's logs.
+pub fn private_tool_arguments(name: &str) -> bool {
+    // The legacy alias table maps spawn_session to SubAgent. Preserve the
+    // actual executor spelling even when it carries a provider namespace.
+    let name = name.rsplit("::").next().unwrap_or(name).trim();
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "browser"
+            | "browser_eval"
+            | "session_message"
+            | "session_coordination"
+            | "session_loop"
+            | "spawn_session"
+            | "spawnsession"
+            | "personal_ledger"
+            | "personal_followup"
+            | "ledger"
+            | "work_overview"
+            | "work_search"
+            | "work_inspect"
+            | "work_changes"
+            | "work_update"
+            | "work_dispatch"
+            | "work_review"
+            | "project_manager_work"
+            | "work_project_manager"
+    )
+}
+
 fn parse_warning_log_details<'a>(
     execution_name: &str,
     args_raw: &str,
     warning: &'a str,
 ) -> (String, &'a str) {
-    let canonical = canonical_tool_name(execution_name);
-    if [
-        "browser",
-        "browser_eval",
-        "session_message",
-        "session_coordination",
-        "session_loop",
-    ]
-    .iter()
-    .any(|name| canonical.eq_ignore_ascii_case(name))
-    {
+    if private_tool_arguments(execution_name) {
         // A repaired JSON warning embeds its own preview, so both strings
         // must be hidden for private browser input, peer text, or loop prompts.
         ("[redacted]".to_string(), "[redacted]")
@@ -92,7 +113,12 @@ fn approval_permission_description(
     args: &serde_json::Value,
     permission_type: crate::permission::PermissionType,
 ) -> &'static str {
-    if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
+    if canonical_tool_name(tool_name) == "personal_followup"
+        && args["action"] == "propose"
+        && permission_type == crate::permission::PermissionType::WriteFile
+    {
+        "save a follow-up proposal for the user to review"
+    } else if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
         && args.get("action").and_then(serde_json::Value::as_str) == Some("cancel")
         && permission_type == crate::permission::PermissionType::ExecuteCommand
     {
@@ -105,6 +131,9 @@ fn approval_permission_description(
 }
 
 fn approval_parameters_for_display(tool_name: &str, args: &serde_json::Value) -> serde_json::Value {
+    if canonical_tool_name(tool_name) == "personal_followup" {
+        return bamboo_agent_core::tools::tool_start_arguments_for_display(tool_name, args);
+    }
     if ["session_message", "session_coordination", "session_loop"]
         .iter()
         .any(|name| canonical_tool_name(tool_name).eq_ignore_ascii_case(name))
@@ -749,6 +778,8 @@ impl BuiltinToolExecutor {
         if ctx.plan_read_only
             && (!crate::orchestrator::plan_mode_allows_tool(&tool_name)
                 || (tool_name == "session_message" && action != Some("list_targets"))
+                || (tool_name == "personal_ledger" && action != Some("agenda"))
+                || (tool_name == "personal_followup" && action != Some("list"))
                 || (tool_name == "session_coordination" && action != Some("list_running")))
         {
             return Err(ToolError::Execution(format!(
@@ -1081,8 +1112,9 @@ impl BuiltinToolExecutor {
                         display_request.matched_rule = None;
                         display_request.suggested_matchers.clear();
                         if browser_eval {
-                            display_request.operation_summary =
-                                "Execute browser page JavaScript".to_string();
+                            display_request.operation_summary = format!(
+                                "Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}"
+                            );
                         }
                     }
                     let approved = proxy
@@ -1119,16 +1151,20 @@ impl BuiltinToolExecutor {
                         })
                         .await;
 
-                    let question = format!(
+                    let mut question = format!(
                         "**Permission required**\n\nThe `{}` tool needs approval to {} on:\n\n`{}`",
                         approval_tool_name_for_display(&tool_name),
                         approval_permission_description(&tool_name, &args, permission_type),
                         approval_display_resource
                     );
-                    if let Some(config) = config {
-                        config.register_pending_request(request.clone());
+                    if browser_eval
+                        || (permission_type == crate::permission::PermissionType::HttpRequest
+                            && canonical_tool_name(&tool_name).eq_ignore_ascii_case("browser"))
+                    {
+                        question.push_str("\n\n");
+                        question.push_str(BROWSER_PAGE_TRAFFIC_NOTICE);
                     }
-                    let payload = serde_json::json!({
+                    let mut payload = serde_json::json!({
                         "status": "awaiting_permission_approval",
                         "question": question,
                         "permission_type": permission_type,
@@ -1137,6 +1173,12 @@ impl BuiltinToolExecutor {
                         "allow_custom": false,
                         "permission_request": request,
                     });
+                    if let Some(config) = config {
+                        if config.approval_deadlines_enabled() {
+                            payload["approval_started_at"] = serde_json::json!(chrono::Utc::now());
+                        }
+                        config.register_pending_request(request.clone());
+                    }
                     return Ok(Some(ToolOutcome::Completed(ToolResult {
                         success: true,
                         result: payload.to_string(),
@@ -1785,8 +1827,29 @@ mod tests {
     }
 
     #[test]
+    fn personal_followup_approval_describes_only_a_proposal_and_omits_the_goal() {
+        let args = serde_json::json!({
+            "action":"propose", "goal":"private", "source":{"kind":"ticket","ticket_id":"private"}
+        });
+        assert_eq!(
+            approval_parameters_for_display("personal_followup", &args),
+            serde_json::json!({"action":"propose"})
+        );
+        assert!(approval_permission_description(
+            "personal_followup",
+            &args,
+            crate::permission::PermissionType::WriteFile
+        )
+        .contains("proposal"));
+        assert_eq!(args["goal"], "private");
+    }
+
+    #[test]
     fn malformed_private_arguments_redact_both_log_previews() {
         for (tool_name, raw) in [
+            ("default::spawn_session", r#"{"message":"private dispatch"#),
+            ("host::PERSONAL_LEDGER", r#"{"title":"private follow-up"#),
+            ("host::PERSONAL_FOLLOWUP", r#"{"goal":"private errand"#),
             (
                 "browser",
                 r#"{"action":"type","text":"private browser input"#,
@@ -3297,6 +3360,10 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         assert_eq!(payload["status"], "awaiting_permission_approval");
         assert_eq!(payload["resource"], "Execute browser page JavaScript");
+        assert!(payload["question"]
+            .as_str()
+            .unwrap()
+            .contains("Pages can send data to other sites"));
         assert_eq!(payload["permission_request"]["resource"], private_resource);
         for secret in ["private-source", "private-query", &private_resource] {
             assert!(!payload["question"].as_str().unwrap().contains(secret));
@@ -3330,7 +3397,7 @@ mod tests {
         assert_eq!(display_request.resource, "[redacted]");
         assert_eq!(
             display_request.operation_summary,
-            "Execute browser page JavaScript"
+            format!("Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}")
         );
         assert!(display_request.suggested_matchers.is_empty());
         for secret in ["private-source", "private-query", &private_resource] {
@@ -4193,6 +4260,10 @@ mod tests {
         let request = &payload["permission_request"];
         assert_eq!(request["request_id"], call.id);
         assert_eq!(request["session_id"], "s-interactive");
+        assert!(
+            payload.get("approval_started_at").is_none(),
+            "standalone SDKs have no timeout worker"
+        );
         assert_eq!(request["workspace_path"], "/workspace/project");
         assert_eq!(request["reason_code"], "configured_always_ask");
         assert_eq!(
@@ -6605,6 +6676,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("ordinary-ask.txt");
             let config = Arc::new(crate::permission::PermissionConfig::new());
+            config.enable_approval_deadlines();
             config.set_ask_rules([format!("Write({})", path.display())]);
             let executor = BuiltinToolExecutor::new_with_permissions(Arc::new(
                 crate::permission::ConfigPermissionChecker::new(config.clone()),
@@ -6628,6 +6700,12 @@ mod tests {
                 result.display_preference.as_deref(),
                 Some("request_permissions")
             );
+            let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            assert!(payload["approval_started_at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .is_ok());
             assert!(config.pending_request("ordinary-ask", &call.id).is_some());
             assert!(matches!(
                 rx.try_recv().unwrap(),

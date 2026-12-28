@@ -18,6 +18,7 @@ pub mod memory;
 pub mod notify;
 pub mod overlay_executor;
 pub mod parent_request_reply;
+pub mod personal;
 pub mod project_tools;
 pub mod registry_keys;
 pub mod scoped_session_messaging;

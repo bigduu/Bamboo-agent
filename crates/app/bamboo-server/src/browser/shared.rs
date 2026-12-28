@@ -65,11 +65,13 @@ pub(super) fn valid_handshake(
             .is_some_and(valid_handle)
         && value.get("scope_count").and_then(Value::as_u64) == Some(0)
         && value.get("profile_modes")
-            == Some(&if ephemeral_clean {
-                json!(["clean"])
-            } else {
-                json!(["shared", "clean"])
-            })
+            == Some(
+                &if ephemeral_clean || value.get("instance") == Some(&json!("isolated")) {
+                    json!(["clean"])
+                } else {
+                    json!(["shared", "clean"])
+                },
+            )
         && (!ephemeral_clean
             || value.get("storage_boundary")
                 == Some(&json!({"provider":"ephemeral_clean_v1","persistent":false})))
@@ -94,6 +96,13 @@ fn production_readiness_requires_exact_bounded_storage_capability() {
         "image_bytes":536_870_912,"quota_bytes":402_653_184,"native_root_tracking":1,
         "native_group":"host_inherited_v1"});
     assert!(valid_handshake(&value, Some(&generation), true, false));
+    let mut isolated = value.clone();
+    isolated["instance"] = json!("isolated");
+    assert!(!valid_handshake(&isolated, Some(&generation), true, false));
+    isolated["profile_modes"] = json!(["clean"]);
+    assert!(valid_handshake(&isolated, Some(&generation), true, false));
+    isolated["storage_boundary"] = Value::Null;
+    assert!(!valid_handshake(&isolated, Some(&generation), true, false));
     value["storage_boundary"]["quota_bytes"] = json!(402_653_185);
     assert!(!valid_handshake(&value, Some(&generation), true, false));
     value["storage_boundary"]["quota_bytes"] = json!(402_653_184);
@@ -170,19 +179,23 @@ impl SharedRuntime {
         root: &std::path::Path,
         lifecycle: &BrowserLifecycle,
         mode: BrowserProfileMode,
+        isolated: bool,
     ) -> Result<Arc<Self>, BrowserError> {
         // Temporary clean contexts never open or import the durable account.
         // Chat leases still fence canonical deletion/reset; the physical host
         // retains the dev temporary-directory/reaper ownership path.
         let (lease, clean_recovery) = if lifecycle.ephemeral_clean {
             (None, false)
+        } else if isolated {
+            // No secondary recovery volume for this already separate writer.
+            (Some(profile::acquire_recoverable_shared(root)?), false)
         } else if lifecycle.bounded_storage {
             let (lease, recovery) = profile::acquire_bounded(root, mode)?;
             (Some(lease), recovery)
         } else {
             (Some(profile::acquire_shared(root)?), false)
         };
-        let core = BrowserSession::spawn_protocol(lease, lifecycle, true).await?;
+        let core = BrowserSession::spawn_protocol(lease, lifecycle, true, isolated).await?;
         let generation = core
             .handshake_generation
             .lock()
@@ -514,7 +527,7 @@ pub(super) struct SharedChat {
     runtime: Arc<SharedRuntime>,
     owner: Owner,
     mode: BrowserProfileMode,
-    lease: Mutex<Option<profile::ChatLease>>,
+    lease: Mutex<Option<Arc<profile::ChatLease>>>,
     alive: AtomicBool,
     closed: AtomicBool,
     closing: AsyncMutex<()>,
@@ -727,6 +740,9 @@ pub(super) struct SharedManager {
     // This lock serializes physical startup/final close, not chat commands.
     runtime: AsyncMutex<Option<Arc<SharedRuntime>>>,
     chats: Mutex<HashMap<String, Arc<SharedChat>>>,
+    // Both destinations in one Host must exclude foreign deletion/reset.
+    // No page, process, storage or routing state is shared by this lease.
+    leases: Mutex<HashMap<String, Weak<profile::ChatLease>>>,
 }
 
 impl SharedManager {
@@ -816,6 +832,32 @@ impl SharedManager {
         id: &str,
         requested: Option<BrowserProfileMode>,
     ) -> Result<Value, BrowserError> {
+        self.open_scope(root, lifecycle, id, requested, None).await
+    }
+
+    pub(super) fn lease(
+        &self,
+        root: &std::path::Path,
+        id: &str,
+    ) -> Result<Arc<profile::ChatLease>, BrowserError> {
+        let mut leases = self.leases.lock().unwrap();
+        if let Some(lease) = leases.get(id).and_then(Weak::upgrade) {
+            return Ok(lease);
+        }
+        leases.retain(|_, lease| lease.strong_count() > 0);
+        let lease = Arc::new(profile::acquire_chat(root, id)?);
+        leases.insert(id.into(), Arc::downgrade(&lease));
+        Ok(lease)
+    }
+
+    pub(super) async fn open_scope(
+        self: &Arc<Self>,
+        root: &std::path::Path,
+        lifecycle: &BrowserLifecycle,
+        id: &str,
+        requested: Option<BrowserProfileMode>,
+        isolated_lease: Option<Arc<profile::ChatLease>>,
+    ) -> Result<Value, BrowserError> {
         let existing = self.chats.lock().unwrap().get(id).cloned();
         if let Some(chat) = existing {
             if chat.alive.load(Ordering::Acquire) && chat.runtime.alive() {
@@ -835,7 +877,11 @@ impl SharedManager {
         }
         let mode = lifecycle.new_profile_mode(requested)?;
         lifecycle.ensure_writer_admission()?;
-        let lease = profile::acquire_chat(root, id)?;
+        let isolated = isolated_lease.is_some();
+        let lease = match isolated_lease {
+            Some(lease) => lease,
+            None => self.lease(root, id)?,
+        };
         let mut runtime = self.runtime.lock().await;
         lifecycle.ensure_writer_admission()?;
         if let Some(old) = runtime.as_ref() {
@@ -845,7 +891,7 @@ impl SharedManager {
             }
         }
         if runtime.is_none() {
-            *runtime = Some(SharedRuntime::spawn(root, lifecycle, mode).await?);
+            *runtime = Some(SharedRuntime::spawn(root, lifecycle, mode, isolated).await?);
         }
         let owned = runtime.as_ref().unwrap().clone();
         // Never let another chat inherit the recovery host as its account.

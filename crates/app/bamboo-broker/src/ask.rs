@@ -4,7 +4,6 @@
 //! answer, regardless of where `target` physically runs.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -17,35 +16,43 @@ use tokio::time::Instant;
 use crate::client::BrokerClient;
 use crate::error::{BrokerError, BrokerResult};
 use crate::mux::MultiplexedClient;
+use crate::BrokerTarget;
 
 const MAX_ACTIVE_CALLER_ROUTES: usize = 4096;
 
-#[derive(Eq, PartialEq)]
+// The broker installs exactly one subscriber per mailbox. A trust change
+// cannot create another subscription until all outstanding replies drain.
+#[derive(Eq, Hash, PartialEq)]
 struct CallerRouteKey {
     endpoint: String,
     session_id: String,
+}
+
+#[derive(PartialEq)]
+struct CallerIdentity {
     role: Option<String>,
     credential_digest: [u8; 32],
+    trust_id: Option<[u8; 32]>,
 }
 
-impl Hash for CallerRouteKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.endpoint.hash(state);
-        self.session_id.hash(state);
-        self.role.hash(state);
-        self.credential_digest.hash(state);
-    }
+#[derive(Default)]
+struct CallerRoute {
+    current: Mutex<Weak<ActiveCaller>>,
+    subscription: Arc<Mutex<()>>,
 }
 
-type CallerRoute = Mutex<Weak<MultiplexedClient>>;
+struct ActiveCaller {
+    mux: MultiplexedClient,
+    identity: CallerIdentity,
+    // Released after the last Ask finishes, times out or is cancelled.
+    _subscription: tokio::sync::OwnedMutexGuard<()>,
+}
 
-fn caller_route(endpoint: &str, me: &AgentRef, token: &str) -> BrokerResult<Arc<CallerRoute>> {
+fn caller_route(endpoint: &str, me: &AgentRef) -> BrokerResult<Arc<CallerRoute>> {
     static ROUTES: OnceLock<StdMutex<HashMap<CallerRouteKey, Arc<CallerRoute>>>> = OnceLock::new();
     let key = CallerRouteKey {
         endpoint: endpoint.to_owned(),
         session_id: me.session_id.clone(),
-        role: me.role.clone(),
-        credential_digest: Sha256::digest(token.as_bytes()).into(),
     };
     let mut routes = ROUTES
         .get_or_init(|| StdMutex::new(HashMap::new()))
@@ -54,6 +61,7 @@ fn caller_route(endpoint: &str, me: &AgentRef, token: &str) -> BrokerResult<Arc<
     routes.retain(|_, route| {
         Arc::strong_count(route) > 1
             || route
+                .current
                 .try_lock()
                 .map(|current| current.upgrade().is_some())
                 .unwrap_or(true)
@@ -66,26 +74,42 @@ fn caller_route(endpoint: &str, me: &AgentRef, token: &str) -> BrokerResult<Arc<
             "too many active broker caller routes".into(),
         ));
     }
-    let route = Arc::new(Mutex::new(Weak::new()));
+    let route = Arc::new(CallerRoute::default());
     routes.insert(key, Arc::clone(&route));
     Ok(route)
 }
 
 async fn shared_caller_mux(
-    endpoint: &str,
+    broker: BrokerTarget<'_>,
     me: &AgentRef,
     token: &str,
-) -> BrokerResult<Arc<MultiplexedClient>> {
-    let route = caller_route(endpoint, me, token)?;
-    let mut current = route.lock().await;
-    if let Some(mux) = current.upgrade().filter(|mux| mux.reader_alive()) {
-        return Ok(mux);
+) -> BrokerResult<Arc<ActiveCaller>> {
+    let (tls, trust_id) = broker.trust().await?.unzip();
+    let identity = CallerIdentity {
+        role: me.role.clone(),
+        credential_digest: Sha256::digest(token.as_bytes()).into(),
+        trust_id,
+    };
+    let route = caller_route(broker.endpoint, me)?;
+    let mut current = route.current.lock().await;
+    if let Some(active) = current.upgrade() {
+        if active.identity == identity && active.mux.reader_alive() {
+            return Ok(active);
+        }
     }
-    let mut client = BrokerClient::connect(endpoint, me.clone(), token).await?;
+    // Authenticate before waiting so invalid roots cannot block on an
+    // unrelated pending reply. Both operations share the Ask deadline.
+    let mut client =
+        BrokerClient::connect_with_tls(broker.endpoint, me.clone(), token, tls).await?;
+    let subscription = route.subscription.clone().lock_owned().await;
     client.subscribe().await?;
-    let mux = Arc::new(client.into_multiplexed(me.clone()));
-    *current = Arc::downgrade(&mux);
-    Ok(mux)
+    let active = Arc::new(ActiveCaller {
+        mux: client.into_multiplexed(me.clone()),
+        identity,
+        _subscription: subscription,
+    });
+    *current = Arc::downgrade(&active);
+    Ok(active)
 }
 
 /// Connect as `me`, ask `target` a `question` in `mode`, and return the answer.
@@ -100,19 +124,36 @@ pub async fn ask_agent(
     mode: AskMode,
     timeout: Duration,
 ) -> BrokerResult<String> {
-    let deadline = Instant::now() + timeout;
-    let mux = tokio::time::timeout_at(deadline, shared_caller_mux(endpoint, &me, token))
+    BrokerTarget::new(endpoint, None)
+        .ask_agent(me, token, target, question, mode, timeout)
         .await
-        .map_err(|_| {
-            BrokerError::Transport(format!("ask to '{target}' timed out after {timeout:?}"))
-        })??;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(BrokerError::Transport(format!(
-            "ask to '{target}' timed out after {timeout:?}"
-        )));
+}
+
+impl BrokerTarget<'_> {
+    /// Ask using a reply route scoped to both caller credentials and the exact roots.
+    pub async fn ask_agent(
+        self,
+        me: AgentRef,
+        token: &str,
+        target: &str,
+        question: &str,
+        mode: AskMode,
+        timeout: Duration,
+    ) -> BrokerResult<String> {
+        let deadline = Instant::now() + timeout;
+        let caller = tokio::time::timeout_at(deadline, shared_caller_mux(self, &me, token))
+            .await
+            .map_err(|_| {
+                BrokerError::Transport(format!("ask to '{target}' timed out after {timeout:?}"))
+            })??;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BrokerError::Transport(format!(
+                "ask to '{target}' timed out after {timeout:?}"
+            )));
+        }
+        caller.mux.ask(target, question, mode, remaining).await
     }
-    mux.ask(target, question, mode, remaining).await
 }
 
 /// Ask over an already-connected, already-subscribed client — so an orchestrator

@@ -608,6 +608,176 @@ fn coordination_schema() -> ToolSchema {
     coordination
 }
 
+fn assert_sticky_root_wire(
+    rows: &[Value],
+    event: &bamboo_domain::ModelContextEvent,
+    expected_policy: &mut Option<String>,
+    resumed: bool,
+    native: Option<&Value>,
+) {
+    let stamp = format!("event_id: {}\nprefix_epoch: {}\n", event.id, event.epoch);
+    assert!(event.rendered_text.contains(&stamp));
+    let policy = event.rendered_text.replacen(&stamp, "", 1);
+    let expected = expected_policy.get_or_insert_with(|| policy.clone());
+    assert_eq!(expected.as_str(), policy.as_str());
+
+    let users: Vec<_> = rows
+        .iter()
+        .filter(|row| row["role"] == "user")
+        .filter_map(|row| row["content"].as_str())
+        .collect();
+    let matches = users.iter().filter(|&&text| text == policy.as_str());
+    assert_eq!(matches.count(), 1);
+    assert!(users.contains(&"Start"));
+    assert!(!users.contains(&event.rendered_text.as_str()));
+    assert!(rows.iter().all(|row| !matches!(
+        row["type"].as_str(),
+        Some("tool_search_call" | "tool_search_output")
+    )));
+    if resumed {
+        assert!(users.contains(&"Continue"));
+        let assistants: Vec<_> = rows
+            .iter()
+            .filter(|row| row["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 1);
+        let reasoning: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "reasoning")
+            .collect();
+        if let Some(output) = native {
+            assert_eq!(reasoning, [&output[0]]);
+            assert_eq!(assistants[0], &output[3]);
+        } else {
+            assert!(reasoning.is_empty());
+            assert_eq!(assistants[0]["content"], "Done");
+        }
+    }
+}
+
+#[tokio::test]
+async fn selected_root_prefix_on_sticky_openai_wires_preserves_native_replay_boundaries() {
+    use bamboo_domain::{CapabilityLoadingMode, ContextBlockType};
+    use wiremock::matchers::path;
+
+    let _env_lock = crate::runtime::tests::isolate_prompt_safe_env_cache().await;
+    // A completed server search gives the Responses parser an atomic native group.
+    // Sticky fallback must replay its answer without reintroducing search tools.
+    let output = json!([
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"fixture"},
+        {"type":"tool_search_call","id":"tsc_1","execution":"server","call_id":"search_1",
+            "status":"completed","arguments":{"query":"files"}},
+        {"type":"tool_search_output","id":"tso_1","execution":"server","call_id":"search_1",
+            "status":"completed","tools":[]},
+        {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"Done","annotations":[]}]}
+    ]);
+    let completed = json!({"type":"response.completed","response":{"output":output}});
+    let chat = json!({
+        "id":"mock","object":"chat.completion.chunk","created":0,"model":MODEL,
+        "choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]
+    });
+    let mut expected_policy = None;
+    for (endpoint, field, stream) in [
+        (
+            "/chat/completions",
+            "messages",
+            format!("data: {chat}\n\ndata: [DONE]\n\n"),
+        ),
+        (
+            "/responses",
+            "input",
+            format!("event: response.completed\ndata: {completed}\n\n"),
+        ),
+    ] {
+        let responses = field == "input";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let provider: Arc<dyn LLMProvider> = Arc::new(
+            OpenAIProvider::new("fixture")
+                .with_base_url(server.uri())
+                .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+                .with_responses_only_models(if responses {
+                    vec![MODEL.into()]
+                } else {
+                    vec![]
+                }),
+        );
+        assert_eq!(
+            provider.capability_loading_mode(MODEL, None).await,
+            CapabilityLoadingMode::StickyFallback
+        );
+        assert_eq!(provider.native_transcript_protocol(MODEL), None);
+        let mut root = Session::new("selected", MODEL);
+        root.set_root_orchestration_prompt_enabled(true);
+        root.add_message(Message::user("Start"));
+        let tools = [schema("Read"), schema("session_loop")];
+        let mut events = Vec::new();
+        for (step, count) in [2, 2, 1, 2].into_iter().enumerate() {
+            let round = run_round_for_model(
+                &mut root,
+                &provider,
+                &tools[..count],
+                None,
+                MODEL,
+                Some("openai"),
+            )
+            .await
+            .unwrap();
+            assert!(round.terminal_validation_error.is_none());
+            let event = root
+                .model_context_state
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .find(|event| event.block_type == ContextBlockType::RootOrchestration)
+                .unwrap()
+                .clone();
+            events.push(event);
+            if step == 0 {
+                let reply = round.stream_output;
+                assert_eq!(reply.content, "Done");
+                let assistant = Message::assistant(reply.content, None);
+                let anchor = assistant.id.clone();
+                root.add_message(assistant);
+                if responses {
+                    assert_eq!(reply.provider_transcript_items.len(), 4);
+                    root.append_provider_transcript_group(
+                        anchor,
+                        None,
+                        reply.provider_transcript_items,
+                    )
+                    .unwrap();
+                }
+                root.add_message(Message::user("Continue"));
+            }
+        }
+        assert_eq!(events[0], events[1]);
+        assert!(events[1].epoch < events[2].epoch && events[2].epoch < events[3].epoch);
+        let bodies = capture(&server).await;
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[0]["tools"], bodies[3]["tools"]);
+        assert_ne!(bodies[1]["tools"], bodies[2]["tools"]);
+        for (step, (body, event)) in bodies.iter().zip(&events).enumerate() {
+            // The first tool change invalidates native replay. Returning to the
+            // original surface must not bring back the former epoch's items.
+            assert_sticky_root_wire(
+                body[field].as_array().unwrap(),
+                event,
+                &mut expected_policy,
+                step > 0,
+                (responses && step == 1).then_some(&output),
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn chat_siblings_share_catalog_guidance_before_their_first_distinct_event() {
     use bamboo_agent_core::tools::Tool;
@@ -738,8 +908,19 @@ async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_
         .to_string()
         .contains("Call `discover_capabilities` by itself"));
     let text = messages[guide_index]["content"].as_str().unwrap();
-    assert!(text.len() < 750);
+    assert!(
+        text.len() <= 650,
+        "directory guide was {} bytes",
+        text.len()
+    );
+    let lookup = text.find("action=list_running").unwrap();
+    let discovery = text.find("Call `discover_capabilities`").unwrap();
+    assert!(lookup < discovery, "state the use case before discovery");
     for required in [
+        "polling",
+        "Keyed handoffs",
+        "query=session_coordination",
+        "can_send=true",
         "action=list_running",
         "action=send",
         "same operation ID and arguments",
@@ -758,6 +939,55 @@ async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_
         .messages
         .iter()
         .any(|message| message.content.contains(COORDINATION_GUIDANCE_TITLE)));
+}
+
+#[test]
+fn directory_guide_does_not_promote_peer_sends_in_plan_mode() {
+    use crate::runtime::runner::session_setup::prompt_envelope::build_session_coordination_context_block;
+    use bamboo_domain::{CapabilityLoadingMode, PermissionMode};
+
+    let session = Session::new("parent", "model");
+    let catalog = [coordination_schema()];
+    let discovery = [schema("discover_capabilities")];
+    let deferred = build_session_coordination_context_block(
+        &session,
+        &catalog,
+        &discovery,
+        CapabilityLoadingMode::StickyFallback,
+        PermissionMode::Plan,
+    )
+    .expect("read-only directory discovery");
+    assert!(deferred.content.contains("query=session_coordination"));
+    assert!(!deferred.content.contains("action=send"));
+    assert!(build_session_coordination_context_block(
+        &session,
+        &catalog,
+        &[],
+        CapabilityLoadingMode::StickyFallback,
+        PermissionMode::Plan,
+    )
+    .is_none());
+    for mode in [
+        CapabilityLoadingMode::Progressive,
+        CapabilityLoadingMode::StickyFallback,
+    ] {
+        let block = build_session_coordination_context_block(
+            &session,
+            &catalog,
+            &catalog,
+            mode,
+            PermissionMode::Plan,
+        )
+        .expect("read-only directory access");
+        let body = block.content;
+        assert!(body.contains("action=list_running") && body.contains("Keyed handoffs"));
+        assert!(!body.contains("action=send"));
+        assert!(body.contains("your own instructions and permissions"));
+        assert_eq!(
+            body.contains("native discovery"),
+            mode == CapabilityLoadingMode::Progressive
+        );
+    }
 }
 
 #[tokio::test]
@@ -1703,6 +1933,7 @@ async fn rejected_round_cap_summary_clears_responses_id_before_resume() {
             standalone_discovery: false,
             round_cap_summary: true,
             private_delivery_reply: false,
+            child_batch_wait: false,
             immediate_update: None,
             desktop: None,
         }),
@@ -1735,16 +1966,148 @@ async fn rejected_round_cap_summary_clears_responses_id_before_resume() {
 }
 
 #[tokio::test]
+async fn task_capabilities_preserve_history_and_pending_outcomes_without_chat() {
+    for responses in [false, true] {
+        check_task_prefix(responses).await;
+    }
+}
+
+async fn check_task_prefix(responses: bool) {
+    use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+
+    let (server, provider, chat) = prefix_fixture(responses).await;
+    let mut catalog = vec![schema("Task"), chat];
+    let mut session = Session::new("task-prefix", MODEL);
+    session.add_message(Message::user("First request"));
+    for round in 0..6 {
+        if (1..=3).contains(&round) {
+            let id = format!("plan-{round}");
+            session.add_message(Message::assistant(
+                "",
+                Some(vec![ToolCall {
+                    id: id.clone(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: "Task".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+            ));
+            session.add_message(Message::tool_result_with_status(
+                id,
+                format!("saved plan {round}"),
+                true,
+            ));
+            let now = chrono::Utc::now();
+            session.set_task_list(TaskList {
+                session_id: session.id.clone(),
+                title: "Checks".into(),
+                created_at: now,
+                updated_at: now,
+                items: (1..=2)
+                    .map(|step| TaskItem {
+                        id: format!("step-{step}"),
+                        description: format!("check {step}"),
+                        status: if step < round {
+                            TaskItemStatus::Completed
+                        } else {
+                            TaskItemStatus::Pending
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            session.set_task_list_version_meta(round.to_string());
+        } else if round == 4 {
+            session.add_message(Message::assistant("Complete", None));
+            session.add_message(Message::user("Next request"));
+        } else if round == 5 {
+            // A Worker can finish after chat was withdrawn. Keep its input
+            // last even if only Task is still available to the parent.
+            catalog.truncate(1);
+            session.add_message(Message::assistant("Before wake", None));
+            for outcome in ["West finished", "East finished"] {
+                let mut notice = Message::user(outcome);
+                notice.metadata = Some(json!({
+                    "runtime_kind":"child_completion_resume", "hidden_from_ui":true,
+                }));
+                session.add_message(notice);
+            }
+        }
+        assert!(run_round_for_model(
+            &mut session,
+            &provider,
+            &catalog,
+            None,
+            MODEL,
+            Some("openai")
+        )
+        .await
+        .is_err());
+    }
+    let requests = capture(&server).await;
+    assert_eq!(requests.len(), 6);
+    let title = "Current Session capabilities: ";
+    let key = if responses { "input" } else { "messages" };
+    let mut prior = &[][..];
+    for (round, request) in requests.iter().enumerate() {
+        assert_eq!(request.to_string().matches(title).count(), 1);
+        let messages = request[key].as_array().unwrap();
+        let index = |needle: &str| {
+            messages
+                .iter()
+                .position(|m| m.to_string().contains(needle))
+                .unwrap()
+        };
+        let routes = index(title);
+        if round == 5 {
+            assert!(!tool_names(request).contains(&"SubAgent"));
+            assert!(messages[routes].to_string().contains("expected_version"));
+            assert!(index("Before wake") < routes);
+            assert!(routes < index("West finished"));
+            assert!(routes < index("East finished"));
+            continue;
+        }
+        assert_eq!(request["tools"], requests[0]["tools"]);
+        if round == 0 {
+            assert!(routes < index("First request"));
+            continue;
+        }
+        let end = if round == 4 {
+            index("Next request")
+        } else {
+            index(&format!("saved plan {round}"))
+        };
+        assert!(
+            routes > end,
+            "Task revision must not precede shared history"
+        );
+        let content = &messages[routes]["content"];
+        let guide = content
+            .as_str()
+            .or_else(|| content[0]["text"].as_str())
+            .unwrap();
+        let facts = serde_json::Deserializer::from_str(guide.split_once(title).unwrap().1)
+            .into_iter::<Value>()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts["Task"]["expected_version"], round.min(3));
+        assert_eq!(facts["Task"]["ready_count"], 3usize.saturating_sub(round));
+        assert!(messages.starts_with(prior));
+        prior = &messages[..=end];
+    }
+    assert!(session.messages.iter().all(|m| !m.content.contains(title)));
+}
+
+#[tokio::test]
 async fn team_followups_keep_chat_history_stable_when_targets_change() {
     for responses in [false, true] {
         check_team_followup_prefix(responses).await;
     }
 }
 
-async fn check_team_followup_prefix(responses: bool) {
-    use crate::session_app::child_completion_coordinator::team_continuity::TeamMember;
-    use bamboo_domain::SessionMessageId;
-
+async fn prefix_fixture(responses: bool) -> (MockServer, Arc<dyn LLMProvider>, ToolSchema) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(400).set_body_string("fixture request captured"))
@@ -1761,6 +2124,14 @@ async fn check_team_followup_prefix(responses: bool) {
     let mut chat = schema("SubAgent");
     chat.function.parameters =
         json!({"type":"object","properties":{"intent":{"enum":["chat","wait"]}}});
+    (server, provider, chat)
+}
+
+async fn check_team_followup_prefix(responses: bool) {
+    use crate::session_app::child_completion_coordinator::team_continuity::TeamMember;
+    use bamboo_domain::SessionMessageId;
+
+    let (server, provider, chat) = prefix_fixture(responses).await;
     let catalog = [chat, schema("Read")];
     let mut config = AgentLoopConfig {
         model_name: Some(MODEL.into()),
@@ -1991,6 +2362,7 @@ async fn output_limit_split_does_not_advertise_discovery_on_gemini_wires() {
                 round_cap_summary: false,
                 standalone_discovery: false,
                 private_delivery_reply: false,
+                child_batch_wait: false,
                 immediate_update: None,
                 desktop: None,
             }),

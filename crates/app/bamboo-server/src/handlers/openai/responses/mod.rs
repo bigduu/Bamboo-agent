@@ -12,7 +12,7 @@ use crate::{app_state::AppState, error::AppError};
 
 use super::types::{ResponsesCreateRequest, ResponsesToolParam};
 
-pub(crate) use selected::selected_responses_access_errors;
+pub(crate) use selected::error_body as selected_error_body;
 
 pub(super) struct PreparedResponsesRequest {
     pub(super) resolved_model: String,

@@ -226,6 +226,33 @@ progress permits one new dispatch despite the delivery sequence hole. The
 router records the prefix seen before launch; pending work under the same
 prefix does not remove poison-generation suppression or trigger a hot loop.
 
+## Reading startup recovery logs
+
+Bamboo checks up to 32 indexed Sessions before serving and continues the
+scan in the background. For example, `index_remaining=1800` and
+`wake_queue_depth=0` means 1,800 Sessions still need inspection. No wake
+timer is scheduled yet. The completed initial sweep reports
+`index_remaining=0`. The wake depth counts unique targets with a future
+deadline, including owned leases. The `retrying` count covers transient
+failures. None of these fields counts messages.
+
+`terminal_blocks` counts Sessions whose saved evidence failed a deterministic
+check. If a Root's Project history cannot be verified, Bamboo keeps pending
+messages in place and prevents a successor from starting. An existing owner
+can still receive a wake. A changed file triggers another check.
+
+For a **Session recovery paused** notice, find the Session ID and reason
+in the Host log. Keep the original files together, including the Inbox and
+Actor record. An expired lease cannot prove missing Project revisions.
+Preserve the files for diagnosis before attempting recovery.
+
+The Host records a fingerprint under `diagnostics/terminal-recovery-v1/`
+to suppress repeated errors across restarts. Each startup still verifies
+the original files. A fresh block uses the existing notification and run
+failure preferences and configured delivery channels. If the Host cannot
+confirm a fingerprint, it logs the block and skips the push. No session
+content is stored in the fingerprint.
+
 ## External actor admission handshake
 
 An actor activation uses the same host runner reservation as every other

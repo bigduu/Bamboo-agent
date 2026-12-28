@@ -31,6 +31,111 @@ pub(crate) fn ready_ids(parent: &Session) -> Vec<String> {
 
 pub(crate) const PARENT_WAIT_ALL: &str = "subagent_wait_all";
 
+/// Two successful single-target waits have identical public receipts even
+/// when both name the same Child. Bind the original calls to the Host's
+/// suspension markers and the live registration before sharing an observation.
+fn named_pair(parent: &Session, wait: &bamboo_domain::WaitingForChildrenState) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request<'a> {
+        intent: &'a str,
+        target: &'a str,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt<'a> {
+        status: &'a str,
+        waiting_on: u8,
+        already_terminal_count: u8,
+        wait_for: &'a str,
+        runtime_control: &'a str,
+    }
+
+    let [.., assistant, first, second] = parent.messages.as_slice() else {
+        return false;
+    };
+    let Some([a, b]) = assistant.tool_calls.as_deref() else {
+        return false;
+    };
+    if assistant.role != Role::Assistant
+        || assistant.id.is_empty()
+        || assistant.compressed
+        || assistant.created_at > wait.registered_at
+        || first.created_at < wait.registered_at
+        || second.created_at < first.created_at
+        || wait.timeout_at.is_some_and(|t| t <= chrono::Utc::now())
+        || first.id == second.id
+        || a.id == b.id
+        || wait.registered_by_tool_call_id.as_deref() != Some(a.id.as_str())
+    {
+        return false;
+    }
+    let targets = [(a, first), (b, second)].map(|(call, result)| {
+        let meta = result.metadata.as_ref()?;
+        let args = call.function.arguments.trim();
+        let request: Request<'_> = serde_json::from_str(args).ok()?;
+        let receipt: Receipt<'_> = serde_json::from_str(&result.content).ok()?;
+        (!call.id.trim().is_empty()
+            && call.tool_type == "function"
+            && call.function.name == "SubAgent"
+            && result.role == Role::Tool
+            && result.tool_call_id.as_ref() == Some(&call.id)
+            && result.tool_success == Some(true)
+            && !result.compressed
+            && !result.id.is_empty()
+            && result.id != assistant.id
+            && result.tool_calls.is_none()
+            && meta["tool_name"] == "SubAgent"
+            && meta["success"] == true
+            && meta[PARENT_WAIT_ALL] == false
+            && meta.get(PARENT_WORK_CONSIDERED).is_none()
+            && args.starts_with('{')
+            && request.intent == "wait"
+            && bamboo_domain::validate_supervisor_target_id(request.target).is_ok()
+            && wait.child_session_ids.iter().any(|id| id == request.target)
+            && result.content.trim_start().starts_with('{')
+            && receipt.status == "waiting"
+            && receipt.waiting_on == 1
+            && receipt.already_terminal_count == 0
+            && receipt.wait_for == "all"
+            && receipt.runtime_control == "waiting_for_children")
+            .then_some(request.target)
+    });
+    matches!(targets, [Some(x), Some(y)] if x != y)
+}
+
+/// Only share the bounded publication window. Named calls never qualify
+/// for broad-wait scheduling advice or alter which children are awaited.
+pub(crate) fn explicit_pair_wait(
+    parent: &Session,
+) -> Option<&bamboo_domain::WaitingForChildrenState> {
+    let runtime = parent.agent_runtime_state.as_ref()?;
+    let wait = runtime.waiting_for_children.as_ref()?;
+    let message = parent.messages.last()?;
+    let metadata = message.metadata.as_ref()?;
+    (wait.wait_for == ChildWaitPolicy::All
+        && wait.child_session_ids.len() == 2
+        && wait.provisional_deliveries.is_empty()
+        && message.created_at >= wait.registered_at
+        && message.role == Role::Tool
+        && message.tool_success == Some(true)
+        && message
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+        && parent.parent_session_id.is_none()
+        && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
+        && !crate::ticket_runtime::is_managed_work_root(parent)
+        && runtime.plan_mode.is_none()
+        && parent.task_list.is_none()
+        && !parent.has_pending_question()
+        && !parent.has_pending_injected_messages()
+        && !runtime.has_background_wait()
+        && ((metadata[PARENT_WAIT_ALL] == true && metadata[PARENT_WORK_CONSIDERED] == true)
+            || (metadata[PARENT_WAIT_ALL] == false && named_pair(parent, wait))))
+    .then_some(wait)
+}
+
 /// A pre-launch arm keeps its original tag even if a later explicit wait
 /// selects a different scope. Consult only a successful suspension receipt
 /// since this wait began, never text from the model or a tool preview.

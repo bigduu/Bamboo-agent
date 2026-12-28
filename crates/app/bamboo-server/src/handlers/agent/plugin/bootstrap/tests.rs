@@ -1,6 +1,6 @@
 use super::*;
 
-fn release(id: &'static str) -> Release {
+pub(super) fn release(id: &'static str) -> Release {
     Release {
         distribution: None,
         id,
@@ -75,7 +75,7 @@ fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
     }
 }
 
-async fn isolated_state(root: &std::path::Path) -> web::Data<AppState> {
+pub(super) async fn isolated_state(root: &std::path::Path) -> web::Data<AppState> {
     let mut state = AppState::new(root.join("home")).await.unwrap();
     state.wait_for_boot_reconcile_services().await;
     state.stop_config_watcher_for_test();
@@ -242,11 +242,119 @@ async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
 }
 
 #[test]
-fn skipping_headless_first_install_wait_requires_an_explicit_opt_in() {
-    assert!(headless_readiness(None).is_some());
-    assert!(headless_readiness(Some("")).is_some());
-    assert!(headless_readiness(Some("unknown")).is_some());
-    assert!(headless_readiness(Some("background")).is_none());
+fn automatic_installation_requires_an_explicit_opt_in() {
+    for mode in [None, Some(""), Some("unknown"), Some("on-demand")] {
+        assert_eq!(Startup::parse(mode, None), Startup::OnDemand);
+    }
+    assert_eq!(Startup::parse(Some("eager"), None), Startup::Eager);
+    assert_eq!(
+        Startup::parse(Some("BACKGROUND"), None),
+        Startup::Background
+    );
+    assert_eq!(Startup::parse(Some("offline"), None), Startup::Offline);
+    for mode in [None, Some("background"), Some("eager")] {
+        assert_eq!(Startup::parse(mode, Some("YES")), Startup::Offline);
+    }
+}
+
+#[tokio::test]
+async fn discovery_runs_before_admission_and_is_consumed_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (started, local_init) = tokio::sync::oneshot::channel();
+    let (admitted, wait) = tokio::sync::oneshot::channel();
+    // An accidental fallback to real npm must fail locally.
+    let mut policy = PluginTrustConfig::default();
+    policy.revoke_official_publisher("jiandu");
+    let pending = EarlyLookup::spawn(
+        root.path(),
+        &policy,
+        release("jiandu").into(),
+        move |base, _| async move {
+            started.send(base.id()).unwrap();
+            wait.await.unwrap();
+            Ok(release("jiandu"))
+        },
+    );
+    let id = tokio::time::timeout(Duration::from_secs(5), local_init)
+        .await
+        .expect("lookup waited for admission")
+        .unwrap();
+    assert_eq!(id, "jiandu");
+    assert!(!root.path().join("plugins").exists());
+    admitted.send(()).unwrap();
+    let found = discover(Some(pending), release(id).into(), &policy)
+        .await
+        .unwrap();
+    assert_eq!(found.id, id);
+    assert!(!root.path().join("plugins").exists());
+}
+
+#[tokio::test]
+async fn policy_change_discards_the_early_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = PluginTrustConfig::default();
+    let (sent, ready) = tokio::sync::oneshot::channel();
+    let pending = EarlyLookup::spawn(
+        dir.path(),
+        &policy,
+        release("jiandu").into(),
+        move |_, _| async move {
+            sent.send(()).unwrap();
+            Ok(release("jiandu"))
+        },
+    );
+    ready.await.unwrap();
+    policy.revoke_official_publisher("jiandu");
+    assert!(discover(Some(pending), release("jiandu").into(), &policy)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn abandoned_cli_cancels_in_flight_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sent, started) = tokio::sync::oneshot::channel();
+    let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+    let pending = EarlyLookup::spawn(
+        dir.path(),
+        &PluginTrustConfig::default(),
+        release("jiandu").into(),
+        move |_, _| async move {
+            let _guard = guard;
+            sent.send(()).unwrap();
+            std::future::pending().await
+        },
+    );
+    started.await.unwrap();
+    drop(pending);
+    assert!(tokio::time::timeout(Duration::from_secs(5), dropped)
+        .await
+        .expect("detached npm lookup after failed startup")
+        .is_err());
+}
+
+async fn assert_skips_early_lookup(home: &Path) {
+    let pending = EarlyLookup::spawn(
+        home,
+        &PluginTrustConfig::default(),
+        release("jiandu").into(),
+        |_, _| async { panic!("unexpected discovery for an ineligible plugin") },
+    );
+    assert!(pending.task.await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn removal_and_invalid_registry_prevent_early_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plugins/installed.json");
+    let mut registry = InstalledPlugins::default();
+    registry
+        .removed_official
+        .insert("jiandu".into(), "1.0.0".into());
+    registry.save(&path).await.unwrap();
+    assert_skips_early_lookup(dir.path()).await;
+    tokio::fs::write(path, b"invalid").await.unwrap();
+    assert_skips_early_lookup(dir.path()).await;
 }
 
 #[actix_web::test]
@@ -266,7 +374,8 @@ async fn headless_waits_for_first_install_but_not_a_siblings_refresh() {
         .await
         .unwrap();
 
-    let ready = headless_readiness(None).unwrap();
+    assert_skips_early_lookup(&state.app_data_dir).await;
+    let ready = TaskTracker::new();
     let jiandu = ready.token();
     let nova = ready.token();
     ready.close();
@@ -611,15 +720,4 @@ async fn removal_survives_bootstrap_until_a_successful_manual_reinstall() {
         assert!(!registry.removed_official.contains_key(id));
     }
     state.shutdown().await;
-}
-
-#[test]
-fn turn_readiness_respects_explicit_startup_and_limits_automatic_background() {
-    use std::ffi::OsStr;
-    assert!(turn_readiness(None, true).is_none());
-    assert!(turn_readiness(None, false).is_some());
-    for explicit in ["", "blocking", "unknown"] {
-        assert!(turn_readiness(Some(OsStr::new(explicit)), true).is_some());
-    }
-    assert!(turn_readiness(Some(OsStr::new("BACKGROUND")), false).is_none());
 }

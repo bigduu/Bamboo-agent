@@ -10,10 +10,19 @@ fn running_command_guidance_keeps_control_with_write_stdin() {
     let start = exec.description();
     assert!(start.contains("write_stdin"));
     assert!(start.contains("session_id"));
+    assert!(start.contains("stdin_writable"));
     assert!(!start.contains("SubAgent"));
     assert!(!start.contains("automatically"));
     let poll = WriteStdinTool::new();
     assert!(poll.description().contains("Ctrl-C"));
+    assert!(poll.description().contains("stdin_writable"));
+    for guidance in [start, poll.description()] {
+        assert!(guidance.contains(&format!(
+            "{}s after completion",
+            bash_runtime::COMPLETED_SESSION_TTL_SECS
+        )));
+        assert!(guidance.contains("Host restart"));
+    }
     assert!(
         poll.parameters_schema()["properties"]["yield_time_ms"]["description"]
             .as_str()
@@ -561,6 +570,7 @@ mod process_tests {
             .await
             .is_err());
         let first = payload(tool.invoke(read(0), context(owner)).await.unwrap());
+        assert!(first.get("stdin_writable").is_none());
         assert_eq!(
             first,
             payload(tool.invoke(read(0), context(owner)).await.unwrap())
@@ -1474,6 +1484,7 @@ mod process_tests {
         )
         .await;
         assert!(first["polling"].get("advisory").is_none());
+        assert_eq!(first["stdin_writable"], false);
         let id = first["session_id"].as_str().unwrap();
         let tool = WriteStdinTool::new();
         for index in 1..=4 {
@@ -1486,6 +1497,7 @@ mod process_tests {
                 .unwrap(),
             );
             assert_eq!(delivered["session_id"], id);
+            assert_eq!(delivered["stdin_writable"], false);
             assert_eq!(delivered["status"], "running");
             assert_eq!(delivered["output"], "");
             assert_eq!(delivered["polling"]["exit_observed"], false);
@@ -1503,6 +1515,7 @@ mod process_tests {
         assert_eq!(terminal["status"], "completed");
         assert_eq!(terminal["output"], "tail");
         assert_eq!(terminal["exit_code"], 7);
+        assert!(terminal.get("stdin_writable").is_none());
         assert!(terminal.get("session_id").is_none());
         assert!(terminal.get("polling").is_none());
     }
@@ -1524,6 +1537,8 @@ mod process_tests {
             false,
         )
         .await;
+        let ttl_ms = first["polling"]["terminal_result_ttl_ms"].as_u64().unwrap();
+        assert_eq!(ttl_ms, bash_runtime::COMPLETED_SESSION_TTL_SECS * 1_000);
         let id = first["session_id"].as_str().unwrap();
         let shell = bash_runtime::get_shell(id).unwrap();
         let capture = Arc::downgrade(shell.polled.as_ref().unwrap());
@@ -1546,10 +1561,13 @@ mod process_tests {
         );
         tokio::time::pause();
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(
-            bash_runtime::COMPLETED_SESSION_TTL_SECS + 1,
-        ))
-        .await;
+        tokio::time::advance(Duration::from_millis(ttl_ms / 2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            bash_runtime::get_shell(id).is_some(),
+            "unread result expired early"
+        );
+        tokio::time::advance(Duration::from_millis(ttl_ms - ttl_ms / 2 + 1_000)).await;
         tokio::task::yield_now().await;
         assert!(bash_runtime::get_shell(id).is_none());
         let expired = WriteStdinTool::new()
@@ -1771,6 +1789,7 @@ mod process_tests {
         );
         assert_eq!(yielded["status"], "running");
         assert_eq!(yielded["session_id"], id);
+        assert_eq!(yielded["stdin_writable"], false);
         let last = timeout(Duration::from_secs(5), poll(id, "broken-stdin-drain-exec"))
             .await
             .unwrap();
@@ -1854,6 +1873,93 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn eof_closes_input_while_a_running_command_remains_pollable() {
+        let _environment = environment();
+        let directory = tempfile::tempdir().unwrap();
+        let owner = format!("stdin-state-{}", uuid::Uuid::new_v4());
+        let release = directory.path().join("release");
+        let _cleanup = InitialProcessCleanup {
+            owner: &owner,
+            release: release.clone(),
+        };
+        workspace_state::publish_resolved_workspace(&owner, directory.path().to_path_buf());
+        let first = start(
+            "cat; while [ ! -f release ]; do sleep 0.01; done; printf done".into(),
+            &owner,
+            true,
+        )
+        .await;
+        let id = first["session_id"].as_str().unwrap();
+        let tool = WriteStdinTool::new();
+        for (eof, writable) in [(false, true), (true, false), (false, false)] {
+            let result = payload(
+                tool.invoke(
+                    json!({"session_id":id,"eof":eof,"yield_time_ms":250}),
+                    context(&owner),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(result["session_id"], id);
+            assert_eq!(result["stdin_writable"], writable);
+        }
+        std::fs::write(release, b"release").unwrap();
+        let last = poll(id, &owner).await;
+        assert_eq!(last["output"], "done");
+        assert_eq!(last["status"], "completed");
+        assert!(last.get("stdin_writable").is_none());
+    }
+
+    #[tokio::test]
+    async fn interactive_stdin_replay_after_a_lost_reply_duplicates_the_write() {
+        let _environment = environment();
+        let owner = "stdin-lost-reply";
+        // Collect a single line so no output can be consumed by the lost reply.
+        let first = start(
+            r#"IFS= read -r line && printf '%s' "$line""#.into(),
+            owner,
+            true,
+        )
+        .await;
+        let tool = WriteStdinTool::new();
+        let send = |chars: &str| {
+            let mut ctx = context(owner);
+            ctx.tool_call_id = Arc::from("same-write");
+            tool.invoke(
+                json!({
+                    "session_id": first["session_id"],
+                    "command_id": first["command_id"],
+                    "chars": chars,
+                    "yield_time_ms": 250,
+                }),
+                ctx,
+            )
+        };
+
+        // Lose a successful response, then repeat the identical call. Neither
+        // the command nor the call ID provides a receipt for an individual write.
+        drop(payload(send("one").await.unwrap()));
+        assert_eq!(payload(send("one").await.unwrap())["status"], "running");
+        assert_eq!(payload(send("two").await.unwrap())["status"], "running");
+
+        let last = payload(
+            tool.invoke(
+                json!({
+                    "session_id": first["session_id"],
+                    "command_id": first["command_id"],
+                    "chars": "\n",
+                    "eof": true,
+                }),
+                context(owner),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(last["exit_code"], 0);
+        assert_eq!(last["output"], "oneonetwo");
+    }
+
+    #[tokio::test]
     async fn interactive_bytes_and_eof_finish_without_implicit_newline() {
         let _environment = environment();
         let first = start("cat".into(), "interactive-exec", true).await;
@@ -1868,6 +1974,8 @@ mod process_tests {
                 .unwrap(),
         );
         assert_eq!(last["status"], "completed");
+        assert_eq!(first["stdin_writable"], true);
+        assert!(last.get("stdin_writable").is_none());
         assert_eq!(last["output"], "answer");
         assert_eq!(last["exit_code"], 0);
     }

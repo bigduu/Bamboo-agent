@@ -430,6 +430,10 @@ pub struct SessionMessageContent {
     pub parts: Vec<MessagePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_request: Option<SessionSkillRequest>,
+    /// Explicit delegation guidance for this human turn. Only the owned Root
+    /// checkpoint applies it. This field never selects tool authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_orchestration_prompt: Option<bool>,
 }
 
 impl SessionMessageContent {
@@ -438,7 +442,12 @@ impl SessionMessageContent {
             text: value.into(),
             parts: Vec::new(),
             skill_request: None,
+            root_orchestration_prompt: None,
         }
+    }
+
+    fn has_chat_options(&self) -> bool {
+        self.skill_request.is_some() || self.root_orchestration_prompt.is_some()
     }
 
     fn is_semantic(&self) -> bool {
@@ -604,7 +613,7 @@ impl SessionMessageEnvelope {
         if self.source != SessionMessageSource::User || self.kind != SessionMessageKind::UserInput {
             return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
-        if content.skill_request.is_some() {
+        if content.has_chat_options() {
             // New request data/placement must be bounded before either clone.
             self.validate()?;
         }
@@ -796,7 +805,22 @@ impl SessionMessageEnvelope {
         }
     }
 
-    fn validate_skill_requests(&self) -> Result<(), SessionMessageValidationError> {
+    /// Consult canonical human content only, never presentation or instruction
+    /// data. A System prompt may have wrapped the original User turn.
+    pub fn root_chat_delegation(&self) -> Result<Option<bool>, SessionMessageValidationError> {
+        let content = match &self.body {
+            SessionMessageBody::Content(content) => Some(content),
+            SessionMessageBody::RuntimeInstruction(instruction) => instruction.content.as_ref(),
+            SessionMessageBody::ChildOutcome(_) => None,
+        };
+        let selected = content.and_then(|content| content.root_orchestration_prompt);
+        if selected.is_some() {
+            self.validate()?;
+        }
+        Ok(selected)
+    }
+
+    fn validate_chat_options(&self) -> Result<(), SessionMessageValidationError> {
         let invalid = SessionMessageValidationError::KindSourceBodyMismatch;
         // Root changes source/kind, so do not use the scheduling predicate here.
         let guidance_marker = self.correlation_id.as_deref().is_some_and(|value| {
@@ -806,13 +830,14 @@ impl SessionMessageEnvelope {
         });
         match &self.body {
             SessionMessageBody::Content(content) => {
-                if let Some(request) = &content.skill_request {
-                    if self.source != SessionMessageSource::User
+                if content.has_chat_options()
+                    && (self.source != SessionMessageSource::User
                         || self.kind != SessionMessageKind::UserInput
-                        || guidance_marker
-                    {
-                        return Err(invalid);
-                    }
+                        || guidance_marker)
+                {
+                    return Err(invalid);
+                }
+                if let Some(request) = &content.skill_request {
                     request.validate()?;
                 }
             }
@@ -820,21 +845,20 @@ impl SessionMessageEnvelope {
                 if outcome
                     .provider_message
                     .as_ref()
-                    .is_some_and(|message| message.content.skill_request.is_some())
+                    .is_some_and(|message| message.content.has_chat_options())
                 {
                     return Err(invalid);
                 }
             }
             SessionMessageBody::RuntimeInstruction(instruction) => {
-                let canonical = instruction
-                    .content
-                    .as_ref()
-                    .and_then(|content| content.skill_request.as_ref());
+                let canonical = instruction.content.as_ref();
                 let presentation = instruction
                     .provider_message
                     .as_ref()
-                    .and_then(|message| message.content.skill_request.as_ref());
-                if canonical.is_none() && presentation.is_none() {
+                    .map(|message| &message.content);
+                if !canonical.is_some_and(SessionMessageContent::has_chat_options)
+                    && !presentation.is_some_and(SessionMessageContent::has_chat_options)
+                {
                     return Ok(());
                 }
                 if instruction.instruction != "root_chat_turn_v1"
@@ -851,9 +875,16 @@ impl SessionMessageEnvelope {
                     return Err(invalid);
                 };
                 // Bound both trees before PartialEq can traverse their args.
-                canonical.validate()?;
-                presentation.validate()?;
-                if canonical != presentation {
+                for request in [&canonical.skill_request, &presentation.skill_request]
+                    .into_iter()
+                    .flatten()
+                {
+                    request.validate()?;
+                }
+                if canonical.skill_request != presentation.skill_request
+                    || canonical.root_orchestration_prompt != presentation.root_orchestration_prompt
+                    || (canonical.root_orchestration_prompt.is_some() && canonical != presentation)
+                {
                     return Err(invalid);
                 }
             }
@@ -950,7 +981,7 @@ impl SessionMessageEnvelope {
         if self.mcp_task_instruction().is_some() && self.mcp_task_completion().is_none() {
             return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
-        self.validate_skill_requests()?;
+        self.validate_chat_options()?;
         self.root_chat_prompt()?;
         Ok(())
     }
@@ -3566,6 +3597,115 @@ mod tests {
     use crate::{ImageUrlRef, Role};
 
     #[test]
+    fn root_chat_delegation_retains_human_identity_and_checks_both_copies() {
+        let plain = SessionMessageEnvelope::user_input("root", "ordinary");
+        let mut selected = plain.clone();
+        let SessionMessageBody::Content(content) = &mut selected.body else {
+            unreachable!()
+        };
+        content.root_orchestration_prompt = Some(false);
+        let mut enabled = selected.clone();
+        let SessionMessageBody::Content(content) = &mut enabled.body else {
+            unreachable!()
+        };
+        content.root_orchestration_prompt = Some(true);
+        for wrap in [false, true] {
+            let prepare = |envelope: SessionMessageEnvelope| {
+                if wrap {
+                    envelope.with_root_chat_prompt("System".into()).unwrap()
+                } else {
+                    envelope
+                }
+            };
+            let original = prepare(plain.clone());
+            assert_eq!(original.root_chat_delegation().unwrap(), None);
+            assert!(!serde_json::to_string(&original)
+                .unwrap()
+                .contains("root_orchestration_prompt"));
+            let off = prepare(selected.clone());
+            let on = prepare(enabled.clone());
+            let retry: SessionMessageEnvelope =
+                serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
+            assert!(retry.is_human_interactive_input());
+            assert_eq!(retry.source, original.source);
+            assert_eq!(retry.kind, original.kind);
+            assert_eq!(retry.root_chat_delegation().unwrap(), Some(false));
+            assert_eq!(retry.idempotency_semantics(), off.idempotency_semantics());
+            let message = retry.to_provider_message().unwrap();
+            assert_eq!(message.content, "ordinary");
+            for other in [original, on] {
+                assert_ne!(other.idempotency_semantics(), retry.idempotency_semantics());
+                assert!(!is_matching_session_message(&message, &other));
+            }
+        }
+        for canonical in [true, false] {
+            let mut forged = selected
+                .clone()
+                .with_root_chat_prompt("System".into())
+                .unwrap();
+            let SessionMessageBody::RuntimeInstruction(body) = &mut forged.body else {
+                unreachable!()
+            };
+            if canonical {
+                body.content.as_mut().unwrap().root_orchestration_prompt = None;
+            } else {
+                body.provider_message
+                    .as_mut()
+                    .unwrap()
+                    .content
+                    .root_orchestration_prompt = Some(true);
+            }
+            assert!(forged.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn root_chat_delegation_rejects_non_chat_sources_and_ignores_instruction_data() {
+        let user = SessionMessageEnvelope::user_input("root", "ordinary");
+        let mut prompt = user.clone().with_root_chat_prompt("System".into()).unwrap();
+        let SessionMessageBody::RuntimeInstruction(body) = &mut prompt.body else {
+            unreachable!()
+        };
+        body.data.as_mut().unwrap()["root_orchestration_prompt"] = true.into();
+        assert_eq!(prompt.root_chat_delegation().unwrap(), None);
+        let mut peer = threaded_peer("peer");
+        let SessionMessageBody::Content(content) = &mut peer.body else {
+            unreachable!()
+        };
+        content.root_orchestration_prompt = Some(true);
+        assert!(peer.validate().is_err());
+        let mut guidance = user.clone();
+        guidance.correlation_id = Some("session-guidance-after-run:run".into());
+        let SessionMessageBody::Content(content) = &mut guidance.body else {
+            unreachable!()
+        };
+        content.root_orchestration_prompt = Some(true);
+        assert!(guidance.validate().is_err());
+        assert!(guidance.with_root_chat_prompt("System".into()).is_err());
+        let mut child = user;
+        child.source = SessionMessageSource::Session {
+            session_id: "child".into(),
+        };
+        child.kind = SessionMessageKind::ChildOutcome;
+        let SessionMessageBody::RuntimeInstruction(mut body) = prompt.body else {
+            unreachable!()
+        };
+        body.provider_message
+            .as_mut()
+            .unwrap()
+            .content
+            .root_orchestration_prompt = Some(true);
+        child.body = SessionMessageBody::ChildOutcome(SessionChildOutcome {
+            child_session_id: "child".into(),
+            status: "completed".into(),
+            result: None,
+            error: None,
+            provider_message: body.provider_message,
+        });
+        assert!(child.validate().is_err());
+    }
+
+    #[test]
     fn root_chat_prompt_keeps_turn_presentation_and_semantic_retry_identity() {
         let user = SessionMessageEnvelope::user_input("root", "visible User turn");
         let first = user
@@ -3730,6 +3870,7 @@ mod tests {
             kind: SessionMessageKind::UserInput,
             body: SessionMessageBody::Content(SessionMessageContent {
                 skill_request: None,
+                root_orchestration_prompt: None,
                 text: "inspect this".to_string(),
                 parts: vec![
                     MessagePart::Text {
@@ -3804,6 +3945,7 @@ mod tests {
 
         envelope.body = SessionMessageBody::Content(SessionMessageContent {
             skill_request: None,
+            root_orchestration_prompt: None,
             text: String::new(),
             parts: vec![MessagePart::Text {
                 text: String::new(),
@@ -3816,6 +3958,7 @@ mod tests {
         );
         envelope.body = SessionMessageBody::Content(SessionMessageContent {
             skill_request: None,
+            root_orchestration_prompt: None,
             text: String::new(),
             parts: vec![MessagePart::ImageUrl {
                 image_url: ImageUrlRef {
@@ -3959,6 +4102,7 @@ mod tests {
                 provider_message: Some(SessionProviderMessage {
                     content: SessionMessageContent {
                         skill_request: None,
+                        root_orchestration_prompt: None,
                         text: "exact guardian resume".to_string(),
                         parts: vec![MessagePart::ImageUrl {
                             image_url: ImageUrlRef {

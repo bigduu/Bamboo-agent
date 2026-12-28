@@ -85,11 +85,13 @@ impl AppState {
     }
 
     pub(crate) async fn finish_shutdown(&self, children_already_stopped: bool) {
+        self.personal_followups.stop();
         self.local_chats.drain().await;
         tracing::info!("Shutting down MCP servers...");
         // Stop the supervised MCP proxy service (issue #47) so its reconnect
         // supervisor exits cleanly instead of looping after an intended stop.
         self.mcp_proxy_shutdown.cancel();
+        self.official_plugins.shutdown().await;
         self.wait_for_boot_reconcile_services().await;
         self.tickets.close_cancellation_tasks();
         self.tickets.shutdown_ready_worker().await;

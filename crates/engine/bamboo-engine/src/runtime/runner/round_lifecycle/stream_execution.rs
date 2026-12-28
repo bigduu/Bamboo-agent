@@ -1273,6 +1273,53 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     .0
 }
 
+// First decision of a newly admitted chat only. A retained user row on
+// resume is not enough. Check the execution's writer and current input, and
+// require the same unmodified human message in this provider projection.
+fn first_chat_decision(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+) -> bool {
+    if !session.root_orchestration_prompt_enabled()
+        || session.task_list.is_some()
+        || !config.prior_team.is_empty()
+        || session.conversation_summary.is_some()
+        || session.has_runtime_wait()
+        || session.has_pending_question()
+        || session.has_pending_injected_messages()
+        || session.agent_runtime_state.as_ref().is_some_and(|state| {
+            state.round.current_round != 0
+                || state.round.total_tool_calls != 0
+                || state.round.total_subagents_spawned != 0
+        })
+        || config.active_goal().is_some()
+        || config.effective_counted_loop().is_some()
+        || config.paced_loop_turn.is_some()
+        || context.truncation_occurred
+        || !context.compressed_message_ids.is_empty()
+        || !ordinary_projection_root(session, config)
+    {
+        return false;
+    }
+    let Some((input, before)) = session.messages.split_last() else {
+        return false;
+    };
+    let Some(cursor) = session.session_inbox_admission() else {
+        return false;
+    };
+    cursor.len() == 1
+        && cursor.last_observed_sequence == 1
+        && cursor.last_admitted_sequence == 1
+        && before.iter().all(|row| row.role == Role::System)
+        && !input.compressed
+        && input.compression_level == 0
+        && context.messages.last() == Some(input)
+        && super::continuity::admitted_user(session, input)
+        && crate::runtime::managers::lifecycle::root_human_input_receipt(config, session)
+            .is_some_and(|receipt| receipt.generation == 1 && receipt.id.as_str() == input.id)
+}
+
 /// Only offer shell-specific checks when the bound executor owns the shell
 /// and the provider actually receives the prediction contract.
 fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[ToolSchema]) -> bool {
@@ -1326,12 +1373,82 @@ fn clipped_child_result(message: &Message) -> Option<String> {
     )
 }
 
+// Only existing, intact rows can shrink. Never restore content from an
+// envelope into a masked or compressed view, or use a name as authority.
+fn project_child_notices(
+    history: &mut headless_receipts::TranscriptProjection,
+    session: &Session,
+    config: &AgentLoopConfig,
+    messages: &[Message],
+) {
+    use crate::session_app::child_completion_coordinator::compact_read_notice;
+    use bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY;
+    use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
+    if session.session_inbox_admission().is_none()
+        || session.supervisor_management.is_some()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || session.spawn_depth != 0
+        || session.parent_session_id.is_some()
+        || session.parent_created_at.is_some()
+        || session.root_session_id != session.id
+        || session.is_project_manager_session()
+        || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return;
+    }
+    let mut candidates = std::collections::HashMap::new();
+    for row in messages.iter().filter(|m| team_outcome(m)) {
+        if candidates.insert(row.id.as_str(), Some(row)).is_some() {
+            return;
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    // A Project or supervised Worker may also have an ordinary Root identity.
+    // Only the current role matters here. Native leaf restrictions apply to Children.
+    let observed = SessionCapabilities::observe(
+        session,
+        config.capability_observations,
+        config.permission_mode.unwrap_or_default(),
+        config.guidance_active_run_id.as_deref(),
+        config.ticket_worker_plan.is_some(),
+        false,
+    );
+    if observed.role != SessionRole::Root {
+        return;
+    }
+    // Bound the durable side to the same window as has_team_history.
+    for row in session
+        .messages
+        .iter()
+        .rev()
+        .take(SESSION_INBOX_ADMITTED_CAPACITY + 1)
+    {
+        if let Some(prepared) = candidates.get_mut(row.id.as_str()) {
+            // A second durable match is ambiguous, even with the same text.
+            if prepared.take() != Some(row) {
+                history.child_notices.remove(&row.id);
+                continue;
+            }
+            if let Some(compact) = compact_read_notice(session, row) {
+                history
+                    .child_notices
+                    .insert(row.id.clone(), (row.content.clone(), compact));
+            }
+        }
+    }
+}
+
 /// Placement only. A retained team turn never grants permission or restores
 /// a target. Read the same bounded source window as the roster, including
 /// compressed messages that a budget refit can omit from the provider view.
 fn has_team_history(session: &Session) -> bool {
-    session
-        .messages
+    has_recent_team_turn(&session.messages)
+}
+
+fn has_recent_team_turn(messages: &[Message]) -> bool {
+    messages
         .iter()
         .rev()
         .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY + 1)
@@ -1344,6 +1461,139 @@ fn has_team_history(session: &Session) -> bool {
             Role::User => team_outcome(msg),
             _ => false,
         })
+}
+
+fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
+    use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
+    if session.root_orchestration_only_enabled()
+        || session.is_project_manager_session()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return false;
+    }
+    let policy = SessionCapabilities::observe(
+        session,
+        config.capability_observations,
+        config.permission_mode.unwrap_or_default(),
+        config.guidance_active_run_id.as_deref(),
+        config.ticket_worker_plan.is_some(),
+        false,
+    );
+    policy.role == SessionRole::Root
+}
+
+// Unanchored events lead the reconciled transcript in ledger order. Never
+// search real messages for matching text, or project a superseded snapshot.
+fn project_initial_root_policy<'a>(
+    session: &Session,
+    block: &ContextBlock,
+    transcript: &'a mut [Message],
+) -> Option<&'a str> {
+    let state = session.model_context_state.as_ref()?;
+    let (index, event) = state
+        .events
+        .iter()
+        .take(bamboo_domain::MAX_MODEL_CONTEXT_EVENTS)
+        .take_while(|event| event.anchor_message_id.is_none())
+        .enumerate()
+        .find(|(_, event)| event.block_type == ContextBlockType::RootOrchestration)?;
+    let baseline = state.baselines.get(&event.block_type)?;
+    if event.epoch != state.prefix_epoch
+        || event.sequence != index as u64
+        || baseline.revision != event.revision
+        || baseline.content_sha256 != event.content_sha256
+    {
+        return None;
+    }
+    let message = transcript.get_mut(index).filter(|message| {
+        message.role == Role::User
+            && message.id == event.id
+            && message.content == event.rendered_text
+    })?;
+    message.content = event.initial_root_snapshot_text(&session.id, block)?;
+    Some(&message.content)
+}
+
+fn visible_user(message: &&Message) -> bool {
+    message.role == Role::User
+        && !crate::session_app::execute::is_hidden_from_ui(message)
+        && message
+            .metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+}
+
+// Only the last leading ledger event can follow the old turns. Check the whole
+// span against the actual prepared history, including the input at the far end:
+// an interleaved anchor (even one on the preceding reply) forbids this move.
+// Later events after this input stay in place, including every Task revision.
+fn initial_task_span(
+    session: &Session,
+    history: &[Message],
+    transcript: &[Message],
+    plain_team: bool,
+) -> Option<std::ops::Range<usize>> {
+    let state = session.model_context_state.as_ref()?;
+    // A scope reset can include tool changes. Use the durable reason for this
+    // epoch so an anchored update does not undo the placement mid-turn.
+    if plain_team
+        && (state.last_reset_reason != Some(ModelContextResetReason::CacheScopeChanged)
+            || state
+                .baselines
+                .contains_key(&ContextBlockType::RootOrchestration)
+            || state
+                .events
+                .iter()
+                .any(|e| e.block_type == ContextBlockType::RootOrchestration))
+    {
+        return None;
+    }
+    let (start, event) = state
+        .events
+        .iter()
+        .enumerate()
+        .find(|(_, event)| event.block_type == ContextBlockType::TaskSnapshot)?;
+    if state.events[..=start]
+        .iter()
+        .any(|e| e.anchor_message_id.is_some())
+        || event.kind != ModelContextEventKind::Snapshot
+        || event.epoch != state.prefix_epoch
+        || event.sequence != start as u64
+        || event.revision != 1
+        || event.supersedes_revision.is_some()
+        || event.id
+            != bamboo_domain::deterministic_model_context_event_id(
+                &session.id,
+                event.epoch,
+                event.block_type,
+                1,
+                &event.content_sha256,
+            )
+        || transcript.get(start)?.id != event.id
+    {
+        return None;
+    }
+
+    let current = history.iter().rposition(|m| visible_user(&m))?;
+    let input = &history[current];
+    let previous = history.get(current.checked_sub(1)?)?;
+    if !bamboo_domain::is_new_user_request(input)
+        || (plain_team && !has_recent_team_turn(&history[..current]))
+        || session.messages.iter().rfind(visible_user)?.id != input.id
+        || previous.role != Role::Assistant
+        || previous.phase == Some(MessagePhase::Commentary)
+        || crate::session_app::execute::is_hidden_from_ui(previous)
+        || previous
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+        || !history[..current].iter().any(|m| visible_user(&m))
+    {
+        return None;
+    }
+    let end = start + 1 + current;
+    (transcript.get(start + 1..=end)? == &history[..=current]).then_some(start..end)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1372,7 +1622,19 @@ fn build_request_envelope_with_context_hashes<'a>(
         standalone_discovery,
         config.context_management.strategy,
     );
+    if !standalone_discovery
+        && native_protocol.is_none()
+        && session.provider_transcript.groups().is_empty()
+        && session_previous_response_id(session).is_none()
+    {
+        project_child_notices(&mut history, session, config, &prepared_context.messages);
+    }
     if let Some(hashes) = context_hashes.as_deref_mut() {
+        for (id, (_, projected)) in &history.child_notices {
+            hash_projection_part(&mut hashes.live, b"child-read-notice");
+            hash_projection_part(&mut hashes.live, id.as_bytes());
+            hash_projection_part(&mut hashes.live, projected.as_bytes());
+        }
         for (call, preview) in &history.arguments {
             hash_projection_part(&mut hashes.live, b"archived-arguments");
             hash_projection_part(&mut hashes.live, call.as_bytes());
@@ -1458,8 +1720,12 @@ fn build_request_envelope_with_context_hashes<'a>(
     // immediately after the invariant tool-guide prefix. It deliberately does
     // not participate in `build_compression_context_blocks`: a fork/copy must
     // never inherit a stale Session ID through generated summary text.
+    let mut sticky_root_policy = None;
+    let mut plain_root_task = false;
     let mut context_blocks = vec![build_session_identity_context_block(session)];
-    let mut orchestration = build_root_orchestration_context_block(session);
+    let selected_ordinary_root =
+        session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
+    let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
     let supervisor_policy_digest = orchestration
         .as_ref()
         .filter(|_| session.supervisor_incarnation_id().is_some())
@@ -1486,6 +1752,25 @@ fn build_request_envelope_with_context_hashes<'a>(
             block.content.push_str(&handoff.content);
         } else {
             orchestration = Some(handoff);
+        }
+    } else if requested_family == Some(ProviderFamily::OpenAi)
+        && native_protocol.is_none()
+        && super::uses_sticky_fallback(loading_mode)
+        && (selected_ordinary_root
+            || (orchestration.is_none()
+                && session
+                    .task_list
+                    .as_ref()
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())
+                && ordinary_projection_root(session, config)))
+    {
+        // OpenAI sticky fallback without an explicit native protocol can use
+        // Chat or Responses. Project only the selected Root policy, never a
+        // Worker handoff. Native replay is still resolved at its own anchors.
+        if selected_ordinary_root {
+            sticky_root_policy = orchestration.clone();
+        } else {
+            plain_root_task = true;
         }
     }
     context_blocks.extend(orchestration);
@@ -1785,6 +2070,17 @@ fn build_request_envelope_with_context_hashes<'a>(
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;
+    let projected_policy = if let Some(text) = sticky_root_policy
+        .as_ref()
+        .and_then(|policy| project_initial_root_policy(session, policy, &mut model_transcript))
+    {
+        if let Some(hashes) = context_hashes.as_deref_mut() {
+            hash_projection_part(&mut hashes.live, text.as_bytes());
+        }
+        true
+    } else {
+        false
+    };
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
@@ -1803,23 +2099,23 @@ fn build_request_envelope_with_context_hashes<'a>(
             wire_tool_schemas,
             loading_mode,
         );
-        // A team's short-lived roster and board state share one bounded guide.
-        // Keep all of it after history even when a roster disappears on the
-        // next tool round. A one-request relocation would still break the prefix.
-        let live_team = guidance.team_chat_callable
-            && requested_family == Some(ProviderFamily::OpenAi)
+        // The roster and current Task version share one bounded guide. Keep
+        // it after history between roster observations and even when the
+        // current plan has no remaining ready steps.
+        let live_root = requested_family == Some(ProviderFamily::OpenAi)
             && super::uses_sticky_fallback(loading_mode)
             && session.authority_identity.is_ordinary()
             && !session.is_project_manager_session()
-            && has_team_history(session);
-        if live_team
+            && (guidance.root_task_visible
+                || (guidance.team_chat_callable && has_team_history(session)));
+        if live_root
             || session.supervisor_incarnation_id().is_some()
             || requested_family == Some(ProviderFamily::Anthropic)
         {
             live_routes = guidance.routes;
             // Pending results are the Parent's current input. Keep the guide
             // before the first of them, after any prior reply or tool batch.
-            if live_team {
+            if live_root {
                 if let Some(first) = real_transcript
                     .iter()
                     .rev()
@@ -1833,9 +2129,34 @@ fn build_request_envelope_with_context_hashes<'a>(
         } else {
             tool_guidance.extend(guidance.routes);
         }
+        let plain_team = plain_root_task
+            && guidance.team_chat_callable
+            && session.allows_model_tool_execution("Task")
+            && wire_tool_schemas
+                .iter()
+                .any(|schema| schema.function.name == "Task");
+        if (projected_policy || plain_team)
+            && !prepared_context.truncation_occurred
+            && prepared_context.compressed_message_ids.is_empty()
+            && protected_history_notice.is_none()
+            && session.provider_transcript.groups().is_empty()
+        {
+            if let Some(span) =
+                initial_task_span(session, &real_transcript, &model_transcript, plain_team)
+            {
+                if let Some(hashes) = context_hashes.as_deref_mut() {
+                    let task = &model_transcript[span.start];
+                    let input = &model_transcript[span.end];
+                    hash_projection_part(&mut hashes.live, b"task-before-input");
+                    hash_projection_part(&mut hashes.live, task.content.as_bytes());
+                    hash_projection_part(&mut hashes.live, input.id.as_bytes());
+                }
+                model_transcript[span].rotate_left(1);
+            }
+        }
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
-        // Chat requests with the same tool surface can share these instructions
+        // Sticky OpenAI requests with the same tool surface can share these instructions
         // across siblings and wakes, before the first Session-specific event ID.
         // Keep them live: a lookup or permission change can alter either guide.
         let share_catalog_guidance = requested_family == Some(ProviderFamily::OpenAi)
@@ -1892,14 +2213,6 @@ fn build_request_envelope_with_context_hashes<'a>(
             current_context.iter().chain(&tool_guidance),
         );
     }
-    let visible_user = |message: &&Message| {
-        message.role == Role::User
-            && !crate::session_app::execute::is_hidden_from_ui(message)
-            && message
-                .metadata
-                .as_ref()
-                .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
-    };
     if matches!(
         requested_family,
         Some(ProviderFamily::OpenAi | ProviderFamily::Copilot)
@@ -2141,7 +2454,10 @@ fn build_request_envelope_with_context_hashes<'a>(
         cache: cache_plan,
         continuation: None,
     };
-    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+    if let Some(hash) = context_hashes
+        .as_deref_mut()
+        .and_then(|hashes| hashes.fixed.as_mut())
+    {
         hash.update([
             loading_mode as u8,
             native_protocol.map_or(u8::MAX, |protocol| protocol as u8),
@@ -2188,6 +2504,23 @@ fn build_request_envelope_with_context_hashes<'a>(
             transcript
                 .messages
                 .insert(index, guide.render_runtime_context_message());
+        }
+        // The live turn boundary must not enter the archive or the ledger.
+        if let Some((anchor, guide)) =
+            super::continuity::failed_turn::boundary(config, session, &real_transcript)
+        {
+            if let Some(index) =
+                super::continuity::failed_turn::unique_index(&transcript.messages, anchor)
+            {
+                if let Some(hashes) = context_hashes {
+                    hash_projection_part(&mut hashes.live, b"failed-turn");
+                    hash_projection_part(&mut hashes.live, anchor.id.as_bytes());
+                    hash_projection_context_blocks(&mut hashes.live, [&guide]);
+                }
+                transcript
+                    .messages
+                    .insert(index, guide.render_runtime_context_message());
+            }
         }
     }
 
@@ -2678,13 +3011,18 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.pending_observation);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
+    let child_batch_wait = frame
+        .output_limit_recovery
+        .is_some_and(|p| p.child_batch_wait);
     let mut consider_team = !standalone_discovery
         && !tools_disabled
         && task_split.is_none()
         && !resuming
         && !buffer_acceptance
         && observation_progress_hint.is_none()
-        && config.team_recheck.is_some();
+        && (config.team_recheck.is_some()
+            || child_batch_wait
+            || session.root_orchestration_prompt_enabled());
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -2774,13 +3112,32 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
         let team_hint = if consider_team && recovery.is_none() {
-            crate::runtime::runner::session_setup::capabilities::team_advisory(
-                session,
-                config,
-                tool_schemas,
-                wire_schemas,
-                loading_mode,
-            )
+            use crate::runtime::runner::session_setup::capabilities;
+            capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
+                .or_else(|| {
+                    if child_batch_wait {
+                        capabilities::child_wait_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else if config.team_recheck.is_none()
+                        && matches!(selection, RequestToolSelection::Automatic)
+                        && first_chat_decision(session, config, request_context)
+                    {
+                        capabilities::input_ownership_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };

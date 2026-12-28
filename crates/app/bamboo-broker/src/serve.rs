@@ -1115,8 +1115,8 @@ where
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_executor_full_with_lifecycle<E>(
+/// Serve a provisioned worker with the same trust across all uplinks and idle shutdown.
+pub async fn serve_executor_full_with_lifecycle<E>(
     endpoint: &str,
     me: AgentRef,
     token: &str,

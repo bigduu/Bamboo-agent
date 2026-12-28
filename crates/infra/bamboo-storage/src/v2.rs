@@ -1203,6 +1203,11 @@ pub struct SessionIndexEntry {
     /// can display the question dialog badge without loading session.json.
     #[serde(default)]
     pub has_pending_question: bool,
+    /// Discovery only. The timed generation and its decision live in Main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_permission_since: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_timeout_handoff: bool,
     /// The latest run has a material subscriber while this Session has a
     /// pending question. Its delivery hint can retire before the question clears.
     /// Absent on older index rows or Sessions with no pending question.
@@ -1741,10 +1746,21 @@ enum StrictRuntimeSource<'a> {
 
 struct FullSaveState {
     current_main: PathBuf,
-    candidate: Session,
+    candidate: Arc<Session>,
     previous_main: Option<Session>,
     previous_sidecar: Option<Session>,
     child_runtime_bytes: Option<Vec<u8>>,
+}
+
+impl FullSaveState {
+    fn search_snapshot(&self, presentation: Option<&Session>) -> Arc<Session> {
+        // Ordinary saves already own the published history. A presentation
+        // edit can have a different visible transcript and needs its own copy.
+        match presentation {
+            Some(visible) => Arc::new(visible.clone()),
+            None => Arc::clone(&self.candidate),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2181,8 +2197,17 @@ impl SearchIndexQueue {
         revision_path: PathBuf,
         expected_revision: String,
     ) -> u64 {
+        self.enqueue_snapshot(Arc::new(session.clone()), revision_path, expected_revision)
+    }
+
+    fn enqueue_snapshot(
+        &self,
+        session: Arc<Session>,
+        revision_path: PathBuf,
+        expected_revision: String,
+    ) -> u64 {
         self.enqueue(SearchIndexMutation::Upsert {
-            session: Arc::new(session.clone()),
+            session,
             revision_path,
             expected_revision,
         })
@@ -4614,6 +4639,57 @@ impl SessionStoreV2 {
         let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
         let _session = self.try_acquire_session_maintenance_lock(id).await?;
         self.load_execution_admission_unchecked(id).await
+    }
+
+    /// Claim a reminder or an undelivered timeout notice. A single bounded
+    /// receipt follows Session deletion and never rewrites Main or Actor state.
+    pub async fn claim_permission_notice(
+        &self,
+        id: &str,
+        occurrence: &bamboo_domain::ResponseOccurrence,
+        reminder_since: Option<DateTime<Utc>>,
+    ) -> io::Result<bool> {
+        validate_session_id(id)?;
+        let _lifecycle = self.lock_session_lifecycle_shared().await?;
+        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let _session = self.try_acquire_session_maintenance_lock(id).await?;
+        let Some(current) = self.load_execution_admission_unchecked(id).await? else {
+            return Ok(false);
+        };
+        let live = if let Some(since) = reminder_since {
+            bamboo_domain::pending_permission_since(&current) == Some(since)
+                && bamboo_domain::pending_permission_occurrence(&current).as_ref()
+                    == Some(occurrence)
+        } else {
+            bamboo_domain::pending_timeout_handoff(&current).as_ref() == Some(occurrence)
+        };
+        if !live {
+            return Ok(false);
+        }
+        let directory = match current.kind {
+            SessionKind::Root => self.sessions_dir.join(id),
+            SessionKind::Child => {
+                validate_session_id(&current.root_session_id)?;
+                self.abs_path_from_rel(&Self::child_rel_path(&current.root_session_id, id))
+            }
+        };
+        let path = directory.join("permission-reminder");
+        let key = bamboo_domain::SessionMessageId::stable(
+            "permission-reminder:v1",
+            &serde_json::json!([current.created_at, occurrence, reminder_since]),
+        );
+        match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() && meta.len() <= 128 => {
+                if fs::read(&path).await? == key.as_str().as_bytes() {
+                    return Ok(false);
+                }
+            }
+            Ok(_) => return Err(io::Error::other("Invalid permission reminder record")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        durable_atomic_write(&path, key.as_str().as_bytes()).await?;
+        Ok(true)
     }
 
     /// Recover a root session by its deterministic authoritative directory,
@@ -7426,6 +7502,8 @@ impl SessionStoreV2 {
             message_count,
             has_attachments,
             has_pending_question,
+            pending_permission_since: bamboo_domain::pending_permission_since(session),
+            pending_timeout_handoff: bamboo_domain::pending_timeout_handoff(session).is_some(),
             pending_material_run,
             waiting_for_children,
             waiting_for_bash,
@@ -9335,10 +9413,8 @@ impl SessionStoreV2 {
             runtime_task,
             session_write,
             owner.map(|owner| {
-                root_actor_runtime::RootActorWriteProof::new(
-                    self.sessions_dir.join(&session.id),
-                    owner.clone(),
-                )
+                self.root_executions
+                    .proof(self.sessions_dir.join(&session.id), owner)
             }),
         );
         self.save_runtime_state_after_lock(
@@ -9645,6 +9721,9 @@ impl SessionStoreV2 {
             total_ms = total.as_millis() as u64,
             "session runtime-state commit completed"
         );
+        // Publication revalidates and reads the committed Root independently.
+        // The normalized input can release its transcript before that read.
+        drop(normalized);
         if let Some(publish) = publish {
             self.publish_root_actor_runtime(guards, publish).await?;
         }
@@ -9868,7 +9947,7 @@ impl SessionStoreV2 {
 
         Ok(Box::new(FullSaveState {
             current_main,
-            candidate: normalized,
+            candidate: Arc::new(normalized),
             previous_main,
             previous_sidecar,
             child_runtime_bytes,
@@ -9879,7 +9958,7 @@ impl SessionStoreV2 {
         save: &mut FullSaveState,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
-        let normalized = &mut save.candidate;
+        let normalized = Arc::make_mut(&mut save.candidate);
         let previous_main = &save.previous_main;
         let current_main = &save.current_main;
         root_actor_input::retain_managed_workspace_bindings(normalized, previous_main.as_ref());
@@ -10168,9 +10247,24 @@ impl SessionStoreV2 {
         edit: Option<MetadataEdit>,
     ) -> io::Result<Option<Session>> {
         let publication_started = Instant::now();
-        let persisted = &mut save.candidate;
-        let previous_main = &save.previous_main;
+        let persisted = Arc::make_mut(&mut save.candidate);
         let previous_sidecar = &save.previous_sidecar;
+        let previous_version = save
+            .previous_main
+            .as_ref()
+            .map(|main| main.metadata_version);
+        let previous_projection = save
+            .previous_main
+            .as_ref()
+            .zip(previous_sidecar.as_ref())
+            .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
+        // Reconciliation has checked the complete previous transcript and
+        // adopted its retention floor. Release it before encoding the next
+        // generation. Only a resident handoff can still need Main as a
+        // fallback for a missing runtime sidecar.
+        if guards.resident_idle_assignment.is_none() || previous_sidecar.is_some() {
+            save.previous_main = None;
+        }
         let profile = matches!(edit, Some(MetadataEdit::ExecutionProfile));
         let mutation = match edit {
             Some(MetadataEdit::Presentation(mutation)) => Some(mutation),
@@ -10198,7 +10292,7 @@ impl SessionStoreV2 {
             let (main, rows) = history_log::encode_session(persisted)?;
             (main, Some(rows))
         };
-        let session = &*persisted;
+        let session = save.candidate.as_ref();
         let mut runtime_snapshot = runtime_sidecar_snapshot(session);
         Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
@@ -10216,7 +10310,7 @@ impl SessionStoreV2 {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
         }
-        if session.kind == SessionKind::Child && previous_main.is_none() {
+        if session.kind == SessionKind::Child && previous_version.is_none() {
             self.check_child_birth(session, guards).await?;
         }
         let directory_started = Instant::now();
@@ -10225,10 +10319,6 @@ impl SessionStoreV2 {
         let path = abs_dir.join("session.json");
         stages.directory_preparation = directory_started.elapsed();
 
-        let previous_projection = previous_main
-            .as_ref()
-            .zip(previous_sidecar.as_ref())
-            .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
         let presentation_observations = if let (Some(candidate), Some(mutation)) =
             (presentation_candidate.as_mut(), mutation)
         {
@@ -10242,7 +10332,7 @@ impl SessionStoreV2 {
         {
             candidate
                 .provider_transcript
-                .clone_from(&persisted.provider_transcript);
+                .clone_from(&session.provider_transcript);
         }
         let session = presentation_candidate.as_ref().unwrap_or(session);
         // A presentation-only publication does not replace runtime.json; never
@@ -10254,22 +10344,18 @@ impl SessionStoreV2 {
         if previous_projection.as_ref() != Some(&actor_tree_session_projection(session))
             || runtime_availability_changed
         {
-            let root = if session.kind == SessionKind::Root {
-                Some(session.clone())
-            } else {
-                self.actor_tree_root_for_child_write(root_id).await?
-            };
-            if let Some(root) = root.as_ref() {
-                self.bump_actor_tree_revision_with_default_writer(root, guards)
+            if session.kind == SessionKind::Root {
+                self.bump_actor_tree_revision_with_default_writer(session, guards)
+                    .await?;
+            } else if let Some(root) = self.actor_tree_root_for_child_write(root_id).await? {
+                self.bump_actor_tree_revision_with_default_writer(&root, guards)
                     .await?;
             }
         }
 
         if let Some(observations) = presentation_observations {
-            let base_version = previous_main
-                .as_ref()
-                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?
-                .metadata_version;
+            let base_version = previous_version
+                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?;
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, Some(base_version))?,
@@ -10336,7 +10422,7 @@ impl SessionStoreV2 {
             && !guards.root_outcome_finalized
             && !root_proof_prepared
             && !supervisor_proof_prepared
-            && previous_main.is_some()
+            && previous_version.is_some()
             && session.pending_question.is_none()
             && mutation.is_none()
             && session
@@ -10353,7 +10439,7 @@ impl SessionStoreV2 {
             }
             let previous = previous_sidecar
                 .as_ref()
-                .or(previous_main.as_ref())
+                .or(save.previous_main.as_ref())
                 .ok_or_else(|| {
                     other_io_error("idle resident assignment requires an existing Child")
                 })?;
@@ -10402,7 +10488,7 @@ impl SessionStoreV2 {
                 && session.kind == SessionKind::Child
                 && session.authority_identity.is_ordinary()
                 && session.pending_question.is_none()
-                && previous_main.is_some()
+                && previous_version.is_some()
                 && mutation.is_none()
                 && session
                     .agent_runtime_state
@@ -10460,7 +10546,7 @@ impl SessionStoreV2 {
             // then publish it at the existing fence after Main. A failed or
             // cancelled save drops the staged replacement with its guards.
             let stage_birth = async {
-                if previous_main.is_some()
+                if previous_version.is_some()
                     || mutation.is_some()
                     || profile
                     || !session.authority_identity.is_ordinary()
@@ -10583,7 +10669,7 @@ impl SessionStoreV2 {
             self.publish_staged_default(staged).await?;
             tracing::debug!(target: "bamboo.session_persistence", phase = "birth_metadata",
                 "Published pre-staged session metadata after Main");
-        } else if mutation.is_some() || previous_main.is_none() {
+        } else if mutation.is_some() || previous_version.is_none() {
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, None)?,
@@ -10620,16 +10706,17 @@ impl SessionStoreV2 {
                     },
                 ))
         } else {
+            let snapshot = save.search_snapshot(presentation_candidate.as_ref());
             let generation =
                 self.search_index_queue
-                    .enqueue_upsert(session, revision_path, revision);
+                    .enqueue_snapshot(snapshot, revision_path, revision);
             self.publish_recent_history(&path, session).await;
             generation
         };
         stages.search_enqueue = enqueue_started.elapsed();
         let index_entry_count = self.index.read().await.sessions.len();
         self.persistence_metrics
-            .record_provider_transcript(&persisted.provider_transcript);
+            .record_provider_transcript(&save.candidate.provider_transcript);
         let total = total_started.elapsed();
         if incremental {
             tracing::debug!(
@@ -14129,6 +14216,60 @@ mod tests {
         );
         assert!(first.session_write_locks.is_empty());
         assert!(second.session_write_locks.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_search_index_shares_the_published_history_until_an_edit() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let revision = temp.path().join("session.revision");
+        fs::write(&revision, "r1").await?;
+        let mut session = session_with_history("shared-search-snapshot", 1, "run-a");
+        session.messages[0].content = "originalword".into();
+        let mut save = FullSaveState {
+            current_main: temp.path().join("session.json"),
+            candidate: Arc::new(session),
+            previous_main: None,
+            previous_sidecar: None,
+            child_runtime_bytes: None,
+        };
+        let queue = &storage.search_index_queue;
+        queue.enqueue_snapshot(save.search_snapshot(None), revision.clone(), "r1".into());
+        {
+            // The single-threaded runtime cannot drain this job until we yield.
+            let jobs = queue.state.lock().unwrap();
+            let SearchIndexMutation::Upsert { session, .. } =
+                &jobs.pending[&save.candidate.id].mutation
+            else {
+                panic!("full save should enqueue the published snapshot");
+            };
+            assert!(Arc::ptr_eq(session, &save.candidate));
+        }
+        Arc::make_mut(&mut save.candidate).messages[0].content = "laterword".into();
+        storage.flush_search_index().await;
+        let index = storage.search_index();
+        let id = &save.candidate.id;
+        let original = index
+            .search_messages_in_session(id, "originalword", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(original.indexed_source_revision.as_deref(), Some("r1"));
+        assert_eq!(original.matches.len(), 1);
+        let later = index
+            .search_messages_in_session(id, "laterword", usize::MAX, &[], 1)
+            .await?;
+        assert!(later.matches.is_empty());
+
+        // A separate presentation candidate takes precedence over the saved buffer.
+        let mut visible = save.candidate.as_ref().clone();
+        visible.messages[0].content = "visibleword".into();
+        fs::write(&revision, "r2").await?;
+        queue.enqueue_snapshot(save.search_snapshot(Some(&visible)), revision, "r2".into());
+        storage.flush_search_index().await;
+        let edited = index
+            .search_messages_in_session(id, "visibleword", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(edited.indexed_source_revision.as_deref(), Some("r2"));
+        assert_eq!(edited.matches.len(), 1);
         Ok(())
     }
 

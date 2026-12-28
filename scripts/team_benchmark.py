@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -103,10 +104,11 @@ class FixtureDirectory(OutsideWorkspace):
     reason = "workspace_directory"
 
 
-def evidence(folder, messages=None, workspace=None):
+def evidence(folder, messages=None, workspace=None, *, root=False):
     """Only credit successful reads and board operations. Never export their bodies."""
     calls = {}
     reads = {}
+    successful_read = False
     board = Counter()
     if messages is None:
         messages = transcript(folder)
@@ -125,12 +127,20 @@ def evidence(folder, messages=None, workspace=None):
         if m["role"] == "tool" and m.get("tool_success") and m["tool_call_id"] in calls:
             name, args = calls.pop(m["tool_call_id"])
             if name == "Read":
-                path = Path(args.get("file_path") or args.get("path") or "")
+                successful_read = True
+                value = args.get("file_path") or args.get("path")
+                if not isinstance(value, str) or not value:
+                    raise ValueError("Missing Read path")
+                path = Path(value)
                 if workspace is not None:
                     resolved = (workspace / path).resolve()
-                    # A file with the same basename elsewhere is not fixture evidence.
-                    if resolved == workspace and (args.get("file_path") or args.get("path")):
+                    # A Root listing counts against delegation but proves no file read.
+                    # A member must supply the assigned file, never the directory.
+                    if resolved == workspace:
+                        if root:
+                            continue
                         raise FixtureDirectory("Read the fixture directory instead of an assigned file")
+                    # A file with the same basename elsewhere is not fixture evidence.
                     if resolved.parent != workspace:
                         raise OutsideWorkspace("Read outside the assigned fixture directory")
                     path = resolved
@@ -147,7 +157,7 @@ def evidence(folder, messages=None, workspace=None):
                         else "reads"
                     )
                 ] += 1
-    return reads, board
+    return reads, board, successful_read
 
 
 def member_evidence(child, session, messages, reads, parent_messages, wire, expected, limited=()):
@@ -368,7 +378,7 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     }
     messages = transcript(root)
     row.update(reply_diagnostics(messages, result, expected))
-    root_reads, board = evidence(root, messages, workspace=workspace)
+    root_reads, board, root_read = evidence(root, messages, workspace=workspace, root=True)
     row["root_inputs"] = sorted(set(root_reads).intersection(files))
     reads = {}
     reports = {}
@@ -377,7 +387,7 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
         if child.name in members & done:
             session = load(child / "session.json")
             child_messages = transcript(child, session)
-            reads[child.name], ops = evidence(child, child_messages, workspace=workspace)
+            reads[child.name], ops, _ = evidence(child, child_messages, workspace=workspace)
             member = member_evidence(
                 child, session, child_messages, reads[child.name], messages, meter.root_notices, targets,
                 meter.limited,
@@ -429,19 +439,60 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     row.update(
         delivered=delivered,
         overlap=overlap,
-        root_read=bool(root_reads),
+        root_read=root_read,
         passed=correct
         and model_match
         and effort_match
         and delivered
         and (kind == "limit" or overlap)
         and row["reports_verified"] is not False
-        and not root_reads
+        and not root_read
         and all(e["tool_name"] not in ("Grep", "Glob", "exec_command", "Bash") for e in tools),
         board_reads=board["reads"],
         board_writes=board["writes"],
     )
     return row
+
+
+def plugin_cache_dir(override=None):
+    """Resolve the runner's cache before assigning a fresh HOME to the CLI."""
+    if override is None:
+        override = os.getenv("BAMBOO_PLUGIN_CACHE_DIR")
+    if override is not None:
+        return os.fspath(override) if os.path.isabs(override) else ""
+    base = os.getenv("XDG_CACHE_HOME", "")
+    if sys.platform == "darwin" or not os.path.isabs(base):
+        # expanduser("~/...") can turn an explicitly empty HOME into a root path.
+        home = os.getenv("HOME", os.path.expanduser("~"))
+        if not os.path.isabs(home):
+            return ""
+        suffix = "Library/Caches" if sys.platform == "darwin" else ".cache"
+        base = os.path.join(home, suffix)
+    return os.path.join(base, "bamboo", "benchmarks")
+
+
+def plugin_environment(*, background=False, plugins=False, cache_dir=None, eager=False):
+    if not (plugins or background):
+        return {"BAMBOO_PLUGIN_OFFLINE": "1"}
+    # Reusing archives must not move an on-demand install onto the startup path.
+    env = {"BAMBOO_PLUGIN_CACHE_DIR": plugin_cache_dir(cache_dir)}
+    if background:
+        env["BAMBOO_PLUGIN_STARTUP"] = "background"
+    elif eager:
+        env["BAMBOO_PLUGIN_STARTUP"] = "eager"
+    mirror = os.getenv("BAMBOO_PLUGIN_NPM_MIRROR")
+    if mirror in ("tencent", "npmmirror"):
+        env["BAMBOO_PLUGIN_NPM_MIRROR"] = mirror
+    return env
+
+
+def plugin_metadata(plugins):
+    """Report requested transport settings without recording local paths."""
+    env = plugin_environment(plugins=plugins)
+    return {
+        "shared_plugin_cache": bool(env.get("BAMBOO_PLUGIN_CACHE_DIR")),
+        "plugin_mirror": env.get("BAMBOO_PLUGIN_NPM_MIRROR"),
+    }
 
 
 def natural_team_prompt(prompt, kind, seed):
@@ -497,7 +548,8 @@ class TrialHistory:
 
 def trial(
     exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False,
-    require_handoff=False, check_recovery=None, review_contract=False, auto_review=False, history=None
+    require_handoff=False, check_recovery=None, review_contract=False, auto_review=False, history=None,
+    plugins=False, cache_dir=None, eager=False,
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -606,11 +658,13 @@ def trial(
             RUST_MIN_STACK="8388608",
             TOKIO_WORKER_THREADS="4",
         )
-        if background:
-            env["BAMBOO_PLUGIN_STARTUP"] = "background"
-        meter.cli_started_at = time.time()
-        start = time.monotonic()
+        env.update(plugin_environment(
+            background=background, plugins=plugins, cache_dir=cache_dir, eager=eager
+        ))
+        meter.prepare_trial(exe, work, data, env)
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
+            meter.cli_started_at = time.time()
+            start = time.monotonic()
             proc = subprocess.Popen(
                 cmd,
                 cwd=work,
@@ -676,6 +730,7 @@ def trial(
                 row["passed"] and row["handoff_verified"] is True
                 and row["ready_before_first_answer"] is True
             )
+        row.update(meter.trial_metrics(start))
         if mode == "solo":
             row["passed"] = (
                 row["correct"]
@@ -727,6 +782,10 @@ def main():
     cli.add_argument("--timeout", type=int, default=180)
     cli.add_argument("--max-requests", type=int, default=22)
     cli.add_argument(
+        "--with-plugins", action="store_true",
+        help="Install Jiandu and Nova eagerly in fresh homes and reuse verified archives",
+    )
+    cli.add_argument(
         "--require-reports",
         action="store_true",
         help="Request and check exact member reports in addition to the final answer",
@@ -760,6 +819,8 @@ def main():
             reasoning_effort=EFFORT,
             require_reports=args.require_reports,
             require_handoff=args.require_handoff,
+            plugins=args.with_plugins,
+            **plugin_metadata(args.with_plugins),
             timeout=args.timeout,
             max_requests=args.max_requests,
             cases=cases,
@@ -770,7 +831,8 @@ def main():
             for arm in order:
                 meter = Meter(url, model, key, args.max_requests)
                 row = trial(
-                    binaries[arm], kind, seed, model, meter, args.timeout, args.require_reports,
+                    binaries[arm], kind, seed, model, meter, args.timeout,
+                    args.require_reports, plugins=args.with_plugins, eager=args.with_plugins,
                     require_handoff=args.require_handoff,
                 )
                 record(kind=kind, seed=seed, arm=arm, **row)
