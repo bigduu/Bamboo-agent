@@ -95,19 +95,77 @@ async fn validate_presentation_metadata(
         .map_err(|e| MetadataError::Storage(format!("validate presentation metadata: {e}")))
 }
 
-async fn commit_presentation_metadata(
+/// The caller holds the session lock and has checked this change against the
+/// latest durable revision. Reserve before saving, then publish exactly the
+/// version the backend accepted, even if another writer updates the cache.
+async fn commit_presentation_metadata<T>(
     state: &dyn AgentSessionContext,
-    session: &Session,
+    session_id: &str,
+    mut session: Session,
     mutation: SessionPresentationMutation,
-) -> Result<Session, MetadataError> {
+    project: impl FnOnce(&Session) -> (AgentEvent, T),
+) -> Result<T, MetadataError> {
+    session.metadata_version = session
+        .metadata_version
+        .checked_add(1)
+        .ok_or_else(|| MetadataError::Storage("metadata version overflow".into()))?;
+    session.updated_at = Utc::now();
+    let event_slot = state.account_sink().reserve_session_mutation().await?;
     let committed = state
         .persistence()
         .storage()
-        .save_presentation_metadata_committed(session, mutation)
+        .save_presentation_metadata_committed(&session, mutation)
         .await
         .map_err(|e| MetadataError::Storage(format!("save presentation metadata: {e}")))?;
     validate_presentation_metadata(state, &committed).await?;
-    Ok(committed)
+    drop(session);
+
+    // Pin this precise snapshot before publishing the cache entry. Reading the
+    // cache back by ID could pick up a later commit. Cloning a whole Session
+    // here would also duplicate its transcript just to emit a small event.
+    let snapshot = std::sync::Arc::new(crate::SessionSnapshot::new(committed));
+    let saved = snapshot.read();
+    state.sessions().insert(session_id.to_owned(), snapshot);
+    let (event, result) = project(&saved);
+    publish_reserved_session_mutation(state, session_id, event, event_slot).await;
+    Ok(result)
+}
+
+async fn commit_title(
+    state: &dyn AgentSessionContext,
+    session_id: &str,
+    mut session: Session,
+    trimmed: &str,
+    source: TitleSource,
+) -> Result<MetadataChange<(String, u64)>, MetadataError> {
+    if session.title == trimmed && session.title_generated {
+        validate_presentation_metadata(state, &session).await?;
+        return Ok(None);
+    }
+    session.title = trimmed.to_string();
+    session.title_generated = true;
+    session.title_version = session
+        .title_version
+        .checked_add(1)
+        .ok_or_else(|| MetadataError::Storage("title version overflow".into()))?;
+    commit_presentation_metadata(
+        state,
+        session_id,
+        session,
+        SessionPresentationMutation::Title,
+        |saved| {
+            let event = AgentEvent::SessionTitleUpdated {
+                session_id: saved.id.clone(),
+                title: saved.title.clone(),
+                title_version: saved.title_version,
+                title_generated: saved.title_generated,
+                source,
+                updated_at: saved.updated_at,
+            };
+            (event, Some((saved.title.clone(), saved.title_version)))
+        },
+    )
+    .await
 }
 
 /// Outcome of a metadata mutation.
@@ -171,41 +229,9 @@ impl SessionMetadataService {
         // Lock: serialise all writes for this session.
         let _guard = state.persistence().acquire_lock(session_id).await;
 
-        let mut session = load_latest(state, session_id).await?;
+        let session = load_latest(state, session_id).await?;
         ensure_if_match(&session, if_match)?;
-        if session.title == trimmed && session.title_generated {
-            validate_presentation_metadata(state, &session).await?;
-            return Ok(None);
-        }
-
-        session.title = trimmed.to_string();
-        session.title_generated = true;
-        session.title_version = session
-            .title_version
-            .checked_add(1)
-            .ok_or_else(|| MetadataError::Storage("title version overflow".into()))?;
-        session.metadata_version = session
-            .metadata_version
-            .checked_add(1)
-            .ok_or_else(|| MetadataError::Storage("metadata version overflow".into()))?;
-        session.updated_at = Utc::now();
-
-        let event_slot = state.account_sink().reserve_session_mutation().await?;
-        session = commit_presentation_metadata(state, &session, SessionPresentationMutation::Title)
-            .await?;
-        refresh_in_memory_cache(state, session_id, session.clone()).await;
-
-        let event = AgentEvent::SessionTitleUpdated {
-            session_id: session.id.clone(),
-            title: session.title.clone(),
-            title_version: session.title_version,
-            title_generated: session.title_generated,
-            source: TitleSource::Manual,
-            updated_at: session.updated_at,
-        };
-        publish_reserved_session_mutation(state, session_id, event, event_slot).await;
-
-        Ok(Some((session.title, session.title_version)))
+        commit_title(state, session_id, session, trimmed, TitleSource::Manual).await
     }
 
     /// Auto/fallback rename produced by the title generator. Aborts (returns
@@ -248,49 +274,17 @@ impl SessionMetadataService {
         // Lock: serialise with any concurrent manual rename.
         let _guard = state.persistence().acquire_lock(session_id).await;
 
-        let mut session = load_latest(state, session_id).await?;
+        let session = load_latest(state, session_id).await?;
         if requested_revision.is_some_and(|revision| !revision.matches(&session))
             || (!force && session.title_generated)
         {
             validate_presentation_metadata(state, &session).await?;
             return Ok(GeneratedTitleCommit::Superseded);
         }
-        if session.title == trimmed && session.title_generated {
-            validate_presentation_metadata(state, &session).await?;
-            return Ok(GeneratedTitleCommit::Unchanged);
+        match commit_title(state, session_id, session, trimmed, source).await? {
+            Some((title, version)) => Ok(GeneratedTitleCommit::Updated(title, version)),
+            None => Ok(GeneratedTitleCommit::Unchanged),
         }
-
-        session.title = trimmed.to_string();
-        session.title_generated = true;
-        session.title_version = session
-            .title_version
-            .checked_add(1)
-            .ok_or_else(|| MetadataError::Storage("title version overflow".into()))?;
-        session.metadata_version = session
-            .metadata_version
-            .checked_add(1)
-            .ok_or_else(|| MetadataError::Storage("metadata version overflow".into()))?;
-        session.updated_at = Utc::now();
-
-        let event_slot = state.account_sink().reserve_session_mutation().await?;
-        session = commit_presentation_metadata(state, &session, SessionPresentationMutation::Title)
-            .await?;
-        refresh_in_memory_cache(state, session_id, session.clone()).await;
-
-        let event = AgentEvent::SessionTitleUpdated {
-            session_id: session.id.clone(),
-            title: session.title.clone(),
-            title_version: session.title_version,
-            title_generated: session.title_generated,
-            source,
-            updated_at: session.updated_at,
-        };
-        publish_reserved_session_mutation(state, session_id, event, event_slot).await;
-
-        Ok(GeneratedTitleCommit::Updated(
-            session.title,
-            session.title_version,
-        ))
     }
 
     /// Toggle the `pinned` flag. Returns `Ok(None)` if the requested value
@@ -312,26 +306,21 @@ impl SessionMetadataService {
         }
 
         session.pinned = pinned;
-        session.metadata_version = session
-            .metadata_version
-            .checked_add(1)
-            .ok_or_else(|| MetadataError::Storage("metadata version overflow".into()))?;
-        session.updated_at = Utc::now();
-
-        let event_slot = state.account_sink().reserve_session_mutation().await?;
-        session =
-            commit_presentation_metadata(state, &session, SessionPresentationMutation::Pinned)
-                .await?;
-        refresh_in_memory_cache(state, session_id, session.clone()).await;
-
-        let event = AgentEvent::SessionPinnedUpdated {
-            session_id: session.id.clone(),
-            pinned: session.pinned,
-            updated_at: session.updated_at,
-        };
-        publish_reserved_session_mutation(state, session_id, event, event_slot).await;
-
-        Ok(Some(pinned))
+        commit_presentation_metadata(
+            state,
+            session_id,
+            session,
+            SessionPresentationMutation::Pinned,
+            |saved| {
+                let event = AgentEvent::SessionPinnedUpdated {
+                    session_id: saved.id.clone(),
+                    pinned: saved.pinned,
+                    updated_at: saved.updated_at,
+                };
+                (event, Some(pinned))
+            },
+        )
+        .await
     }
 
     /// Set or clear the Root's category through the presentation transaction.
@@ -360,28 +349,24 @@ impl SessionMetadataService {
         } else {
             session.metadata.remove(SESSION_CATEGORY_METADATA_KEY);
         }
-        session.metadata_version = session
-            .metadata_version
-            .checked_add(1)
-            .ok_or_else(|| MetadataError::Storage("metadata version overflow".into()))?;
-        session.updated_at = Utc::now();
-
-        let event_slot = state.account_sink().reserve_session_mutation().await?;
-        session =
-            commit_presentation_metadata(state, &session, SessionPresentationMutation::Category)
-                .await?;
-        refresh_in_memory_cache(state, session_id, session.clone()).await;
-
-        let category = session.category().map(str::to_owned);
-        let event = AgentEvent::SessionCategoryUpdated {
-            session_id: session.id.clone(),
-            project_id: session.project_id_meta(),
-            category: category.clone(),
-            metadata_version: session.metadata_version,
-            updated_at: session.updated_at,
-        };
-        publish_reserved_session_mutation(state, session_id, event, event_slot).await;
-        Ok(Some(category))
+        commit_presentation_metadata(
+            state,
+            session_id,
+            session,
+            SessionPresentationMutation::Category,
+            |saved| {
+                let category = saved.category().map(str::to_owned);
+                let event = AgentEvent::SessionCategoryUpdated {
+                    session_id: saved.id.clone(),
+                    project_id: saved.project_id_meta(),
+                    category: category.clone(),
+                    metadata_version: saved.metadata_version,
+                    updated_at: saved.updated_at,
+                };
+                (event, Some(category))
+            },
+        )
+        .await
     }
 
     /// Set or clear the session-level Gold configuration JSON.
@@ -432,7 +417,10 @@ impl SessionMetadataService {
             .save_session(&session)
             .await
             .map_err(|e| MetadataError::Storage(format!("save_session: {e}")))?;
-        refresh_in_memory_cache(state, session_id, session).await;
+        state.sessions().insert(
+            session_id.to_owned(),
+            std::sync::Arc::new(crate::SessionSnapshot::new(session)),
+        );
 
         Ok(Some(normalized))
     }
@@ -451,16 +439,4 @@ async fn load_latest(
         .await
         .map_err(|e| MetadataError::Storage(format!("load_session: {e}")))?
         .ok_or_else(|| MetadataError::NotFound(session_id.to_string()))
-}
-
-/// Replace the in-memory cache entry with the freshly persisted session.
-async fn refresh_in_memory_cache(
-    state: &dyn AgentSessionContext,
-    session_id: &str,
-    session: Session,
-) {
-    state.sessions().insert(
-        session_id.to_string(),
-        std::sync::Arc::new(crate::SessionSnapshot::new(session)),
-    );
 }
