@@ -51,8 +51,8 @@ async fn suggest_in_project(
         Err(ProjectStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(error::json_error_with_code(
                 StatusCode::CONFLICT,
-                "Current Project state is unavailable".into(),
-                Some("project_unavailable"),
+                "project_unavailable",
+                "Current Project state is unavailable",
             ));
         }
         Err(ProjectStoreError::Io(error))
@@ -60,8 +60,8 @@ async fn suggest_in_project(
         {
             return Ok(error::json_error_with_code(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Project is temporarily unavailable".into(),
-                Some("project_unavailable"),
+                "project_unavailable",
+                "Project is temporarily unavailable",
             ));
         }
         Err(error) => return Ok(super::project_error(error)),
@@ -69,8 +69,8 @@ async fn suggest_in_project(
     if project.status != ProjectStatus::Active {
         return Ok(error::json_error_with_code(
             StatusCode::CONFLICT,
-            "Session category suggestions require an active Project".into(),
-            Some("project_archived"),
+            "project_archived",
+            "Session category suggestions require an active Project",
         ));
     }
     let task_text = task_text.trim();

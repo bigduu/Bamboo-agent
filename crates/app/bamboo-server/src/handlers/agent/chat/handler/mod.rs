@@ -6,6 +6,7 @@ use super::{ChatRequest, ChatResponse};
 use crate::app_state::mutation_idempotency::{PreparedMutationIdempotency, IDEMPOTENCY_KEY_HEADER};
 use crate::app_state::session_create_operations::SessionCreateOperationRecord;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_engine::config::GoldConfig;
 use bamboo_engine::model_config_helper::{
     parse_session_gold_config, resolve_gold_config, GOLD_CONFIG_METADATA_KEY,
@@ -139,99 +140,9 @@ fn publish_committed_chat(state: &web::Data<AppState>, session: &bamboo_agent_co
 fn project_context_error_response(
     error: bamboo_engine::project_context::ProjectContextError,
 ) -> HttpResponse {
-    use bamboo_engine::project_context::ProjectContextError;
-
-    match error {
-        ProjectContextError::WorkspaceConflict {
-            workspace,
-            owner_project_id,
-            session_project_id,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
-        ProjectContextError::AmbiguousWorkspace(error) => {
-            crate::project_context::workspace_ambiguity_response(error)
-        }
-        ProjectContextError::UnassignedWorkspaceConflict {
-            workspace,
-            owner_project_id,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": "unassigned",
-        })),
-        ProjectContextError::WorkspaceInvalid { workspace, message } => HttpResponse::BadRequest()
-            .json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "workspace_invalid",
-                    "message": message
-                },
-                "workspace": workspace,
-            })),
-        ProjectContextError::InvalidProjectIdentity { raw, message } => HttpResponse::BadRequest()
-            .json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "invalid_project_identity",
-                    "message": format!(
-                        "Session carries an invalid Project identity '{raw}': {message}"
-                    )
-                }
-            })),
-        ProjectContextError::ProjectUnavailable { project_id } => {
-            HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_unavailable",
-                    "message": "Assigned Project is unavailable"
-                },
-                "project_id": project_id,
-            }))
-        }
-        ProjectContextError::ProjectPathMissing { project_id } => {
-            HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_path_missing",
-                    "message": "Assigned Project has no configured project_path"
-                },
-                "project_id": project_id,
-            }))
-        }
-        ProjectContextError::ProjectPathUnavailable {
-            project_id,
-            project_path,
-            message,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_path_unavailable",
-                "message": message
-            },
-            "project_id": project_id,
-            "project_path": project_path,
-        })),
-        error @ (ProjectContextError::Source(_) | ProjectContextError::IdentityMismatch { .. }) => {
-            tracing::error!(%error, "failed to resolve Project context");
-            crate::error::json_error(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to resolve Project context",
-            )
-        }
-    }
+    crate::project_context::render_project_context_error(error, |error| {
+        tracing::error!(%error, "failed to resolve Project context");
+    })
 }
 
 /// A requested Root tool policy is part of the user turn, not the early
@@ -667,51 +578,15 @@ async fn handle_chat(
                 &state.workspace_resolver,
             )
             .map_err(|error| {
-                Box::new(match error {
-                    crate::project_context::ProjectWorkspaceValidationError::Invalid {
-                        code,
-                        workspace,
-                        message,
-                    } => {
-                        let mut response = if code.starts_with("project_path_") {
-                            HttpResponse::Conflict()
-                        } else {
-                            HttpResponse::BadRequest()
-                        };
-                        response.json(serde_json::json!({
-                            "error": {
-                                "type": "api_error",
-                                "code": code,
-                                "message": message
-                            },
-                            "workspace": workspace,
-                        }))
-                    }
-                    crate::project_context::ProjectWorkspaceValidationError::Conflict {
-                        workspace,
-                        owner_project_id,
-                        session_project_id,
-                    } => HttpResponse::Conflict().json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_workspace_conflict",
-                            "message": "Workspace belongs to another Project"
-                        },
-                        "workspace": workspace,
-                        "owner_project_id": owner_project_id,
-                        "session_project_id": session_project_id,
-                    })),
-                    crate::project_context::ProjectWorkspaceValidationError::Store(
-                        bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-                    ) => crate::project_context::workspace_ambiguity_response(error),
-                    crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
+                crate::project_context::project_workspace_error_response(error)
+                    .unwrap_or_else(|error| {
                         tracing::error!(%error, "failed to validate workspace Project ownership");
                         crate::error::json_error(
                             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                             "Failed to validate workspace Project ownership",
                         )
-                    }
-                })
+                    })
+                    .into()
             })
         };
     let final_workspace = match workspace_validation {
@@ -1836,10 +1711,7 @@ async fn handle_goal_command(
     let session = match state.load_session_merged(session_id).await {
         Some(s) => s,
         None => {
-            return HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id
-            }));
+            return session_not_found(session_id);
         }
     };
 
