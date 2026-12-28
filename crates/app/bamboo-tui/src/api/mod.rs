@@ -473,6 +473,37 @@ fn schedule_action_unconfirmed(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
+// Some older endpoints surface the server's full diagnostic, including whitespace.
+enum ErrorBody {
+    Verbatim(&'static str),
+    Trimmed(&'static str),
+}
+use ErrorBody::{Trimmed, Verbatim};
+
+async fn checked(
+    request: reqwest::RequestBuilder,
+    on_error: ErrorBody,
+) -> Result<reqwest::Response> {
+    let response = request.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let (operation, detail) = match on_error {
+            Verbatim(name) => (name, body.as_str()),
+            Trimmed(name) => (name, body.trim()),
+        };
+        anyhow::bail!("{operation} failed ({status}): {detail}");
+    }
+    Ok(response)
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    on_error: ErrorBody,
+) -> Result<T> {
+    Ok(checked(request, on_error).await?.json().await?)
+}
+
 #[derive(Clone)]
 pub struct BambooClient {
     pub base_url: String,
@@ -501,13 +532,7 @@ impl BambooClient {
         if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
             request = request.query(&[("session_id", session_id)]);
         }
-        let response = request.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("list commands failed ({status}): {}", body.trim());
-        }
-        Ok(response.json().await?)
+        read_json(request, Trimmed("list commands")).await
     }
 
     /// Resolve a prompt/workflow command into preview content. Path segments
@@ -537,13 +562,7 @@ impl BambooClient {
                 query.append_pair("arguments", arguments);
             }
         }
-        let response = self.client.get(url).send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("resolve command failed ({status}): {}", body.trim());
-        }
-        Ok(response.json().await?)
+        read_json(self.client.get(url), Trimmed("resolve command")).await
     }
 
     // ── Chat ──
@@ -712,12 +731,7 @@ impl BambooClient {
         if let Some(run_id) = run_id {
             request = request.header("Bamboo-Run-Id", run_id);
         }
-        let resp = request.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("stop failed ({status}): {}", body.trim());
-        }
+        let resp = checked(request, Trimmed("stop")).await?;
         if let Some(run_id) = run_id {
             let receipt: serde_json::Value = resp.json().await?;
             anyhow::ensure!(
@@ -764,6 +778,31 @@ impl BambooClient {
         parse_auto_resume_status(&body)
     }
 
+    async fn submit_decision<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        decision: &impl serde::Serialize,
+        label: &'static str,
+    ) -> std::result::Result<T, RespondFailure> {
+        let resp = self
+            .client
+            .post(self.url(path))
+            .json(decision)
+            .send()
+            .await
+            .map_err(RespondFailure::transport)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|error| {
+            RespondFailure::protocol(format!("failed to read {label} response: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(RespondFailure::rejected(status, body));
+        }
+        serde_json::from_str(&body).map_err(|error| {
+            RespondFailure::protocol(format!("invalid {label} response JSON: {error}"))
+        })
+    }
+
     /// Submit one machine-readable decision to the typed permission endpoint.
     /// Request id, allowed scope, matcher, policy revision, and global
     /// confirmation remain structured all the way to the server.
@@ -772,30 +811,13 @@ impl BambooClient {
         session_id: &str,
         decision: &PermissionDecision,
     ) -> std::result::Result<PermissionDecisionResponse, RespondFailure> {
-        let resp = self
-            .client
-            .post(self.url(&format!(
-                "/api/v1/sessions/{session_id}/permission-decisions"
-            )))
-            .json(decision)
-            .send()
-            .await
-            .map_err(RespondFailure::transport)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|error| {
-            RespondFailure::protocol(format!(
-                "failed to read permission decision response: {error}"
-            ))
-        })?;
-        if !status.is_success() {
-            return Err(RespondFailure::rejected(status, body));
-        }
-        let response: PermissionDecisionResponse =
-            serde_json::from_str(&body).map_err(|error| {
-                RespondFailure::protocol(format!(
-                    "invalid permission decision response JSON: {error}"
-                ))
-            })?;
+        let response: PermissionDecisionResponse = self
+            .submit_decision(
+                &format!("/api/v1/sessions/{session_id}/permission-decisions"),
+                decision,
+                "permission decision",
+            )
+            .await?;
         if !response.success {
             return Err(RespondFailure::protocol(
                 "permission decision response did not confirm success",
@@ -811,25 +833,13 @@ impl BambooClient {
         child_session_id: &str,
         decision: &ChildApprovalDecision,
     ) -> std::result::Result<ChildApprovalResponse, RespondFailure> {
-        let resp = self
-            .client
-            .post(self.url(&format!(
-                "/api/v1/sessions/{child_session_id}/child-approval"
-            )))
-            .json(decision)
-            .send()
-            .await
-            .map_err(RespondFailure::transport)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|error| {
-            RespondFailure::protocol(format!("failed to read child approval response: {error}"))
-        })?;
-        if !status.is_success() {
-            return Err(RespondFailure::rejected(status, body));
-        }
-        let response: ChildApprovalResponse = serde_json::from_str(&body).map_err(|error| {
-            RespondFailure::protocol(format!("invalid child approval response JSON: {error}"))
-        })?;
+        let response: ChildApprovalResponse = self
+            .submit_decision(
+                &format!("/api/v1/sessions/{child_session_id}/child-approval"),
+                decision,
+                "child approval",
+            )
+            .await?;
         if !response.delivered {
             return Err(RespondFailure::protocol("child approval was not delivered"));
         }
@@ -837,17 +847,11 @@ impl BambooClient {
     }
 
     pub async fn get_subagent_snapshot(&self) -> Result<SubagentSnapshotResponse> {
-        let resp = self
-            .client
-            .get(self.url("/api/v1/subagents/snapshot"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("sub-agent snapshot failed ({status}): {}", body.trim());
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.client.get(self.url("/api/v1/subagents/snapshot")),
+            Trimmed("sub-agent snapshot"),
+        )
+        .await
     }
 
     // ── Session resume ──
@@ -855,18 +859,12 @@ impl BambooClient {
     /// `GET /api/v1/history/{session_id}` — full message history, used to
     /// replay a resumed session's transcript into the Chat tab.
     pub async fn get_history(&self, session_id: &str) -> Result<HistoryResponse> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/history/{}", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get history failed ({status}): {body}");
-        }
-        let history: HistoryResponse = resp.json().await?;
-        Ok(history)
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/history/{session_id}"))),
+            Verbatim("get history"),
+        )
+        .await
     }
 
     pub(crate) async fn turn_history(
@@ -919,18 +917,23 @@ impl BambooClient {
     /// the question modal) and by the Ctrl+Q recovery path when no dismissed
     /// question is cached locally.
     pub async fn get_pending_question(&self, session_id: &str) -> Result<PendingQuestion> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/respond/{}/pending", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get pending question failed ({status}): {body}");
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/respond/{session_id}/pending"))),
+            Verbatim("get pending question"),
+        )
+        .await
+    }
+
+    fn session_page(&self, limit: Option<usize>, offset: Option<usize>) -> reqwest::RequestBuilder {
+        let mut query = Vec::new();
+        if let Some(limit) = limit {
+            query.push(("limit", limit));
         }
-        let pending: PendingQuestion = resp.json().await?;
-        Ok(pending)
+        if let Some(offset) = offset {
+            query.push(("offset", offset));
+        }
+        self.client.get(self.url("/api/v1/sessions")).query(&query)
     }
 
     // ── Sessions ──
@@ -945,43 +948,19 @@ impl BambooClient {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<ListSessionsEnvelope> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
-        if let Some(offset) = offset {
-            query.push(("offset", offset.to_string()));
-        }
-        let resp = self
-            .client
-            .get(self.url("/api/v1/sessions"))
-            .query(&query)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list sessions failed ({status}): {body}");
-        }
-        let envelope: ListSessionsEnvelope = resp.json().await?;
-        Ok(envelope)
+        read_json(self.session_page(limit, offset), Verbatim("list sessions")).await
     }
 
     /// `GET /api/v1/sessions/{session_id}` — unwraps the `{ "session": ... }`
     /// envelope. Used by session resume to get the model + `is_running` /
     /// `has_pending_question` flags the history endpoint doesn't carry.
     pub async fn get_session(&self, session_id: &str) -> Result<SessionSummary> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{}", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get session failed ({status}): {body}");
-        }
-        let envelope: GetSessionEnvelope = resp.json().await?;
+        let envelope: GetSessionEnvelope = read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
+            Verbatim("get session"),
+        )
+        .await?;
         Ok(envelope.session)
     }
 
@@ -989,17 +968,12 @@ impl BambooClient {
     /// explicit refresh. Child session IDs are resolved to their shared root
     /// list by the server.
     pub async fn get_task_list(&self, session_id: &str) -> Result<TaskListResponse> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{session_id}/task")))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get task list failed ({status}): {body}");
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}/task"))),
+            Verbatim("get task list"),
+        )
+        .await
     }
 
     /// Same paginated session endpoint as [`Self::list_sessions`], decoded
@@ -1009,41 +983,22 @@ impl BambooClient {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<ListSessionTreeEnvelope> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
-        if let Some(offset) = offset {
-            query.push(("offset", offset.to_string()));
-        }
-        let resp = self
-            .client
-            .get(self.url("/api/v1/sessions"))
-            .query(&query)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list child-session tree failed ({status}): {body}");
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.session_page(limit, offset),
+            Verbatim("list child-session tree"),
+        )
+        .await
     }
 
     /// Relationship-rich detail lookup used to discover the active session's
     /// durable root before the paginated tree is assembled.
     pub async fn get_session_tree(&self, session_id: &str) -> Result<SessionTreeSummary> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{session_id}")))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get child-session root failed ({status}): {body}");
-        }
-        let envelope: GetSessionTreeEnvelope = resp.json().await?;
+        let envelope: GetSessionTreeEnvelope = read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
+            Verbatim("get child-session root"),
+        )
+        .await?;
         Ok(envelope.session)
     }
 
@@ -1052,16 +1007,12 @@ impl BambooClient {
     /// `If-Match` so concurrent updates become a recoverable 412 instead of a
     /// silent last-writer-wins overwrite.
     pub async fn get_session_versioned(&self, session_id: &str) -> Result<VersionedSession> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{}", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get session failed ({status}): {body}");
-        }
+        let resp = checked(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
+            Verbatim("get session"),
+        )
+        .await?;
         let metadata_version = parse_etag(resp.headers())
             .ok_or_else(|| anyhow::anyhow!("get session response omitted metadata ETag"))?;
         let envelope: GetSessionEnvelope = resp.json().await?;
@@ -1072,28 +1023,26 @@ impl BambooClient {
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .delete(self.url(&format!("/api/v1/sessions/{}", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("delete session failed ({status}): {body}");
-        }
+        checked(
+            self.client
+                .delete(self.url(&format!("/api/v1/sessions/{id}"))),
+            Verbatim("delete session"),
+        )
+        .await?;
         Ok(())
     }
 
-    pub async fn patch_session_metadata(
+    // All session edits use the same If-Match and return an authoritative version.
+    async fn patch_session(
         &self,
         session_id: &str,
         expected_version: u64,
-        patch: &PatchSessionMetadataRequest,
+        patch: &impl serde::Serialize,
+        operation: &'static str,
     ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
         let resp = self
             .client
-            .patch(self.url(&format!("/api/v1/sessions/{}", session_id)))
+            .patch(self.url(&format!("/api/v1/sessions/{session_id}")))
             .header(reqwest::header::IF_MATCH, format!("\"{expected_version}\""))
             .json(patch)
             .send()
@@ -1110,17 +1059,27 @@ impl BambooClient {
             ));
         }
         let metadata_version = metadata_version.ok_or_else(|| {
-            SessionMutationFailure::protocol("session PATCH response omitted metadata ETag")
+            SessionMutationFailure::protocol(format!("{operation} response omitted metadata ETag"))
         })?;
         let envelope: GetSessionEnvelope = resp.json().await.map_err(|error| {
             SessionMutationFailure::protocol(format!(
-                "session PATCH returned an unreadable response: {error}"
+                "{operation} returned an unreadable response: {error}"
             ))
         })?;
         Ok(VersionedSession {
             summary: envelope.session,
             metadata_version,
         })
+    }
+
+    pub async fn patch_session_metadata(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        patch: &PatchSessionMetadataRequest,
+    ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
+        self.patch_session(session_id, expected_version, patch, "session PATCH")
+            .await
     }
 
     /// Change the per-session permission posture with the same metadata CAS as
@@ -1132,36 +1091,13 @@ impl BambooClient {
         expected_version: u64,
         permission_mode: SessionPermissionMode,
     ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
-        let resp = self
-            .client
-            .patch(self.url(&format!("/api/v1/sessions/{session_id}")))
-            .header(reqwest::header::IF_MATCH, format!("\"{expected_version}\""))
-            .json(&PatchSessionPermissionModeRequest { permission_mode })
-            .send()
-            .await
-            .map_err(SessionMutationFailure::transport)?;
-        let status = resp.status();
-        let metadata_version = parse_etag(resp.headers());
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SessionMutationFailure::rejected(
-                status,
-                body,
-                metadata_version,
-            ));
-        }
-        let metadata_version = metadata_version.ok_or_else(|| {
-            SessionMutationFailure::protocol("session PATCH response omitted metadata ETag")
-        })?;
-        let envelope: GetSessionEnvelope = resp.json().await.map_err(|error| {
-            SessionMutationFailure::protocol(format!(
-                "session PATCH returned an unreadable response: {error}"
-            ))
-        })?;
-        Ok(VersionedSession {
-            summary: envelope.session,
-            metadata_version,
-        })
+        self.patch_session(
+            session_id,
+            expected_version,
+            &PatchSessionPermissionModeRequest { permission_mode },
+            "session PATCH",
+        )
+        .await
     }
 
     // ── Provider catalog (model picker, Ctrl+O) ──
@@ -1169,18 +1105,11 @@ impl BambooClient {
     /// `GET /v1/bamboo/provider-catalog` — note the `/v1` prefix (like
     /// `get_config`/`set_config` below), not `/api/v1`.
     pub async fn get_provider_catalog(&self) -> Result<ProviderCatalog> {
-        let resp = self
-            .client
-            .get(self.url("/v1/bamboo/provider-catalog"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get provider catalog failed ({status}): {}", body.trim());
-        }
-        let catalog: ProviderCatalog = resp.json().await?;
-        Ok(catalog)
+        read_json(
+            self.client.get(self.url("/v1/bamboo/provider-catalog")),
+            Trimmed("get provider catalog"),
+        )
+        .await
     }
 
     /// PATCH the active session's model and reasoning choice as one CAS-guarded
@@ -1194,101 +1123,52 @@ impl BambooClient {
         model_ref: &CatalogModelRef,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
-        let resp = self
-            .client
-            .patch(self.url(&format!("/api/v1/sessions/{}", session_id)))
-            .header(reqwest::header::IF_MATCH, format!("\"{expected_version}\""))
-            .json(&PatchSessionExecutionProfileRequest::new(
-                model_ref,
-                reasoning_effort,
-            ))
-            .send()
-            .await
-            .map_err(SessionMutationFailure::transport)?;
-        let status = resp.status();
-        let metadata_version = parse_etag(resp.headers());
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SessionMutationFailure::rejected(
-                status,
-                body,
-                metadata_version,
-            ));
-        }
-        let metadata_version = metadata_version.ok_or_else(|| {
-            SessionMutationFailure::protocol(
-                "session execution-profile PATCH response omitted metadata ETag",
-            )
-        })?;
-        let envelope: GetSessionEnvelope = resp.json().await.map_err(|error| {
-            SessionMutationFailure::protocol(format!(
-                "session execution-profile PATCH returned an unreadable response: {error}"
-            ))
-        })?;
-        Ok(VersionedSession {
-            summary: envelope.session,
-            metadata_version,
-        })
+        self.patch_session(
+            session_id,
+            expected_version,
+            &PatchSessionExecutionProfileRequest::new(model_ref, reasoning_effort),
+            "session execution-profile PATCH",
+        )
+        .await
     }
 
     // ── MCP ──
 
     pub async fn list_mcp_servers(&self) -> Result<Vec<McpServer>> {
-        let resp = self
-            .client
-            .get(self.url("/api/v1/mcp/servers"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list mcp servers failed ({status}): {body}");
-        }
-        let servers = resp.json().await?;
-        Ok(servers)
+        read_json(
+            self.client.get(self.url("/api/v1/mcp/servers")),
+            Verbatim("list mcp servers"),
+        )
+        .await
     }
 
     pub async fn connect_mcp(&self, id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url(&format!("/api/v1/mcp/servers/{}/connect", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("connect mcp failed ({status}): {}", body.trim());
-        }
+        checked(
+            self.client
+                .post(self.url(&format!("/api/v1/mcp/servers/{id}/connect"))),
+            Trimmed("connect mcp"),
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn disconnect_mcp(&self, id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url(&format!("/api/v1/mcp/servers/{}/disconnect", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("disconnect mcp failed ({status}): {}", body.trim());
-        }
+        checked(
+            self.client
+                .post(self.url(&format!("/api/v1/mcp/servers/{id}/disconnect"))),
+            Trimmed("disconnect mcp"),
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn get_mcp_tools(&self, id: &str) -> Result<Vec<ToolInfo>> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/mcp/servers/{}/tools", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get mcp tools failed ({status}): {body}");
-        }
-        let tools = resp.json().await?;
-        Ok(tools)
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/mcp/servers/{id}/tools"))),
+            Verbatim("get mcp tools"),
+        )
+        .await
     }
 
     // ── Schedules ──
@@ -1685,77 +1565,61 @@ impl BambooClient {
     // ── Skills ──
 
     pub async fn list_skills(&self) -> Result<Vec<Skill>> {
-        let resp = self.client.get(self.url("/v1/skills")).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list skills failed ({status}): {body}");
-        }
-        let skills = resp.json().await?;
-        Ok(skills)
+        read_json(
+            self.client.get(self.url("/v1/skills")),
+            Verbatim("list skills"),
+        )
+        .await
     }
 
     pub async fn get_skill(&self, id: &str) -> Result<SkillDetail> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/v1/skills/{}", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get skill failed ({status}): {body}");
-        }
-        let detail = resp.json().await?;
-        Ok(detail)
+        read_json(
+            self.client.get(self.url(&format!("/v1/skills/{id}"))),
+            Verbatim("get skill"),
+        )
+        .await
     }
 
     // ── Config ──
 
     pub async fn get_config(&self) -> Result<serde_json::Value> {
-        let resp = self
-            .client
-            .get(self.url("/v1/bamboo/config"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get config failed ({status}): {body}");
-        }
-        let val = resp.json().await?;
-        Ok(val)
+        read_json(
+            self.client.get(self.url("/v1/bamboo/config")),
+            Verbatim("get config"),
+        )
+        .await
     }
 
     pub async fn set_config(&self, config: &serde_json::Value) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url("/v1/bamboo/config"))
-            .json(config)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("set config failed ({status}): {body}");
-        }
+        checked(
+            self.client.post(self.url("/v1/bamboo/config")).json(config),
+            Verbatim("set config"),
+        )
+        .await?;
         Ok(())
     }
 
     // ── Permission policy ──
 
     pub async fn get_permission_policy(&self) -> Result<PermissionPolicyResponse> {
-        let resp = self
-            .client
-            .get(self.url("/v1/bamboo/permission/policy"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get permission policy failed ({status}): {}", body.trim());
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.client.get(self.url("/v1/bamboo/permission/policy")),
+            Trimmed("get permission policy"),
+        )
+        .await
+    }
+
+    fn permission_rule_url(
+        &self,
+        rule_id: &str,
+    ) -> std::result::Result<reqwest::Url, PermissionMutationFailure> {
+        let mut url = reqwest::Url::parse(&self.base_url)
+            .map_err(|error| PermissionMutationFailure::protocol(error.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| PermissionMutationFailure::protocol("invalid Bamboo base URL"))?
+            .pop_if_empty()
+            .extend(["v1", "bamboo", "permission", "rules", rule_id]);
+        Ok(url)
     }
 
     pub async fn create_permission_rule(
@@ -1763,13 +1627,8 @@ impl BambooClient {
         expected_revision: u64,
         rule: &DurablePermissionRule,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        self.mutate_permission_rule(
-            reqwest::Method::POST,
-            "/v1/bamboo/permission/rules".to_string(),
-            expected_revision,
-            rule,
-        )
-        .await
+        let request = self.client.post(self.url("/v1/bamboo/permission/rules"));
+        Self::mutate_permission_rule(request, expected_revision, rule).await
     }
 
     pub async fn update_permission_rule(
@@ -1777,40 +1636,14 @@ impl BambooClient {
         expected_revision: u64,
         rule: &DurablePermissionRule,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|error| PermissionMutationFailure::protocol(error.to_string()))?;
-        url.path_segments_mut()
-            .map_err(|_| PermissionMutationFailure::protocol("invalid Bamboo base URL"))?
-            .pop_if_empty()
-            .extend(["v1", "bamboo", "permission", "rules", rule.id.as_str()]);
-        self.mutate_permission_rule(
-            reqwest::Method::PUT,
-            url.to_string(),
-            expected_revision,
-            rule,
-        )
-        .await
+        let request = self.client.put(self.permission_rule_url(&rule.id)?);
+        Self::mutate_permission_rule(request, expected_revision, rule).await
     }
 
-    async fn mutate_permission_rule(
-        &self,
-        method: reqwest::Method,
-        url_or_path: String,
-        expected_revision: u64,
-        rule: &DurablePermissionRule,
+    async fn send_policy_update(
+        request: reqwest::RequestBuilder,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        let url = if url_or_path.starts_with('/') {
-            self.url(&url_or_path)
-        } else {
-            url_or_path
-        };
-        let resp = self
-            .client
-            .request(method, url)
-            .json(&PutPermissionRuleRequest {
-                expected_revision,
-                rule: rule.clone(),
-            })
+        let resp = request
             .send()
             .await
             .map_err(PermissionMutationFailure::transport)?;
@@ -1828,6 +1661,18 @@ impl BambooClient {
                 "invalid permission policy response JSON: {error}"
             ))
         })
+    }
+
+    async fn mutate_permission_rule(
+        request: reqwest::RequestBuilder,
+        expected_revision: u64,
+        rule: &DurablePermissionRule,
+    ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
+        let request = request.json(&PutPermissionRuleRequest {
+            expected_revision,
+            rule: rule.clone(),
+        });
+        Self::send_policy_update(request).await
     }
 
     pub async fn delete_permission_rule(
@@ -1835,33 +1680,12 @@ impl BambooClient {
         rule_id: &str,
         expected_revision: u64,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|error| PermissionMutationFailure::protocol(error.to_string()))?;
-        url.path_segments_mut()
-            .map_err(|_| PermissionMutationFailure::protocol("invalid Bamboo base URL"))?
-            .pop_if_empty()
-            .extend(["v1", "bamboo", "permission", "rules", rule_id]);
-        let resp = self
+        let url = self.permission_rule_url(rule_id)?;
+        let request = self
             .client
             .delete(url)
-            .query(&[("expected_revision", expected_revision)])
-            .send()
-            .await
-            .map_err(PermissionMutationFailure::transport)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|error| {
-            PermissionMutationFailure::protocol(format!(
-                "failed to read permission policy response: {error}"
-            ))
-        })?;
-        if !status.is_success() {
-            return Err(PermissionMutationFailure::rejected(status, body));
-        }
-        serde_json::from_str(&body).map_err(|error| {
-            PermissionMutationFailure::protocol(format!(
-                "invalid permission policy response JSON: {error}"
-            ))
-        })
+            .query(&[("expected_revision", expected_revision)]);
+        Self::send_policy_update(request).await
     }
 
     pub async fn diagnose_permission(
