@@ -1975,33 +1975,49 @@ pub struct SchedulesState {
     pub loading: bool,
     pub error: Option<String>,
     catalog_generation: u64,
-    toggle_generation: u64,
-    pending_toggle: Option<PendingScheduleToggle>,
+    toggle: ScheduleUpdate<bool>,
     toggle_error: Option<(String, String)>,
 }
 
-struct PendingScheduleToggle {
+// Each editor owns its own sequence. A late reply for the same row (or
+// a reply for a different row at the same generation) must not consume it.
+struct ScheduleUpdate<T> {
     generation: u64,
-    schedule_id: String,
-    enabled: bool,
+    pending: Option<(String, T)>,
 }
 
-struct PendingScheduleRename {
-    generation: u64,
-    schedule_id: String,
-    name: String,
+impl<T> ScheduleUpdate<T> {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            pending: None,
+        }
+    }
+
+    fn start(&mut self, id: &str, expected: T) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some((id.to_owned(), expected));
+        self.generation
+    }
+
+    fn pending_for(&self, id: &str) -> bool {
+        self.pending.as_ref().is_some_and(|(row, _)| row == id)
+    }
+
+    fn finish(&mut self, generation: u64, id: &str) -> Option<T> {
+        if generation != self.generation {
+            return None;
+        }
+        self.pending
+            .take_if(|(row, _)| row == id)
+            .map(|(_, value)| value)
+    }
 }
 
 pub(crate) struct ScheduleRename {
     schedule_id: String,
     pub(crate) draft: String,
     pub(crate) error: Option<String>,
-}
-
-struct PendingScheduleCadence {
-    generation: u64,
-    schedule_id: String,
-    value: ScheduleCadenceValue,
 }
 
 #[derive(Clone, Copy)]
@@ -2104,12 +2120,6 @@ impl ScheduleCadenceEdit {
 
 fn valid_cron_editor_character(character: char) -> bool {
     !character.is_control() || matches!(character, '\t' | '\r' | '\n')
-}
-
-struct PendingSchedulePrompt {
-    generation: u64,
-    schedule_id: String,
-    task_message: String,
 }
 
 pub(crate) struct SchedulePromptEdit {
@@ -2434,20 +2444,17 @@ impl SchedulesState {
             loading: false,
             error: None,
             catalog_generation: 0,
-            toggle_generation: 0,
-            pending_toggle: None,
+            toggle: ScheduleUpdate::new(),
             toggle_error: None,
         }
     }
 
     pub(crate) fn has_pending_toggle(&self) -> bool {
-        self.pending_toggle.is_some()
+        self.toggle.pending.is_some()
     }
 
     pub(crate) fn toggle_pending_for(&self, id: &str) -> bool {
-        self.pending_toggle
-            .as_ref()
-            .is_some_and(|pending| pending.schedule_id == id)
+        self.toggle.pending_for(id)
     }
 
     pub(crate) fn toggle_error_for(&self, id: &str) -> Option<&str> {
@@ -5411,14 +5418,11 @@ pub struct App {
     /// captures the fields.
     pub schedule_form: Option<ScheduleForm>,
     pub(crate) schedule_rename: Option<ScheduleRename>,
-    pending_schedule_rename: Option<PendingScheduleRename>,
-    schedule_rename_generation: u64,
+    rename_update: ScheduleUpdate<String>,
     pub(crate) schedule_cadence: Option<ScheduleCadenceEdit>,
-    pending_schedule_cadence: Option<PendingScheduleCadence>,
-    schedule_cadence_generation: u64,
+    cadence_update: ScheduleUpdate<ScheduleCadenceValue>,
     pub(crate) schedule_prompt: Option<SchedulePromptEdit>,
-    pending_schedule_prompt: Option<PendingSchedulePrompt>,
-    schedule_prompt_generation: u64,
+    prompt_update: ScheduleUpdate<String>,
     pub(crate) schedule_runs: Option<ScheduleRunsPane>,
     schedule_runs_request_id: u64,
     pub(crate) schedule_sessions: Option<ScheduleSessionsPane>,
@@ -5678,14 +5682,11 @@ impl App {
             dismissed_question: None,
             schedule_form: None,
             schedule_rename: None,
-            pending_schedule_rename: None,
-            schedule_rename_generation: 0,
+            rename_update: ScheduleUpdate::new(),
             schedule_cadence: None,
-            pending_schedule_cadence: None,
-            schedule_cadence_generation: 0,
+            cadence_update: ScheduleUpdate::new(),
             schedule_prompt: None,
-            pending_schedule_prompt: None,
-            schedule_prompt_generation: 0,
+            prompt_update: ScheduleUpdate::new(),
             schedule_runs: None,
             schedule_runs_request_id: 0,
             schedule_sessions: None,
@@ -13331,10 +13332,7 @@ impl App {
                     return Ok(());
                 }
                 if let Some(schedule) = self.schedules.schedules.get(self.schedules.selected) {
-                    if self.schedule_rename_pending_for(&schedule.id)
-                        || self.schedule_cadence_pending_for(&schedule.id)
-                        || self.schedule_prompt_pending_for(&schedule.id)
-                    {
+                    if self.schedule_edit_pending_for(&schedule.id) {
                         self.notify(NoticeLevel::Warn, "Wait for the schedule update to finish");
                         return Ok(());
                     }
@@ -13372,20 +13370,23 @@ impl App {
         Ok(())
     }
 
+    fn schedule_edit_pending_for(&self, id: &str) -> bool {
+        self.rename_update.pending_for(id)
+            || self.cadence_update.pending_for(id)
+            || self.prompt_update.pending_for(id)
+    }
+
+    fn schedule_update_blocked(&self, id: &str) -> bool {
+        self.schedule_edit_pending_for(id)
+            || self.deleting_schedule_id.as_deref() == Some(id)
+            || self.schedules.toggle_pending_for(id)
+    }
+
     fn open_schedule_rename(&mut self) {
         let Some(schedule) = self.schedules.schedules.get(self.schedules.selected) else {
             return;
         };
-        if self.schedule_rename_is_saving()
-            || self.schedule_cadence_pending_for(&schedule.id)
-            || self.schedule_prompt_pending_for(&schedule.id)
-            || self.deleting_schedule_id.as_deref() == Some(schedule.id.as_str())
-            || self
-                .schedules
-                .pending_toggle
-                .as_ref()
-                .is_some_and(|pending| pending.schedule_id == schedule.id)
-        {
+        if self.schedule_rename_is_saving() || self.schedule_update_blocked(&schedule.id) {
             self.notify(NoticeLevel::Warn, "Wait for the schedule update to finish");
             return;
         }
@@ -13397,13 +13398,7 @@ impl App {
     }
 
     pub(crate) fn schedule_rename_is_saving(&self) -> bool {
-        self.pending_schedule_rename.is_some()
-    }
-
-    fn schedule_rename_pending_for(&self, schedule_id: &str) -> bool {
-        self.pending_schedule_rename
-            .as_ref()
-            .is_some_and(|rename| rename.schedule_id == schedule_id)
+        self.rename_update.pending.is_some()
     }
 
     fn handle_schedule_rename_key(&mut self, key: KeyEvent) {
@@ -13431,13 +13426,7 @@ impl App {
                     return;
                 };
                 let schedule_id = rename.schedule_id.clone();
-                self.schedule_rename_generation = self.schedule_rename_generation.wrapping_add(1);
-                let generation = self.schedule_rename_generation;
-                self.pending_schedule_rename = Some(PendingScheduleRename {
-                    generation,
-                    schedule_id: schedule_id.clone(),
-                    name: name.clone(),
-                });
+                let generation = self.rename_update.start(&schedule_id, name.clone());
                 rename.error = None;
 
                 let client = self.client.clone();
@@ -13469,13 +13458,11 @@ impl App {
         schedule_id: String,
         result: Result<String, String>,
     ) {
-        let Some(pending) = self.pending_schedule_rename.take_if(|pending| {
-            pending.generation == generation && pending.schedule_id == schedule_id
-        }) else {
+        let Some(expected_name) = self.rename_update.finish(generation, &schedule_id) else {
             return;
         };
         match result {
-            Ok(name) if name == pending.name => {
+            Ok(name) if name == expected_name => {
                 if let Some(row) = self
                     .schedules
                     .schedules
@@ -13557,12 +13544,7 @@ impl App {
                 (draft, Some(timezone), calendar_days)
             }
         };
-        if self.schedule_cadence_is_saving()
-            || self.schedule_rename_pending_for(&schedule.id)
-            || self.schedule_prompt_pending_for(&schedule.id)
-            || self.deleting_schedule_id.as_deref() == Some(schedule.id.as_str())
-            || self.schedules.toggle_pending_for(&schedule.id)
-        {
+        if self.schedule_cadence_is_saving() || self.schedule_update_blocked(&schedule.id) {
             self.notify(NoticeLevel::Warn, "Wait for the schedule update to finish");
             return;
         }
@@ -13577,13 +13559,7 @@ impl App {
     }
 
     pub(crate) fn schedule_cadence_is_saving(&self) -> bool {
-        self.pending_schedule_cadence.is_some()
-    }
-
-    fn schedule_cadence_pending_for(&self, schedule_id: &str) -> bool {
-        self.pending_schedule_cadence
-            .as_ref()
-            .is_some_and(|edit| edit.schedule_id == schedule_id)
+        self.cadence_update.pending.is_some()
     }
 
     fn paste_cron_expression(&mut self, text: &str) {
@@ -13633,13 +13609,7 @@ impl App {
                     return;
                 };
                 let schedule_id = edit.schedule_id.clone();
-                self.schedule_cadence_generation = self.schedule_cadence_generation.wrapping_add(1);
-                let generation = self.schedule_cadence_generation;
-                self.pending_schedule_cadence = Some(PendingScheduleCadence {
-                    generation,
-                    schedule_id: schedule_id.clone(),
-                    value: value.clone(),
-                });
+                let generation = self.cadence_update.start(&schedule_id, value.clone());
                 edit.error = None;
 
                 let client = self.client.clone();
@@ -13684,12 +13654,10 @@ impl App {
         schedule_id: String,
         result: Result<Schedule, String>,
     ) {
-        let Some(pending) = self.pending_schedule_cadence.take_if(|pending| {
-            pending.generation == generation && pending.schedule_id == schedule_id
-        }) else {
+        let Some(value) = self.cadence_update.finish(generation, &schedule_id) else {
             return;
         };
-        let (invalid_response, saved_status) = match pending.value {
+        let (invalid_response, saved_status) = match value {
             ScheduleCadenceValue::Interval(_) => (
                 "Invalid schedule interval response",
                 "Schedule interval saved",
@@ -13712,7 +13680,7 @@ impl App {
                 "Cron schedule expression saved",
             ),
         };
-        let correct_value = |schedule: &Schedule| match &pending.value {
+        let correct_value = |schedule: &Schedule| match &value {
             ScheduleCadenceValue::Interval(seconds) => schedule.interval_seconds == Some(*seconds),
             ScheduleCadenceValue::Clock(kind, time) => schedule.clock_time(*kind) == Some(*time),
             ScheduleCadenceValue::OnceAt(at) => {
@@ -13733,7 +13701,7 @@ impl App {
             Ok(schedule) => {
                 if let Some(row) = self.schedules.schedules.iter_mut().find(|row| {
                     row.id == schedule_id
-                        && match &pending.value {
+                        && match &value {
                             ScheduleCadenceValue::Interval(_) => row.interval_seconds.is_some(),
                             ScheduleCadenceValue::Clock(kind, _) => row.clock_time(*kind).is_some(),
                             ScheduleCadenceValue::OnceAt(_) => row.once_at.is_some(),
@@ -13742,7 +13710,7 @@ impl App {
                             }
                         }
                 }) {
-                    match pending.value {
+                    match value {
                         ScheduleCadenceValue::Interval(seconds) => {
                             row.interval_seconds = Some(seconds);
                         }
@@ -13797,12 +13765,7 @@ impl App {
         else {
             return;
         };
-        if self.schedule_prompt_is_saving()
-            || self.schedule_rename_pending_for(&schedule.id)
-            || self.schedule_cadence_pending_for(&schedule.id)
-            || self.deleting_schedule_id.as_deref() == Some(schedule.id.as_str())
-            || self.schedules.toggle_pending_for(&schedule.id)
-        {
+        if self.schedule_prompt_is_saving() || self.schedule_update_blocked(&schedule.id) {
             self.notify(NoticeLevel::Warn, "Wait for the schedule update to finish");
             return;
         }
@@ -13818,13 +13781,7 @@ impl App {
     }
 
     pub(crate) fn schedule_prompt_is_saving(&self) -> bool {
-        self.pending_schedule_prompt.is_some()
-    }
-
-    fn schedule_prompt_pending_for(&self, schedule_id: &str) -> bool {
-        self.pending_schedule_prompt
-            .as_ref()
-            .is_some_and(|edit| edit.schedule_id == schedule_id)
+        self.prompt_update.pending.is_some()
     }
 
     fn handle_schedule_prompt_key(&mut self, key: KeyEvent) {
@@ -13848,13 +13805,7 @@ impl App {
                     return;
                 };
                 let schedule_id = edit.schedule_id.clone();
-                self.schedule_prompt_generation = self.schedule_prompt_generation.wrapping_add(1);
-                let generation = self.schedule_prompt_generation;
-                self.pending_schedule_prompt = Some(PendingSchedulePrompt {
-                    generation,
-                    schedule_id: schedule_id.clone(),
-                    task_message: task_message.clone(),
-                });
+                let generation = self.prompt_update.start(&schedule_id, task_message.clone());
                 edit.error = None;
 
                 let client = self.client.clone();
@@ -13884,13 +13835,11 @@ impl App {
         schedule_id: String,
         result: Result<String, String>,
     ) {
-        let Some(pending) = self.pending_schedule_prompt.take_if(|pending| {
-            pending.generation == generation && pending.schedule_id == schedule_id
-        }) else {
+        let Some(expected_message) = self.prompt_update.finish(generation, &schedule_id) else {
             return;
         };
         let result = result.and_then(|task_message| {
-            if task_message == pending.task_message {
+            if task_message == expected_message {
                 Ok(task_message)
             } else {
                 Err("Invalid schedule prompt response".into())
@@ -13949,26 +13898,16 @@ impl App {
         let Some(enabled) = schedule.enabled else {
             return;
         };
-        if self.deleting_schedule_id.as_deref() == Some(schedule.id.as_str())
-            || self.schedule_rename_pending_for(&schedule.id)
-            || self.schedule_cadence_pending_for(&schedule.id)
-            || self.schedule_prompt_pending_for(&schedule.id)
-        {
+        if self.schedule_update_blocked(&schedule.id) {
             return;
         }
 
         let schedule_id = schedule.id.clone();
         let enabled = !enabled;
-        let generation = self.schedules.toggle_generation.wrapping_add(1);
-        self.schedules.toggle_generation = generation;
         if self.schedules.toggle_error_for(&schedule_id).is_some() {
             self.schedules.toggle_error = None;
         }
-        self.schedules.pending_toggle = Some(PendingScheduleToggle {
-            generation,
-            schedule_id: schedule_id.clone(),
-            enabled,
-        });
+        let generation = self.schedules.toggle.start(&schedule_id, enabled);
 
         let client = self.client.clone();
         tokio::spawn(async move {
@@ -13990,13 +13929,11 @@ impl App {
         schedule_id: String,
         result: Result<Schedule, String>,
     ) {
-        let Some(pending) = self.schedules.pending_toggle.take_if(|pending| {
-            pending.generation == generation && pending.schedule_id == schedule_id
-        }) else {
+        let Some(expected) = self.schedules.toggle.finish(generation, &schedule_id) else {
             return;
         };
         let result = result.and_then(|schedule| {
-            if schedule.id == schedule_id && schedule.enabled == Some(pending.enabled) {
+            if schedule.id == schedule_id && schedule.enabled == Some(expected) {
                 Ok(schedule)
             } else {
                 Err("Invalid schedule toggle response".into())
@@ -23796,7 +23733,7 @@ mod question_tests {
             .unwrap();
         app.handle_key(key(KeyCode::Enter)).await.unwrap();
         app.handle_event(AppEvent::ScheduleRenameFinished {
-            generation: app.schedule_rename_generation,
+            generation: app.rename_update.generation,
             schedule_id: "other".into(),
             result: Ok("Weekly plan".into()),
         })
@@ -23908,11 +23845,10 @@ mod question_tests {
             assert!(app.schedule_rename.is_some());
             let schedule_id = app.schedules.schedules[0].id.clone();
             if submitted {
-                app.pending_schedule_rename = Some(PendingScheduleRename {
+                app.rename_update = ScheduleUpdate {
                     generation: 2,
-                    schedule_id: schedule_id.clone(),
-                    name: "Saved after switching".into(),
-                });
+                    pending: Some((schedule_id.clone(), "Saved after switching".into())),
+                };
             }
 
             app.handle_event(AppEvent::SessionDeleted {
@@ -24065,7 +24001,7 @@ mod question_tests {
             .unwrap()
             .unwrap();
         app.handle_event(AppEvent::SchedulePromptFinished {
-            generation: app.schedule_prompt_generation,
+            generation: app.prompt_update.generation,
             schedule_id: "workflow".into(),
             result: Ok(EDITED.into()),
         })
@@ -24273,7 +24209,7 @@ mod question_tests {
             .unwrap();
         assert!(schedule_editor_preview(&app, "DAILY", "PENDING").contains("Saving…"));
         app.handle_event(AppEvent::ScheduleCadenceFinished {
-            generation: app.schedule_cadence_generation,
+            generation: app.cadence_update.generation,
             schedule_id: "interval".into(),
             result: Err("Unrelated reply".into()),
         })
@@ -24451,7 +24387,7 @@ mod question_tests {
             .unwrap()
             .unwrap();
         app.handle_event(AppEvent::ScheduleCadenceFinished {
-            generation: app.schedule_cadence_generation.wrapping_sub(1),
+            generation: app.cadence_update.generation.wrapping_sub(1),
             schedule_id: ID.into(),
             result: Err("Stale result".into()),
         })
@@ -25070,7 +25006,7 @@ mod question_tests {
             .unwrap();
         app.handle_key(key(KeyCode::Enter)).await.unwrap();
         app.handle_event(AppEvent::ScheduleCadenceFinished {
-            generation: app.schedule_cadence_generation,
+            generation: app.cadence_update.generation,
             schedule_id: "other".into(),
             result: Err("Stale acknowledgement".into()),
         })
@@ -25225,11 +25161,10 @@ mod question_tests {
         app.schedules.schedules[0] = Schedule::from_view(view);
         app.handle_key(key(KeyCode::Char('i'))).await.unwrap();
         assert!(app.schedule_cadence.is_some());
-        app.pending_schedule_cadence = Some(PendingScheduleCadence {
+        app.cadence_update = ScheduleUpdate {
             generation: 2,
-            schedule_id: "schedule".into(),
-            value: ScheduleCadenceValue::Interval(120),
-        });
+            pending: Some(("schedule".into(), ScheduleCadenceValue::Interval(120))),
+        };
 
         app.handle_event(AppEvent::SessionDeleted {
             session_id: "current-session".into(),
@@ -25558,6 +25493,20 @@ mod question_tests {
         tokio::time::timeout(budget, server).await.unwrap().unwrap();
     }
 
+    #[test]
+    fn schedule_update_accepts_one_matching_reply_after_wraparound() {
+        let mut update = ScheduleUpdate::new();
+        update.generation = u64::MAX - 1;
+        let previous = update.start("first", "before");
+        let current = update.start("first", "after");
+        assert_eq!(current, 0);
+        assert_eq!(update.finish(previous, "first"), None);
+        assert_eq!(update.finish(current, "second"), None);
+        assert!(update.pending_for("first"));
+        assert_eq!(update.finish(current, "first"), Some("after"));
+        assert_eq!(update.finish(current, "first"), None);
+    }
+
     #[tokio::test]
     async fn schedule_toggle_ignores_unmatched_events_and_does_not_reinsert_a_missing_row() {
         let mut app = schedule_run_session_test_app(BambooClient::new("http://127.0.0.1:0"));
@@ -25565,11 +25514,10 @@ mod question_tests {
         let previous = app.schedules.schedules[0].clone();
         let mut saved = previous.clone();
         saved.enabled = Some(false);
-        app.schedules.pending_toggle = Some(PendingScheduleToggle {
+        app.schedules.toggle = ScheduleUpdate {
             generation: 2,
-            schedule_id: id.clone(),
-            enabled: false,
-        });
+            pending: Some((id.clone(), false)),
+        };
         for (generation, schedule_id) in [(1, id.clone()), (2, "second".into())] {
             app.handle_event(AppEvent::ScheduleToggleFinished {
                 generation,
@@ -25595,11 +25543,10 @@ mod question_tests {
             Some("Invalid schedule toggle response")
         );
 
-        app.schedules.pending_toggle = Some(PendingScheduleToggle {
+        app.schedules.toggle = ScheduleUpdate {
             generation: 3,
-            schedule_id: id.clone(),
-            enabled: false,
-        });
+            pending: Some((id.clone(), false)),
+        };
         app.schedules.install_catalog(Vec::new());
         app.handle_event(AppEvent::ScheduleToggleFinished {
             generation: 3,
