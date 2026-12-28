@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::MouseEvent;
 use ratatui::layout::{Position, Rect};
 
 /// Session identity is stable even when a live update reorders visible rows.
@@ -21,25 +21,13 @@ impl SessionRows {
     }
 
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<String> {
-        let at_pointer = || {
+        super::left_click(mouse.kind, &mut self.pressed, || {
             let position = Position::new(mouse.column, mouse.row);
             self.hitboxes
                 .borrow()
                 .iter()
                 .find(|(area, _)| area.contains(position))
                 .map(|(_, id)| id.clone())
-        };
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => self.pressed = at_pointer(),
-            MouseEventKind::Up(MouseButton::Left) => {
-                let released = at_pointer();
-                return self
-                    .pressed
-                    .take()
-                    .filter(|id| released.as_ref() == Some(id));
-            }
-            _ => self.pressed = None,
-        }
-        None
+        })
     }
 }

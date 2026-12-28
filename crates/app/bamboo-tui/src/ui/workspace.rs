@@ -657,20 +657,8 @@ impl SettingsMenu {
             && event.row < area.bottom())
         .then(|| usize::from(event.row - area.y))
         .filter(|index| *index < SETTINGS.len());
-        match event.kind {
-            MouseEventKind::Down(TerminalButton::Left) => {
-                self.pressed = index;
-            }
-            MouseEventKind::Up(TerminalButton::Left) => {
-                let pressed = self.pressed.take();
-                if let Some(index) = index.filter(|index| Some(*index) == pressed) {
-                    self.selected = index;
-                    return Some(self.selected());
-                }
-            }
-            _ => self.pressed = None,
-        }
-        None
+        self.selected = crate::components::left_click(event.kind, &mut self.pressed, || index)?;
+        Some(self.selected())
     }
 }
 
