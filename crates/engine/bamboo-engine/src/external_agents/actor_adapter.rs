@@ -4162,6 +4162,11 @@ impl ExternalChildRunner for ActorChildRunner {
                         &mut expected_permission_posture,
                     )?;
                 }
+                // Pinned routes and SDK hosts may have no live-config guard.
+                // Keep cancellation on the unambiguous, unsent rollback path.
+                if remote && cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
                 send_actor_run(&mut *client, run_spec.clone(), &mut run_send_invoked).await
             }
             .await;
