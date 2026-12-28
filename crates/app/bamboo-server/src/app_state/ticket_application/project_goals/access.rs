@@ -3,6 +3,43 @@ use bamboo_domain::{SessionCallerReference, SupervisorReference, DEFAULT_SUPERVI
 use bamboo_orchestration::managed_session::project_worker::progress;
 use std::collections::BTreeSet;
 
+fn disabled_for_goals(references: &BTreeSet<String>, mode: Mode) -> bool {
+    references.iter().any(|raw| {
+        bamboo_domain::resolve_disabled_tool_reference_name(raw.trim(), |n| {
+            matches!(n, "project_manager_work" | "work_dispatch" | "work_inspect")
+        })
+        .is_some_and(|name| {
+            matches!(name.as_str(), "project_manager_work" | "work_inspect")
+                || (mode == Mode::Manage && name == "work_dispatch")
+        })
+    })
+}
+
+impl DispatchFence {
+    // Called inside the synchronous Start transaction. A pending writer
+    // must not deadlock the ledger or let an old dispatch policy through.
+    pub(in crate::app_state::ticket_application) fn validate_commit(
+        &self,
+        app: &TicketApplication,
+    ) -> bamboo_tickets::Result<()> {
+        use bamboo_tickets::Error as TicketError;
+        let config = app
+            .config
+            .try_read()
+            .map_err(|_| TicketError::RevisionConflict)?;
+        if !config.features.ticket_mutation
+            || !config.features.ticket_dispatch
+            || disabled_for_goals(&config.disabled_tool_references(), Mode::Manage)
+        {
+            return Err(TicketError::ScopeDenied("Project dispatch disabled".into()));
+        }
+        if !self.valid() {
+            return Err(TicketError::RevisionConflict);
+        }
+        Ok(())
+    }
+}
+
 impl TicketApplication {
     pub(super) fn goal_project(&self, id: &ProjectId) -> Result<ProjectManifest, Error> {
         let host = self.project_work_host().map_err(|_| Error::Unavailable)?;
@@ -37,7 +74,10 @@ impl TicketApplication {
         Ok(reference)
     }
 
-    pub(super) async fn verify_report_reader(&self, session: &Session) -> Result<(), Error> {
+    pub(in crate::app_state::ticket_application) async fn verify_personal_bot(
+        &self,
+        session: &Session,
+    ) -> Result<(), Error> {
         let owner = self.goal_supervisor().await?;
         if owner.session_id != session.id
             || Some(owner.incarnation_id) != session.supervisor_incarnation_id()
@@ -53,18 +93,9 @@ impl TicketApplication {
             let names: Vec<String> = serde_json::from_str(raw).map_err(|_| Error::Forbidden)?;
             disabled.extend(names);
         }
-        let disabled = disabled
-            .iter()
-            .filter_map(|raw| {
-                bamboo_domain::resolve_disabled_tool_reference_name(raw.trim(), |n| {
-                    matches!(n, "project_manager_work" | "work_dispatch" | "work_inspect")
-                })
-            })
-            .collect::<BTreeSet<_>>();
         if manager.check_execution_compatibility().is_err()
             || !manager.is_project_manager_session()
-            || disabled.contains("project_manager_work")
-            || disabled.contains("work_inspect")
+            || disabled_for_goals(&disabled, mode)
             || manager
                 .agent_runtime_state
                 .as_ref()
@@ -73,11 +104,10 @@ impl TicketApplication {
             return Err(Error::Forbidden);
         }
         if mode == Mode::Manage {
-            if disabled.contains("work_dispatch")
-                || manager
-                    .agent_runtime_state
-                    .as_ref()
-                    .is_some_and(|state| state.read_only)
+            if manager
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|state| state.read_only)
             {
                 return Err(Error::Forbidden);
             }
@@ -106,7 +136,7 @@ impl TicketApplication {
         }
         // Validate the selected scope before reserving a new Manager Root.
         if !target.ticket_ids.is_empty() {
-            evidence::observe(self, original, &target.ticket_ids)
+            evidence::validate_selection(self, original, &target.ticket_ids)
                 .await
                 .map_err(|_| Error::Invalid)?;
         }

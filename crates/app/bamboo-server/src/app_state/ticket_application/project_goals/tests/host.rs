@@ -204,6 +204,18 @@ async fn callers_can_propose_but_only_the_owner_can_enable_a_goal_and_read_acros
         .unwrap()
         .unwrap();
     let caller = SessionCallerReference::from(&owner);
+    let listing = app
+        .supervisor_project_manager(
+            &caller,
+            SupervisorProjectRequest::Projects {
+                query: Some("first".into()),
+                offset: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listing["projects"], json!([{"id":first,"name":"First"}]));
+    assert!(app.service.get().is_none());
     let proposal = json!({"action":"propose_goal","project_id":first,"operation_id":Uuid::new_v4(),"objective":"Release","acceptance":"Artifacts"});
     let propose = || {
         app.supervisor_project_manager(
@@ -359,9 +371,6 @@ async fn resuming_a_missing_manager_refuses_without_creating_a_replacement() {
         .id;
     host.edit(&id, start("Follow the rollout")).await;
     let running = host.wait_progress(&id).await;
-    let paused = host
-        .edit(&id, json!({"action":"pause","id":running["goal"]["id"]}))
-        .await;
     let original = state.project_store.get(&id).unwrap();
     let manager = original
         .project_manager
@@ -370,7 +379,27 @@ async fn resuming_a_missing_manager_refuses_without_creating_a_replacement() {
         .session_id
         .to_string();
     assert!(state.storage.delete_session(&manager).await.unwrap());
-    let resume = json!({"action":"resume","id":running["goal"]["id"],"expected_revision":paused["revision"]});
+    let service = &state.tickets.project_goals;
+    {
+        let mut guard = service.access().await.unwrap();
+        let entry = guard.as_mut().unwrap().book.projects.get_mut(&id).unwrap();
+        entry.goal.next_check_at = Some(Utc::now());
+    }
+    service.wake.notify_one();
+    let blocked = timeout(Timeout::from_secs(12), async {
+        loop {
+            let view = state.tickets.project_goal(&id).await.unwrap();
+            if view["goal"]["status"] == "blocked" {
+                break view;
+            }
+            tokio::time::sleep(Timeout::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(blocked["goal"]["reason"], "permission");
+    assert_eq!(blocked["reports"][0]["kind"], "blocked");
+    let resume = json!({"action":"resume","id":running["goal"]["id"],"expected_revision":blocked["revision"]});
     assert!(matches!(
         state
             .tickets
@@ -420,6 +449,85 @@ async fn manager_pending_input_reaches_the_owner_without_a_model_call() {
     assert_eq!(view["reports"][0]["kind"], "blocked");
     assert_eq!(view["reports"][0]["origin"], "host");
     assert_eq!(host.provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[actix_web::test]
+async fn event_only_wait_reports_new_manager_input_without_another_inference() {
+    let host = Host::boot(false).await;
+    let state = &host.state;
+    let id = state.project_store.create("Decision", None).unwrap().id;
+    host.edit(&id, start("Wait for a decision")).await;
+    host.wait_progress(&id).await;
+    let service = &state.tickets.project_goals;
+    let entry = {
+        let mut guard = service.access().await.unwrap();
+        let entry = guard.as_mut().unwrap().book.projects.get_mut(&id).unwrap();
+        entry.goal.hold(Status::Active, Some(Reason::Changes));
+        entry.clone()
+    };
+    let identity = entry.identity.clone().unwrap();
+    let mut manager = state
+        .storage
+        .load_session(&identity.manager)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = Arc::new(check::Job {
+        id: id.clone(),
+        timed: false,
+        fence: DispatchFence {
+            identity,
+            stop: entry.lease.clone().unwrap(),
+            expires: entry.goal.expires_at.unwrap(),
+        },
+        entry,
+    });
+    job.clone().run(state.tickets.clone()).await.unwrap();
+    assert_eq!(
+        state.tickets.project_goal(&id).await.unwrap()["goal"]["reason"],
+        "changes"
+    );
+    manager.set_last_run_status("awaiting_response");
+    state.storage.save_session(&manager).await.unwrap();
+    job.run(state.tickets.clone()).await.unwrap();
+    let view = state.tickets.project_goal(&id).await.unwrap();
+    assert_eq!(view["goal"]["status"], "blocked");
+    assert_eq!(view["reports"][0]["kind"], "blocked");
+    assert_eq!(host.provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[actix_web::test]
+async fn start_transaction_denies_a_busy_or_revoked_dispatch_setting() {
+    use bamboo_tickets::Error as TicketError;
+    let host = Host::boot(false).await;
+    let state = &host.state;
+    let (project, book, _live) = fixture();
+    let entry = &book.projects[&project.id];
+    let fence = DispatchFence {
+        identity: entry.identity.clone().unwrap(),
+        stop: entry.lease.clone().unwrap(),
+        expires: entry.goal.expires_at.unwrap(),
+    };
+    let mut config = state.config.write().await;
+    config.features.ticket_mutation = true;
+    config.features.ticket_dispatch = true;
+    assert!(matches!(
+        fence.validate_commit(&state.tickets),
+        Err(TicketError::RevisionConflict)
+    ));
+    drop(config);
+    fence.validate_commit(&state.tickets).unwrap();
+    state.config.write().await.features.ticket_dispatch = false;
+    assert!(matches!(
+        fence.validate_commit(&state.tickets),
+        Err(TicketError::ScopeDenied(_))
+    ));
+    state.config.write().await.features.ticket_dispatch = true;
+    fence.stop.cancel();
+    assert!(matches!(
+        fence.validate_commit(&state.tickets),
+        Err(TicketError::RevisionConflict)
+    ));
 }
 
 #[actix_web::test]

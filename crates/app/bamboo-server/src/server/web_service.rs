@@ -150,19 +150,32 @@ impl WebService {
                 .configure(configure_routes)
                 .service(static_files(&dir))
             };
-            build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
+            build_h1_server(
+                factory,
+                listeners,
+                DEFAULT_WORKER_COUNT,
+                rustls_config,
+                Some(state.proactive_shutdown.clone()),
+            )
         } else {
             let factory = move || {
                 base_app()
                     .wrap(build_cors(&bind_addr, port))
                     .configure(configure_routes)
             };
-            build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
+            build_h1_server(
+                factory,
+                listeners,
+                DEFAULT_WORKER_COUNT,
+                rustls_config,
+                Some(state.proactive_shutdown.clone()),
+            )
         }
         .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
         crate::handlers::agent::plugin::start_official_plugins(state).await;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let shutdown = state.proactive_shutdown.clone();
         let server_handle = tokio::spawn(async move {
             tokio::select! {
                 result = server => {
@@ -174,6 +187,7 @@ impl WebService {
                     info!("Web service shutdown signal received");
                 }
             }
+            shutdown.cancel();
         });
 
         self.shutdown_tx = Some(shutdown_tx);

@@ -60,6 +60,7 @@ async fn serve_chat_host(
         vec![listener],
         1,
         None,
+        None,
     )
     .unwrap();
     let handle = server.handle();
@@ -164,6 +165,7 @@ async fn ledger_change_feed_fixture() {
         },
         vec![listener],
         1,
+        None,
         None,
     )
     .unwrap();
@@ -384,6 +386,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             },
             vec![listener],
             1,
+            None,
             None,
         )
         .unwrap();
@@ -812,6 +815,7 @@ async fn graceful_stop_closes_idle_keep_alive_connection_without_worker_timeout(
         vec![listener],
         1,
         None,
+        None,
     )
     .expect("build plaintext H1 server");
     let handle = server.handle();
@@ -853,6 +857,7 @@ async fn graceful_stop_closes_idle_keep_alive_connection_without_worker_timeout(
 
 #[actix_web::test]
 async fn graceful_stop_finishes_current_request_without_starting_buffered_request() {
+    let proactive = tokio_util::sync::CancellationToken::new();
     let state = Arc::new(DrainState::default());
     let state_for_factory = state.clone();
     let (listener, port) = test_listener();
@@ -870,6 +875,7 @@ async fn graceful_stop_finishes_current_request_without_starting_buffered_reques
         vec![listener],
         1,
         None,
+        Some(proactive.clone()),
     )
     .expect("build plaintext H1 server");
     let handle = server.handle();
@@ -922,12 +928,17 @@ async fn graceful_stop_finishes_current_request_without_starting_buffered_reques
         .await
         .expect("current request starts before timeout");
 
+    assert!(!proactive.is_cancelled());
     let mut graceful_stop = tokio::spawn(async move { handle.stop(true).await });
 
     let mut trailing = [0_u8; 1];
     let idle_connection_closed =
         tokio::time::timeout(Duration::from_secs(3), idle_stream.read(&mut trailing)).await;
 
+    let revoked_before_release =
+        tokio::time::timeout(Duration::from_secs(3), proactive.cancelled())
+            .await
+            .is_ok();
     state.release.notify_one();
 
     // Read concurrently with the server's stop future. This gives the in-flight
@@ -958,6 +969,10 @@ async fn graceful_stop_finishes_current_request_without_starting_buffered_reques
         let _ = join.await;
     }
 
+    assert!(
+        revoked_before_release,
+        "proactive grants stayed live during HTTP drain"
+    );
     assert!(
         matches!(idle_connection_closed, Ok(Ok(0))),
         "idle keep-alive connection did not close after the drain signal: {idle_connection_closed:?}"
@@ -1015,6 +1030,7 @@ async fn plaintext_server_is_http11_and_reports_insecure_context() {
         vec![listener],
         1,
         None,
+        None,
     )
     .expect("build plaintext H1 server");
     let handle = server.handle();
@@ -1068,6 +1084,7 @@ async fn renewed_pem_pair_reloads_on_the_same_listener_and_failed_reloads_keep_i
         vec![listener],
         1,
         Some(rustls),
+        None,
     )
     .unwrap();
     let handle = server.handle();
@@ -1180,6 +1197,7 @@ async fn password_cookie_transport_uses_native_tls_not_forwarded_scheme_labels()
             vec![listener],
             1,
             native_tls.then(|| tls.clone()),
+            None,
         )
         .unwrap();
         let handle = server.handle();
@@ -1291,11 +1309,11 @@ async fn rustls_server_is_http11_secure_wss_and_never_negotiates_h2() {
     let mut unsafe_alpn = rustls.clone();
     unsafe_alpn.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let (unsafe_listener, _) = test_listener();
-    let unsafe_error = match build_h1_server(App::new, vec![unsafe_listener], 1, Some(unsafe_alpn))
-    {
-        Ok(_) => panic!("an H1 dispatcher must reject a config that advertises h2"),
-        Err(error) => error,
-    };
+    let unsafe_error =
+        match build_h1_server(App::new, vec![unsafe_listener], 1, Some(unsafe_alpn), None) {
+            Ok(_) => panic!("an H1 dispatcher must reject a config that advertises h2"),
+            Err(error) => error,
+        };
     assert_eq!(unsafe_error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(unsafe_error.to_string().contains("only ALPN http/1.1"));
 
@@ -1317,6 +1335,7 @@ async fn rustls_server_is_http11_secure_wss_and_never_negotiates_h2() {
         vec![listener],
         1,
         Some(rustls),
+        None,
     )
     .expect("build Rustls H1 server");
     let handle = server.handle();

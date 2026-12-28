@@ -388,7 +388,15 @@ impl TicketApplication {
                     .await
             }
             SupervisorProjectRequest::Projects { query, offset } => {
-                work_scope().await?;
+                if self.service.get().is_some() {
+                    work_scope().await?;
+                } else {
+                    // Personal Bot can identify a Project for a proposal on
+                    // a fresh Host, without opening or granting Ticket scope.
+                    self.verify_personal_bot(&current)
+                        .await
+                        .map_err(|_| Error::ScopeDenied("Current Personal Bot required".into()))?;
+                }
                 let projects = host
                     .creator
                     .projects

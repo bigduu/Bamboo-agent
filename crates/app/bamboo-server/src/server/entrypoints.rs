@@ -226,8 +226,14 @@ pub async fn run_with_tls(
     let listeners = build_desktop_listeners(port)?;
     let addresses = bound_addresses(&listeners)?;
 
-    let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    let server = build_h1_server(
+        app_factory,
+        listeners,
+        workers,
+        rustls_cfg.clone(),
+        Some(app_state_for_shutdown.proactive_shutdown.clone()),
+    )
+    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
     let scheme = if rustls_cfg.is_some() {
         "https"
@@ -575,8 +581,14 @@ async fn run_with_static_options(
         app
     };
 
-    let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    let server = build_h1_server(
+        app_factory,
+        listeners,
+        workers,
+        rustls_cfg.clone(),
+        Some(app_state_for_shutdown.proactive_shutdown.clone()),
+    )
+    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
     let scheme = if rustls_cfg.is_some() {
         "https"

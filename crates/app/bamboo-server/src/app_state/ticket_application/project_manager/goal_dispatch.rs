@@ -190,13 +190,17 @@ pub(in crate::app_state::ticket_application) async fn workers(
             }
             Err(error) => return Err(error.into()),
         };
-        if !worker_events::owns(&caller, &worker, watch)
-            || followups::admitted_worker_reference(host, &caller, project, &worker)
-                .await
-                .is_err()
-        {
+        if !worker_events::owns(&caller, &worker, watch) {
             continue;
         }
+        // For an outstanding instruction that still belongs to this
+        // Manager, missing proof (including Inbox I/O failure) must never
+        // turn "unknown" into "no pending Workers" at acceptance.
+        followups::admitted_worker_reference(host, &caller, project, &worker)
+            .await
+            .map_err(|_| {
+                Error::AuthorityUnavailable("Project Worker admission unavailable".into())
+            })?;
         let live = app.project_worker_run(&worker).await;
         result.record(&caller, &project.id, &worker, live.as_deref())?;
     }

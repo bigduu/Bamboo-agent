@@ -42,11 +42,21 @@ pub(in crate::app_state::ticket_application) enum Initiator<'a> {
 }
 
 impl Initiator<'_> {
-    pub(in crate::app_state::ticket_application) fn validate_now(&self) -> Result<()> {
+    fn validate_now(&self) -> Result<()> {
         if let Self::Goal(_, _, selected) = self {
             if !selected.fence.valid() {
                 return Err(Error::RevisionConflict);
             }
+        }
+        Ok(())
+    }
+
+    pub(in crate::app_state::ticket_application) fn validate_commit(
+        &self,
+        app: &TicketApplication,
+    ) -> Result<()> {
+        if let Self::Goal(_, _, selected) = self {
+            selected.fence.validate_commit(app)?;
         }
         Ok(())
     }
@@ -76,7 +86,7 @@ impl Initiator<'_> {
         {
             return Err(Error::RevisionConflict);
         }
-        self.validate_now()?;
+        self.validate_commit(app)?;
         Ok(Some(lease))
     }
 

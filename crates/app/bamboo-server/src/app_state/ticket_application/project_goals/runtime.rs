@@ -21,10 +21,12 @@ impl Hints {
     fn collect(&mut self, book: &Portfolio) {
         let tickets = self.tickets.borrow_and_update().has_changed();
         let mut workers = false;
+        let mut sessions = BTreeSet::new();
+        let mut lagged = false;
         for _ in 0..128 {
             match self.sessions.try_recv() {
                 Ok(event) => {
-                    workers |= matches!(
+                    let relevant = matches!(
                         event.event,
                         AgentEvent::Complete { .. }
                             | AgentEvent::Cancelled { .. }
@@ -32,10 +34,17 @@ impl Hints {
                             | AgentEvent::NeedClarification { .. }
                             | AgentEvent::ToolApprovalRequested { .. }
                             | AgentEvent::SessionHistoryCommitted { .. }
-                    )
+                    );
+                    if relevant {
+                        workers = true;
+                        if let Some(id) = &event.session_id {
+                            sessions.insert(id.clone());
+                        }
+                    }
                 }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     self.sessions = self.sessions.resubscribe();
+                    lagged = true;
                     workers = true;
                     break;
                 }
@@ -46,7 +55,13 @@ impl Hints {
         for entry in book.projects.values().filter(|e| e.running()) {
             let goal = &entry.goal;
             active.insert(goal.id);
-            if tickets || (workers && goal.target.ticket_ids.is_empty()) {
+            // A Manager's own question is relevant even when the goal
+            // follows a single Ticket and ignores unrelated Worker traffic.
+            let manager = entry
+                .identity
+                .as_ref()
+                .is_some_and(|id| sessions.contains(&id.manager));
+            if tickets || lagged || manager || (workers && goal.target.ticket_ids.is_empty()) {
                 self.dirty.insert(goal.id);
             }
         }

@@ -93,6 +93,7 @@ async fn password_cookie_managed_ingress_stays_secure_with_contradictory_scheme_
         vec![listener],
         1,
         None,
+        None,
     )
     .unwrap();
     let handle = server.handle();

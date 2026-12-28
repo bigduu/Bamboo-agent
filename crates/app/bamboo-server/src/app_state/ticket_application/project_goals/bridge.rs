@@ -34,9 +34,7 @@ impl TicketApplication {
         {
             return Ok(());
         }
-        self.verify_report_reader(&current)
-            .await
-            .map_err(tool_error)
+        self.verify_personal_bot(&current).await.map_err(tool_error)
     }
 
     pub(in crate::app_state::ticket_application) async fn reports_for_supervisor(
@@ -96,7 +94,7 @@ impl TicketApplication {
         next.insert_goal(&project, target.clone(), Utc::now())
             .map_err(tool_error)?;
         if !target.ticket_ids.is_empty() {
-            evidence::observe(self, &project, &target.ticket_ids).await?;
+            evidence::validate_selection(self, &project, &target.ticket_ids).await?;
         }
         let goal = next.projects[id].goal.id;
         next.proposals.insert(0, (key, fingerprint, goal));

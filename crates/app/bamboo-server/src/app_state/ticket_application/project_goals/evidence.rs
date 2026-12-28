@@ -59,6 +59,42 @@ fn unavailable() -> Error {
     Error::ScopeDenied("Selected Project Work is unavailable".into())
 }
 
+async fn current_board(app: &TicketApplication) -> Result<Option<Snapshot>> {
+    // An empty installation may still have independent Workers. Never try
+    // to initialize a scope or silently follow a replacement Supervisor.
+    let board = if app.service.get().is_some() {
+        let (service, authority) = app.authority(project_manager::coordinator()).await?;
+        if service.health() != Health::Writable {
+            return Err(Error::AuthorityUnavailable(
+                "Ticket recovery required".into(),
+            ));
+        }
+        Some(service.supervisor_snapshot(&authority)?.1)
+    } else {
+        None
+    };
+    Ok(board)
+}
+
+// Scope validation precedes Manager creation. An abandoned binding must
+// neither prevent an explicit first grant nor be repaired by a resume.
+pub(super) async fn validate_selection(
+    app: &TicketApplication,
+    project: &ProjectManifest,
+    work_ids: &[String],
+) -> Result<()> {
+    let board = current_board(app).await?;
+    project_view(
+        project,
+        None,
+        board.as_ref(),
+        work_ids,
+        Workers::default(),
+        false,
+    )?;
+    Ok(())
+}
+
 pub(super) async fn observe(
     app: &TicketApplication,
     project: &ProjectManifest,
@@ -80,9 +116,14 @@ pub(super) async fn observe(
             .storage
             .load_runtime_control_plane(&binding.session_id.to_string())
             .await?
-            .filter(|s| project_manager::manager_matches(project, s))
-            .ok_or(Error::RevisionConflict)?;
-        Some(current)
+            .filter(|s| project_manager::manager_matches(project, s));
+        if current.is_none() {
+            // A concurrent replacement is stale. A missing Root under
+            // an unchanged manifest is a lost grant and needs a report.
+            verify()?;
+            return Err(Error::ScopeDenied("Project Manager missing".into()));
+        }
+        current
     } else {
         None
     };
@@ -92,19 +133,7 @@ pub(super) async fn observe(
         }
         _ => Workers::default(),
     };
-    // An empty installation may still have independent Workers. Never try
-    // to initialize a scope or silently follow a replacement Supervisor.
-    let board = if app.service.get().is_some() {
-        let (service, authority) = app.authority(project_manager::coordinator()).await?;
-        if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket recovery required".into(),
-            ));
-        }
-        Some(service.supervisor_snapshot(&authority)?.1)
-    } else {
-        None
-    };
+    let board = current_board(app).await?;
     let dispatch = app.require_managed_work_enabled().await.is_ok();
     let observation = project_view(
         project,
@@ -126,6 +155,9 @@ fn project_view(
     mut workers: Workers,
     dispatch: bool,
 ) -> Result<Observation> {
+    let manager_pending = manager.is_some_and(|m| {
+        bamboo_orchestration::managed_session::project_worker::progress::pending_input(m).is_some()
+    });
     let manager = manager.filter(|manager| {
         !manager
             .agent_runtime_state
@@ -141,6 +173,7 @@ fn project_view(
         &project.id,
         project.revision,
         manager.map(SessionCallerReference::from),
+        manager_pending,
         board.map(|s| (&s.binding, s.authority_epoch)),
         &workers.changes,
     ))?);
@@ -159,7 +192,8 @@ fn project_view(
         ))
     });
     let pending_progress = summary.pending || workers.pending;
-    let accepted = summary.total != 0
+    let accepted = !manager_pending
+        && summary.total != 0
         && summary.total == summary.accepted
         && !needs_attention
         && !pending_progress;

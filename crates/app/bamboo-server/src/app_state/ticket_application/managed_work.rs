@@ -357,7 +357,7 @@ impl TicketApplication {
             // Recheck under the Ticket transaction lock. The owner may have
             // paused this Project while the dispatch waited to acquire it.
             if let Some((_, _, initiator)) = placement {
-                initiator.validate_now()?;
+                initiator.validate_commit(self)?;
             }
             managed_work::format_instruction(
                 packet,
