@@ -43,15 +43,10 @@ pub(in crate::handlers::openai::responses) fn output_text_delta_event(
     item_id: &str,
     delta: String,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
-    ResponsesStreamEvent {
-        event_type: "response.output_text.delta".to_string(),
-        response_id: Some(response_id.to_string()),
-        item_id: Some(item_id.to_string()),
-        output_index: Some(0),
-        content_index: Some(0),
-        delta: Some(delta),
-        ..Default::default()
-    }
+    let mut event = item_event("response.output_text.delta", response_id, item_id, 0);
+    event.content_index = Some(0);
+    event.delta = Some(delta);
+    event
 }
 
 pub(super) fn completed_event(
