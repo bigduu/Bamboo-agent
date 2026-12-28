@@ -18,31 +18,27 @@ pub(super) fn vision_target(
 pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let forward_id = start_model_list(&app_state, "openai.models");
 
-    // Return all catalog models from all providers in provider/model format.
     let catalog = app_state.model_catalog.get_catalog().await;
     let configured = vision_target(&*app_state.config.read().await);
-    let bamboo_vision_model = configured.and_then(|target| {
-        catalog
-            .models
-            .iter()
-            .find(|entry| {
-                entry.reference.provider == target.provider
-                    && entry.reference.model == target.model
-                    && entry.capabilities.supports_vision
-            })
-            .map(|_| format!("{}/{}", target.provider, target.model))
-    });
-    let models: Vec<Model> = catalog
-        .models
-        .iter()
-        .map(|m| Model {
-            id: format!("{}/{}", m.reference.provider, m.reference.model),
+    let mut bamboo_vision_model = None;
+    let mut models = Vec::with_capacity(catalog.models.len());
+    for entry in catalog.models {
+        let id = entry.reference.to_string();
+        if entry.capabilities.supports_vision
+            && configured
+                .as_ref()
+                .is_some_and(|target| target.to_pair() == entry.reference.to_pair())
+        {
+            bamboo_vision_model = Some(id.clone());
+        }
+        models.push(Model {
+            id,
             object: "model".to_string(),
             created: 1626777600,
-            owned_by: m.reference.provider.clone(),
+            owned_by: entry.reference.provider,
             supported_endpoint_types: vec!["openai".to_string()],
-        })
-        .collect();
+        });
+    }
 
     finish_model_list(&app_state, forward_id, None);
 
