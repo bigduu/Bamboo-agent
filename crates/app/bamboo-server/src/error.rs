@@ -281,90 +281,171 @@ mod tests {
         assert_eq!(restored_body.as_ref(), body.as_bytes());
     }
 
-    #[test]
-    fn test_app_error_bad_request() {
-        let err = AppError::BadRequest("Invalid input".to_string());
-        assert_eq!(err.to_string(), "Bad request: Invalid input");
-        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
-    }
+    #[actix_web::test]
+    async fn app_error_http_contract() {
+        use bamboo_config::config_crypto::LegacyCredentialError;
+        use AppError::*;
 
-    #[test]
-    fn test_app_error_tool_not_found() {
-        let err = AppError::ToolNotFound("bash".to_string());
-        assert_eq!(err.to_string(), "Tool 'bash' not found");
-        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn test_app_error_tool_execution_error() {
-        let err = AppError::ToolExecutionError("Command failed".to_string());
-        assert_eq!(err.to_string(), "Tool execution failed: Command failed");
-        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn test_app_error_tool_approval_required() {
-        let err = AppError::ToolApprovalRequired("dangerous_tool".to_string());
-        assert_eq!(err.to_string(), "Tool requires approval: dangerous_tool");
-        assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
-    }
-
-    #[test]
-    fn test_app_error_not_found() {
-        let err = AppError::NotFound("Session".to_string());
-        assert_eq!(err.to_string(), "Session not found");
-        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn test_app_error_proxy_auth_required() {
-        let err = AppError::ProxyAuthRequired;
-        assert_eq!(err.to_string(), "Proxy authentication required");
-        assert_eq!(err.status_code(), StatusCode::PRECONDITION_REQUIRED);
-    }
-
-    #[test]
-    fn test_app_error_internal_error() {
-        let err = AppError::InternalError(anyhow::anyhow!("Something went wrong"));
-        assert!(err.to_string().contains("Something went wrong"));
-        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn test_app_error_storage_error() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
-        let err = AppError::StorageError(io_err);
-        assert!(err.to_string().contains("file not found"));
-        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn test_app_error_serialization_error() {
-        let json_err = serde_json::from_str::<i32>("invalid").unwrap_err();
-        let err = AppError::SerializationError(json_err);
-        assert!(err.to_string().contains("Serialization error"));
-        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn test_error_response_bad_request() {
-        let err = AppError::BadRequest("Test error".to_string());
-        let response = err.error_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn test_error_response_tool_not_found() {
-        let err = AppError::ToolNotFound("tool".to_string());
-        let response = err.error_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn test_error_response_proxy_auth_includes_code() {
-        let err = AppError::ProxyAuthRequired;
-        let response = err.error_response();
-        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        let json_error = serde_json::from_str::<i32>("invalid").unwrap_err();
+        let json_message = format!("Serialization error: {json_error}");
+        let cases = [
+            (
+                BadRequest("Invalid input".into()),
+                400,
+                "Bad request: Invalid input",
+                None,
+            ),
+            (
+                Unauthorized("login".into()),
+                401,
+                "Unauthorized: login",
+                None,
+            ),
+            (Forbidden("denied".into()), 403, "Forbidden: denied", None),
+            (
+                RateLimited("quota".into()),
+                429,
+                "Too many requests: quota",
+                None,
+            ),
+            (
+                ToolNotFound("bash".into()),
+                404,
+                "Tool 'bash' not found",
+                None,
+            ),
+            (
+                ToolExecutionError("Command failed".into()),
+                400,
+                "Tool execution failed: Command failed",
+                None,
+            ),
+            (
+                ToolApprovalRequired("dangerous_tool".into()),
+                403,
+                "Tool requires approval: dangerous_tool",
+                None,
+            ),
+            (NotFound("Session".into()), 404, "Session not found", None),
+            (
+                ProxyAuthRequired,
+                428,
+                "Proxy authentication required",
+                Some("proxy_auth_required"),
+            ),
+            (
+                ConfigRecoveryPending("config".into()),
+                409,
+                "Config recovery pending confirmation: config",
+                Some("config_recovery_pending"),
+            ),
+            (
+                DiscussionChanged,
+                409,
+                "Discussion or Project changed. Refresh before trying again.",
+                Some("discussion_revision_conflict"),
+            ),
+            (
+                ConfigFieldConflict,
+                409,
+                "The setting changed elsewhere. Reload and review your edit.",
+                Some("config_field_conflict"),
+            ),
+            (
+                ConfigConflict {
+                    expected: 3,
+                    actual: 5,
+                },
+                409,
+                "Configuration revision conflict: expected 3, actual 5",
+                Some("config_revision_conflict"),
+            ),
+            (
+                MagpieHostChanged,
+                409,
+                "The selected Bamboo Host changed; stop and explicitly select a Host again",
+                Some("magpie_host_changed"),
+            ),
+            (
+                MagpieHandoffChanged,
+                409,
+                "The Magpie selection changed; review the current selection before applying",
+                Some("magpie_handoff_changed"),
+            ),
+            (
+                ProviderInstanceInUse {
+                    reference_paths: vec!["models.default".into()],
+                },
+                409,
+                "Provider instance is still referenced by model defaults",
+                Some("provider_instance_in_use"),
+            ),
+            (
+                ProviderCreateOperationConflict,
+                409,
+                "Provider create operation already belongs to a different request",
+                Some("provider_create_operation_conflict"),
+            ),
+            (
+                ProviderCreateOperationGone,
+                410,
+                "The provider created by this operation has been removed",
+                Some("provider_create_operation_gone"),
+            ),
+            (
+                LegacyCredentialError::InvalidProxyAuth.into(),
+                503,
+                "legacy proxy authentication is invalid",
+                Some("invalid_legacy_proxy_auth"),
+            ),
+            (
+                InternalError(anyhow::anyhow!("Something went wrong")),
+                500,
+                "Internal server error: Something went wrong",
+                None,
+            ),
+            (
+                StorageError(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "file not found",
+                )),
+                500,
+                "Storage error: file not found",
+                None,
+            ),
+            (
+                SerializationError(json_error),
+                500,
+                json_message.as_str(),
+                None,
+            ),
+        ];
+        for (error, status, message, code) in cases {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.status_code().as_u16(), status, "{error:?}");
+            let response = error.error_response();
+            assert_eq!(response.status(), error.status_code());
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                "application/json"
+            );
+            let mut expected =
+                serde_json::json!({"error": {"message": message, "type": "api_error"}});
+            if let Some(code) = code {
+                expected["error"]["code"] = code.into();
+            }
+            if matches!(error, ProviderInstanceInUse { .. }) {
+                expected["reference_paths"] = serde_json::json!(["models.default"]);
+            }
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected,
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
