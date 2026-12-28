@@ -1037,6 +1037,46 @@ served model with no swap. These files allow offline arithmetic checks only.
   reference setup failure before the agent ran. These samples cannot be used
   as [official evaluation](https://frontierharness.org/about/) scores.
 
+## Multi-turn engineering reviews
+
+Run `python3 -B -m unittest discover -s scripts/tests -p test_team_engineering.py`
+without a provider. It checks the answer key against generated Python code.
+To materialize the first release in a fresh disposable directory, run
+`python3 -B scripts/team_engineering.py ./review --seed 17 --turn 1 --mode open`.
+Pass just the printed JSON object's prompt to the session. Advance through
+turn 6 in the same session and directory, adding each release after the
+previous answer. The generator uses exclusive file creation. Do not put
+the answer key or harness in the model workspace. Do not execute the
+generated files as part of the model run.
+
+- `open` asks for two independent regression diagnoses across six files.
+- `quick` folds the same rules and tests into two files per release.
+- `owner` specifies a coordinator and a bounded split on the same inputs as
+  `open`. Only the first two conditions measure voluntary delegation.
+
+The Python API `review(seed, turn, folder, mode)` returns files, prompt and
+a private answer. A trusted Host adapter should snapshot history before
+every turn. Build one `Evidence` per actor from new successful Read receipts
+and the last current final text. Link only actual successful assignments
+from this turn to their observed direct children. For a reused actor require
+fresh work. Pass a notice only for the matching terminal result admitted and
+acknowledged between the assignment and the parent's final text. Mark any
+unbound work or incomplete turn as unsuccessful. Call `score(case, root,
+actors)` to separate exact answers from delivered contributions. Effective
+work requires a single reader per module, both complete modules, no extra
+files, and an exact finding or complete answer relayed through every hop.
+A correct free-form report can therefore miss the stricter contribution
+metric. The scorer relies on the adapter for turn identity and receipt
+validation. It cannot authenticate a self-reported graph.
+
+Pair the same seeds, paths and prompts across versions, balance run order
+and keep configuration and budgets fixed. Count every assigned turn, including
+unstarted tails of interrupted sessions, for success. Compare costs only with
+complete matched provider receipts on both sides. Also report complete
+session pairs, overlap by level, model calls, tokens and cost per success.
+Analyze the three modes separately. Changing the fixture measures workload
+sensitivity and cannot by itself establish runtime savings.
+
 ## Paired Agent Team runs
 
 Run the offline checks on Python 3.9+ with
