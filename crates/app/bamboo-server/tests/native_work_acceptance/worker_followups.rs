@@ -4,6 +4,21 @@ use super::*;
 const TOOL: &str = "project_manager_work";
 use bamboo_tools::permission::{PermissionRule, PermissionType};
 
+macro_rules! read_goals {
+    ($app:ident, $route:expr) => {{
+        let response = test::call_service(
+            &$app,
+            test::TestRequest::get()
+                .uri($route)
+                .peer_addr("127.0.0.1:5700".parse().unwrap())
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        test::read_body_json::<Value, _>(response).await
+    }};
+}
+
 pub(super) fn grant_batch(state: &AppState, manager: &Session) {
     state
         .permission_checker
@@ -56,6 +71,276 @@ fn followup(session: &Value, message: &str) -> Value {
         "session_id":session["session_id"], "target_ref":session["followup_ref"],
         "operation_id":uuid::Uuid::new_v4(), "message":message,
     })
+}
+
+#[actix_web::test]
+async fn restarting_a_scan_does_not_release_an_existing_manager_inbox() {
+    use bamboo_domain::{
+        SessionActivationPort, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
+        SessionMessageId, SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+        max_requests: 2,
+    });
+    let (project, manager, generation) = {
+        let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(bamboo_server::configure_routes),
+        )
+        .await;
+        let project = state
+            .project_store
+            .create("Old manager receipt", None)
+            .unwrap()
+            .id;
+        owner_post!(
+            app,
+            &format!("/api/v1/projects/{project}/scan"),
+            &json!({"action":"enable"}),
+            StatusCode::OK
+        );
+        let binding = state
+            .project_store
+            .get(&project)
+            .unwrap()
+            .project_manager
+            .unwrap();
+        let manager = binding.session_id.to_string();
+        state.shutdown().await;
+        // Model a crash after the runtime receipt became durable but before
+        // the router learned about it. No foreground send is involved.
+        let receipt = state
+            .session_inbox
+            .trigger_runtime_for_target(
+                &SessionMessageEnvelope {
+                    id: SessionMessageId::stable("project_scan_dispatched_v1", &json!(manager)),
+                    target_session_id: manager.clone(),
+                    source: SessionMessageSource::Runtime {
+                        subsystem: "project_scan".into(),
+                    },
+                    kind: SessionMessageKind::RuntimeInstruction,
+                    body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                        instruction: "project_scan_dispatched_v1".into(),
+                        content: Some(SessionMessageContent::text(
+                            "Prior project dispatch report.",
+                        )),
+                        data: None,
+                        provider_message: None,
+                    }),
+                    created_at: chrono::Utc::now(),
+                    thread_id: None,
+                    in_reply_to: None,
+                    attempt: None,
+                    correlation_id: None,
+                },
+                binding.created_at,
+            )
+            .await
+            .unwrap();
+        (project, manager, receipt.generation)
+    };
+    let state = web::Data::new(Box::pin(host(&root, provider)).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let route = format!("/api/v1/projects/{project}/goals");
+    let old = read_goals!(app, &route);
+    assert_eq!(old["activity"]["scan_enabled"], true);
+    assert_eq!(old["activity"]["needs_resume"], true);
+    let scan = owner_post!(
+        app,
+        &format!("/api/v1/projects/{project}/scan"),
+        &json!({"action":"resume"}),
+        StatusCode::OK
+    );
+    assert_eq!(scan["mode"], "enabled");
+    let held = read_goals!(app, &route);
+    assert_eq!(held["activity"]["needs_resume"], true);
+    state
+        .session_activation_router
+        .request_activation(&manager, generation)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), received.recv())
+            .await
+            .is_err()
+    );
+    assert!(state
+        .session_inbox
+        .inspect(&manager)
+        .await
+        .unwrap()
+        .activation_pending());
+    owner_post!(
+        app,
+        &format!("{route}/actions"),
+        &json!({"action":"resume_activity","expected_revision":held["revision"]}),
+        StatusCode::OK
+    );
+    let wake = next(&mut received).await;
+    assert!(wake
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Prior project dispatch report.")));
+    wake.reply
+        .send(LLMChunk::Token("Reviewed.".into()))
+        .unwrap();
+    settled(&state, &manager).await;
+    assert_eq!(
+        state.session_inbox.inspect(&manager).await.unwrap().pending,
+        0
+    );
+    let active = read_goals!(app, &route);
+    owner_post!(
+        app,
+        &format!("{route}/actions"),
+        &json!({"action":"pause_activity","expected_revision":active["revision"]}),
+        StatusCode::OK
+    );
+    owner_post!(
+        app,
+        "/api/v1/chat",
+        &json!({"session_id":manager,"message":"Explicit owner question.","model":native_work::MODEL}),
+        StatusCode::ACCEPTED
+    );
+    let manual = next(&mut received).await;
+    assert!(manual
+        .messages
+        .iter()
+        .any(|m| m.content.contains("Explicit owner question.")));
+    manual
+        .reply
+        .send(LLMChunk::Token("Answered.".into()))
+        .unwrap();
+    settled(&state, &manager).await;
+    assert_eq!(read_goals!(app, &route)["activity"]["paused"], true);
+    state.shutdown().await;
+}
+
+#[actix_web::test]
+async fn a_saved_manager_condition_remains_armed_until_explicit_project_resume() {
+    use bamboo_domain::{
+        AgentRuntimeState, AgentStatusState, ConditionSuspension, SuspensionState,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let provider = Arc::new(LocalProvider {
+        requests,
+        calls: AtomicUsize::new(0),
+        max_requests: 2,
+    });
+    let (project, manager) = {
+        let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(bamboo_server::configure_routes),
+        )
+        .await;
+        let project = state
+            .project_store
+            .create("Old condition", None)
+            .unwrap()
+            .id;
+        let opened = owner_post!(
+            app,
+            &format!("/api/v1/projects/{project}/manager"),
+            &json!({}),
+            StatusCode::OK
+        );
+        let mut manager = state
+            .storage
+            .load_session(opened["session_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        state.shutdown().await;
+        // The saved condition timed out while the Host was closed.
+        let registered_at = chrono::Utc::now() - chrono::Duration::seconds(2);
+        let mut runtime = AgentRuntimeState::new("saved-manager-wait");
+        runtime.status = AgentStatusState::Suspended;
+        runtime.suspension = Some(SuspensionState {
+            reason: "waiting_for_conditions".into(),
+            suspended_at: registered_at,
+            resumable: true,
+            hook_point: Some("AfterToolExecution".into()),
+        });
+        runtime.waiting_for_conditions = Some(Box::new(ConditionSuspension {
+            request: serde_json::from_value(json!({
+                "deadline_ms":1000, "conditions":[{"kind":"task_completed", "target":"export"}]
+            }))
+            .unwrap(),
+            registered_at,
+        }));
+        manager.set_last_run_status("suspended");
+        manager.metadata.insert(
+            "runtime.suspend_reason".into(),
+            "waiting_for_conditions".into(),
+        );
+        manager.metadata.insert(
+            "agent.runtime.state".into(),
+            serde_json::to_string(&runtime).unwrap(),
+        );
+        manager.agent_runtime_state = Some(runtime);
+        state.storage.save_session(&manager).await.unwrap();
+        (project, manager.id)
+    };
+    let state = web::Data::new(Box::pin(host(&root, provider)).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let route = format!("/api/v1/projects/{project}/goals");
+    let held = read_goals!(app, &route);
+    assert_eq!(held["activity"]["needs_resume"], true, "{held}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), received.recv())
+            .await
+            .is_err()
+    );
+    assert!(state
+        .storage
+        .load_session(&manager)
+        .await
+        .unwrap()
+        .unwrap()
+        .has_runtime_wait());
+    owner_post!(
+        app,
+        &format!("{route}/actions"),
+        &json!({"action":"resume_activity", "expected_revision":held["revision"]}),
+        StatusCode::OK
+    );
+    let wake = next(&mut received).await;
+    wake.reply
+        .send(LLMChunk::Token("Timeout reviewed.".into()))
+        .unwrap();
+    settled(&state, &manager).await;
+    let saved = state.storage.load_session(&manager).await.unwrap().unwrap();
+    assert!(!saved.has_runtime_wait());
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter_map(|m| m.metadata.as_ref()?.get("condition_receipt"))
+            .count(),
+        1
+    );
+    state.shutdown().await;
 }
 
 #[actix_web::test]
@@ -983,6 +1268,40 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     // Never drain unrelated requests until a matching role appears.
     let (provider, mut recovered) = new_provider();
     let restarted = web::Data::new(Box::pin(host(&root, provider)).await);
+    let app = test::init_service(
+        App::new()
+            .app_data(restarted.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let reopened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    assert_eq!(reopened["session_id"], pm);
+    let route = format!("/api/v1/projects/{}/goals", project.id);
+    let held = read_goals!(app, &route);
+    assert_eq!(held["activity"]["paused"], true, "{held}");
+    assert_eq!(held["activity"]["needs_resume"], true);
+    assert_eq!(held["activity"]["scan_enabled"], false);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(850), recovered.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        restarted.session_inbox.inspect(pm).await.unwrap().pending,
+        0
+    );
+    let resumed = owner_post!(
+        app,
+        &format!("{route}/actions"),
+        &json!({"action":"resume_activity", "expected_revision":held["revision"]}),
+        StatusCode::OK
+    );
+    assert_eq!(resumed["activity"]["paused"], false, "{resumed}");
     let wake = tokio::time::timeout(Duration::from_secs(10), recovered.recv())
         .await
         .expect("recover the unobserved outcome after restart")

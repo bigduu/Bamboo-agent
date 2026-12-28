@@ -187,11 +187,17 @@ async fn prepare_session_inbox_activation(
     interrupt_specific_wait: bool,
     expected_birth: Option<chrono::DateTime<Utc>>,
     child_scheduler_available: bool,
+    may_activate: impl FnOnce(&Session) -> bool,
 ) -> std::io::Result<Option<(Session, bool)>> {
     let mut eligible = false;
     let mut child_launch_exhausted = false;
     let saved = persistence
         .update_runtime_config(session_id, |latest| {
+            // Do not let a previously queued receipt clear a held Manager's
+            // suspension. A later resume must see exactly the same lease.
+            if !may_activate(latest) {
+                return;
+            }
             // Inbox steering never answers a human question. Check under the
             // same final writer lock, including when an earlier user envelope
             // has already advanced the prefix's interrupt watermark.
@@ -1576,8 +1582,9 @@ impl ChildCompletionCoordinator {
         let Some(mut session) = self.storage.load_session(session_id).await? else {
             return Ok(());
         };
-        if crate::runtime::goal_restart::eligible_checkpoint(&session, startup).as_ref()
-            != Some(&checkpoint)
+        if self.project_activity_hold(&session).is_some()
+            || crate::runtime::goal_restart::eligible_checkpoint(&session, startup).as_ref()
+                != Some(&checkpoint)
         {
             return Ok(());
         }
@@ -1627,6 +1634,9 @@ impl ChildCompletionCoordinator {
                 .load_session(&root.session_id)
                 .await?
                 .and_then(|saved| {
+                    if self.project_activity_hold(&saved).is_some() {
+                        return None;
+                    }
                     let resumed =
                         crate::runtime::planned_update::prepare_resuming_session(root, &saved)?;
                     Some((saved, resumed))
@@ -1833,6 +1843,9 @@ impl ChildCompletionCoordinator {
                 tracing::warn!(%parent_session_id, "cannot resume parent after child completion: session not found");
                 return ResumeOutcome::NotFound;
             };
+            if self.project_activity_hold(&session).is_some() {
+                return ResumeOutcome::Completed;
+            }
             let config_snapshot = self.config.read().await.clone();
             let resume_config = self.build_resume_config(&session, &config_snapshot);
             let outcome =
@@ -3926,6 +3939,7 @@ impl ChildCompletionCoordinator {
                 .as_ref()
                 .map(|startup| startup.target_created_at),
             child_scheduler.is_some(),
+            |session| self.project_activity_hold(session).is_none(),
         )
         .await
         .map_err(|error| {
@@ -4080,6 +4094,9 @@ impl ChildCompletionCoordinator {
             }
             Err(e) => return Err(bamboo_domain::SessionActivationError::Internal(e.into())),
         };
+        if self.project_activity_hold(&session).is_some() {
+            return Ok(SessionActivationReserveOutcome::NoWork);
+        }
         let reservation = match reserve_runner_core(
             &self.agent_runners,
             &self.session_event_senders,
@@ -4133,6 +4150,12 @@ impl ChildCompletionCoordinator {
                     return Err(bamboo_domain::SessionActivationError::Internal(format!(
                         "Root Actor reservation rejected: {error}"
                     )));
+                }
+                if self.project_activity_hold(&session).is_some() {
+                    execution_reservation
+                        .rollback_unpublished_activation()
+                        .await;
+                    return Ok(SessionActivationReserveOutcome::NoWork);
                 }
                 // Launch and rollback share one exact RAII reservation. Dropping
                 // an unlaunched SessionActivationLaunch cannot race a raw slot
@@ -4515,6 +4538,11 @@ impl ChildCompletionCoordinator {
                 return other.map(|_| BoundWaitResume::Superseded);
             }
         };
+        if self.project_activity_hold(&current).is_some() {
+            drop(guard);
+            reservation.abandon().await;
+            return Ok(BoundWaitResume::Deferred);
+        }
         let runtime = read_runtime_state(&current);
         let mut resumed = match transition(&current, runtime) {
             Ok(resumed) => resumed,
@@ -4533,6 +4561,10 @@ impl ChildCompletionCoordinator {
             return Err(error);
         }
 
+        if self.project_activity_hold(&current).is_some() {
+            reservation.abandon().await;
+            return Ok(BoundWaitResume::Deferred);
+        }
         resumed.updated_at = Utc::now();
         self.start_bound_root_continuation(resumed, &current, reservation)
             .await?;
@@ -4917,6 +4949,9 @@ impl ChildCompletionCoordinator {
                 }
                 Err(_) => return BashResumeResult::RetryStorage { attempts: attempt },
             };
+            if self.project_activity_hold(&session).is_some() {
+                return BashResumeResult::DeferredForForeground { attempts: attempt };
+            }
             let runtime = read_runtime_state(&session);
             if session.created_at != created_at
                 || !expected_wait.matches(&runtime)
@@ -10648,6 +10683,7 @@ mod tests {
             backlog.interrupt_pending(),
             None,
             true,
+            |_| true,
         )
         .await
         .unwrap()
@@ -12407,7 +12443,7 @@ mod tests {
             .unwrap();
 
         let (prepared, ready) =
-            prepare_session_inbox_activation(&locked, &session.id, false, None, true)
+            prepare_session_inbox_activation(&locked, &session.id, false, None, true, |_| true)
                 .await
                 .unwrap()
                 .unwrap();

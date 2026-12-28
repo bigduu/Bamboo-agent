@@ -28,7 +28,7 @@ const CHECKLIST: &str = concat!(
     "- Eject the image, launch Bodhi, and verify the main window opens.",
 );
 
-fn stream_body(delta: Value, finish: &str) -> String {
+pub(super) fn stream_body(delta: Value, finish: &str) -> String {
     let start = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
     let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
     let usage = json!({"choices":[],"usage":{"prompt_tokens":101,"completion_tokens":23,"total_tokens":124}});
@@ -74,7 +74,7 @@ fn assistant_text(text: &str) -> ResponseTemplate {
     stream(json!({"content":text}), "stop")
 }
 
-async fn host_for_scan(
+pub(super) async fn host_for_scan(
     root: &std::path::Path,
     endpoint: &str,
     worker_endpoint: Option<&str>,
@@ -1025,7 +1025,7 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
     state.shutdown().await;
 }
 
-fn worker_response(body: &Value) -> ResponseTemplate {
+pub(super) fn worker_response(body: &Value) -> ResponseTemplate {
     assert_eq!(body["model"], FAST);
     if tool_result(body, "fixture-worker-task").is_some() {
         assistant_text(CHECKLIST)
@@ -1244,6 +1244,11 @@ async fn project_scan_recovers_a_completed_legacy_start_after_restart() {
     )
     .await;
     let route = format!("/api/v1/projects/{project_id}/scan");
+    let cold = read_scan!(app, route);
+    assert_eq!(cold["mode"], "paused", "{cold}");
+    assert_eq!(cold["activity_paused"], false);
+    assert!(cold["next_at"].is_null() && cold["last_dispatch"].is_null());
+    owner_post!(app, &route, &json!({"action":"resume"}), StatusCode::OK);
     let scan = tokio::time::timeout(WAIT, async {
         loop {
             let scan = read_scan!(app, route);
