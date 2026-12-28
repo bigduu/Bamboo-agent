@@ -4117,6 +4117,29 @@ pub struct ActiveQuestion {
 }
 
 impl ActiveQuestion {
+    // A resize can leave a stale offset beyond the newly rendered content.
+    // Clamp before applying the movement so the first Up still moves one line.
+    fn scroll_inspector(&mut self, delta: i16) {
+        let limit = self.inspect_max_scroll.get();
+        self.inspect_scroll = self
+            .inspect_scroll
+            .min(limit)
+            .saturating_add_signed(delta)
+            .min(limit);
+    }
+
+    fn navigate_inspector(&mut self, action: Option<ActionId>) {
+        match action {
+            Some(ActionId::NavigateUp) => self.scroll_inspector(-1),
+            Some(ActionId::NavigateDown) => self.scroll_inspector(1),
+            Some(ActionId::PageUp) => self.scroll_inspector(-5),
+            Some(ActionId::PageDown) => self.scroll_inspector(5),
+            Some(ActionId::JumpFirst) => self.inspect_scroll = 0,
+            Some(ActionId::JumpLast) => self.inspect_scroll = self.inspect_max_scroll.get(),
+            _ => {}
+        }
+    }
+
     /// Build the modal state from a `GET .../pending` response. Mirrors the
     /// SSE `NeedClarification` handler: no preset options opens straight into
     /// free-text entry instead of an empty option list.
@@ -7633,15 +7656,7 @@ impl App {
                             3
                         };
                         if question.inspecting {
-                            let max_scroll = question.inspect_max_scroll.get();
-                            let current = question.inspect_scroll.min(max_scroll);
-                            if delta < 0 {
-                                question.inspect_scroll =
-                                    current.saturating_sub(delta.unsigned_abs() as u16);
-                            } else {
-                                question.inspect_scroll =
-                                    current.saturating_add(delta as u16).min(max_scroll);
-                            }
+                            question.scroll_inspector(delta as i16);
                         } else if let ActiveQuestionKind::Permission(permission) =
                             &mut question.kind
                         {
@@ -9267,46 +9282,11 @@ impl App {
                         permission.inspect_target = None;
                         Next::None
                     }
-                    Some(ActionId::NavigateUp) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_sub(1);
-                        Next::None
-                    }
-                    Some(ActionId::NavigateDown) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_add(1)
-                            .min(question.inspect_max_scroll.get());
-                        Next::None
-                    }
-                    Some(ActionId::PageUp) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_sub(5);
-                        Next::None
-                    }
-                    Some(ActionId::PageDown) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_add(5)
-                            .min(question.inspect_max_scroll.get());
-                        Next::None
-                    }
-                    Some(ActionId::JumpFirst) => {
-                        question.inspect_scroll = 0;
-                        Next::None
-                    }
-                    Some(ActionId::JumpLast) => {
-                        question.inspect_scroll = question.inspect_max_scroll.get();
-                        Next::None
-                    }
                     Some(ActionId::CopyValue) => Next::Copy(permission.inspector_text()),
-                    _ => Next::None,
+                    other => {
+                        question.navigate_inspector(other);
+                        Next::None
+                    }
                 }
             } else {
                 match permission.stage {
@@ -9564,46 +9544,11 @@ impl App {
                         child.exact_reviewed = true;
                         Next::None
                     }
-                    Some(ActionId::NavigateUp) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_sub(1);
-                        Next::None
-                    }
-                    Some(ActionId::NavigateDown) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_add(1)
-                            .min(question.inspect_max_scroll.get());
-                        Next::None
-                    }
-                    Some(ActionId::PageUp) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_sub(5);
-                        Next::None
-                    }
-                    Some(ActionId::PageDown) => {
-                        question.inspect_scroll = question
-                            .inspect_scroll
-                            .min(question.inspect_max_scroll.get())
-                            .saturating_add(5)
-                            .min(question.inspect_max_scroll.get());
-                        Next::None
-                    }
-                    Some(ActionId::JumpFirst) => {
-                        question.inspect_scroll = 0;
-                        Next::None
-                    }
-                    Some(ActionId::JumpLast) => {
-                        question.inspect_scroll = question.inspect_max_scroll.get();
-                        Next::None
-                    }
                     Some(ActionId::CopyValue) => Next::Copy(child.inspector_text()),
-                    _ => Next::None,
+                    other => {
+                        question.navigate_inspector(other);
+                        Next::None
+                    }
                 }
             } else {
                 match action {
@@ -9748,44 +9693,6 @@ impl App {
                         q.inspect_scroll = 0;
                         QAction::None
                     }
-                    Some(ActionId::NavigateUp) => {
-                        q.inspect_scroll = q
-                            .inspect_scroll
-                            .min(q.inspect_max_scroll.get())
-                            .saturating_sub(1);
-                        QAction::None
-                    }
-                    Some(ActionId::NavigateDown) => {
-                        q.inspect_scroll = q
-                            .inspect_scroll
-                            .min(q.inspect_max_scroll.get())
-                            .saturating_add(1)
-                            .min(q.inspect_max_scroll.get());
-                        QAction::None
-                    }
-                    Some(ActionId::PageUp) => {
-                        q.inspect_scroll = q
-                            .inspect_scroll
-                            .min(q.inspect_max_scroll.get())
-                            .saturating_sub(5);
-                        QAction::None
-                    }
-                    Some(ActionId::PageDown) => {
-                        q.inspect_scroll = q
-                            .inspect_scroll
-                            .min(q.inspect_max_scroll.get())
-                            .saturating_add(5)
-                            .min(q.inspect_max_scroll.get());
-                        QAction::None
-                    }
-                    Some(ActionId::JumpFirst) => {
-                        q.inspect_scroll = 0;
-                        QAction::None
-                    }
-                    Some(ActionId::JumpLast) => {
-                        q.inspect_scroll = q.inspect_max_scroll.get();
-                        QAction::None
-                    }
                     Some(ActionId::CopyValue) => {
                         let value = if q.inspect_option {
                             q.options.get(q.selected).cloned().unwrap_or_default()
@@ -9794,7 +9701,10 @@ impl App {
                         };
                         QAction::Copy(value)
                     }
-                    _ => QAction::None,
+                    other => {
+                        q.navigate_inspector(other);
+                        QAction::None
+                    }
                 }
             } else if let Some(entry) = q.number_entry.as_mut() {
                 match key_action {
