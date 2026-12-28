@@ -1,3 +1,4 @@
+mod schedule_edits;
 pub mod sse;
 pub mod types;
 
@@ -385,6 +386,14 @@ async fn read_bounded_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn validate_schedule_id(schedule_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !matches!(schedule_id, "" | "." | ".."),
+        "Invalid schedule ID"
+    );
+    Ok(())
 }
 
 async fn schedule_edit_body(
@@ -1316,6 +1325,21 @@ impl BambooClient {
             .collect())
     }
 
+    // Validate before building the URL where the endpoint requires an ID.
+    // History and cancellation retain their original validation semantics.
+    fn schedule_url(&self, id: &str, suffix: &[&str]) -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
+            .pop_if_empty()
+            .extend(
+                ["api", "v1", "schedules", id]
+                    .into_iter()
+                    .chain(suffix.iter().copied()),
+            );
+        Ok(url)
+    }
+
     pub async fn set_schedule_enabled(&self, schedule_id: &str, enabled: bool) -> Result<Schedule> {
         self.set_schedule_enabled_with_timeout(schedule_id, enabled, Duration::from_secs(30))
             .await
@@ -1338,15 +1362,8 @@ impl BambooClient {
             view: ScheduleView,
         }
 
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id]);
+        validate_schedule_id(schedule_id)?;
+        let url = self.schedule_url(schedule_id, &[])?;
         let response = self
             .client
             .patch(url)
@@ -1398,17 +1415,10 @@ impl BambooClient {
             name: String,
         }
 
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
+        validate_schedule_id(schedule_id)?;
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), "Enter a schedule name");
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "name"]);
+        let url = self.schedule_url(schedule_id, &["name"])?;
         // The dedicated route guarantees that a rename preserves saved cadence.
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1453,453 +1463,9 @@ impl BambooClient {
         Ok(reply.name)
     }
 
-    pub(crate) async fn update_schedule_interval(
-        &self,
-        schedule_id: &str,
-        every_seconds: u64,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        const INVALID_PERIOD: &str =
-            "Schedule interval must be a positive representable number of seconds";
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        anyhow::ensure!(
-            is_valid_schedule_interval(every_seconds),
-            "{INVALID_PERIOD}"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "interval"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| {
-                anyhow::anyhow!("Could not contact the Host to update the schedule interval")
-            })?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "every_seconds": every_seconds }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the schedule interval")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the schedule interval")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            let message = match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_interval")) => INVALID_PERIOD,
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    "Schedule is no longer an Interval schedule"
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    "Schedule has no future occurrence"
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => "Schedule no longer exists",
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    "Editing the interval requires a newer Host"
-                }
-                _ => anyhow::bail!(
-                    "Could not update schedule interval (HTTP {})",
-                    status.as_u16()
-                ),
-            };
-            anyhow::bail!("{message}");
-        }
-
-        let body = schedule_edit_body(response, "Schedule interval", "schedule interval").await?;
-        let view: ScheduleView = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid schedule interval response"))?;
-        let schedule = Schedule::from_view(view);
-        anyhow::ensure!(
-            schedule.id == schedule_id && schedule.interval_seconds == Some(every_seconds),
-            "Schedule interval response does not match the request"
-        );
-        Ok(schedule)
-    }
-
-    pub(crate) async fn update_schedule_clock_time(
-        &self,
-        schedule_id: &str,
-        kind: ScheduleClockKind,
-        time: ScheduleClockTime,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        let label = kind.label();
-        let (route, invalid_code) = match kind {
-            ScheduleClockKind::Daily => ("daily-time", "invalid_schedule_daily_time"),
-            ScheduleClockKind::Weekly => ("weekly-time", "invalid_schedule_weekly_time"),
-            ScheduleClockKind::Monthly => ("monthly-time", "invalid_schedule_monthly_time"),
-        };
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        anyhow::ensure!(
-            ScheduleClockTime::new(time.hour, time.minute, time.second).is_some(),
-            "Enter a {label} time in HH:MM or HH:MM:SS format"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, route]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| anyhow::anyhow!("Could not contact the Host to update {label} time"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&time)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update {label} time")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update {label} time")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some(code)) if code == invalid_code => {
-                    anyhow::bail!("Enter a {label} time in HH:MM or HH:MM:SS format")
-                }
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    anyhow::bail!("Schedule is no longer a {label} schedule")
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    anyhow::bail!("Schedule has no future occurrence")
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => {
-                    anyhow::bail!("Schedule no longer exists")
-                }
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    anyhow::bail!("Editing {label} time requires a newer Host")
-                }
-                _ => anyhow::bail!("Could not update {label} time (HTTP {})", status.as_u16()),
-            }
-        }
-
-        let view = schedule_time_receipt(response, label).await?;
-        // Canonical mutation replies include seconds. Older list rows may omit them.
-        let exact_time = <ScheduleClockTime as serde::Deserialize>::deserialize(&view.trigger).ok()
-            == Some(time);
-        let schedule = Schedule::from_view(view);
-        anyhow::ensure!(
-            schedule.id == schedule_id && schedule.clock_time(kind) == Some(time) && exact_time,
-            "{label} time response does not match the request"
-        );
-        Ok(schedule)
-    }
-
-    pub(crate) async fn update_schedule_cron_expression(
-        &self,
-        schedule_id: &str,
-        expression: &str,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        #[derive(serde::Deserialize)]
-        struct CronExpressionReceipt {
-            trigger: ScheduleTriggerReq,
-            #[serde(flatten)]
-            view: ScheduleView,
-        }
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let expression = expression.trim();
-        anyhow::ensure!(!expression.is_empty(), "Enter a valid Cron expression");
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "cron-expression"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| {
-                anyhow::anyhow!("Could not contact the Host to update the Cron expression")
-            })?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "expr": expression }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the Cron expression")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the Cron expression")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_cron")) => {
-                    anyhow::bail!("Enter a valid Cron expression")
-                }
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    anyhow::bail!("Schedule is no longer an editable Cron Task schedule")
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    anyhow::bail!("Schedule has no future occurrence")
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => {
-                    anyhow::bail!("Schedule no longer exists")
-                }
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    anyhow::bail!("Editing a Cron expression requires a newer Host")
-                }
-                _ => anyhow::bail!(
-                    "Could not update the Cron expression (HTTP {})",
-                    status.as_u16()
-                ),
-            }
-        }
-
-        let body = schedule_edit_body(response, "Cron expression", "Cron expression").await?;
-        let shape: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Cron expression response"))?;
-        // Keep list-row defaults separate from a receipt that will replace the
-        // row. An exhausted no-op can omit the next timestamp.
-        anyhow::ensure!(
-            shape.get("name").is_some_and(serde_json::Value::is_string)
-                && shape
-                    .get("enabled")
-                    .is_some_and(serde_json::Value::is_boolean)
-                && shape.get("state").is_some_and(serde_json::Value::is_object)
-                && shape
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
-            "Invalid Cron expression response"
-        );
-        // Decode the original bytes with a typed trigger so conflicting
-        // known keys cannot be collapsed by the object shape check.
-        let CronExpressionReceipt { trigger, mut view } = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Cron expression response"))?;
-        let ScheduleTriggerReq::Cron { expr } = trigger else {
-            anyhow::bail!("Cron expression response does not match the request");
-        };
-        anyhow::ensure!(
-            view.id == schedule_id
-                && view.run_config.workflow_target.is_none()
-                && expr.trim() == expression,
-            "Cron expression response does not match the request"
-        );
-        view.trigger = serde_json::json!({ "type": "cron", "expr": expr });
-        Ok(Schedule::from_view(view))
-    }
-
-    pub(crate) async fn update_schedule_once_at(
-        &self,
-        schedule_id: &str,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let timestamp = format_schedule_once_at(at)
-            .context("Enter a future RFC3339 timestamp for Once time")?;
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "once-at"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| anyhow::anyhow!("Could not contact the Host to update Once time"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "at": timestamp }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update Once time")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update Once time")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_once_at")) => {
-                    anyhow::bail!("Enter a future RFC3339 timestamp for Once time")
-                }
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    anyhow::bail!("Schedule is no longer a Once schedule")
-                }
-                (StatusCode::CONFLICT, Some("schedule_once_not_pending")) => {
-                    anyhow::bail!("Once schedule no longer has a pending occurrence")
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    anyhow::bail!("Schedule has no future occurrence")
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => {
-                    anyhow::bail!("Schedule no longer exists")
-                }
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    anyhow::bail!("Editing Once time requires a newer Host")
-                }
-                _ => anyhow::bail!("Could not update Once time (HTTP {})", status.as_u16()),
-            }
-        }
-
-        let view = schedule_time_receipt(response, "Once").await?;
-        let schedule = Schedule::from_view(view);
-        anyhow::ensure!(
-            schedule.id == schedule_id
-                && schedule.once_at == Some(at)
-                && schedule.next_run == Some(at),
-            "Once time response does not match the request"
-        );
-        Ok(schedule)
-    }
-
-    pub(crate) async fn set_schedule_prompt(
-        &self,
-        schedule_id: &str,
-        task_message: &str,
-    ) -> Result<String> {
-        use reqwest::StatusCode;
-
-        #[derive(serde::Deserialize)]
-        struct PromptReply {
-            id: String,
-            run_config: PromptRunConfig,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct PromptRunConfig {
-            task_message: String,
-        }
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        anyhow::ensure!(!task_message.trim().is_empty(), "Enter a task prompt");
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "prompt"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| anyhow::anyhow!("Could not contact the Host to update the task prompt"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "task_message": task_message }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the task prompt")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the task prompt")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            let message = match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_prompt")) => "Enter a task prompt",
-                (StatusCode::CONFLICT, Some("schedule_prompt_changed")) => {
-                    "Schedule task prompt can no longer be edited"
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => "Schedule no longer exists",
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    "Editing the task prompt requires a newer Host"
-                }
-                _ => anyhow::bail!("Could not update task prompt (HTTP {})", status.as_u16()),
-            };
-            anyhow::bail!("{message}");
-        }
-
-        let reply: PromptReply = response.json().await.map_err(|error| {
-            if error.is_timeout() {
-                anyhow::anyhow!("Timed out waiting for the task prompt response")
-            } else {
-                anyhow::anyhow!("Invalid schedule task prompt response")
-            }
-        })?;
-        anyhow::ensure!(
-            reply.id == schedule_id && reply.run_config.task_message == task_message,
-            "Schedule task prompt response does not match the request"
-        );
-        Ok(reply.run_config.task_message)
-    }
-
     pub async fn list_schedule_sessions(&self, schedule_id: &str) -> Result<Vec<SessionSummary>> {
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "sessions"]);
+        validate_schedule_id(schedule_id)?;
+        let url = self.schedule_url(schedule_id, &["sessions"])?;
         let response = self
             .client
             .get(url)
@@ -1943,11 +1509,7 @@ impl BambooClient {
     }
 
     pub async fn list_schedule_runs(&self, schedule_id: &str) -> Result<Vec<ScheduleRunView>> {
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "runs"]);
+        let url = self.schedule_url(schedule_id, &["runs"])?;
         let response = self
             .client
             .get(url)
@@ -1991,19 +1553,7 @@ impl BambooClient {
             run: ScheduleRunView,
         }
 
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend([
-                "api",
-                "v1",
-                "schedules",
-                schedule_id,
-                "runs",
-                run_id,
-                "cancel",
-            ]);
+        let url = self.schedule_url(schedule_id, &["runs", run_id, "cancel"])?;
         let response = self.client.post(url).send().await.map_err(|_| {
             anyhow::anyhow!("Could not contact the Host to cancel the schedule run")
         })?;
