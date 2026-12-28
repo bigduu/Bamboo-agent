@@ -1139,11 +1139,15 @@ fn sdk_provider_binding(
     {
         return Err(LLMError::Api("SDK provider instance is disabled".into()));
     }
-    let binding =
-        match configured_binding_with_mode(config, provider, key, true, api_key_overridden)? {
-            Some(binding) => binding,
-            None => hash_factory_inputs(key, config, provider, "sdk-unconfigured", &())?,
-        };
+    let mode = if api_key_overridden {
+        BindingMode::SdkOverride
+    } else {
+        BindingMode::Sdk
+    };
+    let binding = match configured_binding_with_mode(config, provider, key, mode)? {
+        Some(binding) => binding,
+        None => hash_factory_inputs(key, config, provider, "sdk-unconfigured", &())?,
+    };
     Ok(binding.0)
 }
 
@@ -1152,20 +1156,45 @@ fn configured_binding(
     id: &str,
     key: &ring::hmac::Key,
 ) -> Result<Option<Binding>, LLMError> {
-    configured_binding_with_mode(config, id, key, false, false)
+    configured_binding_with_mode(config, id, key, BindingMode::Registry)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingMode {
+    Registry,
+    Sdk,
+    SdkOverride,
+}
+
+impl BindingMode {
+    // An SDK key takes precedence over a stored reference. A caller-supplied
+    // override makes both configured sources irrelevant to this factory.
+    fn credentials<'a>(
+        self,
+        api_key: &'a str,
+        reference: Option<&'a bamboo_config::CredentialRef>,
+    ) -> (&'a str, Option<&'a bamboo_config::CredentialRef>) {
+        match self {
+            Self::SdkOverride => ("", None),
+            Self::Sdk if !api_key.is_empty() => (api_key, None),
+            Self::Registry | Self::Sdk => (api_key, reference),
+        }
+    }
 }
 
 fn configured_binding_with_mode(
     config: &Config,
     id: &str,
     key: &ring::hmac::Key,
-    sdk_mode: bool,
-    api_key_overridden: bool,
+    mode: BindingMode,
 ) -> Result<Option<Binding>, LLMError> {
+    let overridden = mode == BindingMode::SdkOverride;
     if let Some(instance) = config.provider_instances.get(id) {
         if !instance.enabled {
             return Ok(None);
         }
+        let (api_key, reference) =
+            mode.credentials(&instance.api_key, instance.credential_ref.as_ref());
         return hash_factory_inputs(
             key,
             config,
@@ -1173,171 +1202,72 @@ fn configured_binding_with_mode(
             "instance",
             &(
                 &instance.provider_type,
-                if api_key_overridden {
-                    ""
-                } else {
-                    instance.api_key.as_str()
-                },
-                if api_key_overridden || (sdk_mode && !instance.api_key.is_empty()) {
-                    None
-                } else {
-                    instance.credential_ref.as_ref()
-                },
+                api_key,
+                reference,
                 &instance.base_url,
                 &instance.reasoning_effort,
                 &instance.responses_only_models,
                 &instance.request_overrides,
-                FactoryExtra(&instance.extra, api_key_overridden),
+                FactoryExtra(&instance.extra, overridden),
             ),
         )
         .map(Some);
     }
 
-    let hybrid = config.has_provider_instances();
-    if !sdk_mode && hybrid && config.effective_default_provider() != id {
+    if mode == BindingMode::Registry
+        && config.has_provider_instances()
+        && config.effective_default_provider() != id
+    {
         return Ok(None);
     }
 
-    let providers = config.providers();
+    // Keep the source tag and flat tuple order stable. Each provider supplies
+    // only its factory-specific fields between the URL and extra metadata.
+    macro_rules! legacy {
+        ($slot:ident, $source:literal, $($field:expr),+ $(,)?) => {{
+            let Some($slot) = config.providers().$slot.as_ref() else {return Ok(None)};
+            if mode == BindingMode::Registry && $slot.api_key.is_empty() {
+                return Ok(None);
+            }
+            let (api_key, reference) = mode.credentials(&$slot.api_key, $slot.credential_ref.as_ref());
+            hash_factory_inputs(key, config, id, $source, &(
+                api_key, reference, &$slot.base_url,
+                $($field,)+
+                FactoryExtra(&$slot.extra, overridden),
+            )).map(Some)
+        }};
+    }
     match id {
-        "openai" => match providers
-            .openai
-            .as_ref()
-            .filter(|entry| sdk_mode || !entry.api_key.is_empty())
-        {
-            Some(entry) => hash_factory_inputs(
-                key,
-                config,
-                id,
-                "legacy-openai",
-                &(
-                    if api_key_overridden {
-                        ""
-                    } else {
-                        entry.api_key.as_str()
-                    },
-                    if api_key_overridden || (sdk_mode && !entry.api_key.is_empty()) {
-                        None
-                    } else {
-                        entry.credential_ref.as_ref()
-                    },
-                    &entry.base_url,
-                    &entry.reasoning_effort,
-                    &entry.responses_only_models,
-                    &entry.request_overrides,
-                    if api_key_overridden {
-                        false
-                    } else {
-                        entry.api_key_from_env
-                    },
-                    FactoryExtra(&entry.extra, api_key_overridden),
-                ),
-            )
-            .map(Some),
-            None => Ok(None),
-        },
-        "anthropic" => match providers
-            .anthropic
-            .as_ref()
-            .filter(|entry| sdk_mode || !entry.api_key.is_empty())
-        {
-            Some(entry) => hash_factory_inputs(
-                key,
-                config,
-                id,
-                "legacy-anthropic",
-                &(
-                    if api_key_overridden {
-                        ""
-                    } else {
-                        entry.api_key.as_str()
-                    },
-                    if api_key_overridden || (sdk_mode && !entry.api_key.is_empty()) {
-                        None
-                    } else {
-                        entry.credential_ref.as_ref()
-                    },
-                    &entry.base_url,
-                    &entry.reasoning_effort,
-                    &entry.request_overrides,
-                    &entry.max_tokens,
-                    &entry.thinking_replay_always,
-                    if api_key_overridden {
-                        false
-                    } else {
-                        entry.api_key_from_env
-                    },
-                    FactoryExtra(&entry.extra, api_key_overridden),
-                ),
-            )
-            .map(Some),
-            None => Ok(None),
-        },
-        "gemini" => match providers
-            .gemini
-            .as_ref()
-            .filter(|entry| sdk_mode || !entry.api_key.is_empty())
-        {
-            Some(entry) => hash_factory_inputs(
-                key,
-                config,
-                id,
-                "legacy-gemini",
-                &(
-                    if api_key_overridden {
-                        ""
-                    } else {
-                        entry.api_key.as_str()
-                    },
-                    if api_key_overridden || (sdk_mode && !entry.api_key.is_empty()) {
-                        None
-                    } else {
-                        entry.credential_ref.as_ref()
-                    },
-                    &entry.base_url,
-                    &entry.reasoning_effort,
-                    &entry.request_overrides,
-                    if api_key_overridden {
-                        false
-                    } else {
-                        entry.api_key_from_env
-                    },
-                    FactoryExtra(&entry.extra, api_key_overridden),
-                ),
-            )
-            .map(Some),
-            None => Ok(None),
-        },
-        "bodhi" => match providers
-            .bodhi
-            .as_ref()
-            .filter(|entry| sdk_mode || !entry.api_key.is_empty())
-        {
-            Some(entry) => hash_factory_inputs(
-                key,
-                config,
-                id,
-                "legacy-bodhi",
-                &(
-                    if api_key_overridden {
-                        ""
-                    } else {
-                        entry.api_key.as_str()
-                    },
-                    if api_key_overridden || (sdk_mode && !entry.api_key.is_empty()) {
-                        None
-                    } else {
-                        entry.credential_ref.as_ref()
-                    },
-                    &entry.base_url,
-                    &entry.target_provider,
-                    &entry.reasoning_effort,
-                    FactoryExtra(&entry.extra, api_key_overridden),
-                ),
-            )
-            .map(Some),
-            None => Ok(None),
-        },
+        "openai" => legacy!(
+            openai,
+            "legacy-openai",
+            &openai.reasoning_effort,
+            &openai.responses_only_models,
+            &openai.request_overrides,
+            !overridden && openai.api_key_from_env,
+        ),
+        "anthropic" => legacy!(
+            anthropic,
+            "legacy-anthropic",
+            &anthropic.reasoning_effort,
+            &anthropic.request_overrides,
+            &anthropic.max_tokens,
+            &anthropic.thinking_replay_always,
+            !overridden && anthropic.api_key_from_env,
+        ),
+        "gemini" => legacy!(
+            gemini,
+            "legacy-gemini",
+            &gemini.reasoning_effort,
+            &gemini.request_overrides,
+            !overridden && gemini.api_key_from_env,
+        ),
+        "bodhi" => legacy!(
+            bodhi,
+            "legacy-bodhi",
+            &bodhi.target_provider,
+            &bodhi.reasoning_effort,
+        ),
         _ => Ok(None),
     }
 }
