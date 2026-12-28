@@ -1273,6 +1273,53 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     .0
 }
 
+// First decision of a newly admitted chat only. A retained user row on
+// resume is not enough. Check the execution's writer and current input, and
+// require the same unmodified human message in this provider projection.
+fn first_chat_decision(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+) -> bool {
+    if !session.root_orchestration_prompt_enabled()
+        || session.task_list.is_some()
+        || !config.prior_team.is_empty()
+        || session.conversation_summary.is_some()
+        || session.has_runtime_wait()
+        || session.has_pending_question()
+        || session.has_pending_injected_messages()
+        || session.agent_runtime_state.as_ref().is_some_and(|state| {
+            state.round.current_round != 0
+                || state.round.total_tool_calls != 0
+                || state.round.total_subagents_spawned != 0
+        })
+        || config.active_goal().is_some()
+        || config.effective_counted_loop().is_some()
+        || config.paced_loop_turn.is_some()
+        || context.truncation_occurred
+        || !context.compressed_message_ids.is_empty()
+        || !ordinary_projection_root(session, config)
+    {
+        return false;
+    }
+    let Some((input, before)) = session.messages.split_last() else {
+        return false;
+    };
+    let Some(cursor) = session.session_inbox_admission() else {
+        return false;
+    };
+    cursor.len() == 1
+        && cursor.last_observed_sequence == 1
+        && cursor.last_admitted_sequence == 1
+        && before.iter().all(|row| row.role == Role::System)
+        && !input.compressed
+        && input.compression_level == 0
+        && context.messages.last() == Some(input)
+        && super::continuity::admitted_user(session, input)
+        && crate::runtime::managers::lifecycle::root_human_input_receipt(config, session)
+            .is_some_and(|receipt| receipt.generation == 1 && receipt.id.as_str() == input.id)
+}
+
 /// Only offer shell-specific checks when the bound executor owns the shell
 /// and the provider actually receives the prediction contract.
 fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[ToolSchema]) -> bool {
@@ -2909,7 +2956,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && !resuming
         && !buffer_acceptance
         && observation_progress_hint.is_none()
-        && (config.team_recheck.is_some() || child_batch_wait);
+        && (config.team_recheck.is_some()
+            || child_batch_wait
+            || session.root_orchestration_prompt_enabled());
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -2994,6 +3043,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 .or_else(|| {
                     if child_batch_wait {
                         capabilities::child_wait_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else if config.team_recheck.is_none()
+                        && matches!(selection, RequestToolSelection::Automatic)
+                        && first_chat_decision(session, config, request_context)
+                    {
+                        capabilities::input_ownership_advisory(
                             session,
                             config,
                             tool_schemas,
