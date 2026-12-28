@@ -201,6 +201,7 @@ use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest}
 
 mod npm;
 pub(crate) mod official_npm;
+pub mod retained;
 pub use npm::parse_npm_spec;
 pub(crate) use npm::NpmRemoval;
 
@@ -325,8 +326,6 @@ impl BundleTransactionFailure {
 
 #[cfg(unix)]
 fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, BundleIdentity)> {
-    use std::os::unix::fs::MetadataExt;
-
     let handle: std::fs::File = rustix::fs::open(
         path,
         rustix::fs::OFlags::RDONLY
@@ -337,6 +336,14 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
     )
     .map_err(std::io::Error::from)?
     .into();
+    let identity = bundle_handle_identity(&handle)?;
+    Ok((handle, identity))
+}
+
+#[cfg(unix)]
+fn bundle_handle_identity(handle: &std::fs::File) -> std::io::Result<BundleIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
     let metadata = handle.metadata()?;
     if !metadata.is_dir() {
         return Err(std::io::Error::new(
@@ -350,17 +357,14 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
         volume: metadata.dev(),
         file_id,
     };
-    Ok((handle, identity))
+    Ok(identity)
 }
 
 #[cfg(windows)]
 fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, BundleIdentity)> {
-    use std::mem::{size_of, MaybeUninit};
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
@@ -369,6 +373,19 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    let identity = bundle_handle_identity(&file)?;
+    Ok((file, identity))
+}
+
+#[cfg(windows)]
+fn bundle_handle_identity(file: &std::fs::File) -> std::io::Result<BundleIdentity> {
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
+    };
+
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(std::io::Error::new(
@@ -398,7 +415,12 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
         volume: identity.VolumeSerialNumber,
         file_id: identity.FileId.Identifier,
     };
-    Ok((file, identity))
+    Ok(identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn bundle_handle_identity(_: &std::fs::File) -> std::io::Result<BundleIdentity> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2096,12 +2118,10 @@ async fn fetch_manifest_bundle(
         flatten_if_single_subdir(staging_dir).await?;
         read_and_parse_manifest(staging_dir).await?
     } else {
-        let raw = String::from_utf8(bytes).map_err(|_| {
-            PluginError::InvalidManifest(format!("manifest at '{url}' is not valid UTF-8"))
-        })?;
+        let manifest = parse_source_manifest(&bytes)?;
         tokio::fs::create_dir_all(staging_dir).await?;
-        tokio::fs::write(staging_dir.join("plugin.json"), &raw).await?;
-        PluginManifest::parse_str(&raw)?
+        tokio::fs::write(staging_dir.join("plugin.json"), &bytes).await?;
+        manifest
     };
 
     Ok(FetchedBundle {
@@ -2924,17 +2944,35 @@ fn extract_targz_sync(
 // Filesystem helpers
 // ---------------------------------------------------------------------
 
+// Only caller-supplied plugin.json is bad input. Registry/persistence JSON
+// errors keep their internal classification. Never return parser details:
+// a type mismatch can include arbitrary values from the supplied manifest.
+fn parse_source_manifest(bytes: &[u8]) -> PluginResult<PluginManifest> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| PluginError::InvalidManifest("plugin.json must be UTF-8".into()))?;
+    PluginManifest::parse_str(text).map_err(|error| match error {
+        PluginError::Json(_) => PluginError::InvalidManifest(
+            "plugin.json must contain a valid JSON plugin manifest".into(),
+        ),
+        other => other,
+    })
+}
+
+async fn read_source_manifest(dir: &Path) -> PluginResult<Vec<u8>> {
+    let path = dir.join("plugin.json");
+    // Directory reads report different errors across platforms. Classify a
+    // non-file as malformed input without returning its local staging path.
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => Ok(tokio::fs::read(path).await?),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Err(PluginError::InvalidManifest(
+            "bundle must include a regular plugin.json file at its root".into(),
+        )),
+    }
+}
+
 async fn read_and_parse_manifest(dir: &Path) -> PluginResult<PluginManifest> {
-    let manifest_path = dir.join("plugin.json");
-    let raw = tokio::fs::read_to_string(&manifest_path)
-        .await
-        .map_err(|_| {
-            PluginError::InvalidManifest(format!(
-                "no plugin.json found at '{}'",
-                manifest_path.display()
-            ))
-        })?;
-    PluginManifest::parse_str(&raw)
+    parse_source_manifest(&read_source_manifest(dir).await?)
 }
 
 /// If `dir` has no `plugin.json` of its own but contains EXACTLY one
