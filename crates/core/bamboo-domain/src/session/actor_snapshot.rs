@@ -45,8 +45,9 @@ impl ActorSnapshotPrincipal {
     }
 }
 
-/// Callers may tighten these ceilings; adapters reject requests to raise them.
-#[derive(Clone, Copy, Debug)]
+/// Callers may tighten the defaults. Only the HostOwner can opt into the
+/// fixed inspector profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActorSnapshotLimits {
     pub nodes: usize,
     pub directory_entries: usize,
@@ -72,6 +73,22 @@ impl Default for ActorSnapshotLimits {
 }
 
 impl ActorSnapshotLimits {
+    pub fn host_inspector() -> Self {
+        Self {
+            nodes: 1024,
+            file_reads: 8192,
+            aggregate_read_bytes: 64 * 1024 * 1024,
+            response_bytes: 1024 * 1024,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_bounded_for(self, principal: &ActorSnapshotPrincipal) -> bool {
+        self.is_bounded()
+            || (matches!(principal.authority(), ActorSnapshotAuthority::HostOwner)
+                && self == Self::host_inspector())
+    }
+
     pub fn is_bounded(self) -> bool {
         let ceiling = Self::default();
         [

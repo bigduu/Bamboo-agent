@@ -1595,6 +1595,88 @@ async fn changed_birth_stale_row_and_missing_marker_fail_without_repair() {
 }
 
 #[tokio::test]
+async fn host_inspector_validates_all_1024_nodes_even_for_a_single_child() {
+    let f = Fixture::new().await;
+    for n in 1..1024 {
+        f.child(&format!("child-{n}"), &f.root).await;
+    }
+    let limits = ActorSnapshotLimits::host_inspector();
+    let snapshot = host_v2(&f, &f.root.id, limits).await.unwrap();
+    assert_eq!(snapshot.nodes.len(), 1024);
+    let bytes = serde_json::to_vec(&snapshot).unwrap().len();
+    assert!((256 * 1024 + 1..=1024 * 1024).contains(&bytes));
+    let proof = f.snapshot("child-1", limits).await.unwrap();
+    assert_eq!(proof.nodes.len(), 1);
+    assert_eq!(proof.nodes[0].actor_id, "child-1");
+
+    assert_eq!(
+        host_v2(&f, "child-1", ActorSnapshotLimits::default())
+            .await
+            .unwrap_err(),
+        Error::BudgetExceeded
+    );
+    f.child("overflow", &f.root).await;
+    assert_eq!(
+        host_v2(&f, "child-1", limits).await.unwrap_err(),
+        Error::BudgetExceeded
+    );
+    fs::remove_dir_all(f.directory("overflow")).await.unwrap();
+    for file in ["session.json", "runtime.json"] {
+        f.edit("child-1023", file, |v| {
+            v["parent_session_id"] = serde_json::json!("foreign");
+        })
+        .await;
+    }
+    assert_eq!(
+        host_v2(&f, "child-1", limits).await.unwrap_err(),
+        Error::InconsistentAuthority
+    );
+}
+
+#[tokio::test]
+async fn inspector_limits_require_host_authority_and_reject_larger_budgets() {
+    let f = Fixture::new().await;
+    let child = f.child("child", &f.root).await;
+    let activation = f.activate(&child.id).await;
+    let limits = ActorSnapshotLimits::host_inspector();
+    assert_eq!(
+        f.store
+            .actor_subtree_snapshot_v2(
+                ActorSnapshotPrincipal::live_actor(activation.fence()),
+                &f.root.id,
+                &child.id,
+                limits,
+            )
+            .await
+            .unwrap_err(),
+        Error::BudgetExceeded
+    );
+    for raised in [
+        ActorSnapshotLimits {
+            nodes: 1025,
+            ..limits
+        },
+        ActorSnapshotLimits {
+            file_reads: 8193,
+            ..limits
+        },
+        ActorSnapshotLimits {
+            aggregate_read_bytes: 64 * 1024 * 1024 + 1,
+            ..limits
+        },
+        ActorSnapshotLimits {
+            response_bytes: 1024 * 1024 + 1,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            host_v2(&f, &child.id, raised).await.unwrap_err(),
+            Error::BudgetExceeded
+        );
+    }
+}
+
+#[tokio::test]
 async fn every_budget_rejects_the_whole_view_and_counts_non_candidate_entries() {
     let f = Fixture::new().await;
     f.child("child", &f.root).await;
@@ -3253,6 +3335,39 @@ async fn snapshot_v2_reads_more_than_eight_mib_with_default_limits() {
         )
         .await
         .unwrap_err(),
+        Error::BudgetExceeded
+    );
+}
+
+#[tokio::test]
+async fn host_inspector_counts_private_runtime_bytes_without_exposing_them() {
+    let f = Fixture::new().await;
+    let private_context = format!("PRIVATE-CONTEXT-{}", "x".repeat(128 * 1024));
+    let inspector = ActorSnapshotLimits::host_inspector();
+    for count in 1..=512 {
+        let child = f.child(&format!("child-{count}"), &f.root).await;
+        f.edit(&child.id, RUNTIME_SIDECAR_FILE, |runtime| {
+            runtime["metadata"]["test-private-context"] = private_context.clone().into();
+        })
+        .await;
+        if count == 128 {
+            assert_eq!(
+                host_v2(&f, &f.root.id, ActorSnapshotLimits::default())
+                    .await
+                    .unwrap_err(),
+                Error::BudgetExceeded
+            );
+        }
+        if count == 360 {
+            let snapshot = host_v2(&f, &f.root.id, inspector).await.unwrap();
+            assert_eq!(snapshot.nodes.len(), 361);
+            let json = serde_json::to_string(&snapshot).unwrap();
+            assert!(!json.contains("PRIVATE-CONTEXT-"));
+            assert!(!json.contains("test-private-context"));
+        }
+    }
+    assert_eq!(
+        host_v2(&f, "child-1", inspector).await.unwrap_err(),
         Error::BudgetExceeded
     );
 }
