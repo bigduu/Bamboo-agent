@@ -28,9 +28,9 @@ use crate::runtime::execution::session_events::get_or_create_event_sender;
 use crate::runtime::execution::spawn::{
     notify_child_startup_blocked, publish_child_completion, publish_child_completion_parts,
     watch_child_liveness, watchdog_policy_for_session, ChildLaunch, ChildLaunchGuard,
-    ChildPreparationError, ChildStartup, SpawnContext, SpawnJob,
-    ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
-    ROOT_WAIT_CANCELLED_MESSAGE,
+    ChildPreparationError, ChildStartup, ChildStartupWait, SpawnContext, SpawnJob,
+    RESUME_WAIT_CANCELLED_MESSAGE, ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
+    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE, ROOT_WAIT_CANCELLED_MESSAGE,
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
@@ -643,12 +643,21 @@ async fn run_child_spawn_inner(
     // The native backend acquires its dedicated Actor writer before any
     // execution checkpoint. The legacy backend returns None and keeps its own
     // Worker-owned admission. Never silently retry a failed local bind remotely.
+    // A partial Inbox activation can overlap the next descendant's wait CAS.
+    // Do not expose the interval where the Actor has changed but the durable
+    // Host run still names its predecessor. Keep the storage fences intact.
+    // The snapshot may predate a wait registration as well as a clear.
+    let resume = reserved_activation.then(|| {
+        crate::session_app::child_completion_coordinator::session_resume_lock(&session.id)
+    });
+    let mut startup_wait = ChildStartupWait::new(resume.as_deref());
     let preparation = {
         use futures::FutureExt;
-        std::panic::AssertUnwindSafe(ctx.external_child_runner.try_prepare_child_execution(
+        std::panic::AssertUnwindSafe(ctx.external_child_runner.prepare_child_startup(
             &session,
             &run_id,
             execution_reservation.cancel_token().clone(),
+            &mut startup_wait,
         ))
         .catch_unwind()
         .await
@@ -659,14 +668,22 @@ async fn run_child_spawn_inner(
         Err(
             error @ (ChildPreparationError::RootAdmissionLimit
             | ChildPreparationError::RootActivationBudget
+            | ChildPreparationError::ResumeWaitCancelled
             | ChildPreparationError::RootWaitCancelled),
         ) => {
+            // Refusal cleanup can publish another completion.
+            drop(startup_wait);
             let reason = match error {
                 ChildPreparationError::RootActivationBudget => ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
                 ChildPreparationError::RootWaitCancelled => ROOT_WAIT_CANCELLED_MESSAGE,
+                ChildPreparationError::ResumeWaitCancelled => RESUME_WAIT_CANCELLED_MESSAGE,
                 _ => ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
             };
-            let status = if matches!(error, ChildPreparationError::RootWaitCancelled) {
+            let status = if matches!(
+                error,
+                ChildPreparationError::RootWaitCancelled
+                    | ChildPreparationError::ResumeWaitCancelled
+            ) {
                 "cancelled"
             } else {
                 "error"
@@ -707,6 +724,7 @@ async fn run_child_spawn_inner(
             return Err(format!("Child {} could not start. {error}", session.id));
         }
         Err(reason) => {
+            drop(startup_wait);
             // A refusal may concern an older execution whose physical stop is
             // unknown. Report this attempt without forging a terminal Child
             // snapshot, then retain router ownership for explicit recovery.
@@ -732,6 +750,7 @@ async fn run_child_spawn_inner(
     };
     let local_backend = prepared_persistence.is_some();
     if let Some(persistence) = prepared_persistence {
+        startup_wait.reconcile(&mut session, &run_id);
         ctx.agent = Arc::new(ctx.agent.with_execution_persistence(persistence));
     }
     if !local_backend {
@@ -847,6 +866,8 @@ async fn run_child_spawn_inner(
         let (retired, saved) = publish_running.await;
         (retired, saved, false)
     };
+    drop(startup_wait);
+    drop(resume);
     if let Err(error) = running_saved {
         if local_backend {
             use futures::FutureExt;
