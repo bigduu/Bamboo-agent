@@ -828,6 +828,96 @@ async fn agent_terminal_without_child_closes_channel() {
     server.stop().await;
 }
 
+async fn check_live_failure(batch_ms: u64, notify: bool) {
+    let mut server = TestServer::start(|config| {
+        config.notifications.desktop.enabled = Some(false);
+        assert!(
+            bamboo_server::notify_sinks::attempted_channels(config, false, "run_failed").is_empty()
+        );
+    })
+    .await;
+    server
+        .base_ws_url
+        .push_str(&format!("?batch_ms={batch_ms}"));
+    let sid = "sess_failure";
+    let mut root = bamboo_agent_core::Session::new(sid, "test-model");
+    register_session(&server.state, &mut root).await;
+    set_runner_status(&server.state, sid, AgentStatus::Running).await;
+    if !notify {
+        let service = &server.state.notification_service;
+        let mut prefs = service.preferences();
+        prefs.on_run_failed = false;
+        service.set_preferences(prefs).unwrap();
+    }
+
+    let mut conn = connect_local(&server).await;
+    let ch = format!("agent.{sid}");
+    send_json(&mut conn, json!({"type": "subscribe", "ch": ch})).await;
+    tokio::time::timeout(RECV_TIMEOUT, async {
+        while !server.state.session_watchers.has_watcher(sid) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("agent subscribed");
+
+    let tx = server.state.get_session_event_sender(sid).await;
+    let mut observed = tx.subscribe();
+    tx.send(AgentEvent::Token {
+        content: "pending".into(),
+    })
+    .unwrap();
+    tx.send(AgentEvent::Error {
+        message: "provider unavailable".into(),
+    })
+    .unwrap();
+    let token = next_envelope(&mut conn).await.unwrap();
+    assert_eq!(token["event"]["content"], "pending");
+    let error = next_envelope(&mut conn).await.unwrap();
+    assert_eq!(error["event"]["type"], "error");
+    assert_eq!(error["seq"], 2);
+    if notify {
+        let id = tokio::time::timeout(RECV_TIMEOUT, async {
+            loop {
+                if let AgentEvent::Notification { id, category, .. } =
+                    observed.recv().await.unwrap()
+                {
+                    assert_eq!(category, "run_failed");
+                    break id;
+                }
+            }
+        })
+        .await
+        .expect("relay published a failure notice");
+        let notice = next_envelope(&mut conn).await.unwrap();
+        assert_eq!(notice["event"]["type"], "notification", "{notice}");
+        assert_eq!(notice["event"]["id"], id);
+        assert_eq!(notice["event"]["session_id"], sid);
+        assert_eq!(notice["event"]["category"], "run_failed");
+        assert_eq!(notice["seq"], 3);
+    }
+    let terminal = next_envelope(&mut conn).await.unwrap();
+    assert_eq!(terminal["ch"], ch);
+    assert_eq!(terminal["seq"], if notify { 4 } else { 3 });
+    assert_eq!(terminal["control"]["type"], "terminal");
+    server.stop().await;
+}
+
+#[actix_web::test]
+async fn agent_live_failure_delivers_relay_notice_before_terminal() {
+    check_live_failure(0, true).await;
+}
+
+#[actix_web::test]
+async fn agent_live_failure_flushes_tokens_then_delivers_notice_before_terminal() {
+    check_live_failure(1_000, true).await;
+}
+
+#[actix_web::test]
+async fn agent_live_failure_with_notice_disabled_still_terminates() {
+    check_live_failure(0, false).await;
+}
+
 /// #588 regression guard: a session that completed while the prior socket was
 /// half-open has durable assistant history but no in-memory runner after a
 /// restart. A late subscription must receive the synthesized completion and
