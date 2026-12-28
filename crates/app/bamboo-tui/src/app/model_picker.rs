@@ -298,7 +298,7 @@ impl App {
             edit.apply(&mut picker.query);
             picker.refresh_filter(preserve);
         } else if let Some(selected) =
-            picker_selection(action, picker.selected, picker.visible.len())
+            picker_selection(action, picker.selected, picker.visible.len(), 8)
         {
             picker.selected = selected;
         } else {

@@ -1,5 +1,412 @@
-//! Clarification and approval input. Keep typed decisions separate from display labels.
+//! Input to the question modal. Borrow the active question for one local
+//! transition, then perform any clipboard, dismissal or submission work.
 use super::*;
+
+enum QuestionEffect {
+    None,
+    Dismiss,
+    Copy(String, &'static str),
+    Submit(QuestionSubmission),
+}
+
+fn quick_answer_index(action: ActionId) -> Option<usize> {
+    match action {
+        ActionId::QuickAnswer1 => Some(0),
+        ActionId::QuickAnswer2 => Some(1),
+        ActionId::QuickAnswer3 => Some(2),
+        ActionId::QuickAnswer4 => Some(3),
+        ActionId::QuickAnswer5 => Some(4),
+        ActionId::QuickAnswer6 => Some(5),
+        ActionId::QuickAnswer7 => Some(6),
+        ActionId::QuickAnswer8 => Some(7),
+        ActionId::QuickAnswer9 => Some(8),
+        _ => None,
+    }
+}
+
+// Typed decisions support single-row movement only. Digits highlight a
+// choice, but only Activate may advance a review or submit a decision.
+fn approval_row(action: ActionId, current: usize, len: usize) -> Option<usize> {
+    match action {
+        ActionId::NavigateUp => Some(current.saturating_sub(1)),
+        ActionId::NavigateDown => Some(current.saturating_add(1).min(len.saturating_sub(1))),
+        _ => None,
+    }
+}
+
+impl PermissionQuestion {
+    fn clear_review(&mut self) {
+        self.reviewed_matcher = None;
+        self.global_scope_reviewed = false;
+    }
+
+    fn finish_inspection(&mut self) {
+        match self.inspect_target.take() {
+            Some(PermissionInspectTarget::Matcher {
+                decision,
+                matcher_index,
+            }) => {
+                self.reviewed_matcher = Some((decision, matcher_index));
+            }
+            Some(PermissionInspectTarget::GlobalScope { matcher_index }) => {
+                self.reviewed_matcher = Some((PermissionDecisionKind::AllowGlobal, matcher_index));
+                self.global_scope_reviewed = true;
+            }
+            Some(PermissionInspectTarget::Request) | None => {}
+        }
+    }
+
+    fn inspection_target(&self) -> PermissionInspectTarget {
+        match self.stage {
+            PermissionStage::Decision => PermissionInspectTarget::Request,
+            PermissionStage::Matcher(decision) => PermissionInspectTarget::Matcher {
+                decision,
+                matcher_index: self.matcher_selected,
+            },
+            PermissionStage::GlobalConfirm { matcher_index } => {
+                PermissionInspectTarget::GlobalScope { matcher_index }
+            }
+        }
+    }
+}
+
+impl ActiveQuestion {
+    fn start_inspecting(&mut self) {
+        self.inspecting = true;
+        self.inspect_scroll = 0;
+    }
+
+    fn inspector_input(&mut self, action: Option<ActionId>) -> QuestionEffect {
+        match action {
+            Some(ActionId::Cancel) => {
+                self.inspecting = false;
+                self.inspect_scroll = 0;
+                match &mut self.kind {
+                    ActiveQuestionKind::Permission(p) => p.finish_inspection(),
+                    ActiveQuestionKind::ChildApproval(child) => child.exact_reviewed = true,
+                    _ => {}
+                }
+            }
+            Some(ActionId::ToggleInspectorPane)
+                if matches!(self.kind, ActiveQuestionKind::Clarification)
+                    && !self.options.is_empty() =>
+            {
+                self.inspect_option = !self.inspect_option;
+                self.inspect_scroll = 0;
+            }
+            Some(ActionId::CopyValue) => {
+                return match &self.kind {
+                    ActiveQuestionKind::Permission(p) => {
+                        QuestionEffect::Copy(p.inspector_text(), "Copied exact permission details")
+                    }
+                    ActiveQuestionKind::ChildApproval(child) => QuestionEffect::Copy(
+                        child.inspector_text(),
+                        "Copied exact child approval details",
+                    ),
+                    ActiveQuestionKind::Clarification => {
+                        let text = if self.inspect_option {
+                            self.options.get(self.selected).cloned().unwrap_or_default()
+                        } else {
+                            self.question.clone()
+                        };
+                        QuestionEffect::Copy(text, "Copied exact text")
+                    }
+                    ActiveQuestionKind::PermissionUnavailable { .. } => QuestionEffect::None,
+                };
+            }
+            other => self.navigate_inspector(other),
+        }
+        QuestionEffect::None
+    }
+
+    fn permission_input(&mut self, action: Option<ActionId>) -> QuestionEffect {
+        let ActiveQuestionKind::Permission(p) = &mut self.kind else {
+            return QuestionEffect::None;
+        };
+        if self.inspecting {
+            return self.inspector_input(action);
+        }
+        let Some(action) = action else {
+            return QuestionEffect::None;
+        };
+        match action {
+            ActionId::Activate => return self.activate_permission(),
+            ActionId::InspectValue => {
+                p.inspect_target = Some(p.inspection_target());
+                self.start_inspecting();
+            }
+            ActionId::Cancel => match p.stage {
+                PermissionStage::Decision => return QuestionEffect::Dismiss,
+                PermissionStage::Matcher(_) => {
+                    p.stage = PermissionStage::Decision;
+                    self.selected = 0;
+                    p.clear_review();
+                    p.inspect_target = None;
+                    self.error = None;
+                }
+                PermissionStage::GlobalConfirm { .. } => {
+                    p.stage = PermissionStage::Matcher(PermissionDecisionKind::AllowGlobal);
+                    p.global_scope_reviewed = false;
+                    p.inspect_target = None;
+                }
+            },
+            _ => match p.stage {
+                PermissionStage::Decision => {
+                    let len = p.request.allowed_decisions.len();
+                    if let Some(index) = approval_row(action, self.selected, len) {
+                        self.selected = index;
+                        self.error = None;
+                    } else if let Some(index) = quick_answer_index(action).filter(|i| *i < len) {
+                        self.selected = index;
+                    }
+                }
+                PermissionStage::Matcher(_) => {
+                    if let Some(index) = approval_row(
+                        action,
+                        p.matcher_selected,
+                        p.request.suggested_matchers.len(),
+                    ) {
+                        p.matcher_selected = index;
+                        // Even an arrow at the boundary invalidates the previous review.
+                        p.clear_review();
+                        self.error = None;
+                    }
+                }
+                PermissionStage::GlobalConfirm { .. } => {}
+            },
+        }
+        QuestionEffect::None
+    }
+
+    fn activate_permission(&mut self) -> QuestionEffect {
+        let ActiveQuestionKind::Permission(p) = &mut self.kind else {
+            return QuestionEffect::None;
+        };
+        let (decision, matcher, confirm_global) = match p.stage {
+            PermissionStage::Decision => {
+                let Some(&decision) = p.request.allowed_decisions.get(self.selected) else {
+                    self.error = Some("The server did not supply an allowed decision".to_string());
+                    return QuestionEffect::None;
+                };
+                if decision.remembers() {
+                    if p.request.suggested_matchers.is_empty() {
+                        self.error = Some(
+                            "The server supplied no safe matcher for this remembered decision"
+                                .to_string(),
+                        );
+                    } else {
+                        p.matcher_selected = 0;
+                        p.stage = PermissionStage::Matcher(decision);
+                        p.clear_review();
+                        self.error = None;
+                    }
+                    return QuestionEffect::None;
+                }
+                (decision, None, false)
+            }
+            PermissionStage::Matcher(decision) => {
+                let matcher_index = p.matcher_selected;
+                let global = decision == PermissionDecisionKind::AllowGlobal;
+                if p.reviewed_matcher != Some((decision, matcher_index)) {
+                    // Explicit inspection of a matcher alone does not count as
+                    // reviewing its global scope.
+                    p.inspect_target = Some(if global {
+                        PermissionInspectTarget::GlobalScope { matcher_index }
+                    } else {
+                        PermissionInspectTarget::Matcher {
+                            decision,
+                            matcher_index,
+                        }
+                    });
+                    self.start_inspecting();
+                    self.error = Some(
+                        "Review the exact remembered scope and matcher before submission"
+                            .to_string(),
+                    );
+                    return QuestionEffect::None;
+                }
+                if global {
+                    p.stage = PermissionStage::GlobalConfirm { matcher_index };
+                    self.error = None;
+                    return QuestionEffect::None;
+                }
+                (decision, Some(matcher_index), false)
+            }
+            PermissionStage::GlobalConfirm { matcher_index } => {
+                if !p.global_scope_reviewed {
+                    p.inspect_target = Some(PermissionInspectTarget::GlobalScope { matcher_index });
+                    self.start_inspecting();
+                    self.error = Some(
+                        "Review the exact GLOBAL scope and matcher before confirmation".to_string(),
+                    );
+                    return QuestionEffect::None;
+                }
+                (
+                    PermissionDecisionKind::AllowGlobal,
+                    Some(matcher_index),
+                    true,
+                )
+            }
+        };
+        match build_permission_decision(&p.request, decision, matcher, confirm_global) {
+            Ok(receipt) => QuestionEffect::Submit(QuestionSubmission::Permission(receipt)),
+            Err(error) => {
+                self.error = Some(error);
+                if confirm_global {
+                    p.stage = PermissionStage::Decision;
+                }
+                QuestionEffect::None
+            }
+        }
+    }
+
+    fn child_approval_input(&mut self, action: Option<ActionId>) -> QuestionEffect {
+        let ActiveQuestionKind::ChildApproval(child) = &mut self.kind else {
+            return QuestionEffect::None;
+        };
+        if self.inspecting {
+            return self.inspector_input(action);
+        }
+        let Some(action) = action else {
+            return QuestionEffect::None;
+        };
+        match action {
+            ActionId::Activate if self.selected == 0 && !child.exact_reviewed => {
+                self.start_inspecting();
+                self.error = Some(
+                    "Review the exact child identity and resource before approval".to_string(),
+                );
+            }
+            ActionId::Activate => {
+                return QuestionEffect::Submit(QuestionSubmission::ChildApproval {
+                    parent_session_id: child.parent_session_id.clone(),
+                    child_session_id: child.child_session_id.clone(),
+                    child_attempt: child.child_attempt,
+                    request_id: child.request_id.clone(),
+                    expected_version: child.version,
+                    approved: self.selected == 0,
+                })
+            }
+            ActionId::InspectValue => self.start_inspecting(),
+            ActionId::Cancel => return QuestionEffect::Dismiss,
+            _ => {
+                if let Some(index) = approval_row(action, self.selected, 2)
+                    .or_else(|| quick_answer_index(action).filter(|i| *i < 2))
+                {
+                    self.selected = index;
+                }
+            }
+        }
+        QuestionEffect::None
+    }
+
+    fn number_input(&mut self, key: KeyEvent, action: Option<ActionId>) {
+        let Some(entry) = self.number_entry.as_mut() else {
+            return;
+        };
+        match action {
+            Some(ActionId::Backspace) => {
+                entry.pop();
+            }
+            Some(ActionId::Cancel) => self.number_entry = None,
+            Some(ActionId::Activate) => {
+                let requested = entry.parse::<usize>().ok();
+                self.number_entry = None;
+                match requested.and_then(|number| number.checked_sub(1)) {
+                    Some(index) if index < self.options.len() => {
+                        self.selected = index;
+                        self.error = None;
+                    }
+                    _ => self.error = Some("That option number does not exist".to_string()),
+                }
+            }
+            _ => {
+                if let Some(digit) = text_character(key).filter(char::is_ascii_digit) {
+                    entry.push(digit);
+                }
+            }
+        }
+    }
+
+    fn clarification_input(&mut self, key: KeyEvent, action: Option<ActionId>) -> QuestionEffect {
+        if self.inspecting {
+            return self.inspector_input(action);
+        }
+        if self.number_entry.is_some() {
+            self.number_input(key, action);
+            return QuestionEffect::None;
+        }
+        if action == Some(ActionId::InspectValue) {
+            self.start_inspecting();
+            self.inspect_option = false;
+            return QuestionEffect::None;
+        }
+        if let Some(buf) = self.custom.as_mut() {
+            match action {
+                Some(ActionId::Activate) => {
+                    if !buf.trim().is_empty() {
+                        return QuestionEffect::Submit(QuestionSubmission::Clarification(
+                            buf.clone(),
+                        ));
+                    }
+                }
+                Some(ActionId::Cancel) => {
+                    if self.options.is_empty() {
+                        return QuestionEffect::Dismiss;
+                    }
+                    self.custom_draft = self.custom.take().unwrap_or_default();
+                }
+                Some(ActionId::Backspace) => {
+                    buf.pop();
+                    self.error = None;
+                }
+                _ => {
+                    if let Some(ch) = text_character(key) {
+                        buf.push(ch);
+                        self.error = None;
+                    }
+                }
+            }
+            return QuestionEffect::None;
+        }
+        if let Some(index) = picker_selection(action, self.selected, self.options.len(), 5) {
+            self.selected = index;
+            self.error = None;
+            return QuestionEffect::None;
+        }
+        match action {
+            Some(ActionId::CustomAnswer) if self.allow_custom => {
+                self.custom = Some(std::mem::take(&mut self.custom_draft));
+                self.error = None;
+            }
+            Some(ActionId::NumberAnswer) if !self.options.is_empty() => {
+                self.number_entry = Some(String::new());
+                self.error = None;
+            }
+            Some(ActionId::CopyValue) => {
+                let text = self
+                    .options
+                    .get(self.selected)
+                    .unwrap_or(&self.question)
+                    .clone();
+                return QuestionEffect::Copy(text, "Copied exact text");
+            }
+            Some(ActionId::Cancel) => return QuestionEffect::Dismiss,
+            other => {
+                let index = match other {
+                    Some(ActionId::Activate) => Some(self.selected),
+                    _ => other.and_then(quick_answer_index),
+                };
+                if let Some(answer) = index.and_then(|i| self.options.get(i)) {
+                    return QuestionEffect::Submit(QuestionSubmission::Clarification(
+                        answer.clone(),
+                    ));
+                }
+            }
+        }
+        QuestionEffect::None
+    }
+}
 
 impl App {
     pub(super) fn dismiss_pending_question(&mut self) {
@@ -16,397 +423,37 @@ impl App {
             format!("Question dismissed (still pending on the server — {reopen}, {stop})");
     }
 
-    fn quick_answer_index(action: ActionId) -> Option<usize> {
-        match action {
-            ActionId::QuickAnswer1 => Some(0),
-            ActionId::QuickAnswer2 => Some(1),
-            ActionId::QuickAnswer3 => Some(2),
-            ActionId::QuickAnswer4 => Some(3),
-            ActionId::QuickAnswer5 => Some(4),
-            ActionId::QuickAnswer6 => Some(5),
-            ActionId::QuickAnswer7 => Some(6),
-            ActionId::QuickAnswer8 => Some(7),
-            ActionId::QuickAnswer9 => Some(8),
-            _ => None,
-        }
-    }
-
-    pub(super) fn handle_permission_question_action(&mut self, action: Option<ActionId>) {
-        enum Next {
-            None,
-            Dismiss,
-            Submit(PermissionDecision),
-            Copy(String),
-        }
-
-        let next = {
-            let Some(question) = self.pending_question.as_mut() else {
-                return;
-            };
-            if question.submitting {
-                return;
-            }
-            let ActiveQuestionKind::Permission(permission) = &mut question.kind else {
-                return;
-            };
-            if question.inspecting {
-                match action {
-                    Some(ActionId::Cancel) => {
-                        match permission.inspect_target {
-                            Some(PermissionInspectTarget::Matcher {
-                                decision,
-                                matcher_index,
-                            }) => {
-                                permission.reviewed_matcher = Some((decision, matcher_index));
-                            }
-                            Some(PermissionInspectTarget::GlobalScope { matcher_index }) => {
-                                permission.reviewed_matcher =
-                                    Some((PermissionDecisionKind::AllowGlobal, matcher_index));
-                                permission.global_scope_reviewed = true;
-                            }
-                            Some(PermissionInspectTarget::Request) | None => {}
-                        }
-                        question.inspecting = false;
-                        question.inspect_scroll = 0;
-                        permission.inspect_target = None;
-                        Next::None
-                    }
-                    Some(ActionId::CopyValue) => Next::Copy(permission.inspector_text()),
-                    other => {
-                        question.navigate_inspector(other);
-                        Next::None
-                    }
-                }
-            } else {
-                match permission.stage {
-                    PermissionStage::Decision => {
-                        let len = permission.request.allowed_decisions.len();
-                        match action {
-                            Some(ActionId::NavigateUp) => {
-                                question.selected = question.selected.saturating_sub(1);
-                                question.error = None;
-                                Next::None
-                            }
-                            Some(ActionId::NavigateDown) => {
-                                question.selected = question
-                                    .selected
-                                    .saturating_add(1)
-                                    .min(len.saturating_sub(1));
-                                question.error = None;
-                                Next::None
-                            }
-                            Some(quick) if Self::quick_answer_index(quick).is_some() => {
-                                let index = Self::quick_answer_index(quick).unwrap_or_default();
-                                if index < len {
-                                    question.selected = index;
-                                }
-                                Next::None
-                            }
-                            Some(ActionId::Activate) => {
-                                let Some(decision) = permission
-                                    .request
-                                    .allowed_decisions
-                                    .get(question.selected)
-                                    .copied()
-                                else {
-                                    question.error = Some(
-                                        "The server did not supply an allowed decision".to_string(),
-                                    );
-                                    return;
-                                };
-                                if decision.remembers() {
-                                    if permission.request.suggested_matchers.is_empty() {
-                                        question.error = Some(
-                                        "The server supplied no safe matcher for this remembered decision"
-                                            .to_string(),
-                                    );
-                                        Next::None
-                                    } else {
-                                        permission.matcher_selected = 0;
-                                        permission.stage = PermissionStage::Matcher(decision);
-                                        permission.reviewed_matcher = None;
-                                        permission.global_scope_reviewed = false;
-                                        question.error = None;
-                                        Next::None
-                                    }
-                                } else {
-                                    match build_permission_decision(
-                                        &permission.request,
-                                        decision,
-                                        None,
-                                        false,
-                                    ) {
-                                        Ok(decision) => Next::Submit(decision),
-                                        Err(error) => {
-                                            question.error = Some(error);
-                                            Next::None
-                                        }
-                                    }
-                                }
-                            }
-                            Some(ActionId::InspectValue) => {
-                                permission.inspect_target = Some(PermissionInspectTarget::Request);
-                                question.inspecting = true;
-                                question.inspect_scroll = 0;
-                                Next::None
-                            }
-                            Some(ActionId::Cancel) => Next::Dismiss,
-                            _ => Next::None,
-                        }
-                    }
-                    PermissionStage::Matcher(decision) => {
-                        let len = permission.request.suggested_matchers.len();
-                        match action {
-                            Some(ActionId::NavigateUp) => {
-                                permission.matcher_selected =
-                                    permission.matcher_selected.saturating_sub(1);
-                                permission.reviewed_matcher = None;
-                                permission.global_scope_reviewed = false;
-                                question.error = None;
-                                Next::None
-                            }
-                            Some(ActionId::NavigateDown) => {
-                                permission.matcher_selected = permission
-                                    .matcher_selected
-                                    .saturating_add(1)
-                                    .min(len.saturating_sub(1));
-                                permission.reviewed_matcher = None;
-                                permission.global_scope_reviewed = false;
-                                question.error = None;
-                                Next::None
-                            }
-                            Some(ActionId::Activate) => {
-                                let selection = (decision, permission.matcher_selected);
-                                if permission.reviewed_matcher != Some(selection) {
-                                    permission.inspect_target =
-                                        if decision == PermissionDecisionKind::AllowGlobal {
-                                            Some(PermissionInspectTarget::GlobalScope {
-                                                matcher_index: permission.matcher_selected,
-                                            })
-                                        } else {
-                                            Some(PermissionInspectTarget::Matcher {
-                                                decision,
-                                                matcher_index: permission.matcher_selected,
-                                            })
-                                        };
-                                    question.inspecting = true;
-                                    question.inspect_scroll = 0;
-                                    question.error = Some(
-                                    "Review the exact remembered scope and matcher before submission"
-                                        .to_string(),
-                                );
-                                    Next::None
-                                } else if decision == PermissionDecisionKind::AllowGlobal {
-                                    permission.stage = PermissionStage::GlobalConfirm {
-                                        matcher_index: permission.matcher_selected,
-                                    };
-                                    question.error = None;
-                                    Next::None
-                                } else {
-                                    match build_permission_decision(
-                                        &permission.request,
-                                        decision,
-                                        Some(permission.matcher_selected),
-                                        false,
-                                    ) {
-                                        Ok(decision) => Next::Submit(decision),
-                                        Err(error) => {
-                                            question.error = Some(error);
-                                            Next::None
-                                        }
-                                    }
-                                }
-                            }
-                            Some(ActionId::InspectValue) => {
-                                permission.inspect_target =
-                                    Some(PermissionInspectTarget::Matcher {
-                                        decision,
-                                        matcher_index: permission.matcher_selected,
-                                    });
-                                question.inspecting = true;
-                                question.inspect_scroll = 0;
-                                Next::None
-                            }
-                            Some(ActionId::Cancel) => {
-                                permission.stage = PermissionStage::Decision;
-                                question.selected = 0;
-                                permission.reviewed_matcher = None;
-                                permission.global_scope_reviewed = false;
-                                permission.inspect_target = None;
-                                question.error = None;
-                                Next::None
-                            }
-                            _ => Next::None,
-                        }
-                    }
-                    PermissionStage::GlobalConfirm { matcher_index } => match action {
-                        Some(ActionId::Activate) if !permission.global_scope_reviewed => {
-                            permission.inspect_target =
-                                Some(PermissionInspectTarget::GlobalScope { matcher_index });
-                            question.inspecting = true;
-                            question.inspect_scroll = 0;
-                            question.error = Some(
-                                "Review the exact GLOBAL scope and matcher before confirmation"
-                                    .to_string(),
-                            );
-                            Next::None
-                        }
-                        Some(ActionId::Activate) => {
-                            match build_permission_decision(
-                                &permission.request,
-                                PermissionDecisionKind::AllowGlobal,
-                                Some(matcher_index),
-                                true,
-                            ) {
-                                Ok(decision) => Next::Submit(decision),
-                                Err(error) => {
-                                    question.error = Some(error);
-                                    permission.stage = PermissionStage::Decision;
-                                    Next::None
-                                }
-                            }
-                        }
-                        Some(ActionId::InspectValue) => {
-                            permission.inspect_target =
-                                Some(PermissionInspectTarget::GlobalScope { matcher_index });
-                            question.inspecting = true;
-                            question.inspect_scroll = 0;
-                            Next::None
-                        }
-                        Some(ActionId::Cancel) => {
-                            permission.stage =
-                                PermissionStage::Matcher(PermissionDecisionKind::AllowGlobal);
-                            permission.global_scope_reviewed = false;
-                            permission.inspect_target = None;
-                            Next::None
-                        }
-                        _ => Next::None,
-                    },
-                }
-            }
-        };
-
-        match next {
-            Next::Submit(decision) => {
-                self.submit_question(QuestionSubmission::Permission(decision))
-            }
-            Next::Dismiss => self.dismiss_pending_question(),
-            Next::Copy(value) => match copy_via_osc52(&value) {
-                Ok(()) => self.status_message = "Copied exact permission details".to_string(),
+    fn apply_question_effect(&mut self, effect: QuestionEffect) {
+        match effect {
+            QuestionEffect::Submit(answer) => self.submit_question(answer),
+            QuestionEffect::Dismiss => self.dismiss_pending_question(),
+            QuestionEffect::Copy(value, message) => match copy_via_osc52(&value) {
+                Ok(()) => self.status_message = message.to_string(),
                 Err(error) => {
                     self.notify(NoticeLevel::Error, format!("Failed to copy text: {error}"))
                 }
             },
-            Next::None => {}
+            QuestionEffect::None => {}
+        }
+    }
+
+    // While an answer is in flight, neither a key nor a click may mutate
+    // or dismiss the question. The global stop shortcut is handled earlier.
+    fn editable_question(&mut self) -> Option<&mut ActiveQuestion> {
+        self.pending_question.as_mut().filter(|q| !q.submitting)
+    }
+
+    pub(super) fn handle_permission_question_action(&mut self, action: Option<ActionId>) {
+        if let Some(q) = self.editable_question() {
+            let effect = q.permission_input(action);
+            self.apply_question_effect(effect);
         }
     }
 
     pub(super) fn handle_child_approval_action(&mut self, action: Option<ActionId>) {
-        enum Next {
-            None,
-            Dismiss,
-            Copy(String),
-            Submit {
-                parent_session_id: String,
-                child_session_id: String,
-                child_attempt: u32,
-                request_id: String,
-                expected_version: u64,
-                approved: bool,
-            },
-        }
-        let next = {
-            let Some(question) = self.pending_question.as_mut() else {
-                return;
-            };
-            if question.submitting {
-                return;
-            }
-            let ActiveQuestionKind::ChildApproval(child) = &mut question.kind else {
-                return;
-            };
-            if question.inspecting {
-                match action {
-                    Some(ActionId::Cancel) => {
-                        question.inspecting = false;
-                        question.inspect_scroll = 0;
-                        child.exact_reviewed = true;
-                        Next::None
-                    }
-                    Some(ActionId::CopyValue) => Next::Copy(child.inspector_text()),
-                    other => {
-                        question.navigate_inspector(other);
-                        Next::None
-                    }
-                }
-            } else {
-                match action {
-                    Some(ActionId::NavigateUp) => {
-                        question.selected = question.selected.saturating_sub(1);
-                        Next::None
-                    }
-                    Some(ActionId::NavigateDown) => {
-                        question.selected = question.selected.saturating_add(1).min(1);
-                        Next::None
-                    }
-                    Some(quick) if Self::quick_answer_index(quick).is_some() => {
-                        let index = Self::quick_answer_index(quick).unwrap_or_default();
-                        if index < 2 {
-                            question.selected = index;
-                        }
-                        Next::None
-                    }
-                    Some(ActionId::Activate) if question.selected == 0 && !child.exact_reviewed => {
-                        question.inspecting = true;
-                        question.inspect_scroll = 0;
-                        question.error = Some(
-                            "Review the exact child identity and resource before approval"
-                                .to_string(),
-                        );
-                        Next::None
-                    }
-                    Some(ActionId::Activate) => Next::Submit {
-                        parent_session_id: child.parent_session_id.clone(),
-                        child_session_id: child.child_session_id.clone(),
-                        child_attempt: child.child_attempt,
-                        request_id: child.request_id.clone(),
-                        expected_version: child.version,
-                        approved: question.selected == 0,
-                    },
-                    Some(ActionId::InspectValue) => {
-                        question.inspecting = true;
-                        question.inspect_scroll = 0;
-                        Next::None
-                    }
-                    Some(ActionId::Cancel) => Next::Dismiss,
-                    _ => Next::None,
-                }
-            }
-        };
-        match next {
-            Next::Submit {
-                parent_session_id,
-                child_session_id,
-                child_attempt,
-                request_id,
-                expected_version,
-                approved,
-            } => self.submit_question(QuestionSubmission::ChildApproval {
-                parent_session_id,
-                child_session_id,
-                child_attempt,
-                request_id,
-                expected_version,
-                approved,
-            }),
-            Next::Copy(value) => match copy_via_osc52(&value) {
-                Ok(()) => self.status_message = "Copied exact child approval details".to_string(),
-                Err(error) => {
-                    self.notify(NoticeLevel::Error, format!("Failed to copy text: {error}"))
-                }
-            },
-            Next::Dismiss => self.dismiss_pending_question(),
-            Next::None => {}
+        if let Some(q) = self.editable_question() {
+            let effect = q.child_approval_input(action);
+            self.apply_question_effect(effect);
         }
     }
 
@@ -424,267 +471,23 @@ impl App {
         }
     }
 
-    /// Drive the pending-question modal. Returns an answer to submit (if the
-    /// keystroke commits one) without holding a borrow across the async submit.
     pub(super) fn handle_question_key(&mut self, key: KeyEvent) {
-        enum QAction {
-            None,
-            Dismiss,
-            CloseCustom,
-            Submit(String),
-            Copy(String),
-        }
-
-        let context = self.pending_question_context();
-        let key_action = self.resolve_context_action(context, key);
-
-        match self
-            .pending_question
-            .as_ref()
-            .map(|question| &question.kind)
-        {
+        let action = self.resolve_context_action(self.pending_question_context(), key);
+        match self.pending_question.as_ref().map(|q| &q.kind) {
             Some(ActiveQuestionKind::Permission(_)) => {
-                self.handle_permission_question_action(key_action);
-                return;
+                self.handle_permission_question_action(action)
             }
+            Some(ActiveQuestionKind::ChildApproval(_)) => self.handle_child_approval_action(action),
             Some(ActiveQuestionKind::PermissionUnavailable { .. }) => {
-                self.handle_unavailable_permission_action(key_action);
-                return;
+                self.handle_unavailable_permission_action(action)
             }
-            Some(ActiveQuestionKind::ChildApproval(_)) => {
-                self.handle_child_approval_action(key_action);
-                return;
-            }
-            _ => {}
-        }
-
-        let action = {
-            let Some(q) = self.pending_question.as_mut() else {
-                return;
-            };
-            if q.submitting {
-                // An answer POST is in flight: swallow every key. This both
-                // prevents a double-submit on repeated Enter and keeps the
-                // question from being dismissed/mutated out from under the
-                // request (Ctrl+C at the top of `handle_key` still preempts).
-                return;
-            }
-
-            if q.inspecting {
-                match key_action {
-                    Some(ActionId::Cancel) => {
-                        q.inspecting = false;
-                        q.inspect_scroll = 0;
-                        QAction::None
-                    }
-                    Some(ActionId::ToggleInspectorPane) if !q.options.is_empty() => {
-                        q.inspect_option = !q.inspect_option;
-                        q.inspect_scroll = 0;
-                        QAction::None
-                    }
-                    Some(ActionId::CopyValue) => {
-                        let value = if q.inspect_option {
-                            q.options.get(q.selected).cloned().unwrap_or_default()
-                        } else {
-                            q.question.clone()
-                        };
-                        QAction::Copy(value)
-                    }
-                    other => {
-                        q.navigate_inspector(other);
-                        QAction::None
-                    }
-                }
-            } else if let Some(entry) = q.number_entry.as_mut() {
-                match key_action {
-                    Some(ActionId::Backspace) => {
-                        entry.pop();
-                        QAction::None
-                    }
-                    Some(ActionId::Cancel) => {
-                        q.number_entry = None;
-                        QAction::None
-                    }
-                    Some(ActionId::Activate) => {
-                        let requested = entry.parse::<usize>().ok();
-                        q.number_entry = None;
-                        match requested.and_then(|number| number.checked_sub(1)) {
-                            Some(index) if index < q.options.len() => {
-                                q.selected = index;
-                                q.error = None;
-                            }
-                            _ => {
-                                q.error = Some("That option number does not exist".to_string());
-                            }
-                        }
-                        QAction::None
-                    }
-                    _ => {
-                        if let Some(digit) = text_character(key).filter(char::is_ascii_digit) {
-                            entry.push(digit);
-                        }
-                        QAction::None
-                    }
-                }
-            } else if let Some(buf) = q.custom.as_mut() {
-                // Free-text entry mode.
-                match key_action {
-                    Some(ActionId::Activate) => {
-                        if buf.trim().is_empty() {
-                            QAction::None
-                        } else {
-                            QAction::Submit(buf.clone())
-                        }
-                    }
-                    Some(ActionId::Cancel) => {
-                        // Back to option-select if there were options, else dismiss.
-                        if q.options.is_empty() {
-                            QAction::Dismiss
-                        } else {
-                            QAction::CloseCustom
-                        }
-                    }
-                    Some(ActionId::Backspace) => {
-                        buf.pop();
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::InspectValue) => {
-                        q.inspecting = true;
-                        q.inspect_option = false;
-                        q.inspect_scroll = 0;
-                        QAction::None
-                    }
-                    _ => {
-                        if let Some(character) = text_character(key) {
-                            buf.push(character);
-                            q.error = None;
-                        }
-                        QAction::None
-                    }
-                }
-            } else {
-                // Option-select mode.
-                match key_action {
-                    Some(ActionId::NavigateUp) => {
-                        q.selected = q.selected.saturating_sub(1);
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::NavigateDown) => {
-                        if q.selected + 1 < q.options.len() {
-                            q.selected += 1;
-                        }
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::PageUp) => {
-                        q.selected = q.selected.saturating_sub(5);
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::PageDown) => {
-                        q.selected = q
-                            .selected
-                            .saturating_add(5)
-                            .min(q.options.len().saturating_sub(1));
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::JumpFirst) => {
-                        q.selected = 0;
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::JumpLast) => {
-                        q.selected = q.options.len().saturating_sub(1);
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::CustomAnswer) if q.allow_custom => {
-                        // Switch to free-text entry without discarding a draft
-                        // entered before dismissal/session switching.
-                        q.custom = Some(std::mem::take(&mut q.custom_draft));
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::NumberAnswer) if !q.options.is_empty() => {
-                        q.number_entry = Some(String::new());
-                        q.error = None;
-                        QAction::None
-                    }
-                    Some(ActionId::InspectValue) => {
-                        q.inspecting = true;
-                        q.inspect_option = false;
-                        q.inspect_scroll = 0;
-                        QAction::None
-                    }
-                    Some(ActionId::CopyValue) => {
-                        let value = q
-                            .options
-                            .get(q.selected)
-                            .cloned()
-                            .unwrap_or_else(|| q.question.clone());
-                        QAction::Copy(value)
-                    }
-                    Some(ActionId::Activate) => q
-                        .options
-                        .get(q.selected)
-                        .cloned()
-                        .map(QAction::Submit)
-                        .unwrap_or(QAction::None),
-                    Some(
-                        quick @ (ActionId::QuickAnswer1
-                        | ActionId::QuickAnswer2
-                        | ActionId::QuickAnswer3
-                        | ActionId::QuickAnswer4
-                        | ActionId::QuickAnswer5
-                        | ActionId::QuickAnswer6
-                        | ActionId::QuickAnswer7
-                        | ActionId::QuickAnswer8
-                        | ActionId::QuickAnswer9),
-                    ) => {
-                        let idx = match quick {
-                            ActionId::QuickAnswer1 => 0,
-                            ActionId::QuickAnswer2 => 1,
-                            ActionId::QuickAnswer3 => 2,
-                            ActionId::QuickAnswer4 => 3,
-                            ActionId::QuickAnswer5 => 4,
-                            ActionId::QuickAnswer6 => 5,
-                            ActionId::QuickAnswer7 => 6,
-                            ActionId::QuickAnswer8 => 7,
-                            ActionId::QuickAnswer9 => 8,
-                            _ => unreachable!(),
-                        };
-                        q.options
-                            .get(idx)
-                            .cloned()
-                            .map(QAction::Submit)
-                            .unwrap_or(QAction::None)
-                    }
-                    Some(ActionId::Cancel) => QAction::Dismiss,
-                    _ => QAction::None,
+            Some(ActiveQuestionKind::Clarification) => {
+                if let Some(q) = self.editable_question() {
+                    let effect = q.clarification_input(key, action);
+                    self.apply_question_effect(effect);
                 }
             }
-        };
-
-        match action {
-            QAction::Submit(answer) => {
-                self.submit_question(QuestionSubmission::Clarification(answer))
-            }
-            QAction::CloseCustom => {
-                if let Some(question) = self.pending_question.as_mut() {
-                    question.custom_draft = question.custom.take().unwrap_or_default();
-                }
-            }
-            QAction::Copy(value) => match copy_via_osc52(&value) {
-                Ok(()) => self.status_message = "Copied exact text".to_string(),
-                Err(error) => {
-                    self.notify(NoticeLevel::Error, format!("Failed to copy text: {error}"))
-                }
-            },
-            QAction::Dismiss => self.dismiss_pending_question(),
-            QAction::None => {}
+            None => {}
         }
     }
 }

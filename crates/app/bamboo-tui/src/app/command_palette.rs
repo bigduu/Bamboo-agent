@@ -392,7 +392,7 @@ impl App {
             palette.error = None;
             palette.refresh_filter(preserve);
         } else if let Some(selected) =
-            picker_selection(action, palette.selected, palette.visible.len())
+            picker_selection(action, palette.selected, palette.visible.len(), 8)
         {
             palette.selected = selected;
             palette.error = None;

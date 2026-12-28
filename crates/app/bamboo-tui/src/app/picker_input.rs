@@ -30,20 +30,21 @@ impl FilterEdit {
     }
 }
 
-/// A navigation command still clears a palette error at the list boundary.
+/// A navigation command still clears an option error at the list boundary.
 /// Sessions use different rules because the last row can request another page.
 pub(super) fn picker_selection(
     action: Option<ActionId>,
     current: usize,
     len: usize,
+    page: usize,
 ) -> Option<usize> {
     let last = len.saturating_sub(1);
     Some(match action? {
         ActionId::NavigateUp => current.saturating_sub(1),
         ActionId::NavigateDown if current + 1 < len => current + 1,
         ActionId::NavigateDown => current,
-        ActionId::PageUp => current.saturating_sub(8),
-        ActionId::PageDown => current.saturating_add(8).min(last),
+        ActionId::PageUp => current.saturating_sub(page),
+        ActionId::PageDown => current.saturating_add(page).min(last),
         ActionId::JumpFirst => 0,
         ActionId::JumpLast => last,
         _ => return None,
