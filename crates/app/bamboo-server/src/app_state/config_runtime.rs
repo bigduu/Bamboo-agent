@@ -5491,23 +5491,16 @@ impl AppState {
     /// effects captured from this reload.
     pub async fn reload_config_and_runtime(&self) -> Result<Config, AppError> {
         let io = self.config_io_lock.clone().lock_owned().await;
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
         let config = self.config.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let account_sink = self.account_sink.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             let _io = io;
-            let mut new_config = config_facade
+            let mut new_config = context
+                .config_facade
                 .as_ref()
-                .map(|facade| load_facade_effective_config(facade, &app_data_dir))
+                .map(|facade| load_facade_effective_config(facade, &context.app_data_dir))
                 .unwrap_or_else(|| {
-                    Config::from_data_dir_without_publish(Some(app_data_dir.clone()))
+                    Config::from_data_dir_without_publish(Some(context.app_data_dir.clone()))
                 });
             {
                 let previous = config.read().await;
@@ -5518,17 +5511,17 @@ impl AppState {
                 let message =
                     "provider configuration is invalid; retaining last-known-good generation"
                         .to_string();
-                if let Some(facade) = config_facade.as_ref() {
+                if let Some(facade) = context.config_facade.as_ref() {
                     if let Some(event) = facade
                         .registry()
                         .mark_runtime_degraded(SectionId::Providers, message.clone())
                     {
-                        publish_registry_event(&account_sink, &event).await;
+                        publish_registry_event(&context.account_sink, &event).await;
                     }
                 }
                 publish_section_failure(
-                    &config_live_health,
-                    &account_sink,
+                    &context.config_live_health,
+                    &context.account_sink,
                     "providers",
                     SectionStatus::Invalid,
                     message,
@@ -5540,27 +5533,18 @@ impl AppState {
             }
             new_config.publish_env_vars();
             *config.write().await = new_config.clone();
-            config_application
+            context
+                .config_application
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
-                .record_facade_publication(config_facade.as_deref());
+                .record_facade_publication(context.config_facade.as_deref());
             Self::apply_config_effects_owned(
                 new_config.clone(),
                 ConfigUpdateEffects {
                     reload_provider: bamboo_config::patch::ReloadMode::Strict,
                     reconcile_mcp: bamboo_config::patch::ReloadMode::Strict,
                 },
-                ConfigRuntimeEffectContext {
-                    app_data_dir,
-                    config_facade,
-                    provider_registry,
-                    provider,
-                    mcp_manager,
-                    account_sink,
-                    config_live_health,
-                    mcp_config_live_health,
-                    config_application,
-                },
+                context,
             )
             .await?;
             Ok::<_, AppError>(new_config)
@@ -5601,23 +5585,16 @@ impl AppState {
             ));
         }
 
-        let config_application = self.config_application.clone();
-        let app_data_dir = self.app_data_dir.clone();
         let config = self.config.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let account_sink = self.account_sink.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             let _io = io;
             let mut deletion_error = None;
             for path in [
-                app_data_dir.join("config.json"),
-                app_data_dir.join("model_limits.json"),
-                app_data_dir.join("connect.json"),
-                app_data_dir.join("connect.json.bak"),
+                context.app_data_dir.join("config.json"),
+                context.app_data_dir.join("model_limits.json"),
+                context.app_data_dir.join("connect.json"),
+                context.app_data_dir.join("connect.json.bak"),
             ] {
                 let result = match tokio::fs::try_exists(&path).await {
                     Ok(true) => tokio::fs::remove_file(&path).await,
@@ -5633,9 +5610,10 @@ impl AppState {
                 }
             }
             #[cfg(test)]
-            test_hooks::RESET_AFTER_DELETE.run(&app_data_dir);
+            test_hooks::RESET_AFTER_DELETE.run(&context.app_data_dir);
 
-            let mut new_config = Config::from_data_dir_without_publish(Some(app_data_dir.clone()));
+            let mut new_config =
+                Config::from_data_dir_without_publish(Some(context.app_data_dir.clone()));
             {
                 let previous = config.read().await;
                 preserve_runtime_broker(&mut new_config, &previous);
@@ -5648,17 +5626,7 @@ impl AppState {
                     reload_provider: bamboo_config::patch::ReloadMode::BestEffort,
                     reconcile_mcp: bamboo_config::patch::ReloadMode::BestEffort,
                 },
-                ConfigRuntimeEffectContext {
-                    app_data_dir,
-                    config_facade: None,
-                    provider_registry,
-                    provider,
-                    mcp_manager,
-                    account_sink,
-                    config_live_health,
-                    mcp_config_live_health,
-                    config_application,
-                },
+                context,
             )
             .await?;
             match deletion_error {
@@ -5782,15 +5750,7 @@ impl AppState {
             warn_plugin_trust_enforcement_off();
         }
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         // The detached task owns every step after dispatch. Dropping the
         // request's JoinHandle cannot strand a completed durable/facade commit
         // ahead of live publication, its exact events, or requested effects.
@@ -5804,8 +5764,8 @@ impl AppState {
             let snapshot = {
                 let _io = io;
                 let commit = Self::persist_config_snapshot(
-                    app_data_dir.clone(),
-                    config_facade.clone(),
+                    context.app_data_dir.clone(),
+                    context.config_facade.clone(),
                     snapshot.clone(),
                 )
                 .await?;
@@ -5815,7 +5775,7 @@ impl AppState {
                         let events = install_facade_config_commit(
                             commit,
                             &mut published,
-                            &config_application,
+                            &context.config_application,
                         )
                         .map_err(|e| {
                             AppError::InternalError(anyhow::anyhow!(
@@ -5836,21 +5796,11 @@ impl AppState {
                 // Keep synchronous event enqueue inside the same serialization
                 // boundary as durable commit and live installation. Otherwise a
                 // later local writer can enqueue r2 before this task enqueues r1.
-                publish_exact_facade_events(&account_sink, &events).await?;
+                publish_exact_facade_events(&context.account_sink, &events).await?;
                 Self::apply_config_effects_owned_after_forcing(
                     snapshot.clone(),
                     effects,
-                    ConfigRuntimeEffectContext {
-                        app_data_dir,
-                        config_facade,
-                        provider_registry,
-                        provider,
-                        mcp_manager,
-                        account_sink,
-                        config_live_health,
-                        mcp_config_live_health,
-                        config_application,
-                    },
+                    context,
                     forced_mcp_replacements,
                     false,
                 )
@@ -6006,8 +5956,7 @@ impl AppState {
                 .await;
         }
         let io = self.config_io_lock.clone().lock_owned().await;
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
+        let config_facade = &self.config_facade;
         let deleting_instance = matches!(kind, ProviderConfigUpdate::DeleteInstance(_));
         let edit_base =
             if matches!(kind, ProviderConfigUpdate::InstanceEdit) && config_facade.is_some() {
@@ -6114,18 +6063,12 @@ impl AppState {
             (candidate, live_base, newly_off, provider_expected_revision)
         };
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             let snapshot = {
                 let _io = io;
-                let data_dir = app_data_dir.clone();
-                let commit_facade = config_facade.clone();
+                let data_dir = context.app_data_dir.clone();
+                let commit_facade = context.config_facade.clone();
                 let (candidate, commit) = tokio::task::spawn_blocking(move || {
                     let result = if let Some(facade) = commit_facade {
                         let commit = if let Some(base) = deletion_base.as_ref() {
@@ -6180,7 +6123,7 @@ impl AppState {
                         let installed = install_credential_section_commit(
                             commit,
                             &mut published,
-                            &config_application,
+                            &context.config_application,
                             SectionId::Providers,
                         )
                         .map_err(|error| {
@@ -6198,24 +6141,14 @@ impl AppState {
                     snapshot.publish_env_vars();
                     *cfg = snapshot.clone();
                 }
-                publish_exact_facade_events(&account_sink, &events).await?;
+                publish_exact_facade_events(&context.account_sink, &events).await?;
                 if enforcement_newly_off {
                     warn_plugin_trust_enforcement_off();
                 }
                 Self::apply_config_effects_owned_after_forcing(
                     snapshot.clone(),
                     effects,
-                    ConfigRuntimeEffectContext {
-                        app_data_dir,
-                        config_facade,
-                        provider_registry,
-                        provider,
-                        mcp_manager,
-                        account_sink,
-                        config_live_health,
-                        mcp_config_live_health,
-                        config_application,
-                    },
+                    context,
                     HashSet::new(),
                     deleting_instance
                         && snapshot.default_provider_instance.is_none()
@@ -6544,16 +6477,8 @@ impl AppState {
     {
         let config_io_lock = self.config_io_lock.clone();
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
+        let context = self.dependent_runtime_context();
         let credential_store = self.credential_store.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
 
         // This task owns the mutation after dispatch. Dropping the request's
         // JoinHandle does not cancel it, so the blocking durable transaction,
@@ -6567,9 +6492,9 @@ impl AppState {
                 cfg.clone()
             };
             let mut candidate = live_base.clone();
-            if config_facade.is_some() {
+            if context.config_facade.is_some() {
                 install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
+                    context.app_data_dir.clone(),
                     SectionId::Core,
                     expected_revision,
                     &mut candidate,
@@ -6577,7 +6502,7 @@ impl AppState {
                 .await?;
             }
             update(&mut candidate);
-            if config_facade.is_none() {
+            if context.config_facade.is_none() {
                 candidate.assign_connect_platform_ids();
                 candidate.refresh_encrypted_secrets().map_err(|error| {
                     crate::config_manager::map_config_write_error(
@@ -6585,7 +6510,7 @@ impl AppState {
                     )
                 })?;
             }
-            let transaction_dir = app_data_dir.clone();
+            let transaction_dir = context.app_data_dir.clone();
             let status_reference =
                 candidate
                     .proxy_auth_credential_ref
@@ -6594,7 +6519,7 @@ impl AppState {
                         bamboo_config::CredentialRef::parse("proxy.default.auth")
                             .expect("canonical proxy credential reference is valid")
                     });
-            let commit_facade = config_facade.clone();
+            let commit_facade = context.config_facade.clone();
             let (candidate, revision, reference, commit) =
                 tokio::task::spawn_blocking(move || {
                 if let Some(facade) = commit_facade {
@@ -6640,7 +6565,7 @@ impl AppState {
                     let installed = install_credential_section_commit(
                         commit,
                         &mut published,
-                        &config_application,
+                        &context.config_application,
                         SectionId::Core,
                     )
                     .map_err(|error| {
@@ -6663,25 +6588,10 @@ impl AppState {
             *config.write().await = published.clone();
 
             if let Some(installed) = installed.as_ref() {
-                publish_exact_facade_events(&account_sink, &installed.events).await?;
+                publish_exact_facade_events(&context.account_sink, &installed.events).await?;
             }
 
-            Self::apply_config_effects_owned(
-                published.clone(),
-                effects,
-                ConfigRuntimeEffectContext {
-                    app_data_dir,
-                    config_facade,
-                    provider_registry,
-                    provider,
-                    mcp_manager,
-                    account_sink,
-                    config_live_health,
-                    mcp_config_live_health,
-                    config_application,
-                },
-            )
-            .await?;
+            Self::apply_config_effects_owned(published.clone(), effects, context).await?;
 
             let (status, health) = if let Some(installed) = installed {
                 (
@@ -6749,15 +6659,7 @@ impl AppState {
             (cfg.plugin_trust.enforcement_is_off(), cfg.clone())
         };
         let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
-        let provider_registry = self.provider_registry.clone();
-        let provider = self.provider.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let config_live_health = self.config_live_health.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
+        let context = self.dependent_runtime_context();
         let transaction = tokio::spawn(async move {
             // Same #126 serialization as update_config: mutate + persist under
             // the config-IO lock so a reload can't interleave. Provider/MCP
@@ -6766,8 +6668,8 @@ impl AppState {
             let new_config = {
                 let _io = io;
                 let commit = Self::persist_config_snapshot(
-                    app_data_dir.clone(),
-                    config_facade.clone(),
+                    context.app_data_dir.clone(),
+                    context.config_facade.clone(),
                     new_config.clone(),
                 )
                 .await?;
@@ -6777,14 +6679,16 @@ impl AppState {
                     new_config
                 };
                 let events = match commit {
-                    Some(commit) => {
-                        install_facade_config_commit(commit, &mut published, &config_application)
-                            .map_err(|error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "failed to install committed configuration section: {error}"
-                                ))
-                            })?
-                    }
+                    Some(commit) => install_facade_config_commit(
+                        commit,
+                        &mut published,
+                        &context.config_application,
+                    )
+                    .map_err(|error| {
+                        AppError::InternalError(anyhow::anyhow!(
+                            "failed to install committed configuration section: {error}"
+                        ))
+                    })?,
                     None => Vec::new(),
                 };
                 let enforcement_newly_off = !was_off && published.plugin_trust.enforcement_is_off();
@@ -6799,23 +6703,8 @@ impl AppState {
                 if enforcement_newly_off {
                     warn_plugin_trust_enforcement_off();
                 }
-                publish_exact_facade_events(&account_sink, &events).await?;
-                Self::apply_config_effects_owned(
-                    published.clone(),
-                    effects,
-                    ConfigRuntimeEffectContext {
-                        app_data_dir,
-                        config_facade,
-                        provider_registry,
-                        provider,
-                        mcp_manager,
-                        account_sink,
-                        config_live_health,
-                        mcp_config_live_health,
-                        config_application,
-                    },
-                )
-                .await?;
+                publish_exact_facade_events(&context.account_sink, &events).await?;
+                Self::apply_config_effects_owned(published.clone(), effects, context).await?;
                 published
             };
             Ok::<_, AppError>(new_config)
