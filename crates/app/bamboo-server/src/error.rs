@@ -139,6 +139,17 @@ pub fn json_error(status: StatusCode, message: impl Into<String>) -> HttpRespons
     JsonError::new(&message.into(), None).response(status)
 }
 
+pub(crate) fn no_store_error(status: StatusCode, message: &str) -> HttpResponse {
+    use actix_web::http::header;
+
+    let mut response = JsonError::new(message, None).response(status);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 /// Preserve the message as the Actix error cause and return a JSON 500 response.
 pub fn json_internal_server_error(message: impl Into<String>) -> actix_web::Error {
     request_error(StatusCode::INTERNAL_SERVER_ERROR, message)
