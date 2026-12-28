@@ -327,22 +327,22 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
         {
             return Err("Only the canonical direct parent may answer this request".into());
         }
-        let winner = match outcome::state(&parent, &envelope)
+        let receipt = |approved, state| ParentRequestReplyReceipt {
+            decision: if approved {
+                ParentRequestOption::ApproveOnce
+            } else {
+                ParentRequestOption::Deny
+            },
+            state,
+        };
+        match outcome::state(&parent, &envelope)
             .map_err(|_| "ParentRequest canonical state is invalid")?
         {
-            State::Terminal(approved) => Some(approved),
-            State::Pending => None,
+            State::Terminal(approved) => {
+                return Ok(receipt(approved, ParentRequestReplyState::AlreadyResolved));
+            }
+            State::Pending => {}
             State::Missing => return Err("ParentRequest is not pending".into()),
-        };
-        if let Some(approved) = winner {
-            return Ok(ParentRequestReplyReceipt {
-                decision: if approved {
-                    ParentRequestOption::ApproveOnce
-                } else {
-                    ParentRequestOption::Deny
-                },
-                state: ParentRequestReplyState::AlreadyResolved,
-            });
         }
         if chrono::Utc::now() >= typed.deadline {
             let state = outcome::expire(&self.sessions, &envelope)
@@ -359,14 +359,9 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
                     .send_modify(|revision| *revision = revision.wrapping_add(1));
             }
             return match state {
-                State::Terminal(approved) => Ok(ParentRequestReplyReceipt {
-                    decision: if approved {
-                        ParentRequestOption::ApproveOnce
-                    } else {
-                        ParentRequestOption::Deny
-                    },
-                    state: ParentRequestReplyState::AlreadyResolved,
-                }),
+                State::Terminal(approved) => {
+                    Ok(receipt(approved, ParentRequestReplyState::AlreadyResolved))
+                }
                 _ => Err("Expired ParentRequest denial is unconfirmed".into()),
             };
         }
@@ -452,18 +447,14 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
             return Err("ParentRequest live operation changed before delivery".into());
         }
         match state {
-            State::Terminal(approved) => Ok(ParentRequestReplyReceipt {
-                decision: if approved {
-                    ParentRequestOption::ApproveOnce
-                } else {
-                    ParentRequestOption::Deny
-                },
-                state: if recorded {
+            State::Terminal(approved) => Ok(receipt(
+                approved,
+                if recorded {
                     ParentRequestReplyState::Recorded
                 } else {
                     ParentRequestReplyState::AlreadyResolved
                 },
-            }),
+            )),
             _ => Err("ParentRequest terminal persistence is unconfirmed".into()),
         }
     }

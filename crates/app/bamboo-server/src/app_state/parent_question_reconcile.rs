@@ -530,10 +530,7 @@ fn request_envelope(parent: &Session, id: &SessionMessageId) -> Option<SessionMe
         let marker = message.metadata.as_ref()?.get("session_message")?;
         let envelope: SessionMessageEnvelope = serde_json::from_value(marker.clone()).ok()?;
         if ParentQuestion::from_envelope(&envelope).is_none()
-            || !bamboo_domain::is_matching_session_message(message, &envelope)
-            || envelope.to_provider_message().ok().is_none_or(|expected| {
-                serde_json::to_value(message).ok() != serde_json::to_value(expected).ok()
-            })
+            || !super::persistence::is_canonical_session_message(message, &envelope)
         {
             return None;
         }
