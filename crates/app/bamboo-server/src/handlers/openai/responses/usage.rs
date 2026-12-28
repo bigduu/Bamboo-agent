@@ -150,6 +150,32 @@ mod tests {
     }
 
     #[test]
+    fn partial_usage_updates_preserve_omissions_and_replace_explicit_zeroes() {
+        let mut usage = ResponsesUsageAccumulator::default();
+        usage.record(Some(8), Some(3), None, Some(2), Some(4), Some(1));
+        usage.record(None, Some(0), None, None, Some(0), None);
+        assert_eq!(
+            serde_json::to_value(usage.response_usage()).unwrap(),
+            serde_json::json!({
+                "input_tokens": 8,
+                "output_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 1},
+                "output_tokens_details": {"reasoning_tokens": 2}
+            })
+        );
+
+        usage.replace(bamboo_llm::types::ProviderUsageReplacement {
+            cache_creation_input_tokens: Some(7),
+            ..Default::default()
+        });
+        assert!(usage.response_usage().is_none());
+        assert_eq!(
+            usage.metrics_usage(1, 2),
+            (build_estimated_usage(1, 2), None)
+        );
+    }
+
+    #[test]
     fn preserves_openai_details_and_explicit_zeroes() {
         let mut usage = ResponsesUsageAccumulator::default();
         usage.record(Some(80), Some(20), Some(100), Some(5), Some(0), Some(64));
