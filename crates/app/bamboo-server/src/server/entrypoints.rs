@@ -672,6 +672,34 @@ mod tests {
         assert!(!absent.exists());
     }
 
+    #[actix_web::test]
+    async fn standalone_reports_bound_ports_and_propagates_readiness_failure() {
+        let home = tempdir().unwrap();
+        let server = run_with_startup_access_password(
+            home.path().to_owned(),
+            0,
+            "127.0.0.1",
+            None,
+            None,
+            StartupPassword::Initialize {
+                required: false,
+                read_initial_password: Box::new(|| panic!("loopback must not prompt")),
+            },
+            Some(Box::new(|scheme, addresses| {
+                assert_eq!(scheme, "http");
+                assert!(addresses.iter().any(SocketAddr::is_ipv4));
+                assert!(addresses
+                    .iter()
+                    .all(|addr| addr.ip().is_loopback() && addr.port() != 0));
+                Err(std::io::Error::other("readiness failed"))
+            })),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), server)
+            .await
+            .expect("the notification error must stop the server");
+        assert_eq!(result.unwrap_err(), "Server error: readiness failed");
+    }
+
     #[test]
     fn resolve_runtime_static_dir_uses_configured_dir_when_present() {
         let bamboo_home = tempdir().unwrap();
