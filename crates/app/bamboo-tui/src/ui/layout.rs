@@ -1322,6 +1322,28 @@ fn fit_typed_modal_lines(
     (details, detail_count)
 }
 
+fn render_inspector_body(f: &mut Frame, area: Rect, q: &ActiveQuestion, paragraph: Paragraph<'_>) {
+    let paragraph = paragraph.wrap(Wrap { trim: false });
+    let wrapped_count = paragraph.line_count(area.width);
+    let max_scroll =
+        u16::try_from(wrapped_count.saturating_sub(area.height as usize)).unwrap_or(u16::MAX);
+    q.inspect_max_scroll.set(max_scroll);
+    f.render_widget(
+        paragraph.scroll((q.inspect_scroll.min(max_scroll), 0)),
+        area,
+    );
+}
+
+fn inspector_scroll_hint(app: &App) -> String {
+    format!(
+        " {}/{} or {}/{} scroll",
+        app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateUp),
+        app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateDown),
+        app.key_hint(ActionContext::QuestionInspect, ActionId::PageUp),
+        app.key_hint(ActionContext::QuestionInspect, ActionId::PageDown),
+    )
+}
+
 fn render_permission_inspector(
     f: &mut Frame,
     app: &App,
@@ -1377,24 +1399,10 @@ fn render_permission_inspector(
                 .map(|row| row.styled_line("")),
         );
     }
-    let paragraph = Paragraph::new(value).wrap(Wrap { trim: false });
-    let wrapped_count = paragraph.line_count(sections[1].width);
-    let max_scroll = u16::try_from(wrapped_count.saturating_sub(sections[1].height as usize))
-        .unwrap_or(u16::MAX);
-    q.inspect_max_scroll.set(max_scroll);
-    f.render_widget(
-        paragraph.scroll((q.inspect_scroll.min(max_scroll), 0)),
-        sections[1],
-    );
+    render_inspector_body(f, sections[1], q, Paragraph::new(value));
     f.render_widget(
         Paragraph::new(vec![
-            Line::raw(format!(
-                " {}/{} or {}/{} scroll",
-                app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateUp),
-                app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateDown),
-                app.key_hint(ActionContext::QuestionInspect, ActionId::PageUp),
-                app.key_hint(ActionContext::QuestionInspect, ActionId::PageDown),
-            )),
+            Line::raw(inspector_scroll_hint(app)),
             Line::raw(format!(
                 " {} copy exact · {} back{}",
                 app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue),
@@ -1751,24 +1759,10 @@ fn render_child_approval_question(f: &mut Frame, app: &App, q: &ActiveQuestion) 
             sections[0],
         );
         let value = child.inspector_text();
-        let paragraph = Paragraph::new(value).wrap(Wrap { trim: false });
-        let wrapped_count = paragraph.line_count(sections[1].width);
-        let max_scroll = u16::try_from(wrapped_count.saturating_sub(sections[1].height as usize))
-            .unwrap_or(u16::MAX);
-        q.inspect_max_scroll.set(max_scroll);
-        f.render_widget(
-            paragraph.scroll((q.inspect_scroll.min(max_scroll), 0)),
-            sections[1],
-        );
+        render_inspector_body(f, sections[1], q, Paragraph::new(value));
         f.render_widget(
             Paragraph::new(vec![
-                Line::raw(format!(
-                    " {}/{} or {}/{} scroll",
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateUp),
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateDown),
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::PageUp),
-                    app.key_hint(ActionContext::QuestionInspect, ActionId::PageDown),
-                )),
+                Line::raw(inspector_scroll_hint(app)),
                 Line::raw(format!(
                     " {} copy exact · {} back (marks exact child request reviewed)",
                     app.key_hint(ActionContext::QuestionInspect, ActionId::CopyValue),
@@ -1983,22 +1977,8 @@ pub fn render_question(f: &mut Frame, app: &App) {
             ]),
             sections[0],
         );
-        let paragraph = Paragraph::new(value).wrap(Wrap { trim: false });
-        let wrapped_count = paragraph.line_count(sections[1].width);
-        let max_scroll = u16::try_from(wrapped_count.saturating_sub(sections[1].height as usize))
-            .unwrap_or(u16::MAX);
-        q.inspect_max_scroll.set(max_scroll);
-        f.render_widget(
-            paragraph.scroll((q.inspect_scroll.min(max_scroll), 0)),
-            sections[1],
-        );
-        let inspect_scroll = format!(
-            " {}/{} or {}/{} scroll",
-            app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateUp),
-            app.key_hint(ActionContext::QuestionInspect, ActionId::NavigateDown),
-            app.key_hint(ActionContext::QuestionInspect, ActionId::PageUp),
-            app.key_hint(ActionContext::QuestionInspect, ActionId::PageDown),
-        );
+        render_inspector_body(f, sections[1], q, Paragraph::new(value));
+        let inspect_scroll = inspector_scroll_hint(app);
         let footer = if q.options.is_empty() {
             vec![
                 Line::raw(inspect_scroll),
