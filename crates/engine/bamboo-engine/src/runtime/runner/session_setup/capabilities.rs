@@ -171,7 +171,7 @@ pub(crate) fn input_ownership_advisory(
     {
         return None;
     }
-    Some("For clear, authorized splits requested by the user, let each owner read their inputs first. Follow user instructions. Keep necessary discovery, evidence checks and gap filling.".into())
+    Some("If authorized, let each owner read their inputs first. Split independent checks when requested or if it saves time or context. Keep necessary discovery and verification.".into())
 }
 
 /// A plain wait is useful only on the actual outgoing route. Unlike a
@@ -852,13 +852,31 @@ pub(crate) fn team_advisory(
     (work.still_matches(&list.items) && work.warrants_advice(orchestration_selected(session)))
         .then(|| {
             let step = work.pending_step;
+            // Only suggest a fresh split when the saved plan exposes two
+            // executable steps. The model still needs to check whether their
+            // inputs are disjoint and the work justifies another context.
+            let split_checks = (work.running_step.is_some() || work.other_pending_step.is_some())
+                && session.root_orchestration_prompt_enabled()
+                && !session.root_orchestration_only_enabled()
+                && !crate::ticket_runtime::is_managed_work_root(session)
+                && config.prior_team.is_empty()
+                && config.run_budget.max_subagents != Some(0)
+                && untargeted_chat(eligible)
+                && untargeted_chat(wire);
             let split = if let Some(running) = work.running_step {
                 format!("Keep #{running} with its owner. ")
             } else if let Some(other) = work.other_pending_step {
-                format!("Keep row #{other} separate. ")
+                if split_checks {
+                    format!("Do #{other} in parallel. ")
+                } else {
+                    format!("Keep row #{other} separate. ")
+                }
             } else {
                 String::new()
             };
+            if split_checks {
+                return format!("[Team scheduling] When independent checks need many reads on separate inputs, delegate unassigned #{step} via SubAgent chat if authorized and within capacity. {split}Reuse suitable members. Avoid rereads and overlapping writes.");
+            }
             // Planning can fill the capabilities guide. Use the existing
             // one-shot advisory instead of repeating the earlier roster.
             if !config.prior_team.is_empty() && team_continuity::first_plan_receipt(session).is_some() {

@@ -287,6 +287,8 @@ pub(crate) const ROOT_CHILD_ADMISSION_LIMIT_MESSAGE: &str =
     "This Root has reached its native Child admission limit.";
 pub(crate) const ROOT_WAIT_CANCELLED_MESSAGE: &str =
     "Child launch cancelled while waiting for Root admission.";
+pub(crate) const RESUME_WAIT_CANCELLED_MESSAGE: &str =
+    "Child activation cancelled while waiting for a prior completion.";
 pub(crate) const ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE: &str =
     "This Root has exhausted its cumulative Child activation budget.";
 
@@ -300,6 +302,8 @@ pub enum ChildPreparationError {
     RootActivationBudget,
     #[error("{}", ROOT_WAIT_CANCELLED_MESSAGE)]
     RootWaitCancelled,
+    #[error("{}", RESUME_WAIT_CANCELLED_MESSAGE)]
+    ResumeWaitCancelled,
     #[error("{0}")]
     RequiresRecovery(String),
 }
@@ -313,6 +317,93 @@ impl From<String> for ChildPreparationError {
 impl From<&str> for ChildPreparationError {
     fn from(error: &str) -> Self {
         Self::RequiresRecovery(error.to_owned())
+    }
+}
+
+/// Serializes a waiting coordinator's Actor handoff with descendant completions.
+/// Only the local backend enters this section, *after* admission. The caller
+/// keeps it alive until the new Host marker and running checkpoint are durable.
+#[derive(Default)]
+pub struct ChildStartupWait<'a> {
+    lock: Option<&'a tokio::sync::Mutex<()>>,
+    held: Option<tokio::sync::MutexGuard<'a, ()>>,
+    observed: Option<bamboo_domain::WaitingForChildrenState>,
+}
+
+impl<'a> ChildStartupWait<'a> {
+    pub(crate) fn new(lock: Option<&'a tokio::sync::Mutex<()>>) -> Self {
+        Self {
+            lock,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) async fn enter(
+        &mut self,
+        cancel: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ChildPreparationError> {
+        if let Some(lock) = self.lock.take() {
+            self.held = Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ChildPreparationError::ResumeWaitCancelled),
+                // Shutdown drains the preparation permits we own here.
+                _ = shutdown.cancelled() => return Err(ChildPreparationError::ResumeWaitCancelled),
+                guard = lock.lock() => guard,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe(&mut self, durable: &Session) {
+        if self.held.is_some() {
+            self.observed = crate::runtime::runner::state_bridge::read_runtime_state(durable)
+                .and_then(|state| state.waiting_for_children);
+        }
+    }
+
+    pub(crate) fn reconcile(&self, session: &mut Session, run_id: &str) {
+        // Admission may have queued behind the very descendant completing
+        // this wait. Preserve the Host's latest wait (including a clear)
+        // without replacing the successor's admitted Inbox or runtime.
+        use crate::runtime::runner::state_bridge::{read_runtime_state, write_runtime_state};
+        if self.held.is_none() {
+            return;
+        }
+        let state = read_runtime_state(session);
+        if state.as_ref().and_then(|s| s.waiting_for_children.as_ref()) == self.observed.as_ref() {
+            return;
+        }
+        let mut state = state.unwrap_or_else(|| bamboo_domain::AgentRuntimeState::new(run_id));
+        state.waiting_for_children.clone_from(&self.observed);
+        if state.waiting_for_children.is_none() {
+            if session
+                .metadata
+                .get("runtime.suspend_reason")
+                .is_some_and(|r| r == "waiting_for_children")
+            {
+                session.metadata.remove("runtime.suspend_reason");
+            }
+            if state
+                .suspension
+                .as_ref()
+                .is_some_and(|s| s.reason == "waiting_for_children")
+            {
+                state.suspension = None;
+                if state.status == bamboo_domain::AgentStatusState::Suspended
+                    && !state.has_background_wait()
+                {
+                    state.status = bamboo_domain::AgentStatusState::Idle;
+                }
+            }
+        }
+        write_runtime_state(session, &state);
+        // Older readers can still encounter the previous wait in the mirror.
+        if session.metadata.remove("agent.runtime.state").is_some() {
+            if let Ok(raw) = serde_json::to_string(&state) {
+                session.metadata.insert("agent.runtime.state".into(), raw);
+            }
+        }
     }
 }
 
@@ -460,6 +551,19 @@ pub trait ExternalChildRunner: Send + Sync {
         self.prepare_child_execution(session, run_id, cancel)
             .await
             .map_err(ChildPreparationError::RequiresRecovery)
+    }
+
+    /// Native runners can serialize Actor acquisition with Host wait updates.
+    /// Other backends keep their own writer and admission contracts.
+    async fn prepare_child_startup(
+        &self,
+        session: &Session,
+        run_id: &str,
+        cancel: CancellationToken,
+        _wait: &mut ChildStartupWait<'_>,
+    ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, ChildPreparationError> {
+        self.try_prepare_child_execution(session, run_id, cancel)
+            .await
     }
 
     /// Roll back a prepared execution whose initial canonical checkpoint failed.
