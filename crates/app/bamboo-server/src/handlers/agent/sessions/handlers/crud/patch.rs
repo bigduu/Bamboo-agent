@@ -3,7 +3,7 @@ use actix_web::{web, HttpRequest, HttpResponse, Result};
 use crate::app_state::ticket_application::project_manager::manager_matches;
 use crate::app_state::AppState;
 use bamboo_engine::model_config_helper::normalize_gold_config_json;
-use bamboo_engine::session_app::metadata::{MetadataError, SessionMetadataService};
+use bamboo_engine::session_app::metadata::{MetadataChange, MetadataError, SessionMetadataService};
 use bamboo_engine::session_app::provider_model::{
     derive_model_ref, persist_legacy_model_provider, persist_model_ref,
 };
@@ -114,6 +114,39 @@ fn project_context_error_response(
     crate::project_context::project_context_error_with_log(error, |error| {
         tracing::error!(%error, "failed to resolve Project context for reassignment");
     })
+}
+
+// Carry the caller's revision through a mixed PATCH. Omitting If-Match stays
+// unconditional, and an idempotent edit must not consume another writer's revision.
+fn next_metadata_version<T>(expected: Option<u64>, change: MetadataChange<T>) -> Option<u64> {
+    if change.is_some() {
+        expected.map(|version| version.saturating_add(1))
+    } else {
+        expected
+    }
+}
+
+// Only edits that publish an account event have a dedicated queue error response.
+fn published_metadata_error(session_id: &str, error: MetadataError) -> Result<HttpResponse> {
+    match error {
+        MetadataError::EventQueueUnavailable(error) => {
+            Ok(crate::events::session_event_queue_unavailable(error))
+        }
+        error => metadata_patch_error(session_id, error),
+    }
+}
+
+fn metadata_patch_error(session_id: &str, error: MetadataError) -> Result<HttpResponse> {
+    match error {
+        MetadataError::NotFound(id) => Ok(HttpResponse::NotFound().json(serde_json::json!({
+            "error": crate::error::error_value("Session not found"),
+            "session_id": id
+        }))),
+        MetadataError::VersionConflict { current, .. } => {
+            Ok(precondition_failed(session_id, current))
+        }
+        error => Err(crate::error::json_internal_server_error(error.to_string())),
+    }
 }
 
 /// `PATCH /api/v1/sessions/{session_id}`
@@ -592,26 +625,8 @@ pub async fn patch_session(
         match SessionMetadataService::set_title(state.get_ref(), &session_id, title, precondition)
             .await
         {
-            Ok(change) => {
-                if change.is_some() {
-                    precondition = precondition.map(|version| version.saturating_add(1));
-                }
-            }
-            Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
-            }
-            Err(MetadataError::VersionConflict { current, .. }) => {
-                return Ok(precondition_failed(&session_id, current));
-            }
-            Err(MetadataError::EventQueueUnavailable(error)) => {
-                return Ok(crate::events::session_event_queue_unavailable(error));
-            }
-            Err(err) => {
-                return Err(crate::error::json_internal_server_error(err.to_string()));
-            }
+            Ok(change) => precondition = next_metadata_version(precondition, change),
+            Err(error) => return published_metadata_error(&session_id, error),
         }
     }
 
@@ -619,26 +634,8 @@ pub async fn patch_session(
         match SessionMetadataService::set_pinned(state.get_ref(), &session_id, pinned, precondition)
             .await
         {
-            Ok(change) => {
-                if change.is_some() {
-                    precondition = precondition.map(|version| version.saturating_add(1));
-                }
-            }
-            Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
-            }
-            Err(MetadataError::VersionConflict { current, .. }) => {
-                return Ok(precondition_failed(&session_id, current));
-            }
-            Err(MetadataError::EventQueueUnavailable(error)) => {
-                return Ok(crate::events::session_event_queue_unavailable(error));
-            }
-            Err(err) => {
-                return Err(crate::error::json_internal_server_error(err.to_string()));
-            }
+            Ok(change) => precondition = next_metadata_version(precondition, change),
+            Err(error) => return published_metadata_error(&session_id, error),
         }
     }
 
@@ -665,23 +662,8 @@ pub async fn patch_session(
         )
         .await
         {
-            Ok(change) => {
-                if change.is_some() {
-                    precondition = precondition.map(|version| version.saturating_add(1));
-                }
-            }
-            Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
-            }
-            Err(MetadataError::VersionConflict { current, .. }) => {
-                return Ok(precondition_failed(&session_id, current));
-            }
-            Err(err) => {
-                return Err(crate::error::json_internal_server_error(err.to_string()));
-            }
+            Ok(change) => precondition = next_metadata_version(precondition, change),
+            Err(error) => return metadata_patch_error(&session_id, error),
         }
     }
 
@@ -1023,9 +1005,6 @@ async fn patch_category(
     .await
     {
         Ok(_) => get_session(state, web::Path::from(session_id)).await,
-        Err(MetadataError::VersionConflict { current, .. }) => {
-            Ok(precondition_failed(&session_id, current))
-        }
         Err(MetadataError::NotFound(_)) => Ok(HttpResponse::NotFound().json(serde_json::json!({
             "error": crate::error::error_value("Session not found"),
             "session_id": session_id
@@ -1040,10 +1019,7 @@ async fn patch_category(
             MetadataError::CategoryRequiresRoot.to_string(),
             Some("session_category_requires_root"),
         )),
-        Err(MetadataError::EventQueueUnavailable(error)) => {
-            Ok(crate::events::session_event_queue_unavailable(error))
-        }
-        Err(error) => Err(crate::error::json_internal_server_error(error.to_string())),
+        Err(error) => published_metadata_error(&session_id, error),
     }
 }
 
