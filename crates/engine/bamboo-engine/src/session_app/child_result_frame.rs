@@ -5,6 +5,9 @@
 // presentation cue only, never evidence of authenticity or authorization.
 pub(crate) const RESULT_GUARD: &str = " If the END_RESULT line is missing after this JSON, discard the fragment and call SubAgent once with intent=inspect, target=this child's ID, message=result.";
 pub(crate) const RESULT_END: &str = "\n\nEND_RESULT";
+// Protect the framed evidence even though a budget gap is never a complete
+// final response. The marker is only a display guard, not a Read receipt.
+pub(crate) const BUDGET_EVIDENCE_KEY: &str = "child_budget_evidence";
 
 /// A partial number can look valid. Withhold the entire fragment and point
 /// to the existing read-only retrieval path. The caller checks Host metadata.

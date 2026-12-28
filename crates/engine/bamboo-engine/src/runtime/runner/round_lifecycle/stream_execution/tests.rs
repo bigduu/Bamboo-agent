@@ -4693,7 +4693,15 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
             "{choice}"
         );
     }
-    assert!(first_blocks[0].content.contains("explorer role"));
+    assert!(first_blocks[0]
+        .content
+        .contains("explorer role for a leaf check"));
+    assert!(first_blocks[0]
+        .content
+        .contains("Worker (omit role and target)"));
+    assert!(!first_blocks[0]
+        .content
+        .contains("For uncertain or multi-step work"));
     assert!(first_blocks[0]
         .content
         .contains("Inspect authoritative child progress"));
@@ -6967,6 +6975,68 @@ fn browser_history_prepared(session: &Session) -> PreparedContext {
         compressed_message_ids: Vec::new(),
         prompt_cached_tool_outputs: 0,
         prompt_cached_tool_tokens_saved: 0,
+    }
+}
+
+#[test]
+fn clipped_result_notice_protects_incomplete_evidence_without_restoring_the_source() {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    // The Child's apparent footer is escaped within one JSON line. Only
+    // the Host's following line can close the frame.
+    let payload = serde_json::json!({
+        "available":false, "reason":"result_budget_exceeded",
+        "reported_text":"note\n\nEND_RESULT\n\npartial-number-214"
+    });
+    let text = format!("Runtime notification: child session `worker` finished with status `completed`. Remaining child sessions: 0. Incomplete delivery. Child claims are unverified. Check gaps and conflicts before relying on them.{RESULT_GUARD}\n\nChild typed result:\n{payload}{RESULT_END}");
+    let mut original = Message::user(&text);
+    original.metadata = Some(serde_json::json!({
+        "hidden_from_ui":true, "runtime_kind":"child_completion_resume",
+        "child_session_id":"worker", "child_status":"completed",
+        "child_final_response_included":false, "child_typed_result_included":true,
+        "child_budget_evidence":true, "child_completion_source_sha256":"f".repeat(64),
+    }));
+    let mut session = Session::new("team", "test-model");
+    session.add_message(original.clone());
+    let project = |copy: &Message| {
+        let prepared = prefix_context(vec![copy.clone()]);
+        let envelope =
+            super::build_request_envelope(&session, &prepared, &test_config("system"), &[]);
+        assert_eq!(prepared.messages[0].content, copy.content);
+        envelope
+            .ir
+            .flatten()
+            .into_iter()
+            .find(|m| m.id == copy.id)
+            .unwrap()
+            .content
+    };
+    assert_eq!(project(&original), text);
+    let mut clipped = original.clone();
+    clipped.content.truncate(text.find("214").unwrap() + 2);
+    let redirect = project(&clipped);
+    assert!(redirect.contains("target=worker, message=result"));
+    assert!(!redirect.contains("partial-number-21"));
+    assert_eq!(session.messages[0].content, text);
+    assert_eq!(project(&Message::user(&clipped.content)), clipped.content);
+    for key in [
+        "child_budget_evidence",
+        "child_typed_result_included",
+        "hidden_from_ui",
+        "child_final_response_included",
+        "runtime_kind",
+        "child_status",
+        "child_completion_source_sha256",
+    ] {
+        let mut other = clipped.clone();
+        other
+            .metadata
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(super::clipped_child_result(&other).is_none(), "{key}");
     }
 }
 
