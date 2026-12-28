@@ -97,19 +97,20 @@ fn mask_ipv6_prefix(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Parse one `X-Forwarded-For` entry into an IP, tolerating a `host:port` or
-/// bracketed-IPv6 form some proxies emit.
-fn parse_forwarded_ip(s: &str) -> Option<IpAddr> {
-    let s = s.trim();
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Ok(sa) = s.parse::<std::net::SocketAddr>() {
-        return Some(sa.ip());
-    }
-    // Bracketed IPv6 without a port, e.g. "[::1]".
-    let unbracketed = s.strip_prefix('[').and_then(|x| x.strip_suffix(']'))?;
-    unbracketed.parse::<IpAddr>().ok()
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn parse_forwarded_ip(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    unbracket(entry).parse().ok().or_else(|| {
+        entry
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|addr| addr.ip())
+    })
 }
 
 fn rate_limiter_config(
@@ -169,35 +170,12 @@ pub(crate) fn production_rate_limiter(
     rate_limiter_config(per_second, burst, trusted_hops, serve_frontend_assets)
 }
 
-/// True when `bind` is a loopback/desktop address, for which the per-IP DoS
-/// rate limiter ([`build_rate_limiter`], #13) is intentionally SKIPPED. The
-/// desktop sidecar serves the local frontend, which legitimately bursts ~45
-/// hashed `/assets/*` requests on load and would otherwise trip the 429 limit
-/// (`burst` default 20). Mirrors the loopback special-casing already used for
-/// CORS; network binds (`0.0.0.0`) are still throttled.
-///
-/// Classification is via [`IpAddr::is_loopback`] (so the whole `127.0.0.0/8`
-/// range, not just `127.0.0.1`, and a bracketed IPv6 literal like `[::1]` are
-/// correctly recognized) plus a literal `"localhost"` match, since that's a
-/// hostname rather than an address `IpAddr` can parse. #428: previously this
-/// was a strict string allowlist (`127.0.0.1` / `localhost` / `::1`), so e.g.
-/// `127.0.0.2` or `[::1]` were misclassified as non-loopback — which failed
-/// SAFE (the limiter was applied) but was still wrong.
+/// Loopback clients can load a full page of assets without hitting the network quota.
+/// CORS uses a narrower set of literal bind names.
 pub fn is_loopback_bind(bind: &str) -> bool {
-    let candidate = bind.trim();
-    let unbracketed = candidate
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(candidate);
-
-    if unbracketed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-
-    unbracketed
-        .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+    let host = unbracket(bind.trim());
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Bind-aware limiter guard (#169 part 3).
@@ -885,6 +863,7 @@ mod tests {
             parse_forwarded_ip("[::1]"),
             Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
         );
+        assert_eq!(parse_forwarded_ip("[1.2.3.4:5678]"), None);
         assert_eq!(parse_forwarded_ip("not-an-ip"), None);
     }
 
