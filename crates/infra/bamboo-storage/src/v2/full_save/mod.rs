@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod outcomes;
 mod publication;
 
 impl SessionStoreV2 {
@@ -62,12 +63,12 @@ impl SessionStoreV2 {
 
     pub(super) async fn commit_full_save(
         &self,
-        mut save: Box<FullSaveState>,
+        save: Box<FullSaveState>,
         total_started: Instant,
         guards: &Arc<DefaultWriterGuards>,
         mutation: Option<MetadataEdit>,
     ) -> io::Result<Option<Session>> {
-        boxed_for_debug(|| Self::reconcile_full_save(&mut save, guards)).await?;
+        let mut save = boxed_for_debug(|| Self::reconcile_full_save(save, guards)).await?;
         boxed_for_debug(|| self.publish_full_save(&mut save, total_started, guards, mutation)).await
     }
 
@@ -224,9 +225,9 @@ impl SessionStoreV2 {
     }
 
     pub(super) async fn reconcile_full_save(
-        save: &mut FullSaveState,
+        mut save: Box<FullSaveState>,
         guards: &Arc<DefaultWriterGuards>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Box<FullSaveState>> {
         let normalized = &mut save.candidate;
         let previous_main = &save.previous_main;
         let current_main = &save.current_main;
@@ -268,243 +269,68 @@ impl SessionStoreV2 {
                 }
             }
         }
-        let session = &*normalized;
-
-        if let Some(previous) = previous_main.as_ref() {
-            let marker_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
-            let prior = previous.metadata.get(marker_key);
-            let proposed = session.metadata.get(marker_key);
-            if prior.is_none() && proposed.is_none() {
-                let confirming = if guards.root_actor.is_some() && guards.input.is_none() {
-                    bamboo_domain::pending_permission_continuation(previous)
-                } else {
-                    None
-                };
-                crate::session_merge::reject_stale_permission_response(
-                    previous,
-                    session,
-                    false,
-                    confirming.as_ref(),
-                )?;
-            }
-            if prior.is_some() && guards.once_response_handoff.is_none() {
-                if proposed != prior
-                    || !crate::session_merge::same_permission_response_control(previous, session)
-                    || serde_json::to_value(&previous.messages)?
-                        != serde_json::to_value(&session.messages)?
-                {
-                    return Err(root_actor_runtime::conflict(
-                        "pending permission response must resume before changing its transcript or control",
-                    ));
-                }
-            } else if let Some(marker) = proposed {
-                let response: bamboo_domain::ResponseOccurrence = serde_json::from_str(marker)?;
-                if bamboo_domain::consumed_pending_permission(previous, session).as_ref()
-                    != Some(&response)
-                {
-                    return Err(root_actor_runtime::conflict(
-                        "permission response occurrence changed",
-                    ));
-                }
-            }
-        } else if session
-            .metadata
-            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
-        {
-            return Err(root_actor_runtime::conflict(
-                "permission response requires a canonical pending occurrence",
-            ));
+        validate_permission_handoff(normalized, previous_main.as_ref(), guards)?;
+        let mut save = save.reconcile_outcomes(guards).await?;
+        if let Some(previous) = &save.previous_main {
+            save.candidate
+                .provider_transcript
+                .adopt_retention_floor(&previous.provider_transcript)
+                .map_err(outcomes::conflict)?;
         }
+        Ok(save)
+    }
+}
 
-        // An incoming Session field is never authority to create or roll back
-        // Main-owned facts. The bound Root writer adopts the current Main and,
-        // only for its exact retained Inbox lease, derives the input transition.
-        // Other writers must preserve the exact durable value.
-        let incoming_outcomes = session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
-        let durable_outcomes = previous_main
-            .as_ref()
-            .and_then(|previous| previous.runtime_metadata.as_ref())
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
-
-        if let Some(root_actor) = guards.root_actor.as_ref() {
-            let durable = previous_main.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    bamboo_domain::SessionAuthorityConflict(
-                        "Root outcome source Main is missing".into(),
-                    ),
-                )
-            })?;
-            let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
-                let root_actor = root_actor.clone();
-                let durable = durable.clone();
-                let runtime = save.previous_sidecar.clone();
-                Self::default_writer_job(guards, move || {
-                    input.outcomes_after_input(&root_actor, &durable, runtime.as_ref())
-                })
-                .await?
-            } else {
-                (durable_outcomes.cloned(), None)
-            };
-            if guards.input.is_none() {
-                if let (Some(outcomes), Some(response)) = (
-                    outcomes.as_mut(),
-                    bamboo_domain::consumed_pending_permission(durable, session),
-                ) {
-                    let reset = durable
-                        .conversation_reset_sha256()
-                        .map_err(|error| other_io_error(error.to_string()))?;
-                    outcomes
-                        .reserve_permission_resume(
-                            &root_actor.owner().fence,
-                            reset.as_deref(),
-                            &response,
-                        )
-                        .map_err(io::Error::other)?;
-                }
-            }
-            if let (Some(outcomes), Some(response)) =
-                (outcomes.as_mut(), guards.once_response_handoff.as_ref())
-            {
-                let reset = durable
-                    .conversation_reset_sha256()
-                    .map_err(io::Error::other)?;
-                outcomes
-                    .recover_permission_resume(
-                        &root_actor.owner().fence,
-                        reset.as_deref(),
-                        response,
-                    )
-                    .map_err(io::Error::other)?;
-            }
-            let current = if incoming_outcomes != outcomes.as_ref()
-                || durable_outcomes.is_some()
-                || workspace_binding.is_some()
-            {
-                let mut current = session.clone();
-                if let Some(durable_outcomes) = durable_outcomes {
-                    rebase_supervised_input_transcript(&mut current, durable, durable_outcomes)?;
-                }
-                Some(current)
+fn validate_permission_handoff(
+    session: &Session,
+    previous_main: Option<&Session>,
+    guards: &DefaultWriterGuards,
+) -> io::Result<()> {
+    if let Some(previous) = previous_main {
+        let marker_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
+        let prior = previous.metadata.get(marker_key);
+        let proposed = session.metadata.get(marker_key);
+        if prior.is_none() && proposed.is_none() {
+            let confirming = if guards.root_actor.is_some() && guards.input.is_none() {
+                bamboo_domain::pending_permission_continuation(previous)
             } else {
                 None
             };
-            if guards.root_outcome_finalized {
-                if guards.input.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Root input and final outcome cannot share a transition",
+            crate::session_merge::reject_stale_permission_response(
+                previous,
+                session,
+                false,
+                confirming.as_ref(),
+            )?;
+        }
+        if prior.is_some() && guards.once_response_handoff.is_none() {
+            if proposed != prior
+                || !crate::session_merge::same_permission_response_control(previous, session)
+                || serde_json::to_value(&previous.messages)?
+                    != serde_json::to_value(&session.messages)?
+            {
+                return Err(root_actor_runtime::conflict(
+                        "pending permission response must resume before changing its transcript or control",
                     ));
-                }
-                let owner = root_actor.owner();
-                if let Some(outcomes) = outcomes.as_mut() {
-                    if outcomes.facts.last().is_some_and(|fact| {
-                        fact.result.is_none() && fact.run_id != owner.fence.run_id
-                    }) {
-                        let reset = durable.conversation_reset_sha256().map_err(|error| {
-                            io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                bamboo_domain::SessionAuthorityConflict(error.to_string()),
-                            )
-                        })?;
-                        outcomes
-                            .mark_predecessor_interrupted(&owner.fence, reset.as_deref())
-                            .map_err(|error| {
-                                io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    bamboo_domain::SessionAuthorityConflict(error.into()),
-                                )
-                            })?;
-                    }
-                    if outcomes
-                        .facts
-                        .iter()
-                        .any(|fact| fact.run_id == owner.fence.run_id)
-                    {
-                        let result = match session.last_run_status().as_deref() {
-                            Some("completed") => {
-                                bamboo_domain::SupervisedRootOutcomeResult::Completed
-                            }
-                            Some("error") => bamboo_domain::SupervisedRootOutcomeResult::Failed,
-                            Some("cancelled") => {
-                                bamboo_domain::SupervisedRootOutcomeResult::Cancelled
-                            }
-                            Some("suspended") => {
-                                bamboo_domain::SupervisedRootOutcomeResult::Suspended
-                            }
-                            _ => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    bamboo_domain::SessionAuthorityConflict(
-                                        "final Root status is unavailable".into(),
-                                    ),
-                                ));
-                            }
-                        };
-                        let final_main = current.as_ref().unwrap_or(session);
-                        if result == bamboo_domain::SupervisedRootOutcomeResult::Suspended
-                            && outcomes.facts.last().is_some_and(|fact| {
-                                fact.run_id == owner.fence.run_id && fact.result.is_none()
-                            })
-                        {
-                            if let Some(question) =
-                                bamboo_domain::pending_permission_occurrence(final_main)
-                            {
-                                outcomes
-                                    .record_question(&owner.fence, &question)
-                                    .map_err(io::Error::other)?;
-                            }
-                        }
-                        outcomes
-                            .finalize_from_main(&owner.fence, result, final_main)
-                            .map_err(|error| {
-                                io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    bamboo_domain::SessionAuthorityConflict(error.into()),
-                                )
-                            })?;
-                    }
-                }
             }
-            if let Some(mut current) = current {
-                if let Some(binding) = workspace_binding {
-                    let key = bamboo_domain::session::managed_workspace_binding_key(
-                        &root_actor.owner().fence.run_id,
-                    );
-                    current.metadata.insert(key, binding);
-                }
-                if let Some(outcomes) = outcomes {
-                    current
-                        .runtime_metadata
-                        .get_or_insert_with(Default::default)
-                        .supervised_root_outcomes = Some(outcomes);
-                } else if let Some(metadata) = current.runtime_metadata.as_mut() {
-                    metadata.supervised_root_outcomes = None;
-                }
-                *normalized = current;
+        } else if let Some(marker) = proposed {
+            let response: bamboo_domain::ResponseOccurrence = serde_json::from_str(marker)?;
+            if bamboo_domain::consumed_pending_permission(previous, session).as_ref()
+                != Some(&response)
+            {
+                return Err(root_actor_runtime::conflict(
+                    "permission response occurrence changed",
+                ));
             }
-        } else if incoming_outcomes != durable_outcomes {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                bamboo_domain::SessionAuthorityConflict(
-                    "Root outcome facts require a fenced Main transition".into(),
-                ),
-            ));
         }
-        if let Some(previous) = previous_main.as_ref() {
-            normalized
-                .provider_transcript
-                .adopt_retention_floor(&previous.provider_transcript)
-                .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        bamboo_domain::SessionAuthorityConflict(error.to_string()),
-                    )
-                })?;
-        }
-        Ok(())
+    } else if session
+        .metadata
+        .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+    {
+        return Err(root_actor_runtime::conflict(
+            "permission response requires a canonical pending occurrence",
+        ));
     }
+
+    Ok(())
 }

@@ -78,11 +78,11 @@ impl SessionStoreV2 {
         current.clear_derived_context_state();
         current.updated_at = Utc::now();
         let prefix = current.messages.clone();
-        let mut save = boxed_for_debug(|| {
+        let save = boxed_for_debug(|| {
             self.read_full_save_state(Box::new(current), &guards, None, None, None)
         })
         .await?;
-        boxed_for_debug(|| Self::reconcile_full_save(&mut save, &guards)).await?;
+        let save = boxed_for_debug(|| Self::reconcile_full_save(save, &guards)).await?;
         if serde_json::to_value(&save.candidate.messages)? != serde_json::to_value(&prefix)? {
             return Err(io::Error::other(
                 "checkpoint prefix changed during reconciliation",
