@@ -1,0 +1,121 @@
+//! Publish a reservation before a physical send. Only one Host can open the portfolio,
+//! and no in-memory mutex spans a provider call or Worker execution.
+use super::*;
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) struct Local {
+    pub book: Portfolio,
+    _lock: File,
+}
+
+impl Local {
+    fn open(path: &Path) -> Result<Self, Error> {
+        fs::create_dir_all(path.parent().ok_or(Error::Unavailable)?)?;
+        let file = proactive::lock(path)?;
+        let book = if path.try_exists()? {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_file() || meta.len() > MAX_BYTES as u64 {
+                return Err(Error::Unavailable);
+            }
+            let book: Portfolio =
+                serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::Unavailable)?;
+            if book.projects.len() > MAX_PROJECTS || book.reports.len() > MAX_REPORTS {
+                return Err(Error::Unavailable);
+            }
+            for entry in book.projects.values() {
+                entry
+                    .goal
+                    .target
+                    .validate()
+                    .map_err(|_| Error::Unavailable)?;
+                if !valid_language(&entry.goal.language) || entry.goal.steps.len() > 6 {
+                    return Err(Error::Unavailable);
+                }
+            }
+            book
+        } else {
+            Portfolio::default()
+        };
+        Ok(Self { book, _lock: file })
+    }
+}
+
+pub(super) type Guard = OwnedMutexGuard<Option<Local>>;
+
+pub(in crate::app_state::ticket_application) struct Service {
+    path: PathBuf,
+    state: Arc<Mutex<Option<Local>>>,
+    pub(super) instance: Uuid,
+    pub(super) wake: Arc<Notify>,
+    pub(super) host: OnceLock<CancellationToken>,
+}
+
+impl Service {
+    pub(in crate::app_state::ticket_application) fn new(root: &Path) -> Self {
+        Self {
+            path: root.join("orchestration").join("project-goals-v1.json"),
+            state: Arc::default(),
+            instance: Uuid::new_v4(),
+            wake: Arc::default(),
+            host: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn shutdown(&self) -> Result<&CancellationToken, Error> {
+        self.host
+            .get()
+            .filter(|token| !token.is_cancelled())
+            .ok_or(Error::Unavailable)
+    }
+
+    pub(super) async fn access(&self) -> Result<Guard, Error> {
+        let mut guard = self.state.clone().lock_owned().await;
+        if guard.is_none() {
+            let path = self.path.clone();
+            *guard = Some(
+                tokio::task::spawn_blocking(move || Local::open(&path))
+                    .await
+                    .map_err(|_| Error::Unavailable)??,
+            );
+        }
+        Ok(guard)
+    }
+
+    pub(super) async fn commit(
+        &self,
+        mut guard: Guard,
+        next: Portfolio,
+        notify: bool,
+    ) -> Result<(), Error> {
+        let path = self.path.clone();
+        let wake = self.wake.clone();
+        let shutdown = self.shutdown()?.clone();
+        // Own the guard through replace even if the requester disconnects.
+        tokio::task::spawn_blocking(move || {
+            let local = guard.as_mut().ok_or(Error::Unavailable)?;
+            if shutdown.is_cancelled() {
+                return Err(Error::Unavailable);
+            }
+            if proactive::save(&path, &next, MAX_BYTES).is_err() {
+                for entry in local.book.projects.values_mut() {
+                    entry.revoke();
+                }
+                return Err(Error::Unavailable);
+            }
+            local.book = next;
+            if notify {
+                wake.notify_one();
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+    }
+}

@@ -941,6 +941,7 @@ impl AppState {
             provider_registry.clone(),
             file_session_inbox.clone(),
         );
+        tickets.initialize_project_activity().await;
         let diagnostics = Arc::new(crate::tools::diagnostics::DiagnosticsSource::default());
         let workflow_workspace_scope_guard =
             Arc::new(crate::workflow::WorkflowWorkspaceScopeGuard::default());
@@ -1530,6 +1531,7 @@ impl AppState {
                 tools,
                 Arc::new(crate::tools::BrowserEvalTool::new(browser.clone())),
             ));
+        let proactive_shutdown = mcp_proxy_shutdown.child_token();
         let personal_followups = super::personal_followups::PersonalFollowups::new(
             &data_dir,
             storage.clone(),
@@ -1538,7 +1540,7 @@ impl AppState {
             session_activation_router.clone(),
             &account_sink,
             tickets.clone(),
-            mcp_proxy_shutdown.clone(),
+            proactive_shutdown.clone(),
         );
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
             Arc::new(crate::tools::OverlayToolExecutor::new(
@@ -1652,8 +1654,9 @@ impl AppState {
         if startup.start_inbox_reconciler() {
             discussions.start_polling(mcp_proxy_shutdown.clone());
             personal_followups.listen(&account_sink);
-            tickets.spawn_project_scans(mcp_proxy_shutdown.clone());
-            tickets.spawn_worker_observations(&account_sink, mcp_proxy_shutdown.clone());
+            tickets.spawn_project_scans(proactive_shutdown.clone());
+            tickets.spawn_worker_observations(&account_sink, proactive_shutdown.clone());
+            tickets.spawn_project_goals(&account_sink, proactive_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
             bamboo_domain::future::boxed_for_debug(|| {
                 observer_subscriptions.tick(chrono::Utc::now())
@@ -1894,6 +1897,7 @@ impl AppState {
             child_completion_coordinator,
             paced_loops,
             personal_followups,
+            proactive_shutdown,
             guardian_spawner,
             bash_resume_hook,
             schedule_store,

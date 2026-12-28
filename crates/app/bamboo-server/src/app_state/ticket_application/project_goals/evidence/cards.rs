@@ -16,6 +16,7 @@ pub(super) struct Summary<'a> {
     pub(super) total: usize,
     pub(super) accepted: usize,
     pub(super) attention: bool,
+    pub(super) attention_marker: Sha256,
     pub(super) pending: bool,
     pub(super) rows: Vec<Row<'a>>,
 }
@@ -70,9 +71,20 @@ fn selected<'a>(board: &'a Snapshot, project: &ProjectId, ids: &[String]) -> Res
     if ids.len() > MAX_TICKETS {
         return Err(unavailable());
     }
+    // Match the active project board while keeping cancelled Work in
+    // scope until every attempt is settled. Explicit IDs never disappear.
+    let unsettled: BTreeSet<_> = board
+        .assignments
+        .values()
+        .filter(|attempt| !attempt.resources_settled())
+        .map(|attempt| attempt.work_id.as_str())
+        .collect();
     let mut rows = BTreeMap::new();
     let mut include = |id: &str| {
         let work = board.tickets.get(id).ok_or_else(unavailable)?;
+        if ids.is_empty() && work.state == WorkState::Cancelled && !unsettled.contains(id) {
+            return Ok(());
+        }
         if work.archived || work.kind != TicketKind::Work {
             return if ids.is_empty() {
                 Ok(())
@@ -219,7 +231,9 @@ pub(super) fn summarize<'a>(
                 .as_ref()
                 .map_or(0, |b| b.open_questions.len());
         let correction = rework(board, work, &signals);
-        let blocker = if work.paused {
+        let blocker = if work.state == WorkState::Cancelled {
+            Some("cancelled")
+        } else if work.paused {
             Some("paused")
         } else if signals.approvals > 0 {
             Some("approval")
@@ -268,6 +282,7 @@ pub(super) fn summarize<'a>(
             blocker,
             Some(
                 "approval"
+                    | "cancelled"
                     | "question"
                     | "review_previous_attempt"
                     | "blocked"
@@ -336,6 +351,19 @@ pub(super) fn summarize<'a>(
                 .map(|s| (&s.id, s.updated_seq)),
         ))?);
         let rank = if attention {
+            // A replacement submission or question is a new owner decision,
+            // even when counts and the first page of tickets are identical.
+            result.attention_marker.update(serde_json::to_vec(&(
+                id,
+                work.generation,
+                work.contract_revision,
+                blocker,
+                signals.request_seq,
+                outcome
+                    .evidence
+                    .or(signals.detached)
+                    .map(|s| (&s.id, s.updated_seq)),
+            ))?);
             0
         } else if candidate {
             1

@@ -208,6 +208,7 @@ impl TicketApplication {
                 .map_err(|error| Error::ScopeDenied(error.to_string()))?;
             let receipt = if let Some((project, _, initiator)) = placement {
                 initiator.verify(self, project).await?;
+                let _project = initiator.retain_for_start(self, project)?;
                 // The replay path can include an atomic context adoption.
                 service.dispatch_managed_work(
                     &authority,
@@ -353,6 +354,11 @@ impl TicketApplication {
             })
         };
         let validate_input = |packet: &WorkContextPacket| {
+            // Recheck under the Ticket transaction lock. The owner may have
+            // paused this Project while the dispatch waited to acquire it.
+            if let Some((_, _, initiator)) = placement {
+                initiator.validate_now()?;
+            }
             managed_work::format_instruction(
                 packet,
                 bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES,
@@ -370,8 +376,13 @@ impl TicketApplication {
             service.preview_start(&authority, command, Some((&select_root, &validate_input)))?;
             return Ok(preview_response(command, route));
         }
-        let receipt =
-            service.dispatch_managed_work(&authority, command, &select_root, &validate_input)?;
+        let receipt = {
+            let _project = match placement {
+                Some((project, _, initiator)) => initiator.retain_for_start(self, project)?,
+                None => None,
+            };
+            service.dispatch_managed_work(&authority, command, &select_root, &validate_input)?
+        };
         self.enqueue_receipt(&service, command, receipt).await
     }
 

@@ -152,7 +152,7 @@ impl Origin {
 pub(in crate::app_state::ticket_application) struct Workers {
     pub(in crate::app_state::ticket_application) rows: Vec<Value>,
     pub(in crate::app_state::ticket_application) pending: bool,
-    pub(in crate::app_state::ticket_application) attention: bool,
+    pub(in crate::app_state::ticket_application) attention: Vec<String>,
     pub(in crate::app_state::ticket_application) changes: Vec<String>,
 }
 
@@ -234,9 +234,12 @@ impl Workers {
         };
         let attention = action == WorkerAction::RouteInput
             || outcome.as_deref().is_some_and(|s| s != "completed");
-        self.attention |= attention;
+        let marker = content_hash(change.target.as_bytes());
+        if attention {
+            self.attention.push(marker.clone());
+        }
         self.pending |= action != WorkerAction::ReviewResult;
-        self.changes.push(content_hash(change.target.as_bytes()));
+        self.changes.push(marker);
         let row = json!({
             "worker": &content_hash(worker.id.as_bytes())[..12],
             "next": action.as_str(),
@@ -307,7 +310,7 @@ mod tests {
             seen
         };
         let live = observe(&worker);
-        assert!(live.pending && !live.attention);
+        assert!(live.pending && live.attention.is_empty());
         assert!(live.rows[0]["result"].is_null());
         worker.set_pending_question(
             "private-request".into(),
@@ -317,7 +320,7 @@ mod tests {
             true,
         );
         let asked = observe(&worker);
-        assert!(asked.attention);
+        assert!(!asked.attention.is_empty());
         assert_ne!(live.changes, asked.changes);
         assert_eq!(asked.rows[0]["pending"], "question");
     }

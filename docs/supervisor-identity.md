@@ -151,6 +151,61 @@ Raw progress updates are held in process memory. A report may summarize
 an update. Removing a goal deletes its reports without changing the original
 task. See the [owner API](guides/API.md#personal-follow-ups).
 
+### Project Manager goals
+
+A Project Manager follows one current goal for its own active project. In
+**Project goal**, describe the result and how you will verify it. Choose up
+to 12 Tickets or leave the list empty for the whole board, including future
+Tickets. The whole board excludes archived Work and cancelled Work once its
+execution has settled. A cancelled Ticket you explicitly selected still
+needs attention. Whole-board checks also cover outstanding instructions
+the Manager gave independent Workers. A chat proposal waits for your
+confirmation. Enabling a goal establishes the Personal Bot identity if you
+have never opened it. This step starts no conversation.
+
+- **Observe** checks progress. Each private request uses the Manager's
+  configured model, the goal and acceptance criteria, the last plan and
+  progress, and a bounded summary of Ticket states and Worker outcomes.
+  Bamboo omits raw dialogue, worktree paths and Ticket bodies. The model
+  has no tools in this request.
+- **Manage** adds permission to start one eligible Ready Ticket per check.
+  Dependency completion can make a Ticket eligible. One return to Ready can
+  qualify for rework after the previous attempt settles. A new dispatch
+  still requires current project membership, the selected revision, an
+  eligible isolated worktree, capacity and normal Work policy. A Manager
+  cannot use this permission to change the scope, approve, reject or accept.
+- **Project reports** in Personal Bot collects updates, dispatch receipts and
+  requests for help. The Manager's assessment is shown alongside counts
+  taken from the board. Check the original Ticket before making a decision.
+  Reports do not start a conversation or send a message outside Bamboo.
+- **Confirm outcome** ends a goal after you check the result. An empty board and a
+  submission alone cannot establish completion. Bamboo requires currently
+  accepted evidence across the selected scope and checks it again before
+  recording your confirmation. Resume to reassess a changed result.
+
+The model suggests a reason and a delay of 5 minutes to 6 hours. Relevant
+changes may bring a check forward after the cooldown. While a Ticket waits
+for your decision, the Manager can report the blocker and watch for changed
+evidence without scheduled model calls. Accepting or returning the submission
+can trigger a fresh check within the existing grant. Each authorization
+lasts up to 30 days. The Host limits attempts to 24 per project and 96 across
+projects in a rolling 24 hours. Unchanged work that still needs progress for
+two hours is raised for review at a check. Three consecutive provider or
+resource failures suspend the goal. Reports are kept locally, up to 32 per
+project and 128 in total.
+
+**Pause project** suspends checks, the separate project scan and automatic
+Manager wakeups. You can still chat with the Manager. Pausing a goal alone
+leaves other project activity alone. Neither operation cancels already
+dispatched Workers. Stopping a proposal discards it without running it.
+
+Quitting the Bamboo Host ends proactive checks. Closing a browser tab leaves
+a separate server running. On restart choose **Resume project** for each
+project you want to continue. Individually paused goals and disabled scans
+remain inactive. Time offline does not count toward the stall threshold.
+The [owner API](guides/API.md#project-manager-goals) uses a fresh revision
+after every restart.
+
 ## Model role and thinking mode
 
 Supervisor identity and Ultra thinking mode

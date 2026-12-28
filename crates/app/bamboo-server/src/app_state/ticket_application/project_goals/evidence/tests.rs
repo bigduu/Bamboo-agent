@@ -127,7 +127,7 @@ fn acceptance_requires_the_current_settled_submission_and_whole_scope() {
     assert_eq!(waiting.data["tickets"][0]["blocker"], "dependencies");
     submit(&mut board, "upstream");
     let submitted = view(&board, &upstream);
-    assert!(submitted.needs_attention && !submitted.accepted);
+    assert!(submitted.counts.needs_attention && !submitted.accepted);
     assert!(!submitted.data.to_string().contains("private"));
     let work = board.tickets.get_mut("upstream").unwrap();
     work.state = WorkState::Accepted;
@@ -152,8 +152,45 @@ fn acceptance_requires_the_current_settled_submission_and_whole_scope() {
         .process_stopped = true;
     board.submissions.get_mut("submission").unwrap().stale = true;
     let stale = view(&board, &upstream);
-    assert!(!stale.accepted && stale.needs_attention);
+    assert!(!stale.accepted && stale.counts.needs_attention);
     assert_eq!(stale.data["tickets"][0]["state"], "acceptance_unverified");
+}
+
+#[test]
+fn only_implicit_scope_ignores_settled_cancelled_history_and_an_empty_board_never_passes() {
+    let (project, manager, mut board) = fixture();
+    let view = |board: &Snapshot, ids: &[String]| {
+        project_view(
+            &project,
+            Some(&manager),
+            Some(board),
+            ids,
+            Workers::default(),
+            true,
+        )
+        .unwrap()
+    };
+    add(&mut board, &project.id, "obsolete");
+    board.tickets.get_mut("obsolete").unwrap().state = WorkState::Cancelled;
+    let empty = view(&board, &[]);
+    assert!(!empty.accepted);
+    assert_eq!(empty.counts.ticket_count, 0);
+    let explicit = view(&board, &["obsolete".into()]);
+    assert!(!explicit.accepted && explicit.counts.needs_attention);
+    assert_eq!(explicit.data["tickets"][0]["blocker"], "cancelled");
+    add(&mut board, &project.id, "current");
+    submit(&mut board, "current");
+    let ticket = board.tickets.get_mut("current").unwrap();
+    ticket.state = WorkState::Accepted;
+    ticket.accepted_submission = ticket.current_submission.clone();
+    assert!(view(&board, &[]).accepted);
+    assert!(!view(&board, &["current".into(), "obsolete".into()]).accepted);
+    let mut pending = board.assignments["attempt"].clone();
+    pending.id = "cancelling".into();
+    pending.work_id = "obsolete".into();
+    pending.process_stopped = false;
+    board.assignments.insert(pending.id.clone(), pending);
+    assert!(!view(&board, &[]).accepted);
 }
 
 #[test]
@@ -185,9 +222,15 @@ fn only_one_settled_correction_and_no_start_for_pending_human_input() {
         "prompt":"private", "status":"open","updated_seq":3,
     })).unwrap());
     let approval = view(&board);
-    assert!(approval.needs_attention && approval.candidates.is_empty());
+    assert!(approval.counts.needs_attention && approval.candidates.is_empty());
     assert_eq!(approval.data["tickets"][0]["open_approvals"], 1);
     assert!(!approval.data.to_string().contains("private"));
+    board.requests.get_mut("request").unwrap().updated_seq += 1;
+    let replacement = view(&board);
+    assert_ne!(approval.attention, replacement.attention);
+    add(&mut board, &project.id, "unrelated");
+    assert_eq!(replacement.attention, view(&board).attention);
+    board.project.links.remove("unrelated");
     board.requests.get_mut("request").unwrap().generation = 0;
     assert_eq!(ready.marker, view(&board).marker);
     let mut older = board.submissions["submission"].clone();
@@ -195,7 +238,7 @@ fn only_one_settled_correction_and_no_start_for_pending_human_input() {
     older.id = "older".into();
     board.submissions.insert(older.id.clone(), older);
     let repeat = view(&board);
-    assert!(repeat.candidates.is_empty() && repeat.needs_attention);
+    assert!(repeat.candidates.is_empty() && repeat.counts.needs_attention);
 }
 
 #[test]
@@ -226,7 +269,7 @@ fn omitted_rows_still_affect_the_marker_but_are_not_candidates() {
     assert_ne!(page.marker, next.marker);
     board.tickets.get_mut("w12").unwrap().state = WorkState::Blocked;
     let urgent = view(&board);
-    assert!(urgent.needs_attention);
+    assert!(urgent.counts.needs_attention);
     assert_eq!(urgent.data["tickets"][0]["blocker"], "blocked");
     assert_eq!(urgent.candidates.len(), MAX_TICKETS - 1);
 }

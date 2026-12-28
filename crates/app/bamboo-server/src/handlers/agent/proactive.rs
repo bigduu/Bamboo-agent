@@ -2,11 +2,13 @@
 use crate::{
     app_state::{
         personal_followups::{Edit, Error},
+        ticket_application::project_goals::{Edit as GoalEdit, ReportEdit},
         AppState,
     },
     handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState},
 };
 use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
+use bamboo_domain::ProjectId;
 use serde_json::{json, Value};
 
 async fn owner(state: &AppState, req: &HttpRequest) -> bool {
@@ -64,4 +66,62 @@ pub(crate) async fn edit(
         return response(Err(Error::Forbidden));
     }
     response(state.personal_followups.edit(body.into_inner()).await)
+}
+
+pub(crate) async fn goal(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    project: web::Path<ProjectId>,
+) -> HttpResponse {
+    if !owner(&state, &req).await {
+        return response(Err(Error::Forbidden));
+    }
+    response(state.tickets.project_goal(&project).await)
+}
+
+pub(crate) async fn edit_goal(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    project: web::Path<ProjectId>,
+    body: web::Json<GoalEdit>,
+) -> HttpResponse {
+    if !owner(&state, &req).await {
+        return response(Err(Error::Forbidden));
+    }
+    response(
+        state
+            .tickets
+            .edit_project_goal(&project, body.into_inner())
+            .await,
+    )
+}
+
+pub(crate) async fn reports(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if !owner(&state, &req).await {
+        return response(Err(Error::Forbidden));
+    }
+    response(state.tickets.project_reports(false, None).await)
+}
+
+pub(crate) async fn reports_status(state: web::Data<AppState>, req: HttpRequest) -> HttpResponse {
+    if !owner(&state, &req).await {
+        return response(Err(Error::Forbidden));
+    }
+    response(state.tickets.project_reports(true, None).await)
+}
+
+pub(crate) async fn edit_reports(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    body: web::Json<ReportEdit>,
+) -> HttpResponse {
+    if !owner(&state, &req).await {
+        return response(Err(Error::Forbidden));
+    }
+    response(
+        state
+            .tickets
+            .project_reports(false, Some(body.into_inner()))
+            .await,
+    )
 }

@@ -108,7 +108,7 @@ impl ManagedShutdown {
                 if let Some(state) = &state {
                     // Only a stop or an irreversible update commit reaches
                     // this point. A cancelled preparation keeps checks active.
-                    state.personal_followups.stop();
+                    state.proactive_shutdown.cancel();
                 }
                 tracing::info!("Managed Bamboo shutdown requested");
                 let ((), result) = tokio::join!(handle.stop(true), server);

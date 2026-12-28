@@ -34,23 +34,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
-    #[error("Invalid or unsupported follow-up request")]
-    Invalid,
-    #[error("Refresh the follow-up list and try again")]
-    Conflict,
-    #[error("Personal follow-ups require current owner access")]
-    Forbidden,
-    #[error("Personal follow-ups are unavailable")]
-    Unavailable,
-}
-
-impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::Unavailable
-    }
-}
+pub(crate) use super::proactive::Error;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", from = "InputSource")]
@@ -151,12 +135,6 @@ impl PersonalFollowups {
             tickets,
             shutdown: shutdown.child_token(),
         })
-    }
-
-    /// Stop admission and cancel in-flight inference before the HTTP and
-    /// local chat drains. This cannot stop the other Host services.
-    pub(crate) fn stop(&self) {
-        self.shutdown.cancel();
     }
 
     async fn current(&self) -> Result<(Session, Owner), Error> {

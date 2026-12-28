@@ -623,7 +623,7 @@ async fn run_with_static_options(
         }
         (None, None) => server.await,
     };
-    app_state_for_shutdown.personal_followups.stop();
+    app_state_for_shutdown.proactive_shutdown.cancel();
     if let Some(reconcile) = reconcile {
         reconcile.abort();
         let _ = reconcile.await;

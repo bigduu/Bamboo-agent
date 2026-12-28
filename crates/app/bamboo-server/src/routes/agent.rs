@@ -18,9 +18,16 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
         .service(
             web::scope("/personal/followups")
                 .app_data(web::JsonConfig::default().limit(32 * 1024))
-                .route("", web::get().to(agent::personal_followups::snapshot))
-                .route("/status", web::get().to(agent::personal_followups::status))
-                .route("/actions", web::post().to(agent::personal_followups::edit)),
+                .route("", web::get().to(agent::proactive::snapshot))
+                .route("/status", web::get().to(agent::proactive::status))
+                .route("/actions", web::post().to(agent::proactive::edit)),
+        )
+        .service(
+            web::scope("/personal/project-reports")
+                .app_data(web::JsonConfig::default().limit(32 * 1024))
+                .route("", web::get().to(agent::proactive::reports))
+                .route("/status", web::get().to(agent::proactive::reports_status))
+                .route("/actions", web::post().to(agent::proactive::edit_reports)),
         )
         .service(tickets_scope())
         .configure(browser_routes)
@@ -437,6 +444,15 @@ fn project_routes(cfg: &mut web::ServiceConfig) {
     )
     .route("/projects", web::get().to(agent::projects::list_projects))
     .route("/projects", web::post().to(agent::projects::create_project))
+    .route(
+        "/projects/{project_id}/goals",
+        web::get().to(agent::proactive::goal),
+    )
+    .service(
+        web::resource("/projects/{project_id}/goals/actions")
+            .app_data(web::JsonConfig::default().limit(32 * 1024))
+            .route(web::post().to(agent::proactive::edit_goal)),
+    )
     .route(
         "/projects/{project_id}/manager",
         web::post().to(crate::app_state::ticket_application::project_manager::open),

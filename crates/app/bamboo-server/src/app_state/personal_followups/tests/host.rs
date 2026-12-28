@@ -272,7 +272,7 @@ async fn pause_and_shutdown_drop_inflight_model_before_any_publication() {
             .unwrap();
         match action {
             "stop" => {
-                host.state.personal_followups.stop();
+                host.state.proactive_shutdown.cancel();
                 assert!(host.state.personal_followups.read(false).await.is_err());
                 assert!(!host.state.mcp_proxy_shutdown.is_cancelled());
             }

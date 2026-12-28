@@ -24,9 +24,9 @@ const MAX_BYTES: usize = 8192;
 pub(super) struct Observation {
     pub(super) data: Value,
     pub(super) marker: String,
+    pub(super) attention: Option<String>,
     pub(super) accepted: bool,
-    pub(super) needs_attention: bool,
-    pub(super) pending_progress: bool,
+    pub(super) counts: super::Counts,
     pub(super) candidates: Vec<(String, u64)>,
     origin: Option<Origin>,
 }
@@ -151,7 +151,13 @@ fn project_view(
         None if work_ids.is_empty() => cards::Summary::default(),
         None => return Err(unavailable()),
     };
-    let needs_attention = summary.attention || workers.attention;
+    let needs_attention = summary.attention || !workers.attention.is_empty();
+    let attention = needs_attention.then(|| {
+        super::digest((
+            hex::encode(summary.attention_marker.finalize()),
+            &workers.attention,
+        ))
+    });
     let pending_progress = summary.pending || workers.pending;
     let accepted = summary.total != 0
         && summary.total == summary.accepted
@@ -198,9 +204,16 @@ fn project_view(
     Ok(Observation {
         data,
         marker: hex::encode(marker.finalize()),
+        attention,
         accepted,
-        needs_attention,
-        pending_progress,
+        counts: super::Counts {
+            ticket_count: summary.total,
+            accepted_count: summary.accepted,
+            worker_count,
+            pending: pending_progress,
+            needs_attention,
+            observed_at: chrono::Utc::now(),
+        },
         candidates,
         origin,
     })

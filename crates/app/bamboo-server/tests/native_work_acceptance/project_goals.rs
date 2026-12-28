@@ -75,11 +75,17 @@ enum Case {
     OutsideSelection,
     OwnerEdited,
     PrematureCompletion,
+    OwnerConfirmation,
+    Reopened,
 }
 
 impl Case {
+    fn accepted_before_start(self) -> bool {
+        matches!(self, Self::OwnerConfirmation | Self::Reopened)
+    }
+
     fn mode(self) -> &'static str {
-        if self == Self::Observe {
+        if self == Self::Observe || self.accepted_before_start() {
             "observe"
         } else {
             "manage"
@@ -92,7 +98,7 @@ impl Case {
             "next_reason":"Check the submission and acceptance", "next_minutes":15,
             "steps":[{"text":"Draft installation checks", "status":"doing"}],
         });
-        if self == Self::PrematureCompletion {
+        if self == Self::PrematureCompletion || self.accepted_before_start() {
             reply["action"] = json!("complete");
             reply["progress"] = json!("The checklist has been accepted");
             reply["steps"][0]["status"] = json!("done");
@@ -119,6 +125,7 @@ impl Case {
             }
             Self::OwnerEdited => goal["status"] == "active" && goal["reason"] == "stale",
             Self::PrematureCompletion => goal["status"] == "blocked" && goal["reason"] == "source",
+            Self::OwnerConfirmation | Self::Reopened => goal["status"] == "review",
         }
     }
 }
@@ -182,14 +189,64 @@ async fn exercise(case: Case) {
     let sibling = card(&project.id, "Private sibling");
     let selected = card(&project.id, "Private checklist");
     let foreign = card(&outside.id, "Private outside");
-    let initial = service.published().unwrap().1;
-    let revision = initial.tickets[&selected].record_revision;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
             .configure(bamboo_server::configure_routes),
     )
     .await;
+    let acceptance = |submission: &str| {
+        service
+            .prepare_command(
+                &owner,
+                "accept-goal-work",
+                vec![Operation::Accept {
+                    work_id: selected.clone(),
+                    submission_id: submission.into(),
+                    evidence: vec!["Owner reviewed this exact checklist.".into()],
+                }],
+            )
+            .unwrap()
+    };
+    // Exercise a first check on genuinely accepted Work. This also proves
+    // owner confirmation isn't satisfied by an unrelated Ready sibling.
+    if case.accepted_before_start() {
+        let opened = owner_post!(
+            app,
+            &format!("/api/v1/projects/{}/manager", project.id),
+            &json!({}),
+            StatusCode::OK
+        );
+        let manager = state
+            .storage
+            .load_session(opened["session_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = service.published().unwrap().1.tickets[&selected].record_revision;
+        super::managed_root::project_tool(
+            &state,
+            &manager,
+            "project_manager_work",
+            json!({"action":"start","work_id":selected,"expected_record_revision":revision,
+                   "operation_id":uuid::Uuid::new_v4(),"worktree":workspace.worktree}),
+            true,
+        )
+        .await;
+        let board = settled_submission(&service, &selected).await;
+        let submitted = board.tickets[&selected]
+            .current_submission
+            .as_deref()
+            .unwrap();
+        owner_post!(
+            app,
+            "/api/v1/tickets/update",
+            &acceptance(submitted),
+            StatusCode::OK
+        );
+    }
+    let initial = service.published().unwrap().1;
+    let revision = initial.tickets[&selected].record_revision;
     let route = format!("/api/v1/projects/{}/goals", project.id);
     let actions = format!("{route}/actions");
     let empty = read_goal!(app, route);
@@ -225,7 +282,18 @@ async fn exercise(case: Case) {
     assert_eq!(tickets.len(), 1);
     assert_eq!(tickets[0]["work_id"], selected);
     assert_eq!(tickets[0]["record_revision"], revision);
-    assert_eq!(tickets[0]["state"], "ready");
+    assert_eq!(
+        tickets[0]["state"],
+        if case.accepted_before_start() {
+            "accepted"
+        } else {
+            "ready"
+        }
+    );
+    assert_eq!(
+        context["evidence"]["accepted"],
+        case.accepted_before_start()
+    );
     if case.mode() == "manage" {
         assert_eq!(tickets[0]["candidate"], true);
     }
@@ -234,7 +302,10 @@ async fn exercise(case: Case) {
         assert!(!visible.contains(private));
     }
     assert!(!visible.contains("Private") && !visible.contains("drag-and-drop disk image"));
-    assert!(service.published().unwrap().1.assignments.is_empty());
+    assert_eq!(
+        service.published().unwrap().1.assignments.len(),
+        usize::from(case.accepted_before_start())
+    );
 
     if case == Case::OwnerEdited {
         let edit = service
@@ -252,7 +323,10 @@ async fn exercise(case: Case) {
         owner_post!(app, "/api/v1/tickets/update", &edit, StatusCode::OK);
     }
     let before_reply = service.published().unwrap().1;
-    assert_eq!(before_reply.tickets[&selected].state, WorkState::Ready);
+    assert_eq!(
+        before_reply.tickets[&selected].state,
+        initial.tickets[&selected].state
+    );
     if case == Case::OwnerEdited {
         assert_ne!(before_reply.tickets[&selected].record_revision, revision);
     }
@@ -320,18 +394,12 @@ async fn exercise(case: Case) {
         let submission = outcome.evidence.unwrap();
         assert_eq!(&submission.runtime, receipt);
         assert!(!submission.artifacts.is_empty() && !submission.evidence.is_empty());
-        let accept = service
-            .prepare_command(
-                &owner,
-                "accept-goal-work",
-                vec![Operation::Accept {
-                    work_id: selected.clone(),
-                    submission_id: submission.id.clone(),
-                    evidence: vec!["Owner reviewed this exact checklist.".into()],
-                }],
-            )
-            .unwrap();
-        owner_post!(app, "/api/v1/tickets/update", &accept, StatusCode::OK);
+        owner_post!(
+            app,
+            "/api/v1/tickets/update",
+            &acceptance(&submission.id),
+            StatusCode::OK
+        );
         assert!(
             service
                 .published()
@@ -341,6 +409,52 @@ async fn exercise(case: Case) {
                 .unwrap()
                 .accepted
         );
+    } else if case.accepted_before_start() {
+        assert_eq!(view["reports"][0]["kind"], "review");
+        assert_eq!(view["goal"]["evidence"]["accepted_count"], 1);
+        let mut confirm = json!({"action":"complete","id":view["goal"]["id"],"expected_revision":view["revision"]});
+        if case == Case::Reopened {
+            let reopen = service
+                .prepare_command(
+                    &owner,
+                    "reopen-before-confirming",
+                    vec![Operation::Reopen {
+                        work_id: selected.clone(),
+                    }],
+                )
+                .unwrap();
+            owner_post!(app, "/api/v1/tickets/update", &reopen, StatusCode::OK);
+            owner_post!(app, &actions, &confirm, StatusCode::CONFLICT);
+            let changed = read_goal!(app, route);
+            assert_eq!(changed["goal"]["status"], "blocked");
+            assert_eq!(changed["goal"]["reason"], "stale");
+            assert_ne!(changed["revision"], confirm["expected_revision"]);
+            confirm["expected_revision"] = changed["revision"].clone();
+            owner_post!(app, &actions, &confirm, StatusCode::CONFLICT);
+            assert!(
+                !service
+                    .published()
+                    .unwrap()
+                    .1
+                    .outcome(&selected)
+                    .unwrap()
+                    .accepted
+            );
+        } else {
+            let done = owner_post!(app, &actions, &confirm, StatusCode::OK);
+            assert_eq!(done["goal"]["status"], "completed");
+            assert_eq!(done["reports"][0]["kind"], "completed");
+            assert!(
+                service
+                    .published()
+                    .unwrap()
+                    .1
+                    .outcome(&selected)
+                    .unwrap()
+                    .accepted
+            );
+        }
+        assert_eq!(service.published().unwrap().1.assignments.len(), 1);
     } else {
         let after = service.published().unwrap().1;
         assert!(after.assignments.is_empty() && after.submissions.is_empty());
@@ -359,7 +473,14 @@ async fn exercise(case: Case) {
     server.stop(false).await;
     assert!(requests.try_recv().is_err(), "a single goal decision");
     let sent = workers.received_requests().await.unwrap();
-    assert_eq!(sent.len(), if case == Case::Manage { 2 } else { 0 });
+    assert_eq!(
+        sent.len(),
+        if case == Case::Manage || case.accepted_before_start() {
+            2
+        } else {
+            0
+        }
+    );
 }
 
 #[actix_web::test]
@@ -385,4 +506,14 @@ async fn owner_edit_during_model_request_invalidates_the_ready_revision() {
 #[actix_web::test]
 async fn a_completion_claim_cannot_replace_current_acceptance() {
     Box::pin(exercise(Case::PrematureCompletion)).await;
+}
+
+#[actix_web::test]
+async fn accepted_work_still_requires_owner_confirmation_of_the_goal() {
+    Box::pin(exercise(Case::OwnerConfirmation)).await;
+}
+
+#[actix_web::test]
+async fn reopening_the_ticket_invalidates_the_goal_review_and_its_confirmation() {
+    Box::pin(exercise(Case::Reopened)).await;
 }
