@@ -20,68 +20,81 @@ struct Query {
 enum Version {
     V1,
     V2,
+    V2Inspector,
 }
 
 impl Version {
     fn schema(self) -> u32 {
         match self {
             Self::V1 => ACTOR_SNAPSHOT_SCHEMA_VERSION,
-            Self::V2 => ACTOR_SNAPSHOT_V2_SCHEMA_VERSION,
+            Self::V2 | Self::V2Inspector => ACTOR_SNAPSHOT_V2_SCHEMA_VERSION,
+        }
+    }
+
+    fn limits(self) -> ActorSnapshotLimits {
+        match self {
+            Self::V1 | Self::V2 => ActorSnapshotLimits::default(),
+            Self::V2Inspector => ActorSnapshotLimits::host_inspector(),
         }
     }
 
     fn media_type(self) -> &'static str {
         match self {
             Self::V1 => "application/json",
-            Self::V2 => ACTOR_SNAPSHOT_V2_MEDIA_TYPE,
+            Self::V2 | Self::V2Inspector => ACTOR_SNAPSHOT_V2_MEDIA_TYPE,
         }
     }
 }
 
-/// Only an explicit supported vendor media type opts in. Old clients, unknown
-/// media types and wildcards retain the v1 contract; q=0 never opts in.
+fn accepted_range(range: &str) -> Option<(f32, Version)> {
+    let mut parts = range.split(';');
+    let media_type = parts.next()?.trim();
+    let mut version = if media_type.eq_ignore_ascii_case(ACTOR_SNAPSHOT_V2_MEDIA_TYPE) {
+        Version::V2
+    } else if media_type.eq_ignore_ascii_case("application/json") {
+        Version::V1
+    } else {
+        return None;
+    };
+    let mut quality = None;
+    for parameter in parts {
+        let (key, value) = parameter.split_once('=')?;
+        if key.trim().eq_ignore_ascii_case("q") && quality.is_none() {
+            let q = value.trim().parse::<f32>().ok()?;
+            if !(q > 0.0 && q <= 1.0) {
+                return None;
+            }
+            quality = Some(q);
+        } else if version == Version::V2
+            && quality.is_none()
+            && key.trim().eq_ignore_ascii_case("profile")
+            && value.trim() == "inspector"
+        {
+            version = Version::V2Inspector;
+        } else {
+            return None;
+        }
+    }
+    Some((quality.unwrap_or(1.0), version))
+}
+
 fn negotiated_version(req: &HttpRequest) -> Version {
-    let mut v1_quality = None;
-    let mut v2_quality = None;
+    let mut v1 = 0.0_f32;
+    let mut v2 = 0.0_f32;
+    let mut inspector = 0.0_f32;
     for value in req.headers().get_all(header::ACCEPT) {
         let Ok(value) = value.to_str() else { continue };
-        for range in value.split(',') {
-            let mut parts = range.split(';');
-            let media_type = parts.next().unwrap_or_default().trim();
-            let target = if media_type.eq_ignore_ascii_case(ACTOR_SNAPSHOT_V2_MEDIA_TYPE) {
-                &mut v2_quality
-            } else if media_type.eq_ignore_ascii_case("application/json") {
-                &mut v1_quality
-            } else {
-                continue;
-            };
-            let mut quality = Some(1.0_f32);
-            for parameter in parts {
-                let Some((key, value)) = parameter.trim().split_once('=') else {
-                    quality = None;
-                    break;
-                };
-                if key.trim().eq_ignore_ascii_case("q") {
-                    quality = value
-                        .trim()
-                        .parse::<f32>()
-                        .ok()
-                        .filter(|q| q.is_finite() && (0.0..=1.0).contains(q));
-                    if quality.is_none() {
-                        break;
-                    }
-                } else {
-                    // No alternative parameterized v2 representation exists.
-                    quality = None;
-                    break;
-                }
-            }
-            if let Some(quality) = quality {
-                *target = Some(target.unwrap_or(0.0_f32).max(quality));
+        for (quality, version) in value.split(',').filter_map(accepted_range) {
+            match version {
+                Version::V1 => v1 = v1.max(quality),
+                Version::V2 => v2 = v2.max(quality),
+                Version::V2Inspector => inspector = inspector.max(quality),
             }
         }
     }
-    if v2_quality.is_some_and(|q| q > 0.0 && q >= v1_quality.unwrap_or(0.0)) {
+    if inspector > 0.0 && inspector >= v2.max(v1) {
+        Version::V2Inspector
+    } else if v2 > 0.0 && v2 >= v1 {
         Version::V2
     } else {
         Version::V1
@@ -151,14 +164,14 @@ pub async fn handler(
     };
     let root = path.into_inner();
     let subtree = query.subtree_id.as_deref().unwrap_or(&root);
-    if version == Version::V2 {
+    if version != Version::V1 {
         return match state
             .session_store
             .actor_subtree_snapshot_v2(
                 ActorSnapshotPrincipal::host_owner(),
                 &root,
                 subtree,
-                ActorSnapshotLimits::default(),
+                version.limits(),
             )
             .await
         {
@@ -183,7 +196,7 @@ pub async fn handler(
             ActorSnapshotPrincipal::host_owner(),
             &root,
             subtree,
-            ActorSnapshotLimits::default(),
+            version.limits(),
         )
         .await
     {
@@ -787,6 +800,63 @@ mod tests {
         std::fs::write(&runtime, runtime_before).unwrap();
         let restored = test::call_service(&app, request()).await;
         assert_eq!(restored.status(), StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn only_explicit_preferred_inspector_ranges_admit_large_host_snapshots() {
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
+        let temp = tempfile::tempdir().unwrap();
+        let state = web::Data::new(
+            AppState::new(temp.path().canonicalize().unwrap())
+                .await
+                .unwrap(),
+        );
+        let root = Session::new("inspector", "model");
+        state.session_store.save_session(&root).await.unwrap();
+        for n in 0..256 {
+            let child = Session::new_child_of(format!("child-{n}"), &root, "model", "Child");
+            state.session_store.save_session(&child).await.unwrap();
+        }
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .route("/api/v1/actors/{root_id}/snapshot", web::get().to(handler)),
+        )
+        .await;
+        let v2 = ACTOR_SNAPSHOT_V2_MEDIA_TYPE;
+        let inspector = format!("{v2};profile=inspector");
+        let too_large = StatusCode::PAYLOAD_TOO_LARGE;
+        for (accept, expected, schema) in [
+            ("application/json".to_owned(), too_large, 1),
+            (v2.to_owned(), too_large, 2),
+            (format!("{inspector};q=0, {v2}"), too_large, 2),
+            (format!("{inspector};q=0.5, {v2}"), too_large, 2),
+            (format!("{v2};profile=other, {v2}"), too_large, 2),
+            (
+                format!("{inspector}, {v2}, application/json;q=0.9"),
+                StatusCode::OK,
+                2,
+            ),
+        ] {
+            let req = test::TestRequest::get()
+                .uri("/api/v1/actors/inspector/snapshot")
+                .peer_addr("127.0.0.1:1234".parse().unwrap())
+                .insert_header((header::HOST, "localhost"))
+                .insert_header((header::ACCEPT, accept))
+                .to_request();
+            let response = test::call_service(&app, req).await;
+            assert_eq!(response.status(), expected);
+            if schema == 2 {
+                assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), v2);
+            }
+            let body: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(body["schema_version"], schema);
+            if expected == StatusCode::OK {
+                assert_eq!(body["nodes"].as_array().unwrap().len(), 257);
+            } else {
+                assert!(body.get("nodes").is_none());
+            }
+        }
     }
 
     #[actix_web::test]

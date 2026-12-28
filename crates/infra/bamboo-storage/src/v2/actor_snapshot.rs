@@ -79,7 +79,7 @@ impl SessionStoreV2 {
         limits: ActorSnapshotLimits,
         v2: bool,
     ) -> Result<Snapshot, Error> {
-        if !limits.is_bounded() {
+        if !limits.is_bounded_for(&principal) {
             return Err(Error::BudgetExceeded);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
