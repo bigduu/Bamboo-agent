@@ -26,7 +26,11 @@ use tokio_util::sync::CancellationToken;
 pub mod acp;
 mod artifacts;
 mod originals;
+mod routing;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
+#[cfg(test)]
+use routing::resolve_model_selection;
+use routing::ModelSelection;
 
 /// Parse a `--permission-mode` value into a [`PermissionMode`].
 fn parse_permission_mode(s: &str) -> Result<PermissionMode, String> {
@@ -481,13 +485,12 @@ async fn run_session(
     // provider without a default model is an error, not parent inheritance.
     terminal.enter(RunStage::ModelResolution);
     let config_snapshot = state.config.read().await.clone();
-    let model_selection = resolve_model_selection(
+    let mut model_selection = ModelSelection::resolve(
+        &config_snapshot,
+        &state.provider_registry,
         &args.model,
         &args.provider,
-        config_snapshot.effective_default_provider(),
     )?;
-    let mut session_model_ref =
-        resolve_headless_target(&config_snapshot, &state.provider_registry, &model_selection)?;
     terminal.enter(RunStage::SessionSetup);
     let requested_project = match args.project_id.as_deref() {
         Some(raw) => {
@@ -560,63 +563,7 @@ async fn run_session(
                     ));
                 }
             }
-            if session_model_ref.is_none() {
-                // A saved target remains authoritative for this resumed run,
-                // even when the legacy model-ref feature is disabled. Re-admit
-                // it before appending the new prompt; never borrow a new default.
-                let mut inherited = existing.model_ref.clone().or_else(|| {
-                    bamboo_engine::session_app::provider_model::session_effective_model_ref(
-                        &existing,
-                    )
-                });
-                if inherited.is_none() {
-                    if let Some(provider) = existing.provider_name() {
-                        let provider =
-                            bamboo_engine::model_config_helper::resolve_provider_routing_key(
-                                &config_snapshot,
-                                &provider,
-                                &state.provider_registry,
-                            )
-                            .map_err(|error| {
-                                format!("resolve headless inherited provider: {error}")
-                            })?;
-                        let model =
-                            bamboo_engine::model_config_helper::get_default_model_for_provider(
-                                &config_snapshot,
-                                &provider,
-                            )
-                            .map_err(|error| {
-                                format!("resolve headless inherited model: {error}")
-                            })?;
-                        inherited = Some(bamboo_domain::ProviderModelRef::new(provider, model));
-                    }
-                }
-                if let Some(mut target) = inherited {
-                    if target.provider.trim().is_empty()
-                        || target.model.trim().is_empty()
-                        || target.model.trim() == "unknown"
-                    {
-                        return Err(
-                            "invalid headless inherited provider/model reference".to_string()
-                        );
-                    }
-                    target.model = target.model.trim().to_string();
-                    target.provider =
-                        bamboo_engine::model_config_helper::resolve_provider_routing_key(
-                            &config_snapshot,
-                            &target.provider,
-                            &state.provider_registry,
-                        )
-                        .map_err(|error| format!("resolve headless inherited provider: {error}"))?;
-                    bamboo_engine::model_config_helper::try_resolve_exact_model(
-                        &config_snapshot,
-                        &state.provider_registry,
-                        &target,
-                    )
-                    .map_err(|error| format!("admit headless inherited model: {error}"))?;
-                    session_model_ref = Some(target);
-                }
-            }
+            model_selection.inherit(&config_snapshot, &state.provider_registry, &existing)?;
             id.clone()
         }
         None => {
@@ -792,7 +739,7 @@ async fn run_session(
             // actually makes `-m`/`--provider` win — via the engine's own persist
             // helper (the same call the execute handler makes) so there is no forked
             // model write.
-            if let Some(model_ref) = &session_model_ref {
+            if let Some(model_ref) = &model_selection.model_ref {
                 bamboo_engine::session_app::provider_model::persist_model_ref(
                     &mut session,
                     model_ref,
@@ -927,13 +874,8 @@ async fn run_session(
         session_id.clone(),
         web::Json(ExecuteRequest {
             model: model_selection.model.clone(),
-            provider: session_model_ref
-                .as_ref()
-                .map(|target| target.provider.clone())
-                .or_else(|| model_selection.provider.clone()),
-            model_ref: session_model_ref
-                .clone()
-                .or_else(|| model_selection.model_ref.clone()),
+            provider: model_selection.provider.clone(),
+            model_ref: model_selection.model_ref.clone(),
             skill_mode: args.skill_mode.clone(),
             reasoning_effort,
             client_sync: None,
@@ -1142,13 +1084,8 @@ async fn run_session(
                 response,
                 expected_tool_call_id: Some(pending.tool_call_id.clone()),
                 model: model_selection.model.clone(),
-                provider: session_model_ref
-                    .as_ref()
-                    .map(|target| target.provider.clone())
-                    .or_else(|| model_selection.provider.clone()),
-                model_ref: session_model_ref
-                    .clone()
-                    .or_else(|| model_selection.model_ref.clone()),
+                provider: model_selection.provider.clone(),
+                model_ref: model_selection.model_ref.clone(),
                 reasoning_effort,
             }),
         ));
@@ -1318,136 +1255,6 @@ async fn tree_quiescent(state: &AppState, session_id: &str) -> bool {
             .unwrap_or(true),
         _ => true,
     }
-}
-
-/// The model/provider selection for a headless run, resolved into the fields
-/// the execute handler consumes ([`ExecuteRequest::model`],
-/// [`ExecuteRequest::provider`], [`ExecuteRequest::model_ref`]).
-///
-/// Both `model` and `model_ref` are populated for a chosen model so the request
-/// is well-formed for either server cascade (`features.provider_model_ref`
-/// on/off) and so `model_ref.provider` drives auxiliary-model resolution. What
-/// actually makes the pin authoritative, though, is persisting `model_ref` onto
-/// the SESSION before execute (see `run`) — session model is ranked first in
-/// both cascades, whereas the request's `model` alone is outranked by the
-/// provider's configured default in the legacy (default) cascade.
-#[derive(Default, Clone, PartialEq, Eq, Debug)]
-struct ModelSelection {
-    /// Provider name to pass through when no concrete model was chosen. The
-    /// handler resolves that provider's configured default model.
-    provider: Option<String>,
-    /// Bare model id — the legacy cascade's final fallback.
-    model: Option<String>,
-    /// A fully-resolved provider+model reference — the new cascade's
-    /// highest-priority "request" source.
-    model_ref: Option<bamboo_domain::ProviderModelRef>,
-}
-
-fn resolve_headless_target(
-    config: &bamboo_config::Config,
-    registry: &std::sync::Arc<bamboo_llm::ProviderRegistry>,
-    model_selection: &ModelSelection,
-) -> Result<Option<bamboo_domain::ProviderModelRef>, String> {
-    let mut session_model_ref = match (
-        model_selection.model_ref.clone(),
-        model_selection.provider.as_deref(),
-    ) {
-        (Some(model_ref), _) => Some(model_ref),
-        (None, Some(provider)) => {
-            let provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
-                config, provider, registry,
-            )
-            .map_err(|error| format!("resolve headless provider: {error}"))?;
-            let model = bamboo_engine::model_config_helper::get_default_model_for_provider(
-                config, &provider,
-            )
-            .map_err(|error| format!("resolve headless model: {error}"))?;
-            Some(bamboo_domain::ProviderModelRef::new(provider, model))
-        }
-        (None, None) => None,
-    };
-    if let Some(target) = session_model_ref.as_mut() {
-        target.provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
-            config,
-            &target.provider,
-            registry,
-        )
-        .map_err(|error| format!("resolve headless provider: {error}"))?;
-        bamboo_engine::model_config_helper::try_resolve_exact_model(config, registry, target)
-            .map_err(|error| format!("admit headless model: {error}"))?;
-    }
-    Ok(session_model_ref)
-}
-
-/// Reconcile `-m`/`--provider` into a [`ModelSelection`].
-///
-/// One model grammar for the whole `bamboo` binary — the same
-/// bare-model-on-default-provider rule `actor run` already uses:
-/// - `-m provider:model`         → ref(provider, model)
-/// - `--provider P` + `-m model` → ref(P, model)
-/// - `-m model` (bare)           → ref(default_provider, model)
-/// - `--provider P` (no `-m`)    → provider = P; `run` then resolves P's
-///                                 configured default model and pins that ref
-/// - neither                     → all defaults flow from the session/config
-///
-/// A `provider:model` spec whose provider conflicts with `--provider` is an error.
-fn resolve_model_selection(
-    model: &Option<String>,
-    provider: &Option<String>,
-    default_provider: &str,
-) -> Result<ModelSelection, String> {
-    let cli_provider = provider.as_deref().map(str::trim).filter(|p| !p.is_empty());
-
-    // Split an explicit `provider:model` spec, if any — shared grammar (#246).
-    let (spec_provider, bare_model) = match model.as_deref() {
-        Some(raw) => {
-            match crate::model_spec::parse_model_spec(raw).map_err(|e| format!("-m {e}"))? {
-                Some(parsed) => (parsed.provider, Some(parsed.model)),
-                None => (None, None),
-            }
-        }
-        None => (None, None),
-    };
-
-    // Reconcile the provider named inside `-m provider:model` against `--provider`.
-    let chosen_provider = match (spec_provider, cli_provider) {
-        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
-            return Err(format!(
-                "conflicting providers: -m specifies '{a}', --provider is '{b}' (drop one)"
-            ));
-        }
-        (Some(a), _) => Some(a),
-        (None, Some(b)) => Some(b.to_string()),
-        (None, None) => None,
-    };
-
-    Ok(match (chosen_provider, bare_model) {
-        // A model id is present → resolve a concrete provider+model ref (new
-        // path) AND carry the bare model as the legacy-path fallback. A bare
-        // model with no provider binds to the configured default provider.
-        (provider, Some(model)) => {
-            let provider = provider.unwrap_or_else(|| default_provider.trim().to_string());
-            if provider.is_empty() {
-                return Err(format!(
-                    "-m '{model}': no provider given and no default provider is configured \
-                     (use `provider:model`, add `--provider`, or run `bamboo init`)"
-                ));
-            }
-            ModelSelection {
-                provider: None,
-                model: Some(model.clone()),
-                model_ref: Some(bamboo_domain::ProviderModelRef::new(provider, model)),
-            }
-        }
-        // Provider only → the handler picks that provider's default model.
-        (Some(provider), None) => ModelSelection {
-            provider: Some(provider),
-            model: None,
-            model_ref: None,
-        },
-        // Nothing specified → session/config defaults flow unchanged.
-        (None, None) => ModelSelection::default(),
-    })
 }
 
 #[derive(Default)]

@@ -165,14 +165,13 @@ async fn startup(args: &AcpArgs, data_dir: PathBuf) -> Result<web::Data<AppState
 
 async fn resolve_target(args: &AcpArgs, state: &AppState) -> Result<ProviderModelRef, String> {
     let config = state.config.read().await;
-    let selection = super::resolve_model_selection(
+    let selection = super::ModelSelection::resolve(
+        &config,
+        &state.provider_registry,
         &args.model,
         &args.provider,
-        config.effective_default_provider(),
     )?;
-    if let Some(target) =
-        super::resolve_headless_target(&config, &state.provider_registry, &selection)?
-    {
+    if let Some(target) = selection.model_ref {
         return Ok(target);
     }
     let defaults = bamboo_engine::resolved_defaults::resolve_default_run_config(
