@@ -1,5 +1,4 @@
 use crate::error::ResponseResult;
-use crate::project_context::project_context_error_response;
 use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::future::boxed_for_debug;
 
@@ -136,6 +135,14 @@ fn publish_committed_chat(state: &web::Data<AppState>, session: &bamboo_agent_co
     if !session.title_generated {
         crate::title_gen::spawn_title_generation(state.clone().into_inner(), session.id.clone());
     }
+}
+
+fn project_context_error_response(
+    error: bamboo_engine::project_context::ProjectContextError,
+) -> HttpResponse {
+    crate::project_context::render_project_context_error(error, |error| {
+        tracing::error!(%error, "failed to resolve Project context");
+    })
 }
 
 /// A requested Root tool policy is part of the user turn, not the early

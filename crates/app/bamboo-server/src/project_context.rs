@@ -181,18 +181,14 @@ pub(crate) fn session_workspace_error_response(
 pub(crate) fn project_context_error_response(
     error: ProjectContextError,
 ) -> actix_web::HttpResponse {
-    render_project_context_error(error, "failed to resolve Project context")
+    render_project_context_error(error, |error| {
+        tracing::error!(%error, "failed to resolve Project context");
+    })
 }
 
-pub(crate) fn project_reassignment_error_response(
+pub(crate) fn render_project_context_error(
     error: ProjectContextError,
-) -> actix_web::HttpResponse {
-    render_project_context_error(error, "failed to resolve Project context for reassignment")
-}
-
-fn render_project_context_error(
-    error: ProjectContextError,
-    failure_log: &'static str,
+    log_failure: impl FnOnce(&ProjectContextError),
 ) -> actix_web::HttpResponse {
     match error {
         ProjectContextError::WorkspaceConflict {
@@ -262,7 +258,7 @@ fn render_project_context_error(
             "project_path": project_path,
         })),
         error @ (ProjectContextError::Source(_) | ProjectContextError::IdentityMismatch { .. }) => {
-            tracing::error!(%error, "{failure_log}");
+            log_failure(&error);
             crate::error::json_error(
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to resolve Project context",

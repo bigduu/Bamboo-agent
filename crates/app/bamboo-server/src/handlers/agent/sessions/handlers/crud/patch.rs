@@ -13,7 +13,6 @@ use super::super::super::types::SessionPatchBody;
 use super::query::get_session;
 use super::running::is_session_running;
 use crate::permission_audit::record_bamboo_runtime_permission_transition_metadata;
-use crate::project_context::project_reassignment_error_response;
 
 #[cfg(test)]
 mod category_tests;
@@ -108,6 +107,14 @@ enum ConfigPatchError {
     ActiveUltra,
     PermissionScopeChanged,
     PermissionAudit(bamboo_domain::PermissionAuditRevisionExhausted),
+}
+
+fn project_context_error_response(
+    error: bamboo_engine::project_context::ProjectContextError,
+) -> HttpResponse {
+    crate::project_context::render_project_context_error(error, |error| {
+        tracing::error!(%error, "failed to resolve Project context for reassignment");
+    })
 }
 
 /// `PATCH /api/v1/sessions/{session_id}`
@@ -270,7 +277,7 @@ pub async fn patch_session(
                         raw,
                         message,
                     };
-                    return Ok(project_reassignment_error_response(error));
+                    return Ok(project_context_error_response(error));
                 }
                 // An explicit reassignment (including `null`) is the recovery path
                 // for malformed legacy membership.
@@ -449,7 +456,7 @@ pub async fn patch_session(
                 .refresh_session_prompt_read_only(&mut session)
                 .await
             {
-                return Ok(project_reassignment_error_response(error));
+                return Ok(project_context_error_response(error));
             }
 
             #[cfg(test)]
