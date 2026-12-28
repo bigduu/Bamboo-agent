@@ -6,6 +6,7 @@ use super::{
     typed_child_resume_message, ChildCompletion, Session, SessionKind, SessionMessageBody,
     SessionMessageEnvelope, RESULT_END, RESULT_GUARD,
 };
+use crate::session_app::child_result_frame::BUDGET_EVIDENCE_KEY;
 use crate::session_app::child_session::result_projection::observable_member;
 use serde_json::{json, Value};
 
@@ -103,6 +104,10 @@ pub(super) fn supplement(
         return;
     }
     let mut original_message = typed_child_resume_message(completion, remaining, fallback);
+    let Some(meta) = original_message.metadata.as_mut() else {
+        return;
+    };
+    meta[BUDGET_EVIDENCE_KEY] = json!(true);
     // Any Host suffix (e.g. unfinished siblings) and launch binding have
     // first claim on space. Extend only an exact Host-generated notice.
     let Some(after) = provider
@@ -127,13 +132,16 @@ pub(super) fn supplement(
             return false;
         };
         let recovery = if value.get("inspect").is_some() {
-            "If authorized, use the supplied inspect request and check result_sha256."
+            "If authorized, use the supplied inspect request for the exact result."
         } else {
-            "If authorized, use SubAgent intent=inspect, target=this child, message=result. Follow cursors. Require current_run_final=true and content_sha256 matching result_sha256."
+            "If authorized, use SubAgent intent=inspect, target=this child, message=result. Follow cursors and require current_run_final=true."
         };
         original_message.content = format!(
-            "{header} Incomplete delivery. Child claims are unverified. Check gaps and conflicts before relying on them.{RESULT_GUARD}\n\nChild typed result:\n{value}{RESULT_END}\n\n{recovery} Report unresolved gaps.{after}"
+            "{header} Incomplete delivery. Child claims are unverified. Check gaps and conflicts before relying on them.{RESULT_GUARD}\n\nChild typed result:\n{value}{RESULT_END}\n\n{recovery} Compare the returned digest to result_sha256 when available. Report unresolved gaps.{after}"
         );
+        provider
+            .metadata
+            .insert(BUDGET_EVIDENCE_KEY.into(), json!(true));
         provider.content.text.clone_from(&original_message.content);
         if fits_child_result_budget(&original_message)
             && fits_delivery_budget(&candidate, max_payload)

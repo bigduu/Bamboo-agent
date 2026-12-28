@@ -36,6 +36,8 @@ mod budget_evidence {
         assert!(value.get("child_report").is_none() && value.get("child_text").is_none());
         let meta = message.metadata.as_ref().unwrap();
         assert_eq!(meta["child_final_response_included"], false);
+        assert_eq!(meta["child_budget_evidence"], true);
+        assert_eq!(meta["child_typed_result_included"], true);
         assert_eq!(
             meta["child_completion_source_sha256"],
             child_completion_source_sha256(completion).unwrap()
@@ -43,6 +45,8 @@ mod budget_evidence {
         assert!(!message.content.contains(READ_RECEIPT_PREFIX));
         assert!(message.content.contains("Incomplete delivery"));
         assert!(message.content.contains("inspect"));
+        assert!(!message.content.contains("content_sha256"));
+        assert!(message.content.contains("when available"));
         value
     }
 
@@ -297,6 +301,11 @@ mod budget_evidence {
         let (size, legacy) = render(min);
         assert_eq!(size, min);
         assert_eq!(payload(&legacy), gap);
+        assert!(legacy
+            .metadata
+            .unwrap()
+            .get("child_budget_evidence")
+            .is_none());
     }
 
     #[tokio::test]
