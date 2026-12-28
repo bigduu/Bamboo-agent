@@ -26,16 +26,17 @@ use actix_web::{web, App};
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use tracing::info;
-use tracing::warn;
+use std::str::FromStr;
+use tracing::{info, warn};
 
 use crate::rate_limit::{KeyExtractor, RateLimit, RateLimiterConfig, SimpleKeyExtractionError};
 
-/// Default sustained per-IP request rate (requests/second) for the production
-/// (network-exposed) server. Overridable via `BAMBOO_RATE_LIMIT_PER_SECOND`.
-const DEFAULT_RATE_LIMIT_PER_SECOND: u64 = 10;
-/// Default per-IP burst allowance. Overridable via `BAMBOO_RATE_LIMIT_BURST`.
-const DEFAULT_RATE_LIMIT_BURST: u32 = 20;
+fn env_or<T: FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
 
 /// Rate-limiter key extractor. Defaults to the TCP peer IP (non-spoofable), but
 /// can be switched to an OPT-IN `X-Forwarded-For` mode for reverse-proxy
@@ -151,26 +152,14 @@ pub fn build_rate_limiter() -> RateLimiterConfig<ClientIpKeyExtractor> {
 pub(crate) fn production_rate_limiter(
     serve_frontend_assets: bool,
 ) -> RateLimiterConfig<ClientIpKeyExtractor> {
-    let per_second = std::env::var("BAMBOO_RATE_LIMIT_PER_SECOND")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_RATE_LIMIT_PER_SECOND);
-    let burst = std::env::var("BAMBOO_RATE_LIMIT_BURST")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(DEFAULT_RATE_LIMIT_BURST);
-
+    let per_second = env_or("BAMBOO_RATE_LIMIT_PER_SECOND", 10);
+    let burst = env_or("BAMBOO_RATE_LIMIT_BURST", 20);
     let trusted_hops = std::env::var("BAMBOO_RATE_LIMIT_TRUST_XFF")
         .is_ok_and(|value| {
             let value = value.trim();
             value == "1" || value.eq_ignore_ascii_case("true")
         })
-        .then(|| {
-            std::env::var("BAMBOO_RATE_LIMIT_TRUSTED_HOPS")
-                .ok()
-                .and_then(|value| value.trim().parse().ok())
-                .unwrap_or(NonZeroUsize::MIN)
-        });
+        .then(|| env_or("BAMBOO_RATE_LIMIT_TRUSTED_HOPS", NonZeroUsize::MIN));
 
     if let Some(trusted_hops) = trusted_hops {
         warn!(
