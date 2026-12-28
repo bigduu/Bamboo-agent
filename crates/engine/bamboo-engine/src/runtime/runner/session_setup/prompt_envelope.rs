@@ -244,8 +244,13 @@ pub(crate) fn build_child_tool_guidance(
 /// A session-selected prompt enhancement for a root that coordinates child
 /// work. Keep this independent of the current SubAgent action schema: the
 /// runtime will continue to own the concrete delegation and inspection calls.
-const ROOT_ORCHESTRATION_INTRO: &str = "Root delegation mode (explicitly selected for this Session):\n\
-Own task boundaries, ordering, progress, integration, and the final response. Give ready, independently verifiable directions or slices to parallel children within available capacity and budget. Sequence dependent work, overlapping writes, and jobs competing for the same constrained compute.";
+const ROOT_DELEGATION_HEADER: &str = "Root delegation mode (explicitly selected for this Session):";
+
+const ROOT_ORCHESTRATION_INTRO: &str = "Own task boundaries, ordering, progress, integration, and the final response. Give ready, independently verifiable directions or slices to parallel children within available capacity and budget. Sequence dependent work, overlapping writes, and jobs competing for the same constrained compute.";
+
+// Keep the choice stable across planning, dispatch and resumption. It neither
+// reserves a slot nor changes the tools or permissions available to the Root.
+const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user constraints. Work alone on simple tasks. When useful and allowed, split independent checks with one child or launch several in parallel. Respect capacity and budget. Sequence dependencies and conflicts. Own progress and the final answer.";
 
 const ROOT_ORCHESTRATION_GUIDANCE: &str = "Give each child scope, non-goals, required evidence, and a budget. Explicitly authorize scoped nested delegation when useful.\n\
 Inspect authoritative child progress and results. Correct the same child's assignment and confirm receipt.\n\
@@ -286,7 +291,10 @@ Use canonical Host views for the current application user's Projects and Session
 Use SubAgent only for auxiliary planning, review or verification. Select the explorer role for planning. Continue or correct the same child by ActorId. Explicitly authorize scoped nested delegation where needed. Keep the coordinating role with the Supervisor.\n\
 Use discovery for a discoverable route. Tool exposure describes the catalog. Use Host admission to verify target scope and worker readiness. When no authorized route or worker fits, report the specific blocker. Inspect the existing assignment or receipt before retrying. Reuse the complete request and operation UUID on an uncertain response.";
 
-pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Option<ContextBlock> {
+pub(crate) fn build_root_orchestration_context_block(
+    session: &Session,
+    selected_ordinary_root: bool,
+) -> Option<ContextBlock> {
     // The Project Manager is a worker, not a coordinating Root. Every
     // delegation-first and Ultra block below tells a Root to route execution
     // through children, which contradicts the Manager's own prompt and made it
@@ -334,9 +342,14 @@ pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Optio
     (session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()).then(
         || {
             let guidance = if session.root_orchestration_only_enabled() {
-                format!("{ULTRA_ROOT_GUIDANCE}\n\n{ROOT_ORCHESTRATION_INTRO}\n{ROOT_ORCHESTRATION_GUIDANCE}")
+                format!("{ULTRA_ROOT_GUIDANCE}\n\n{ROOT_DELEGATION_HEADER}\n{ROOT_ORCHESTRATION_INTRO}\n{ROOT_ORCHESTRATION_GUIDANCE}")
             } else {
-                format!("{ROOT_ORCHESTRATION_INTRO}\n{ROOT_PLANNING_GUIDANCE}\n{ROOT_ORCHESTRATION_GUIDANCE}")
+                let intro = if selected_ordinary_root {
+                    STANDARD_ROOT_ALLOCATION
+                } else {
+                    ROOT_ORCHESTRATION_INTRO
+                };
+                format!("{ROOT_DELEGATION_HEADER}\n{intro}\n{ROOT_PLANNING_GUIDANCE}\n{ROOT_ORCHESTRATION_GUIDANCE}")
             };
             ContextBlock::new(
                 ContextBlockType::RootOrchestration,
@@ -352,7 +365,14 @@ pub(crate) fn build_root_orchestration_context_block(session: &Session) -> Optio
 #[cfg(test)]
 #[test]
 fn root_orchestration_guidance_is_bounded_and_schema_independent() {
-    let shared_len = ROOT_ORCHESTRATION_INTRO.len() + ROOT_ORCHESTRATION_GUIDANCE.len();
+    let shared_len = ROOT_DELEGATION_HEADER.len()
+        + 1
+        + ROOT_ORCHESTRATION_INTRO.len()
+        + ROOT_ORCHESTRATION_GUIDANCE.len();
+    assert_eq!(
+        STANDARD_ROOT_ALLOCATION.len(),
+        ROOT_ORCHESTRATION_INTRO.len()
+    );
     assert!(shared_len + ROOT_PLANNING_GUIDANCE.len() + 2 <= 1_200);
     assert!(shared_len + ULTRA_ROOT_GUIDANCE.len() + 3 <= 2_100);
     assert!(ROOT_ORCHESTRATION_INTRO.contains("parallel children"));
@@ -371,7 +391,7 @@ fn root_orchestration_guidance_is_bounded_and_schema_independent() {
 fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     let mut root = Session::new("mode-only-root", "model");
     assert!(!root.root_orchestration_prompt_enabled());
-    assert!(build_root_orchestration_context_block(&root).is_none());
+    assert!(build_root_orchestration_context_block(&root, false).is_none());
 
     root.set_root_orchestration_only(true)
         .expect("ordinary Root may select orchestration-only mode");
@@ -379,7 +399,7 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
         serde_json::from_str(&serde_json::to_string(&root).expect("serialize selected Root"))
             .expect("restore selected Root");
     assert!(!restored.root_orchestration_prompt_enabled());
-    let guidance = build_root_orchestration_context_block(&restored)
+    let guidance = build_root_orchestration_context_block(&restored, false)
         .expect("durable orchestration-only mode supplies delegation guidance");
     assert_eq!(guidance.block_type, ContextBlockType::RootOrchestration);
     assert!(guidance.content.contains("explorer role"));
@@ -409,17 +429,39 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
     assert!(!guidance.content.contains(ROOT_PLANNING_GUIDANCE));
 
     let child = Session::new_child_of("child", &restored, "model", "worker");
-    assert!(build_root_orchestration_context_block(&child).is_none());
+    assert!(build_root_orchestration_context_block(&child, false).is_none());
 
     let mut disabled = restored;
     disabled
         .set_root_orchestration_only(false)
         .expect("Root may disable orchestration-only mode");
-    assert!(build_root_orchestration_context_block(&disabled).is_none());
+    assert!(build_root_orchestration_context_block(&disabled, false).is_none());
     disabled.set_root_orchestration_prompt_enabled(true);
-    let prompt_only = build_root_orchestration_context_block(&disabled).unwrap();
+    let prompt_only = build_root_orchestration_context_block(&disabled, true).unwrap();
     assert!(!prompt_only.content.contains("Ultra Root thinking mode"));
     assert!(prompt_only.content.contains(ROOT_PLANNING_GUIDANCE));
+}
+
+#[cfg(test)]
+#[test]
+fn selected_root_allocation_keeps_the_worker_and_ultra_contracts() {
+    let mut root = Session::new("selected", "model");
+    root.set_root_orchestration_prompt_enabled(true);
+    let selected = build_root_orchestration_context_block(&root, true).unwrap();
+    let worker = build_root_orchestration_context_block(&root, false).unwrap();
+    assert_eq!(selected.stability, ContextBlockStability::SessionStable);
+    assert_eq!(selected.content.len(), 948);
+    assert!(selected.content.contains(STANDARD_ROOT_ALLOCATION));
+    assert_eq!(
+        worker.content,
+        selected
+            .content
+            .replace(STANDARD_ROOT_ALLOCATION, ROOT_ORCHESTRATION_INTRO)
+    );
+    root.set_root_orchestration_only(true).unwrap();
+    let ultra = build_root_orchestration_context_block(&root, false).unwrap();
+    assert!(ultra.content.contains(ROOT_ORCHESTRATION_INTRO));
+    assert!(!ultra.content.contains(STANDARD_ROOT_ALLOCATION));
 }
 
 #[cfg(test)]
@@ -439,14 +481,14 @@ fn project_manager_never_receives_root_delegation_guidance() {
         manager.set_root_orchestration_only(ultra).unwrap();
         manager.set_root_orchestration_prompt_enabled(true);
         assert!(
-            build_root_orchestration_context_block(&manager).is_none(),
+            build_root_orchestration_context_block(&manager, false).is_none(),
             "Project Manager must work directly, ultra={ultra}"
         );
     }
     // A non-Manager Root in the same position still receives its contract.
     let mut ordinary = Session::new("ordinary", "model");
     ordinary.set_root_orchestration_prompt_enabled(true);
-    assert!(build_root_orchestration_context_block(&ordinary).is_some());
+    assert!(build_root_orchestration_context_block(&ordinary, true).is_some());
 }
 
 #[cfg(test)]
@@ -461,7 +503,7 @@ fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_ch
         supervisor.set_root_orchestration_only(ultra).unwrap();
         let restored: Session =
             serde_json::from_value(serde_json::to_value(&supervisor).unwrap()).unwrap();
-        let block = build_root_orchestration_context_block(&restored)
+        let block = build_root_orchestration_context_block(&restored, false)
             .expect("trusted Supervisor always receives its delegation contract");
         assert_eq!(block.stability, ContextBlockStability::SessionStable);
         assert!(block.content.starts_with(PERSONAL_BOT_GUIDANCE));
@@ -531,11 +573,11 @@ fn supervisor_delegation_first_guidance_is_identity_derived_and_survives_mode_ch
         assert!(!block.content.contains("dedicated Read/Grep/Glob"));
         assert!(!block.content.contains("owner must explicitly attach"));
         let child = Session::new_child_of("child", &restored, "model", "worker");
-        assert!(build_root_orchestration_context_block(&child).is_none());
+        assert!(build_root_orchestration_context_block(&child, false).is_none());
     }
     let mut ordinary = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
     ordinary.metadata.insert("role".into(), "supervisor".into());
-    assert!(build_root_orchestration_context_block(&ordinary).is_none());
+    assert!(build_root_orchestration_context_block(&ordinary, true).is_none());
 }
 
 #[cfg(test)]
@@ -1446,7 +1488,7 @@ fn supervisor_task_routing_policy_keeps_children_auxiliary_and_scope_explicit() 
     };
     for ultra in [false, true] {
         supervisor.set_root_orchestration_only(ultra).unwrap();
-        let guidance = build_root_orchestration_context_block(&supervisor)
+        let guidance = build_root_orchestration_context_block(&supervisor, false)
             .unwrap()
             .content;
         for concept in [
@@ -1493,6 +1535,6 @@ fn supervisor_task_routing_policy_keeps_children_auxiliary_and_scope_explicit() 
                 < guidance.find("auxiliary planning").unwrap()
         );
         let child = Session::new_child_of("policy-child", &supervisor, "model", "Child");
-        assert!(build_root_orchestration_context_block(&child).is_none());
+        assert!(build_root_orchestration_context_block(&child, false).is_none());
     }
 }
