@@ -1060,6 +1060,64 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
 }
 
 #[test]
+fn selected_root_splits_expensive_checks_only_when_an_independent_route_exists() {
+    use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+    let now = chrono::Utc::now();
+    let mut root = Session::new("root", "test");
+    root.set_root_orchestration_prompt_enabled(true);
+    let mut tasks = ["private_a", "join", "private_b"].map(|id| TaskItem {
+        id: id.into(),
+        ..Default::default()
+    });
+    tasks[1].depends_on = vec![tasks[0].id.clone(), tasks[2].id.clone()];
+    root.set_task_list(TaskList {
+        session_id: root.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "private".into(),
+        items: tasks.to_vec(),
+    });
+    let mut cfg = config(2);
+    let mut tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
+    tools[1].function.parameters["properties"]["message"] = json!({"type":"string"});
+    let hint = |s: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        team_advisory(s, cfg, &tools, wire, CapabilityLoadingMode::StickyFallback)
+    };
+    let mut schedule = Default::default();
+    cfg.team_recheck = reconsider_team(&root, &mut schedule, &[]);
+    let note = hint(&root, &cfg, &tools).unwrap();
+    assert!(note.contains("many reads") && note.contains("unassigned #1"));
+    assert!(note.contains("Do #3 in parallel.") && !note.contains("#2"));
+    assert!(note.contains("separate inputs") && !note.contains("private"));
+    assert!(note.contains("authorized") && note.contains("capacity") && note.len() <= 256);
+    assert!(reconsider_team(&root, &mut schedule, &[]).is_none());
+
+    let mut targeted = tools.clone();
+    targeted[1].function.parameters["required"] = json!(["target"]);
+    assert!(!hint(&root, &cfg, &targeted)
+        .unwrap_or_default()
+        .contains("many reads"));
+    cfg.run_budget.max_subagents = Some(0);
+    assert!(!hint(&root, &cfg, &tools)
+        .unwrap_or_default()
+        .contains("many reads"));
+    cfg.run_budget.max_subagents = None;
+    root.set_root_orchestration_only(true).unwrap();
+    assert!(!hint(&root, &cfg, &tools).unwrap().contains("many reads"));
+    root.set_root_orchestration_only(false).unwrap();
+
+    root.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::InProgress;
+    assert!(hint(&root, &cfg, &tools).is_none());
+    cfg.team_recheck = reconsider_team(&root, &mut Default::default(), &[]);
+    let running = hint(&root, &cfg, &tools).unwrap();
+    assert!(running.contains("many reads") && running.contains("unassigned #3"));
+    assert!(running.contains("Keep #1 with its owner.") && !running.contains("#2"));
+    root.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Completed;
+    cfg.team_recheck = reconsider_team(&root, &mut Default::default(), &[]);
+    assert!(!hint(&root, &cfg, &tools).unwrap().contains("many reads"));
+}
+
+#[test]
 fn successful_reads_do_not_prove_a_plan_has_no_remaining_work() {
     use bamboo_agent_core::{FunctionCall, Message, ToolCall};
     use bamboo_domain::{TaskItem, TaskList};

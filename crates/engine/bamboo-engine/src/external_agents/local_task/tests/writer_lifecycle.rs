@@ -105,7 +105,7 @@ async fn idle_shutdown_releases_ticket_writer_and_closed_late_binding_cannot_res
         .await
         .expect("idle shutdown completes")
         .unwrap();
-    assert!(harness.runner.closed.load(Ordering::Acquire));
+    assert!(harness.runner.closed.is_cancelled());
     // A late scope publisher still holding its own legitimate handle must not
     // reattach that handle to a runtime whose shutdown already succeeded.
     harness.runner.set_ticket_service(Some(service.clone()));
@@ -206,7 +206,7 @@ async fn unknown_unstarted_stop_keeps_the_unique_ticket_writer_across_shutdown_r
             .expect("unknown-stop shutdown reports instead of hanging")
             .expect_err("unknown stop must not release the writer or report successful shutdown");
         assert!(error.contains("unconfirmed"), "shutdown {attempt}: {error}");
-        assert!(harness.runner.closed.load(Ordering::Acquire));
+        assert!(harness.runner.closed.is_cancelled());
         assert_lifecycle_writer_still_locked(&root, &binding, &old_writer, &original);
         assert!(lock(&execution.stop).is_none());
         assert_eq!(

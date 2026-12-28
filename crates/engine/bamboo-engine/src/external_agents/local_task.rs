@@ -3,8 +3,8 @@
 //! There is no broker, Worker IPC, or remote fallback in this backend.
 use super::runtime::NativeToolCeilingSource;
 use crate::execution::spawn::{
-    ChildPreparationError, ExternalChildRunner, NativeTaskStartup, SessionInboxRuntimeBinding,
-    SpawnJob,
+    ChildPreparationError, ChildStartupWait, ExternalChildRunner, NativeTaskStartup,
+    SessionInboxRuntimeBinding, SpawnJob,
 };
 use crate::runtime::{Agent, ExecuteRequestBuilder};
 use async_trait::async_trait;
@@ -326,7 +326,7 @@ pub struct LocalTaskChildRunner {
     admission: Arc<Semaphore>,
     root_admissions: Option<RootChildAdmissions>,
     preparations: Arc<Semaphore>,
-    closed: AtomicBool,
+    closed: CancellationToken,
     ceiling: Option<Arc<dyn NativeToolCeilingSource>>,
     permission: Option<Arc<bamboo_tools::permission::PermissionConfig>>,
     remote_roles: Vec<String>,
@@ -510,7 +510,7 @@ impl LocalTaskChildRunner {
                 return Err(io::Error::other("local Child preparation is closed"))
             }
         };
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.is_cancelled() {
             return Err(io::Error::other("local Child runner is shutting down"));
         }
         if !lock(&self.executions).is_empty() {
@@ -566,7 +566,7 @@ impl LocalTaskChildRunner {
                 }
             }),
             preparations: Arc::new(Semaphore::new(MAX_CHILD_PREPARATIONS as usize)),
-            closed: AtomicBool::new(false),
+            closed: CancellationToken::new(),
             ceiling,
             permission,
             approval_registry: None,
@@ -658,7 +658,7 @@ impl LocalTaskChildRunner {
         run_id: &str,
         child_birth: chrono::DateTime<chrono::Utc>,
     ) -> bool {
-        !self.closed.load(Ordering::Acquire)
+        !self.closed.is_cancelled()
             && execution.owner.fence.run_id == run_id
             && execution.owner.created_at == child_birth
             && execution.owner.fence.actor_id == session_id
@@ -776,7 +776,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         run_id: &str,
         child_birth: chrono::DateTime<chrono::Utc>,
     ) -> Option<crate::execution::spawn::NativeTaskLiveness> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.is_cancelled() {
             return None;
         }
         let execution = lock(&self.executions).get(session_id)?.clone();
@@ -836,7 +836,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         let mut bindings = lock(&self.bindings);
         // Serialize this check with the successful drain's cache release. A
         // late scope publisher must not reattach a writer to a closed runner.
-        if service.is_some() && self.closed.load(Ordering::Acquire) {
+        if service.is_some() && self.closed.is_cancelled() {
             return;
         }
         bindings.tickets = service;
@@ -932,12 +932,23 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         run_id: &str,
         cancel: CancellationToken,
     ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, ChildPreparationError> {
+        self.prepare_child_startup(session, run_id, cancel, &mut ChildStartupWait::default())
+            .await
+    }
+
+    async fn prepare_child_startup(
+        &self,
+        session: &Session,
+        run_id: &str,
+        cancel: CancellationToken,
+        wait: &mut ChildStartupWait<'_>,
+    ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, ChildPreparationError> {
         let _preparation = self
             .preparations
             .clone()
             .try_acquire_owned()
             .map_err(|_| "local Child preparation capacity exhausted")?;
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.is_cancelled() {
             return Err("local task backend is shutting down".into());
         }
         // Do not hold a Host slot while queued for a Root. The durable
@@ -973,6 +984,9 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         if lock(&self.executions).contains_key(&session.id) {
             return Err("previous local execution has not been finalized".into());
         }
+        // A completing descendant can still own a Root/Host slot until its
+        // callback returns. Never wait for those permits under the resume lock.
+        wait.enter(&cancel, &self.closed).await?;
         let durable = store
             .load_session(&session.id)
             .await
@@ -986,6 +1000,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         {
             return Err("canonical Child birth or lineage changed".into());
         }
+        wait.observe(&durable);
         if durable
             .metadata
             .get("runtime.local_task.state")
@@ -1292,7 +1307,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         {
             let mut state = lock(&execution.launch);
             if *state != LaunchState::Preparing { return Err(failure("local launch gate is closed")); }
-            if cancel_token.is_cancelled() || self.closed.load(Ordering::Acquire) { return Err(AgentError::Cancelled); }
+            if cancel_token.is_cancelled() || self.closed.is_cancelled() { return Err(AgentError::Cancelled); }
             *state = LaunchState::Running;
         }
         let approval_proxy: Option<Arc<dyn bamboo_tools::ApprovalProxy>> = match (&self.permission, &self.approval_reviewer) {
@@ -1680,7 +1695,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         Ok(())
     }
     async fn shutdown(&self) -> Result<(), String> {
-        self.closed.store(true, Ordering::Release);
+        self.closed.cancel();
         self.admission.close();
         // Preparations take a permit before observing closed. Holding all of
         // them here closes the snapshot race with an already admitted claim
