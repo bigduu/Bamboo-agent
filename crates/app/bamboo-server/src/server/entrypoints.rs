@@ -52,6 +52,11 @@ fn log_running_server(scheme: &str, bind: &str, port: u16, addresses: &[SocketAd
     }
 }
 
+fn server_error(error: std::io::Error) -> String {
+    error!("Server error: {error}");
+    format!("Server error: {error}")
+}
+
 /// Unmatched API paths must never fall through to the SPA index.
 fn is_api_path(path: &str) -> bool {
     path.starts_with("/api/")
@@ -240,18 +245,8 @@ pub async fn run_with_tls(
     crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
     let result = server.await;
 
-    // The server has stopped (actix handles SIGINT/SIGTERM, returning here on an
-    // intended stop). Gracefully stop AppState-owned background tasks — the #47
-    // MCP-proxy reconnect supervisor + MCP servers — instead of leaking them until
-    // process exit. Runs on both the clean and error exit paths. #119.
     app_state_for_shutdown.shutdown().await;
-
-    if let Err(e) = result {
-        error!("Server error: {}", e);
-        return Err(format!("Server error: {e}"));
-    }
-
-    Ok(())
+    result.map_err(server_error)
 }
 
 /// Run the unified server with custom bind address (Docker/production mode)
@@ -584,18 +579,12 @@ async fn serve(
         channel.shutdown().await;
     }
 
-    // Gracefully stop AppState-owned background tasks (the #47 MCP-proxy reconnect
-    // supervisor + MCP servers) once the server stops, instead of leaking them
-    // until process exit. Runs on both the clean and error exit paths. #119.
     // A committed managed handoff has already drained the exact Child owner.
     app_state_for_shutdown
         .finish_shutdown(committed_update.is_some())
         .await;
 
-    if let Err(e) = result {
-        error!("Server error: {}", e);
-        return Err(format!("Server error: {e}"));
-    }
+    result.map_err(server_error)?;
     #[cfg(target_os = "macos")]
     app_state_for_shutdown.browser.ensure_native_shutdown()?;
     if let Some(committed) = committed_update {
