@@ -7164,26 +7164,7 @@ fn migrate_env_vars(
         let had_ciphertext_field = entry.contains_key("value_encrypted");
         let previous_ref = entry.get("credential_ref").cloned();
         let previous_configured = entry.get("configured").cloned();
-        let plaintext = take_nonempty_string(entry, "value")?;
-        let ciphertext = take_nonempty_string(entry, "value_encrypted")?;
-        let value = match (plaintext, ciphertext) {
-            (Some(plaintext), Some(ciphertext)) => {
-                let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                    ConfigStoreError::Validation(
-                        "legacy env credential could not be decrypted".to_string(),
-                    )
-                })?;
-                if plaintext != decrypted {
-                    return Err(ConfigStoreError::Validation(
-                        "legacy env credential fields contain conflicting values".to_string(),
-                    ));
-                }
-                Some(LegacySecret::Plaintext(plaintext))
-            }
-            (Some(plaintext), None) => Some(LegacySecret::Plaintext(plaintext)),
-            (None, Some(ciphertext)) => Some(LegacySecret::Ciphertext(ciphertext)),
-            (None, None) => None,
-        };
+        let value = LegacySecret::take_fields(entry, "value", "value_encrypted", "env")?;
         let reference =
             existing_or_generated_ref(entry.get("credential_ref"), "env", &name, "value")?;
         entry.insert(
@@ -7238,27 +7219,8 @@ fn migrate_notification_credentials(
         let had_ciphertext = config.contains_key(ciphertext_key);
         let previous_ref = config.get("credential_ref").cloned();
         let previous_configured = config.get("configured").cloned();
-        let plaintext = take_nonempty_string(config, plaintext_key)?;
-        let ciphertext = take_nonempty_string(config, ciphertext_key)?;
-        let secret = match (plaintext, ciphertext) {
-            (Some(plaintext), Some(ciphertext)) => {
-                let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                    ConfigStoreError::Validation(
-                        "legacy notification credential could not be decrypted".to_string(),
-                    )
-                })?;
-                if plaintext != decrypted {
-                    return Err(ConfigStoreError::Validation(
-                        "legacy notification credential fields contain conflicting values"
-                            .to_string(),
-                    ));
-                }
-                Some(LegacySecret::Plaintext(plaintext))
-            }
-            (Some(plaintext), None) => Some(LegacySecret::Plaintext(plaintext)),
-            (None, Some(ciphertext)) => Some(LegacySecret::Ciphertext(ciphertext)),
-            (None, None) => None,
-        };
+        let secret =
+            LegacySecret::take_fields(config, plaintext_key, ciphertext_key, "notification")?;
         let configured = secret.is_some()
             || config
                 .get("configured")
@@ -7643,26 +7605,7 @@ fn plan_broker_document(
         return Ok(None);
     }
 
-    let plaintext = take_nonempty_string(object, "token")?;
-    let ciphertext = take_nonempty_string(object, "token_encrypted")?;
-    let secret = match (plaintext, ciphertext) {
-        (Some(plaintext), Some(ciphertext)) => {
-            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                ConfigStoreError::Validation(
-                    "legacy broker credential could not be decrypted".to_string(),
-                )
-            })?;
-            if plaintext != decrypted {
-                return Err(ConfigStoreError::Validation(
-                    "legacy broker credential fields contain conflicting values".to_string(),
-                ));
-            }
-            Some(LegacySecret::Plaintext(plaintext))
-        }
-        (Some(plaintext), None) => Some(LegacySecret::Plaintext(plaintext)),
-        (None, Some(ciphertext)) => Some(LegacySecret::Ciphertext(ciphertext)),
-        (None, None) => None,
-    };
+    let secret = LegacySecret::take_fields(object, "token", "token_encrypted", "broker")?;
 
     let previous_ref = object.get("credential_ref").cloned();
     let previous_configured = object.get("configured").cloned();
@@ -12568,26 +12511,7 @@ fn broker_backup_candidate(
     let Some(object) = root.as_object_mut() else {
         return Ok((None, None));
     };
-    let plaintext = take_nonempty_string(object, "token")?;
-    let ciphertext = take_nonempty_string(object, "token_encrypted")?;
-    let secret = match (plaintext, ciphertext) {
-        (Some(plaintext), Some(ciphertext)) => {
-            let decrypted = crate::encryption::decrypt(&ciphertext).map_err(|_| {
-                ConfigStoreError::Validation(
-                    "legacy broker backup credential could not be decrypted".to_string(),
-                )
-            })?;
-            if plaintext != decrypted {
-                return Err(ConfigStoreError::Validation(
-                    "legacy broker backup credential fields contain conflicting values".to_string(),
-                ));
-            }
-            Some(LegacySecret::Plaintext(plaintext))
-        }
-        (Some(plaintext), None) => Some(LegacySecret::Plaintext(plaintext)),
-        (None, Some(ciphertext)) => Some(LegacySecret::Ciphertext(ciphertext)),
-        (None, None) => None,
-    };
+    let secret = LegacySecret::take_fields(object, "token", "token_encrypted", "broker backup")?;
     let configured = object
         .get("configured")
         .and_then(Value::as_bool)

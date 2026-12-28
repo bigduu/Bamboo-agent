@@ -122,6 +122,36 @@ impl ExtractedSecret {
 }
 
 impl LegacySecret {
+    /// These four legacy formats report invalid pairs as validation errors.
+    /// Provider, MCP and cluster imports distinguish unavailable key material.
+    pub(super) fn take_fields(
+        object: &mut Map<String, Value>,
+        plaintext_key: &str,
+        ciphertext_key: &str,
+        owner: &str,
+    ) -> ConfigStoreResult<Option<Self>> {
+        let plaintext = take_nonempty_string(object, plaintext_key)?;
+        let ciphertext = take_nonempty_string(object, ciphertext_key)?;
+        match (plaintext, ciphertext) {
+            (Some(plain), Some(encrypted)) => {
+                let decrypted = crate::encryption::decrypt(&encrypted).map_err(|_| {
+                    ConfigStoreError::Validation(format!(
+                        "legacy {owner} credential could not be decrypted"
+                    ))
+                })?;
+                if plain != decrypted {
+                    return Err(ConfigStoreError::Validation(format!(
+                        "legacy {owner} credential fields contain conflicting values"
+                    )));
+                }
+                Ok(Some(Self::Plaintext(plain)))
+            }
+            (Some(value), None) => Ok(Some(Self::Plaintext(value))),
+            (None, Some(value)) => Ok(Some(Self::Ciphertext(value))),
+            (None, None) => Ok(None),
+        }
+    }
+
     fn into_plaintext(self) -> ConfigStoreResult<String> {
         match self {
             Self::Plaintext(value) => Ok(value),
