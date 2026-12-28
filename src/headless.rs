@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub mod acp;
 mod artifacts;
 mod completion;
+mod console;
 mod originals;
 mod prompt;
 mod routing;
@@ -680,8 +681,7 @@ async fn run_session(
     // approver), prompt the operator on the terminal and submit the answer to
     // resume — we do NOT silently bypass. Repeat until the tree finishes with no
     // pending question.
-    let mut streamed_tokens = false;
-    let mut reasoning_progress = ReasoningProgress::default();
+    let mut console = console::Console::default();
 
     'run: loop {
         let mut saw_terminal = false;
@@ -705,31 +705,21 @@ async fn run_session(
                             if let Some(events) = &control.events {
                                 let _ = events.send(event.clone());
                             }
-                            if let Ok(value) = serde_json::to_value(&event) {
-                                match output {
-                                    OutputMode::StreamJson => println!("{value}"),
-                                    OutputMode::Text => print_server_event(&value, &mut streamed_tokens, &mut reasoning_progress),
-                                    OutputMode::Json | OutputMode::Protocol => {}
+                            console.render(output, &event);
+                            match event {
+                                // A question parks only the current execution segment.
+                                AgentEvent::Complete { .. } | AgentEvent::NeedClarification { .. } => saw_terminal = true,
+                                AgentEvent::Cancelled { .. } => {
+                                    saw_terminal = true;
+                                    completion.interrupt(false);
+                                    completion.start_drain(&invocation);
                                 }
-                                match value["type"].as_str().unwrap_or("") {
-                                    // `need_clarification` also ends this segment: the
-                                    // runner is now parked on a pending question.
-                                    "complete" | "need_clarification" => saw_terminal = true,
-                                    "cancelled" => {
-                                        saw_terminal = true;
-                                        completion.interrupt(false);
-                                        completion.start_drain(&invocation);
-                                    }
-                                    "error" => {
-                                        saw_terminal = true;
-                                        completion.start_drain(&invocation);
-                                        completion.error = Some(value["message"]
-                                            .as_str()
-                                            .unwrap_or("agent errored")
-                                            .to_string());
-                                    }
-                                    _ => {}
+                                AgentEvent::Error { message } => {
+                                    saw_terminal = true;
+                                    completion.start_drain(&invocation);
+                                    completion.error = Some(message);
                                 }
+                                _ => {}
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -881,7 +871,7 @@ async fn run_session(
         terminal.reply = final_reply;
     } else {
         println!();
-        if !streamed_tokens {
+        if !console.streamed_tokens {
             if let Some(reply) = &final_reply {
                 println!("{reply}");
             }
@@ -961,57 +951,6 @@ impl ReasoningProgress {
             eprintln!("[thinking: {} chars]", self.chars);
             self.last_update = Some(now);
         }
-    }
-}
-
-/// Pretty-print one server event (typed `AgentEvent`, serialized form).
-/// Child (sub-agent) streams are shown indented under a `│` gutter.
-fn print_server_event(
-    value: &serde_json::Value,
-    streamed_tokens: &mut bool,
-    reasoning_progress: &mut ReasoningProgress,
-) {
-    use std::io::Write;
-    match value["type"].as_str().unwrap_or("") {
-        "token" => {
-            *streamed_tokens = true;
-            print!("{}", value["content"].as_str().unwrap_or(""));
-            let _ = std::io::stdout().flush();
-        }
-        "reasoning_token" => reasoning_progress.observe(value["content"].as_str().unwrap_or("")),
-        "tool_start" => eprintln!("\n⚙ {}", value["tool_name"].as_str().unwrap_or("tool")),
-        "tool_complete" => eprintln!("✔ tool done"),
-        "tool_error" => eprintln!("✘ tool error: {}", value["error"].as_str().unwrap_or("")),
-        "sub_agent_started" => {
-            eprintln!(
-                "\n┌ actor {} started",
-                value["child_session_id"].as_str().unwrap_or("?")
-            );
-        }
-        "sub_agent_completed" => {
-            eprintln!(
-                "└ actor {} {}",
-                value["child_session_id"].as_str().unwrap_or("?"),
-                value["status"].as_str().unwrap_or("done")
-            );
-        }
-        "sub_agent_event" => {
-            // Nested child event: surface its tokens/tools with a gutter.
-            let inner = &value["event"];
-            match inner["type"].as_str().unwrap_or("") {
-                "token" => {
-                    print!("{}", inner["content"].as_str().unwrap_or(""));
-                    let _ = std::io::stdout().flush();
-                }
-                "tool_start" => {
-                    eprintln!("\n│ ⚙ {}", inner["tool_name"].as_str().unwrap_or("tool"))
-                }
-                "tool_complete" => eprintln!("│ ✔ tool done"),
-                _ => {}
-            }
-        }
-        "error" => eprintln!("\n✘ {}", value["message"].as_str().unwrap_or("")),
-        _ => {}
     }
 }
 
