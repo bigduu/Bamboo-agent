@@ -184,12 +184,12 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
     assert_eq!(root.model_context_state, expected.model_context_state);
     assert_eq!(root.messages, expected.messages);
     let wire = llm.requested_messages.lock().unwrap();
-    let markers = wire
-        .iter()
-        .filter(|row| row.content.contains(MARKER))
-        .count();
-    assert!(markers <= 1);
-    if markers == 1 {
+    let mut notes = wire.iter().filter(|row| row.content.contains(MARKER));
+    if let Some(note) = notes.next() {
+        assert!(notes.next().is_none());
+        assert!(note.content.contains("saves time or context"));
+        assert!(note.content.contains("If authorized"));
+        assert!(note.content.contains("discovery and verification"));
         let original = wire
             .iter()
             .position(|row| row.id == input.id.as_str())
@@ -205,8 +205,10 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
                 .count(),
             1
         );
+        true
+    } else {
+        false
     }
-    markers == 1
 }
 
 #[tokio::test]

@@ -416,6 +416,13 @@ check the evidence already delivered by members before repeating their reads. It
 still check missing or conflicting evidence and perform required verification.
 A member's report alone never authorizes a change of scope.
 
+For independent investigations that require many reads of separate inputs,
+the Root can assign one check to a suitable member while doing another itself.
+For example, one can trace a server request through its handlers while the
+other reviews regression tests. Quick checks can stay local. A plan with
+parallel steps is an opportunity to reconsider the cost of delegation.
+It neither starts a member nor changes existing assignments.
+
 For a subproject that justifies a second level, tell the default Worker
 exactly what it may delegate in the chat `message`. For example, "Check the
 implementation yourself. Within the same read-only scope and five-minute
@@ -612,6 +619,8 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 [English](#use-agent-team-across-batches)
 
 适合把工作分成互不依赖且可单独验收的部分。比如两名成员各查一个地区的账单，主会话核对口径并汇总。只有一份短文件、第二步依赖第一步，或多人需要同时改同一段代码时，主会话直接做通常更简单。
+
+在普通主会话开启委派提示后，如果两项调查各自需要多次读取不同材料，主会话可以派一名合适的成员检查回归测试，自己同时追踪服务端请求。规划中的并行步骤提供了一次权衡分工成本的机会，不会自动启动成员或改变已有分工。
 
 ##### 首批约定分工
 
