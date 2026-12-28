@@ -383,6 +383,7 @@ pub struct ConfigWatcherRuntime {
 }
 
 mod credential_edit;
+mod mcp_write;
 mod watcher;
 use credential_edit::CredentialEdit;
 
@@ -3028,22 +3029,13 @@ impl AppState {
             return Err(ConfigSectionMutationError::Store(error));
         }
         if result.is_err() {
-            record_application_failure(
+            return Err(mcp_write::initialization_failed(
                 &self.config_application,
-                ConfigConsumer::McpRuntime,
-                ConfigApplyError::McpInitializationFailed,
-            );
-            let message =
-                "MCP runtime initialization failed; retaining last-known-good runtime".to_string();
-            publish_section_failure(
                 &self.mcp_config_live_health,
                 &self.account_sink,
-                "mcp",
-                SectionStatus::Degraded,
-                message.clone(),
+                false,
             )
-            .await;
-            return Err(ConfigSectionMutationError::Runtime(message));
+            .await);
         }
         let revision = revision.expect("successful MCP reconcile commits a revision");
         record_application_success(
@@ -3077,137 +3069,15 @@ impl AppState {
             return self.put_mcp_section(expected_revision, candidate).await;
         }
 
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let account_sink = self.account_sink.clone();
-        let mcp_manager = self.mcp_manager.clone();
-        let mcp_config_live_health = self.mcp_config_live_health.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            ensure_provider_mcp_migration_ready(&app_data_dir)
-                .map_err(ConfigSectionMutationError::Store)?;
-            let facade = config_facade.as_ref().ok_or_else(|| {
-                ConfigSectionMutationError::Invalid(
-                    "MCP settings require the modular configuration facade".to_string(),
-                )
-            })?;
-            let current = config.read().await.clone();
-            let mut runtime_candidate = candidate;
-            materialize_mcp_touched_replacements(&mut runtime_candidate, &credential_intents)
-                .map_err(ConfigSectionMutationError::Invalid)?;
-            retain_mcp_credentials(&current.mcp, &mut runtime_candidate, &credential_intents);
-            validate_mcp_config(&runtime_candidate).map_err(ConfigSectionMutationError::Invalid)?;
-
-            let mut transaction_error = None;
-            let mut commit_events = Vec::new();
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = facade.clone();
-            let mut durable_candidate = current;
-            durable_candidate.mcp = runtime_candidate.clone();
-            let mut inputs = capture_application_inputs(
-                &config_application,
-                &durable_candidate,
-                config_facade.as_deref(),
-            );
-            let result = mcp_manager
-                .reconcile_from_config_transactional_after(&runtime_candidate, || async {
-                    let mut live_config = config.write().await;
-                    let commit = tokio::task::spawn_blocking(move || {
-                        let commit =
-                            bamboo_config::persist_mcp_credential_transaction_at_revision_with_adoption(
-                            &transaction_dir,
-                            &mut durable_candidate,
-                            &credential_intents,
-                            expected_revision,
-                            commit_facade.as_ref(),
-                        )?;
-                        Ok::<_, ConfigStoreError>((durable_candidate, commit))
-                    })
-                    .await;
-                    match commit {
-                        Ok(Ok((mut committed, commit))) => {
-                            let installed =
-                                match install_credential_section_commit(commit, &mut committed, &config_application, SectionId::Mcp) {
-                                    Ok(installed) => installed,
-                                    Err(error) => {
-                                        transaction_error =
-                                            Some(ConfigSectionMutationError::Store(error));
-                                        return Err(bamboo_mcp::McpError::InvalidConfig(
-                                            "MCP settings process adoption failed".to_string(),
-                                        ));
-                                    }
-                                };
-                            inputs.bind_committed_credentials(&committed, installed.metadata.credential_health.revision, Some(facade.as_ref()));
-                            inputs.set_revision(SectionId::Mcp, installed.section.revision);
-                            *live_config = committed;
-                            commit_events = installed.events;
-                            Ok(())
-                        }
-                        Ok(Err(error)) => {
-                            transaction_error = Some(ConfigSectionMutationError::Store(error));
-                            Err(bamboo_mcp::McpError::InvalidConfig(
-                                "MCP settings durable transaction failed".to_string(),
-                            ))
-                        }
-                        Err(error) => {
-                            transaction_error = Some(ConfigSectionMutationError::Runtime(format!(
-                                "MCP settings transaction task failed: {error}"
-                            )));
-                            Err(bamboo_mcp::McpError::InvalidConfig(
-                                "MCP settings durable transaction failed".to_string(),
-                            ))
-                        }
-                    }
-                })
-                .await;
-            if let Some(error) = transaction_error {
-                return Err(error);
-            }
-            if result.is_err() {
-                record_application_failure(
-                    &config_application,
-                    ConfigConsumer::McpRuntime,
-                    ConfigApplyError::McpInitializationFailed,
-                );
-                let message =
-                    "MCP runtime initialization failed; retaining last-known-good runtime"
-                        .to_string();
-                publish_section_failure(
-                    &mcp_config_live_health,
-                    &account_sink,
-                    "mcp",
-                    SectionStatus::Degraded,
-                    message.clone(),
-                )
-                .await;
-                return Err(ConfigSectionMutationError::Runtime(message));
-            }
-
-            record_application_success(
-                &config_application,
-                ConfigConsumer::McpRuntime,
-                inputs,
-                None,
-            );
-            publish_exact_facade_events(&account_sink, &commit_events)
-                .await
-                .map_err(|error| ConfigSectionMutationError::Runtime(error.to_string()))?;
-            let snapshot = facade.registry().mcp.snapshot();
-            set_live_health_revision(
-                &mcp_config_live_health,
-                snapshot.revision,
-                Some((snapshot.source_path.clone(), SectionSourceKind::File)),
-            );
-            Ok(snapshot.revision)
-        });
-        transaction.await.map_err(|error| {
-            ConfigSectionMutationError::Runtime(format!(
-                "MCP settings transaction task failed: {error}"
-            ))
-        })?
+        // Once started, this task owns both the durable edit and publication.
+        let editor = McpEditor::from(self);
+        tokio::spawn(editor.write_section(
+            expected_revision,
+            candidate,
+            mcp_write::McpWrite::Settings(credential_intents),
+        ))
+        .await
+        .map_err(mcp_write::settings_task_error)?
     }
 
     pub(crate) async fn update_legacy_mcp_config<F>(
@@ -3326,7 +3196,7 @@ impl McpEditor {
         // Apply the caller's mutation against the exact lock-time live
         // generation. Cancellation while either guard is pending is pre-commit.
         let io = self.config_io_lock.clone().lock_owned().await;
-        let (mut candidate_config, expected_revision, credential_intents) = {
+        let (candidate_config, expected_revision, credential_intents, facade) = {
             ensure_provider_mcp_migration_ready(&self.app_data_dir)
                 .map_err(map_exact_credential_store_error)?;
             let facade = self.config_facade.as_ref().ok_or_else(|| {
@@ -3344,19 +3214,22 @@ impl McpEditor {
             let expected_revision = facade.registry().mcp.snapshot().revision;
             let mut candidate_config = current;
             candidate_config.mcp = candidate;
-            (candidate_config, expected_revision, credential_intents)
+            (
+                candidate_config,
+                expected_revision,
+                credential_intents,
+                facade.clone(),
+            )
         };
 
         let config = self.config.clone();
         let app_data_dir = self.app_data_dir.clone();
-        let config_facade = self.config_facade.clone();
         let config_application = self.config_application.clone();
         let account_sink = self.account_sink.clone();
         let mcp_manager = self.mcp_manager.clone();
         let mcp_config_live_health = self.mcp_config_live_health.clone();
         let transaction = tokio::spawn(async move {
             let _io = io;
-            let facade = config_facade.expect("validated modular configuration facade");
             let runtime_candidate = candidate_config.mcp.clone();
             let force_replacements = force_restart.into_iter().collect();
             let durable_document =
@@ -3371,13 +3244,9 @@ impl McpEditor {
             let mut commit_events = Vec::new();
             let mut published_config = None;
             let mut committed_mcp_revision = None;
-            let commit_dir = app_data_dir.clone();
-            let commit_facade = facade.clone();
-            let mut diagnostic_candidate = candidate_config.clone();
-            diagnostic_candidate.mcp = runtime_candidate.clone();
             let mut inputs = capture_application_inputs(
                 &config_application,
-                &diagnostic_candidate,
+                &candidate_config,
                 Some(facade.as_ref()),
             );
             let result = mcp_manager
@@ -3389,84 +3258,78 @@ impl McpEditor {
                         // closes the only cancellation window between disk and
                         // process state.
                         let mut live_config = config.write().await;
-                        if credential_transaction {
-                            let commit = tokio::task::spawn_blocking(move || {
-                                let commit = bamboo_config::persist_mcp_credential_transaction_at_revision_with_adoption(
-                                    &commit_dir,
-                                    &mut candidate_config,
-                                    &credential_intents,
-                                    expected_revision,
-                                    commit_facade.as_ref(),
-                                )?;
-                                Ok::<_, ConfigStoreError>((candidate_config, commit))
-                            })
-                            .await;
-                            match commit {
-                                Ok(Ok((mut committed, commit))) => {
-                                    #[cfg(test)]
-                                    run_credential_after_commit_before_live_test_hook(
-                                        &app_data_dir,
-                                        SectionId::Mcp,
-                                    );
-                                    match install_credential_section_commit(commit, &mut committed, &config_application, SectionId::Mcp) {
-                                        Ok(installed) => {
-                                            inputs.bind_committed_credentials(&committed, installed.metadata.credential_health.revision, Some(facade.as_ref()));
-                                            committed_mcp_revision = Some(installed.section.revision);
-                                    *live_config = committed.clone();
-                                            commit_events = installed.events;
-                                            published_config = Some(committed);
-                                        }
-                                        Err(error) => {
-                                            transaction_error =
-                                                Some(map_exact_credential_store_error(error));
-                                            return Err(bamboo_mcp::McpError::InvalidConfig(
-                                                "MCP process adoption failed".to_string(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                Ok(Err(error)) => {
-                                    transaction_error =
-                                        Some(map_exact_credential_store_error(error));
-                                    return Err(bamboo_mcp::McpError::InvalidConfig(
-                                        "MCP durable transaction failed".to_string(),
-                                    ));
-                                }
-                                Err(error) => {
-                                    transaction_error = Some(AppError::InternalError(
-                                        anyhow::anyhow!(
-                                            "MCP credential transaction task failed: {error}"
-                                        ),
-                                    ));
-                                    return Err(bamboo_mcp::McpError::InvalidConfig(
-                                        "MCP durable transaction failed".to_string(),
-                                    ));
-                                }
-                            }
+                        let mut reject = |error, message: &str| {
+                            transaction_error = Some(error);
+                            bamboo_mcp::McpError::InvalidConfig(message.to_owned())
+                        };
+                        let published = if credential_transaction {
+                            let (mut committed, commit) = mcp_write::persist_settings(
+                                app_data_dir.clone(),
+                                candidate_config,
+                                credential_intents,
+                                expected_revision,
+                                facade.clone(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                reject(
+                                    AppError::InternalError(anyhow::anyhow!(
+                                        "MCP credential transaction task failed: {error}"
+                                    )),
+                                    "MCP durable transaction failed",
+                                )
+                            })?
+                            .map_err(|error| {
+                                reject(
+                                    map_exact_credential_store_error(error),
+                                    "MCP durable transaction failed",
+                                )
+                            })?;
+                            #[cfg(test)]
+                            run_credential_after_commit_before_live_test_hook(
+                                &app_data_dir,
+                                SectionId::Mcp,
+                            );
+                            let installed = install_credential_section_commit(
+                                commit,
+                                &mut committed,
+                                &config_application,
+                                SectionId::Mcp,
+                            )
+                            .map_err(|error| {
+                                reject(
+                                    map_exact_credential_store_error(error),
+                                    "MCP process adoption failed",
+                                )
+                            })?;
+                            inputs.bind_committed_credentials(
+                                &committed,
+                                installed.metadata.credential_health.revision,
+                                Some(&facade),
+                            );
+                            committed_mcp_revision = Some(installed.section.revision);
+                            commit_events = installed.events;
+                            committed
                         } else {
                             if metadata_changed {
-                                match facade
+                                let event = facade
                                     .registry()
                                     .mcp
                                     .commit(expected_revision, McpSection(durable_document))
-                                {
-                                    Ok(event) => {
-                                        committed_mcp_revision = Some(config_section_event_revision(&event));
-                                        commit_events.push(event);
-                                    }
-                                    Err(error) => {
-                                        transaction_error =
-                                            Some(map_exact_credential_store_error(error));
-                                        return Err(bamboo_mcp::McpError::InvalidConfig(
-                                            "MCP durable commit failed".to_string(),
-                                        ));
-                                    }
-                                }
+                                    .map_err(|error| {
+                                        reject(
+                                            map_exact_credential_store_error(error),
+                                            "MCP durable commit failed",
+                                        )
+                                    })?;
+                                committed_mcp_revision =
+                                    Some(config_section_event_revision(&event));
+                                commit_events.push(event);
                             }
-                            candidate_config.mcp = runtime_candidate.clone();
-                            *live_config = candidate_config.clone();
-                            published_config = Some(candidate_config);
-                        }
+                            candidate_config
+                        };
+                        *live_config = published.clone();
+                        published_config = Some(published);
                         Ok(())
                     },
                 )
@@ -3529,106 +3392,13 @@ impl AppState {
         &self,
         expected_revision: u64,
     ) -> Result<u64, ConfigSectionMutationError> {
-        let _io = self.config_io_lock.lock().await;
-        let config_application = self.config_application.clone();
-        ensure_provider_mcp_migration_ready(&self.app_data_dir)
-            .map_err(ConfigSectionMutationError::Store)?;
-        let facade = self.config_facade.as_ref().ok_or_else(|| {
-            ConfigSectionMutationError::Invalid(
-                "MCP reset requires the modular configuration facade".to_string(),
+        McpEditor::from(self)
+            .write_section(
+                expected_revision,
+                McpConfig::default(),
+                mcp_write::McpWrite::Reset,
             )
-        })?;
-        let candidate_mcp = McpConfig::default();
-        let mut candidate_config = self.config.read().await.clone();
-        candidate_config.mcp = candidate_mcp.clone();
-        let mut inputs = capture_application_inputs(
-            &config_application,
-            &candidate_config,
-            self.config_facade.as_deref(),
-        );
-        let mut committed = false;
-        let mut commit_events = Vec::new();
-        let mut store_error = None;
-        let data_dir = self.app_data_dir.clone();
-        let result = self
-            .mcp_manager
-            .reconcile_from_config_transactional_after(&candidate_mcp, || async {
-                let mut live_config = self.config.write().await;
-                match bamboo_config::persist_mcp_reset_credential_transaction_at_revision_with_adoption(
-                    &data_dir,
-                    &mut candidate_config,
-                    expected_revision,
-                    facade.as_ref(),
-                ) {
-                    Ok(commit) => {
-                        match install_credential_section_commit(commit, &mut candidate_config, &config_application, SectionId::Mcp) {
-                            Ok(installed) => {
-                                inputs.bind_committed_credentials(&candidate_config, installed.metadata.credential_health.revision, Some(facade.as_ref()));
-                                inputs.set_revision(SectionId::Mcp, installed.section.revision);
-                                *live_config = candidate_config.clone();
-                                commit_events = installed.events;
-                                committed = true;
-                            }
-                            Err(error) => {
-                                store_error = Some(error);
-                                return Err(bamboo_mcp::McpError::InvalidConfig(
-                                    "MCP reset process adoption failed".to_string(),
-                                ));
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(error) => {
-                        store_error = Some(error);
-                        Err(bamboo_mcp::McpError::InvalidConfig(
-                            "MCP reset durable commit failed".to_string(),
-                        ))
-                    }
-                }
-            })
-            .await;
-        if let Some(error) = store_error {
-            return Err(ConfigSectionMutationError::Store(error));
-        }
-        if result.is_err() || !committed {
-            record_application_failure(
-                &config_application,
-                ConfigConsumer::McpRuntime,
-                ConfigApplyError::McpInitializationFailed,
-            );
-            let message =
-                "MCP reset runtime initialization failed; retaining last-known-good runtime"
-                    .to_string();
-            publish_section_failure(
-                &self.mcp_config_live_health,
-                &self.account_sink,
-                "mcp",
-                SectionStatus::Degraded,
-                message.clone(),
-            )
-            .await;
-            return Err(ConfigSectionMutationError::Runtime(message));
-        }
-        let revision = facade.registry().mcp.snapshot().revision;
-        record_application_success(
-            &config_application,
-            ConfigConsumer::McpRuntime,
-            inputs,
-            None,
-        );
-        publish_exact_facade_events(&self.account_sink, &commit_events)
             .await
-            .map_err(|error| ConfigSectionMutationError::Runtime(error.to_string()))?;
-        publish_section_success(
-            &self.mcp_config_live_health,
-            &self.account_sink,
-            "mcp",
-            self.app_data_dir.join("mcp.json"),
-            section_is_unhealthy(&self.mcp_config_live_health),
-            Some(revision),
-        )
-        .await;
-        Ok(revision)
     }
 
     /// Reset a credential-backed non-provider section using the typed section
