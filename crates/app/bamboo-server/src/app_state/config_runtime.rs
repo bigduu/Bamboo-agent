@@ -1313,7 +1313,6 @@ impl ConfigWatcherRuntime {
                 if mcp_watched {
                     if let Some(facade) = config_facade.as_ref() {
                         wait_for_section_file_settle(&data_dir, SectionId::Mcp).await;
-                        let startup_root_mcp = synthetic_root_events.contains_key(&SectionId::Mcp);
                         let synthetic = synthetic_root_events.remove(&SectionId::Mcp);
                         let reloaded = synthetic
                             .is_none()
@@ -1369,24 +1368,33 @@ impl ConfigWatcherRuntime {
                                         )
                                         .await;
                                     } else {
-                                        let next_mcp = materialized.config.mcp.clone();
                                         let mut candidate = config.read().await.clone();
-                                        candidate.mcp = next_mcp.clone();
+                                        candidate.mcp = materialized.config.mcp.clone();
                                         let inputs = capture_application_inputs(
                                             &config_application,
                                             &candidate,
                                             config_facade.as_deref(),
                                         );
-                                        let publish_config = config.clone();
-                                        match mcp_manager
-                                            .reconcile_from_config_transactional_after(
-                                                &materialized.config.mcp,
-                                                || async move {
-                                                    publish_config.write().await.mcp = next_mcp;
-                                                    Ok(())
-                                                },
-                                            )
-                                            .await
+                                        // Older hosts journaled a failed startup as ConfigInvalid.
+                                        // Its unchanged sidecar is restored through Recovered, not
+                                        // the ordinary forced startup event. Never relax a pending
+                                        // root transaction or a subsequently edited revision.
+                                        let recovering_at_startup = matches!(
+                                            &event,
+                                            ConfigSectionEvent::Recovered { revision, .. }
+                                                if changes.initial_mcp_revision == Some(*revision)
+                                        );
+                                        let restoring_mcp = (forced_initial_mcp
+                                            || recovering_at_startup)
+                                            && !pending_root_publications
+                                                .contains_key(&SectionId::Mcp);
+                                        match apply_watched_mcp(
+                                            &mcp_manager,
+                                            &config,
+                                            &materialized.config.mcp,
+                                            restoring_mcp,
+                                        )
+                                        .await
                                         {
                                             Ok(()) => {
                                                 let recovered =
@@ -1400,9 +1408,7 @@ impl ConfigWatcherRuntime {
                                                     Some((SectionId::Mcp, revision)),
                                                 );
                                                 if forced_initial_mcp
-                                                    && !startup_root_mcp
-                                                    && !pending_root_publications
-                                                        .contains_key(&SectionId::Mcp)
+                                                    && restoring_mcp
                                                     && snapshot.status == SectionStatus::Healthy
                                                 {
                                                     // Startup reconciliation makes the
@@ -1528,17 +1534,16 @@ impl ConfigWatcherRuntime {
                                     // a different fingerprint and remains visible.
                                     self_write_marker.mark_self_write(mcp_store.path());
                                 }
-                                let next_mcp = candidate.config.mcp.clone();
-                                let publish_config = config.clone();
-                                match mcp_manager
-                                    .reconcile_from_config_transactional_after(
-                                        &candidate.config.mcp,
-                                        || async move {
-                                            publish_config.write().await.mcp = next_mcp;
-                                            Ok(())
-                                        },
-                                    )
-                                    .await
+                                let restoring_mcp = force_initial_mcp
+                                    && candidate.revision == current_revision
+                                    && !candidate.normalized_external_revision;
+                                match apply_watched_mcp(
+                                    &mcp_manager,
+                                    &config,
+                                    &candidate.config.mcp,
+                                    restoring_mcp,
+                                )
+                                .await
                                 {
                                     Ok(()) => {
                                         let recovered = section_is_unhealthy(&apply_mcp_health);
@@ -2701,6 +2706,27 @@ struct ProviderCandidate {
     revision: u64,
     normalized_external_revision: bool,
     unchanged: bool,
+}
+
+/// Only the untouched startup revision is already authoritative. Later file
+/// edits and pending root publications still require strict staging.
+async fn apply_watched_mcp(
+    manager: &McpServerManager,
+    config: &tokio::sync::RwLock<Config>,
+    desired: &McpConfig,
+    startup: bool,
+) -> bamboo_mcp::Result<()> {
+    let publish = || async {
+        config.write().await.mcp = desired.clone();
+        Ok(())
+    };
+    if startup {
+        manager.initialize_from_config_after(desired, publish).await
+    } else {
+        manager
+            .reconcile_from_config_transactional_after(desired, publish)
+            .await
+    }
 }
 
 async fn load_and_validate_mcp_candidate(
@@ -4301,10 +4327,7 @@ impl McpEditor {
                     reload_outcome = "rejected",
                     "legacy MCP runtime staging failed before durable commit"
                 );
-                let message =
-                    "MCP runtime initialization failed before commit; retaining last-known-good generation"
-                        .to_string();
-                return Err(AppError::InternalError(anyhow::anyhow!(message)));
+                return Err(AppError::McpInitializationFailed);
             }
 
             // Runtime/tool-index publication is complete when transactional
@@ -9759,7 +9782,7 @@ for line in sys.stdin:
             })
             .await
             .expect_err("runtime staging must fail before the MCP durable boundary");
-        assert!(matches!(error, AppError::InternalError(_)));
+        assert!(matches!(error, AppError::McpInitializationFailed));
         assert_eq!(
             error.to_string(),
             "Internal server error: MCP runtime initialization failed before commit; retaining last-known-good generation"
@@ -12631,6 +12654,105 @@ for line in sys.stdin:
             state.config.read().await.mcp.servers[0].id,
             "startup-sidecar"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_isolates_offline_peer_and_preserves_strict_editor_transactions() {
+        use bamboo_mcp::ServerStatus;
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x49; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = disabled_mcp_config("offline");
+        config.servers[0].enabled = true;
+        let TransportConfig::Stdio(transport) = &mut config.servers[0].transport else {
+            unreachable!()
+        };
+        transport.command = "non-existent-stdio-4392".into();
+        config
+            .servers
+            .extend(working_stdio_mcp_config(dir.path(), "working", None).servers);
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, mcp_document_bytes(1, &config)).unwrap();
+
+        // Simulate the journal left by an older host after a failed cold start.
+        let (mut journal, _) =
+            bamboo_engine::events::journal::EventJournal::open(dir.path().join("events")).unwrap();
+        journal
+            .append(&bamboo_engine::events::ChangeEvent {
+                seq: 1,
+                ts: Utc::now(),
+                session_id: None,
+                event: AgentEvent::ConfigInvalid {
+                    section: "mcp".into(),
+                    revision: 0,
+                },
+            })
+            .unwrap();
+        drop(journal);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        set_initial_mcp_apply_test_hook(
+            dir.path(),
+            || {},
+            move || {
+                let _ = tx.send(());
+            },
+        );
+        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let history =
+            bamboo_engine::events::journal::read_since(state.account_sink.events_dir(), 1).unwrap();
+        let active_revision = state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .mcp
+            .snapshot()
+            .revision;
+        assert!(history.iter().any(|entry| matches!(&entry.event,
+            AgentEvent::ConfigRecovered { section, revision }
+                if section == "mcp" && *revision == active_revision
+        )));
+        let manager = &state.mcp_manager;
+        assert_eq!(
+            manager.get_server_info("offline").unwrap().status,
+            ServerStatus::Error
+        );
+        assert_eq!(
+            manager.get_server_info("working").unwrap().status,
+            ServerStatus::Ready
+        );
+        let editor = McpEditor::from(&state);
+        let before = std::fs::read(&path).unwrap();
+        editor.connect("working").await.unwrap();
+        let error = editor.connect("offline").await.unwrap_err();
+        assert!(matches!(error, AppError::McpInitializationFailed));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            manager.get_server_info("working").unwrap().status,
+            ServerStatus::Ready
+        );
+        editor
+            .update(BTreeSet::new(), |mcp| {
+                mcp.servers
+                    .iter_mut()
+                    .find(|server| server.id == "working")
+                    .unwrap()
+                    .enabled = false;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(!manager.is_server_running("working"));
+        editor.connect("working").await.unwrap();
+        assert!(manager.is_server_running("working"));
+        assert_eq!(
+            manager.get_server_info("offline").unwrap().status,
+            ServerStatus::Error
+        );
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]

@@ -116,28 +116,6 @@ impl SessionActiveWorkflow {
     }
 }
 
-/// Deserialize an explicitly-present nullable Project id while preserving the
-/// distinction between an absent field (`None`, no-op) and JSON `null`
-/// (`Some(None)`, explicit unassign).
-fn deserialize_project_reassignment<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
-}
-
-/// Preserve explicit JSON null for PATCH fields where presence matters.
-fn deserialize_present_json_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde_json::Value::deserialize(deserializer).map(Some)
-}
-
 #[derive(Debug, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -697,7 +675,7 @@ pub struct PatchSessionRequest {
     pub pinned: Option<bool>,
     /// Explicit Project reassignment: absent = no-op, string = validate+assign,
     /// JSON null = unassign. Empty strings are rejected.
-    #[serde(default, deserialize_with = "deserialize_project_reassignment")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub project_id: Option<Option<String>>,
     /// Immediately switch the session's persisted execution workspace.
     ///
@@ -715,7 +693,7 @@ pub struct PatchSessionRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub clear_reasoning_effort: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub thinking_mode: Option<serde_json::Value>,
     #[serde(default)]
     pub gold_config: Option<serde_json::Value>,
@@ -732,7 +710,7 @@ pub struct PatchSessionRequest {
     pub expected_supervisor_dispatch_inheritance: Option<bool>,
     // Preserve key presence to reject malformed category-only requests.
     // Keep it after the legacy fields so sequence input retains its positions.
-    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub category: Option<serde_json::Value>,
 }
 
@@ -927,63 +905,25 @@ mod tests {
 
     #[test]
     fn test_create_session_response_serialization() {
-        let summary = SessionSummary {
-            execution_compatibility: None,
-            resume_interrupted: None,
-            live_model_selection: None,
-            chat_transport: None,
-            id: "test-id".to_string(),
-            project_id: Some("project-1".parse().unwrap()),
-            category: Some("Support".into()),
-            bypass_permissions: false,
-            permission_mode: bamboo_domain::SessionPermissionMode::Default,
-            supervisor_dispatch_inherits_permission_mode: None,
-            supervisor_permission_etag: None,
-            placement: local_placement(),
-            kind: bamboo_agent_core::SessionKind::Root,
-            title: "Test".to_string(),
-            title_version: 0,
-            title_generated: true,
-            pinned: false,
-            parent_session_id: None,
-            root_session_id: "root-id".to_string(),
-            spawn_depth: 0,
-            model: "gpt-4".to_string(),
-            model_ref: None,
-            provider: None,
-            reasoning_effort: Some(ReasoningEffort::Medium),
-            workspace_path: Some("/workspaces/zenith".to_string()),
-            created_by_schedule_id: None,
-            schedule_run_id: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            last_activity_at: Utc::now(),
-            message_count: 0,
-            has_attachments: false,
-            is_running: false,
-            last_run_status: None,
-            last_run_error: None,
-            last_run_diagnostic: None,
-            token_usage: None,
-            worker_origin: None,
-            subagent_type: None,
-            lifecycle: None,
-            resident_name: None,
-            has_pending_question: false,
-            plan_mode: None,
-            active_workflow: None,
-            root_orchestration_only: None,
-            thinking_mode: None,
-            root_mode_transition_epoch: None,
-            root_mode_birth_token: None,
-            root_tool_authority_revision: None,
-            running_child_count: 0,
-            activity: SessionActivity::Idle,
-            wait_for_children: false,
-            wait_for_bash: false,
-            subagent_count: 0,
-            gold_config: None,
-        };
+        let summary = SessionSummary::from_entry(
+            SessionIndexEntry {
+                id: "test-id".to_string(),
+                project_id: Some("project-1".into()),
+                category: Some("Support".into()),
+                kind: bamboo_agent_core::SessionKind::Root,
+                title: "Test".to_string(),
+                title_generated: true,
+                root_session_id: "root-id".to_string(),
+                model: "gpt-4".to_string(),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                workspace_path: Some("/workspaces/zenith".to_string()),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                last_activity_at: Utc::now(),
+                ..Default::default()
+            },
+            false,
+        );
 
         let response = CreateSessionResponse { session: summary };
 
@@ -996,63 +936,29 @@ mod tests {
 
     #[test]
     fn test_get_session_response_serialization() {
-        let summary = SessionSummary {
-            execution_compatibility: None,
-            resume_interrupted: None,
-            live_model_selection: None,
-            chat_transport: None,
-            id: "session-123".to_string(),
-            project_id: Some("project-1".parse().unwrap()),
-            category: None,
-            bypass_permissions: false,
-            permission_mode: bamboo_domain::SessionPermissionMode::Default,
-            supervisor_dispatch_inherits_permission_mode: None,
-            supervisor_permission_etag: None,
-            placement: local_placement(),
-            kind: bamboo_agent_core::SessionKind::Child,
-            title: "My Session".to_string(),
-            title_version: 0,
-            title_generated: true,
-            pinned: true,
-            parent_session_id: Some("parent-id".to_string()),
-            root_session_id: "root-id".to_string(),
-            spawn_depth: 1,
-            model: "gpt-4.1".to_string(),
-            model_ref: None,
-            provider: None,
-            reasoning_effort: None,
-            workspace_path: Some("/workspaces/zenith".to_string()),
-            created_by_schedule_id: None,
-            schedule_run_id: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            last_activity_at: Utc::now(),
-            message_count: 5,
-            has_attachments: true,
-            is_running: false,
-            last_run_status: Some("success".to_string()),
-            last_run_error: None,
-            last_run_diagnostic: None,
-            token_usage: None,
-            worker_origin: None,
-            subagent_type: None,
-            lifecycle: None,
-            resident_name: None,
-            has_pending_question: false,
-            plan_mode: None,
-            active_workflow: None,
-            root_orchestration_only: None,
-            thinking_mode: None,
-            root_mode_transition_epoch: None,
-            root_mode_birth_token: None,
-            root_tool_authority_revision: None,
-            running_child_count: 0,
-            activity: SessionActivity::Idle,
-            wait_for_children: false,
-            wait_for_bash: false,
-            subagent_count: 0,
-            gold_config: None,
-        };
+        let summary = SessionSummary::from_entry(
+            SessionIndexEntry {
+                id: "session-123".to_string(),
+                project_id: Some("project-1".into()),
+                kind: bamboo_agent_core::SessionKind::Child,
+                title: "My Session".to_string(),
+                title_generated: true,
+                pinned: true,
+                parent_session_id: Some("parent-id".to_string()),
+                root_session_id: "root-id".to_string(),
+                spawn_depth: 1,
+                model: "gpt-4.1".to_string(),
+                workspace_path: Some("/workspaces/zenith".to_string()),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                last_activity_at: Utc::now(),
+                message_count: 5,
+                has_attachments: true,
+                last_run_status: Some("success".to_string()),
+                ..Default::default()
+            },
+            false,
+        );
 
         let response = GetSessionResponse { session: summary };
 
