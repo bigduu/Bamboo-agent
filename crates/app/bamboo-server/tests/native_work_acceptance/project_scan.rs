@@ -55,13 +55,35 @@ fn tool_result<'a>(body: &'a Value, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .rev()
-        .take_while(|message| message["role"] != "user")
+        // A runtime context refresh may follow the tool receipt in a user
+        // message. Only a new instruction starts the next fixture turn.
+        .take_while(|message| {
+            message["role"] != "user"
+                || message["content"].as_str().is_some_and(|text| {
+                    text.starts_with("<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\n")
+                        && text.ends_with("<!-- BAMBOO_MODEL_CONTEXT_EVENT_END -->")
+                })
+        })
         .find(|message| {
             message["role"] == "tool"
                 && message["tool_call_id"]
                     .as_str()
                     .is_some_and(|id| id.starts_with(&prefix))
         })
+}
+
+#[actix_web::test]
+async fn fixture_keeps_tool_receipts_across_context_refreshes_only_within_one_turn() {
+    let mut body = json!({"messages":[
+        {"role":"user","content":"First instruction"},
+        {"role":"tool","tool_call_id":"fixture-1","content":"Task updated"},
+        {"role":"user","content":"<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\nsnapshot\n<!-- BAMBOO_MODEL_CONTEXT_EVENT_END -->"}
+    ]});
+    assert!(tool_result(&body, "fixture").is_some());
+    body["messages"].as_array_mut().unwrap().push(json!({
+        "role":"user", "content":"Next instruction"
+    }));
+    assert!(tool_result(&body, "fixture").is_none());
 }
 
 fn scan_request(body: &Value) -> bool {
