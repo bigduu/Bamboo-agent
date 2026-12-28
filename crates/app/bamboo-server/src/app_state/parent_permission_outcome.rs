@@ -7,7 +7,6 @@ use bamboo_domain::{
     SessionProviderMessage, PARENT_REQUEST_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -283,7 +282,7 @@ async fn commit_mode(
         .await
         .map_err(|_| ())?;
     let sessions = writer.repository();
-    let wrote = AtomicBool::new(false);
+    let mut wrote = false;
     let result = sessions
         .persistence()
         .mutate_runtime_session_and_publish(
@@ -303,7 +302,7 @@ async fn commit_mode(
                                 .to_provider_message()
                                 .map_err(|_| ())?,
                         );
-                        wrote.store(resolved_at < typed.deadline, Ordering::Relaxed);
+                        wrote = resolved_at < typed.deadline;
                     }
                     (State::Pending, CommitMode::Expire)
                         if chrono::Utc::now() >= typed.deadline =>
@@ -332,5 +331,5 @@ async fn commit_mode(
         .map_err(|_| ())?
         .ok_or(())?;
     writer.finish().await.map_err(|_| ())?;
-    Ok((state(&result, request)?, wrote.load(Ordering::Relaxed)))
+    Ok((state(&result, request)?, wrote))
 }

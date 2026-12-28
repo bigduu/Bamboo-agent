@@ -3,8 +3,6 @@
 //! The Child resolution is authoritative. Parent terminal and Child wake are
 //! idempotent projections performed after this commit and recoverable at boot.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use bamboo_domain::{
     is_matching_session_message, ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution,
     PendingQuestionSource, Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
@@ -60,7 +58,7 @@ pub(super) async fn expire(
     parent: &Session,
     question: &ParentQuestion,
 ) -> Result<(State, bool), ()> {
-    let wrote = AtomicBool::new(false);
+    let mut wrote = false;
     let saved = sessions
         .persistence()
         .mutate_runtime_session_and_publish(
@@ -77,7 +75,7 @@ pub(super) async fn expire(
                     PARENT_QUESTION_RESOLUTION_KEY.into(),
                     serde_json::to_string(&resolution).map_err(|_| ())?,
                 );
-                wrote.store(true, Ordering::Relaxed);
+                wrote = true;
                 Ok(())
             },
             |saved| {
@@ -91,10 +89,7 @@ pub(super) async fn expire(
         .map_err(|_| ())?
         .map_err(|_| ())?
         .ok_or(())?;
-    Ok((
-        state(parent, &saved, question)?,
-        wrote.load(Ordering::Relaxed),
-    ))
+    Ok((state(parent, &saved, question)?, wrote))
 }
 
 /// Parent or Project authority cannot be loaded. At the fixed deadline the
