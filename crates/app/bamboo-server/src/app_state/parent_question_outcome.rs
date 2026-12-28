@@ -8,6 +8,8 @@ use bamboo_domain::{
     PendingQuestionSource, Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
 };
 
+use super::persistence::{mutate_existing_session, publish_saved_session};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum State {
     Pending,
@@ -42,10 +44,7 @@ pub(super) async fn answer(
     question.validate_answer(text).map_err(|_| ())?;
     let (saved, wrote) = store
         .answer_parent_question_with_root_writer(question, text, root_owner, |saved| {
-            sessions.cache().insert(
-                saved.id.clone(),
-                std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-            );
+            publish_saved_session(sessions, saved)
         })
         .await
         .map_err(|_| ())?
@@ -59,36 +58,21 @@ pub(super) async fn expire(
     question: &ParentQuestion,
 ) -> Result<(State, bool), ()> {
     let mut wrote = false;
-    let saved = sessions
-        .persistence()
-        .mutate_runtime_session_and_publish(
-            &question.child.session_id,
-            || None,
-            |child| {
-                match state(parent, child, question)? {
-                    State::Terminal(_) => return Ok::<_, ()>(()),
-                    State::Pending => {}
-                }
-                let resolution =
-                    ParentQuestionResolution::expired(question, chrono::Utc::now()).ok_or(())?;
-                child.metadata.insert(
-                    PARENT_QUESTION_RESOLUTION_KEY.into(),
-                    serde_json::to_string(&resolution).map_err(|_| ())?,
-                );
-                wrote = true;
-                Ok(())
-            },
-            |saved| {
-                sessions.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                );
-            },
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-        .ok_or(())?;
+    let saved = mutate_existing_session(sessions, &question.child.session_id, |child| {
+        match state(parent, child, question)? {
+            State::Terminal(_) => return Ok(()),
+            State::Pending => {}
+        }
+        let resolution =
+            ParentQuestionResolution::expired(question, chrono::Utc::now()).ok_or(())?;
+        child.metadata.insert(
+            PARENT_QUESTION_RESOLUTION_KEY.into(),
+            serde_json::to_string(&resolution).map_err(|_| ())?,
+        );
+        wrote = true;
+        Ok(())
+    })
+    .await?;
     Ok((state(parent, &saved, question)?, wrote))
 }
 
@@ -130,70 +114,55 @@ async fn block_at_deadline(
     preserve_answer: bool,
     marker_key: &str,
 ) -> Result<(), ()> {
-    sessions
-        .persistence()
-        .mutate_runtime_session_and_publish(
-            &question.child.session_id,
-            || None,
-            |child| {
-                if chrono::Utc::now() < question.deadline {
-                    return Err(());
-                }
-                let terminal = ParentQuestionResolution::from_orphan_child(child, &question.id);
-                if terminal
-                    .as_ref()
-                    .is_some_and(|resolution| resolution.request != *question)
-                    || terminal.is_none()
-                        && ParentQuestion::for_orphan_pending(child).as_ref() != Some(question)
-                {
-                    return Err(());
-                }
-                // Another process may have won the answer CAS after the
-                // reconciler's read. Its pending flag is still the outbox
-                // obligation for parent terminal and Child wake delivery.
-                if !preserve_answer
-                    && terminal.as_ref().is_some_and(|resolution| {
-                        matches!(resolution.outcome, ParentQuestionOutcome::Answer { .. })
-                    })
-                {
-                    return Err(());
-                }
-                let pending = child.pending_question.as_ref().ok_or(())?;
-                if pending.source != PendingQuestionSource::DirectParent
-                    || pending.tool_call_id != question.tool_call_id
-                {
-                    return Err(());
-                }
-                if terminal.is_none() {
-                    let expired =
-                        ParentQuestionResolution::expired(question, chrono::Utc::now()).ok_or(())?;
-                    child.metadata.insert(
-                        PARENT_QUESTION_RESOLUTION_KEY.into(),
-                        serde_json::to_string(&expired).map_err(|_| ())?,
-                    );
-                }
-                child.clear_pending_question();
-                child.metadata.remove("clarification_resume_pending");
-                child.metadata.insert(
-                    "runtime.suspend_reason".into(),
-                    "blocked_needs_input".into(),
-                );
-                child
-                    .metadata
-                    .insert(marker_key.into(), question.id.to_string());
-                Ok::<_, ()>(())
-            },
-            |saved| {
-                sessions.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                );
-            },
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-        .ok_or(())?;
+    mutate_existing_session(sessions, &question.child.session_id, |child| {
+        if chrono::Utc::now() < question.deadline {
+            return Err(());
+        }
+        let terminal = ParentQuestionResolution::from_orphan_child(child, &question.id);
+        if terminal
+            .as_ref()
+            .is_some_and(|resolution| resolution.request != *question)
+            || terminal.is_none()
+                && ParentQuestion::for_orphan_pending(child).as_ref() != Some(question)
+        {
+            return Err(());
+        }
+        // Another process may have won the answer CAS after the
+        // reconciler's read. Its pending flag is still the outbox
+        // obligation for parent terminal and Child wake delivery.
+        if !preserve_answer
+            && terminal.as_ref().is_some_and(|resolution| {
+                matches!(resolution.outcome, ParentQuestionOutcome::Answer { .. })
+            })
+        {
+            return Err(());
+        }
+        let pending = child.pending_question.as_ref().ok_or(())?;
+        if pending.source != PendingQuestionSource::DirectParent
+            || pending.tool_call_id != question.tool_call_id
+        {
+            return Err(());
+        }
+        if terminal.is_none() {
+            let expired =
+                ParentQuestionResolution::expired(question, chrono::Utc::now()).ok_or(())?;
+            child.metadata.insert(
+                PARENT_QUESTION_RESOLUTION_KEY.into(),
+                serde_json::to_string(&expired).map_err(|_| ())?,
+            );
+        }
+        child.clear_pending_question();
+        child.metadata.remove("clarification_resume_pending");
+        child.metadata.insert(
+            "runtime.suspend_reason".into(),
+            "blocked_needs_input".into(),
+        );
+        child
+            .metadata
+            .insert(marker_key.into(), question.id.to_string());
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -255,28 +224,13 @@ pub(super) async fn append_terminal(
         .await
         .map_err(|_| ())?;
     let sessions = writer.repository();
-    sessions
-        .persistence()
-        .mutate_runtime_session_and_publish(
-            &resolution.request.parent.session_id,
-            || None,
-            |parent| {
-                if !terminal_recorded(parent, resolution)? {
-                    parent.add_message(terminal.to_provider_message().map_err(|_| ())?);
-                }
-                Ok::<_, ()>(())
-            },
-            |saved| {
-                sessions.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                );
-            },
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-        .ok_or(())?;
+    mutate_existing_session(sessions, &resolution.request.parent.session_id, |parent| {
+        if !terminal_recorded(parent, resolution)? {
+            parent.add_message(terminal.to_provider_message().map_err(|_| ())?);
+        }
+        Ok(())
+    })
+    .await?;
     writer.finish().await.map_err(|_| ())?;
     Ok(())
 }
@@ -312,66 +266,51 @@ async fn finish(
     resolution: &ParentQuestionResolution,
     answered: bool,
 ) -> Result<(), ()> {
-    sessions
-        .persistence()
-        .mutate_runtime_session_and_publish(
-            &resolution.request.child.session_id,
-            || None,
-            |child| {
-                if ParentQuestionResolution::from_child(parent, child, &resolution.request.id)
-                    != Some(resolution.clone())
-                {
-                    return Err(());
-                }
-                let Some(pending) = child.pending_question.as_ref() else {
-                    let expected = if answered {
-                        child
-                            .metadata
-                            .get("clarification_resume_pending")
-                            .map(String::as_str)
-                            == Some("true")
-                    } else {
-                        child
-                            .metadata
-                            .get("runtime.suspend_reason")
-                            .map(String::as_str)
-                            == Some("blocked_needs_input")
-                    };
-                    return expected.then_some(()).ok_or(());
-                };
-                if pending.source != PendingQuestionSource::DirectParent
-                    || pending.tool_call_id != resolution.request.tool_call_id
-                {
-                    return Err(());
-                }
-                child.clear_pending_question();
-                if answered {
-                    child.metadata.remove("runtime.suspend_reason");
-                    child
-                        .metadata
-                        .insert("clarification_resume_pending".into(), "true".into());
-                    child.metadata.insert(
-                        "execute.startup_handoff_at".into(),
-                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    );
-                } else {
-                    child.metadata.insert(
-                        "runtime.suspend_reason".into(),
-                        "blocked_needs_input".into(),
-                    );
-                }
-                Ok::<_, ()>(())
-            },
-            |saved| {
-                sessions.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                );
-            },
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-        .ok_or(())?;
+    mutate_existing_session(sessions, &resolution.request.child.session_id, |child| {
+        if ParentQuestionResolution::from_child(parent, child, &resolution.request.id)
+            != Some(resolution.clone())
+        {
+            return Err(());
+        }
+        let Some(pending) = child.pending_question.as_ref() else {
+            let expected = if answered {
+                child
+                    .metadata
+                    .get("clarification_resume_pending")
+                    .map(String::as_str)
+                    == Some("true")
+            } else {
+                child
+                    .metadata
+                    .get("runtime.suspend_reason")
+                    .map(String::as_str)
+                    == Some("blocked_needs_input")
+            };
+            return expected.then_some(()).ok_or(());
+        };
+        if pending.source != PendingQuestionSource::DirectParent
+            || pending.tool_call_id != resolution.request.tool_call_id
+        {
+            return Err(());
+        }
+        child.clear_pending_question();
+        if answered {
+            child.metadata.remove("runtime.suspend_reason");
+            child
+                .metadata
+                .insert("clarification_resume_pending".into(), "true".into());
+            child.metadata.insert(
+                "execute.startup_handoff_at".into(),
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            );
+        } else {
+            child.metadata.insert(
+                "runtime.suspend_reason".into(),
+                "blocked_needs_input".into(),
+            );
+        }
+        Ok(())
+    })
+    .await?;
     Ok(())
 }

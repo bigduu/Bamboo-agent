@@ -1,4 +1,36 @@
-use super::*;
+use std::sync::Arc;
+
+use bamboo_domain::Session;
+use bamboo_engine::{SessionRepository, SessionSnapshot};
+
+use super::AppState;
+
+pub(super) fn publish_saved_session(sessions: &SessionRepository, saved: &Session) {
+    sessions.cache().insert(
+        saved.id.clone(),
+        Arc::new(SessionSnapshot::new(saved.clone())),
+    );
+}
+
+/// Parent outcomes require a durable record. Never fall back to a cached
+/// session, and publish the saved snapshot under the same session lock.
+pub(super) async fn mutate_existing_session(
+    sessions: &SessionRepository,
+    session_id: &str,
+    mutate: impl FnOnce(&mut Session) -> Result<(), ()> + Send,
+) -> Result<Session, ()> {
+    sessions
+        .persistence()
+        .mutate_runtime_session_and_publish(
+            session_id,
+            || None,
+            mutate,
+            |saved| publish_saved_session(sessions, saved),
+        )
+        .await
+        .map_err(|_| ())??
+        .ok_or(())
+}
 
 impl AppState {
     /// Save a complete session to persistent storage.

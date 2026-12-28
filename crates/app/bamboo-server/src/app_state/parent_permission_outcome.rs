@@ -8,6 +8,8 @@ use bamboo_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::persistence::mutate_existing_session;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
     Missing,
@@ -271,53 +273,35 @@ async fn commit_mode(
         .map_err(|_| ())?;
     let sessions = writer.repository();
     let mut wrote = false;
-    let result = sessions
-        .persistence()
-        .mutate_runtime_session_and_publish(
-            &request.target_session_id,
-            || None,
-            |parent| {
-                let current = state(parent, request)?;
-                match (current, mode) {
-                    (State::Missing, CommitMode::Initialize) => {
-                        parent.add_message(request.to_provider_message().map_err(|_| ())?)
-                    }
-                    (State::Pending, CommitMode::Resolve(value)) => {
-                        let resolved_at = chrono::Utc::now();
-                        parent.add_message(
-                            terminal(request, value, resolved_at)
-                                .ok_or(())?
-                                .to_provider_message()
-                                .map_err(|_| ())?,
-                        );
-                        wrote = resolved_at < typed.deadline;
-                    }
-                    (State::Pending, CommitMode::Expire)
-                        if chrono::Utc::now() >= typed.deadline =>
-                    {
-                        parent.add_message(
-                            terminal(request, false, chrono::Utc::now())
-                                .ok_or(())?
-                                .to_provider_message()
-                                .map_err(|_| ())?,
-                        )
-                    }
-                    (State::Missing, _) => return Err(()),
-                    _ => {}
-                }
-                Ok::<_, ()>(())
-            },
-            |saved| {
-                sessions.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
+    let result = mutate_existing_session(sessions, &request.target_session_id, |parent| {
+        let current = state(parent, request)?;
+        match (current, mode) {
+            (State::Missing, CommitMode::Initialize) => {
+                parent.add_message(request.to_provider_message().map_err(|_| ())?)
+            }
+            (State::Pending, CommitMode::Resolve(value)) => {
+                let resolved_at = chrono::Utc::now();
+                parent.add_message(
+                    terminal(request, value, resolved_at)
+                        .ok_or(())?
+                        .to_provider_message()
+                        .map_err(|_| ())?,
                 );
-            },
-        )
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-        .ok_or(())?;
+                wrote = resolved_at < typed.deadline;
+            }
+            (State::Pending, CommitMode::Expire) if chrono::Utc::now() >= typed.deadline => parent
+                .add_message(
+                    terminal(request, false, chrono::Utc::now())
+                        .ok_or(())?
+                        .to_provider_message()
+                        .map_err(|_| ())?,
+                ),
+            (State::Missing, _) => return Err(()),
+            _ => {}
+        }
+        Ok(())
+    })
+    .await?;
     writer.finish().await.map_err(|_| ())?;
     Ok((state(&result, request)?, wrote))
 }
