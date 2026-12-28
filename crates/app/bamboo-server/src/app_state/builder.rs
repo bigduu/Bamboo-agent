@@ -4,7 +4,7 @@ use super::init::{
     init_mcp_manager, init_metrics_service, init_schedule_store, init_skill_manager,
     init_storage_with_root_child_budget, load_permission_checker, spawn_session_map_cleanup_task,
 };
-use super::tools::{with_tool, BaseTools, RootTools};
+use super::tools::{with_tools, BaseTools, RootTools};
 use super::*;
 use crate::handlers::agent::plugin::HeadlessDiscovery;
 use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
@@ -41,6 +41,15 @@ enum HostStartup {
 }
 
 impl HostStartup {
+    async fn start(
+        self,
+        home: PathBuf,
+        discovery: Option<&mut HeadlessDiscovery>,
+    ) -> Result<AppState, AppError> {
+        let memory = default_app_state_memory_store(&home)?;
+        AppState::new_with_memory_store_and_startup(home, memory, self, discovery).await
+    }
+
     fn start_inbox_reconciler(self) -> bool {
         match self {
             Self::Normal | Self::ManagedUpdate => true,
@@ -66,33 +75,18 @@ impl HostStartup {
 
 fn default_app_state_memory_store(
     bamboo_home_dir: &std::path::Path,
-) -> Result<bamboo_memory::memory_store::MemoryStore, AppError> {
+) -> Result<MemoryStore, AppError> {
     #[cfg(test)]
-    {
-        let root = bamboo_home_dir.join("jiandu");
-        tracing::info!(
-            target: "bamboo.memory",
-            mode = "test-isolated",
-            root = %root.display(),
-            "selected Jiandu data root"
-        );
-        Ok(bamboo_memory::memory_store::MemoryStore::new(root))
-    }
+    let (mode, root) = ("test-isolated", bamboo_home_dir.join("jiandu"));
     #[cfg(not(test))]
-    {
+    let (mode, root) = {
         let _ = bamboo_home_dir;
         let selection = resolve_jiandu_data_root(std::env::var_os(BAMBOO_JIANDU_DATA_DIR_ENV))
             .map_err(|message| AppError::InternalError(anyhow::anyhow!(message)))?;
-        let mode = selection.mode();
-        let root = selection.into_path();
-        tracing::info!(
-            target: "bamboo.memory",
-            mode,
-            root = %root.display(),
-            "selected Jiandu data root"
-        );
-        Ok(bamboo_memory::memory_store::MemoryStore::new(root))
-    }
+        (selection.mode(), selection.into_path())
+    };
+    tracing::info!(target: "bamboo.memory", mode, root = %root.display(), "selected Jiandu data root");
+    Ok(MemoryStore::new(root))
 }
 
 async fn reconcile_startup_metrics(
@@ -136,7 +130,7 @@ struct HostInputs {
     registry: BootRegistry,
     config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
     tool_event_publisher: Arc<dyn ToolEventPublisher>,
-    memory_store: bamboo_memory::memory_store::MemoryStore,
+    memory_store: MemoryStore,
     startup: HostStartup,
 }
 
@@ -157,7 +151,7 @@ impl HostInputs {
         bamboo_home_dir: PathBuf,
         config: Config,
         provider: Arc<dyn LLMProvider>,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
+        memory_store: MemoryStore,
         startup: HostStartup,
     ) -> Self {
         Self {
@@ -274,8 +268,7 @@ impl AppState {
     /// }
     /// ```
     pub async fn new(bamboo_home_dir: PathBuf) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_memory_store(bamboo_home_dir, memory_store).await
+        HostStartup::Normal.start(bamboo_home_dir, None).await
     }
 
     /// Only the owner of a one-shot CLI may overlap read-only npm discovery
@@ -283,34 +276,24 @@ impl AppState {
     pub async fn new_for_headless(
         bamboo_home_dir: PathBuf,
     ) -> Result<(Self, HeadlessDiscovery), AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
         let mut discovery = HeadlessDiscovery::default();
-        let state = Self::new_with_memory_store_and_startup(
-            bamboo_home_dir,
-            memory_store,
-            HostStartup::Normal,
-            Some(&mut discovery),
-        )
-        .await?;
+        let state = HostStartup::Normal
+            .start(bamboo_home_dir, Some(&mut discovery))
+            .await?;
         Ok((state, discovery))
     }
 
     pub(crate) async fn new_for_managed_update(bamboo_home_dir: PathBuf) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_memory_store_and_startup(
-            bamboo_home_dir,
-            memory_store,
-            HostStartup::ManagedUpdate,
-            None,
-        )
-        .await
+        HostStartup::ManagedUpdate
+            .start(bamboo_home_dir, None)
+            .await
     }
 
     /// Create a server state with one explicit Jiandu store shared by the tool,
     /// prompt, Dream, gardener, metrics, and maintenance paths.
     pub async fn new_with_memory_store(
         bamboo_home_dir: PathBuf,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
+        memory_store: MemoryStore,
     ) -> Result<Self, AppError> {
         Self::new_with_memory_store_and_startup(
             bamboo_home_dir,
@@ -325,14 +308,7 @@ impl AppState {
     /// profiles. The unit-test process cannot create native storage images.
     #[cfg(test)]
     pub(crate) async fn new_for_browser_pages(bamboo_home_dir: PathBuf) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_memory_store_and_startup(
-            bamboo_home_dir,
-            memory_store,
-            HostStartup::BrowserPages,
-            None,
-        )
-        .await
+        HostStartup::BrowserPages.start(bamboo_home_dir, None).await
     }
 
     /// Isolate the synchronous legacy Inbox consumer from background recovery.
@@ -341,19 +317,14 @@ impl AppState {
     pub(crate) async fn new_for_legacy_queued_ingress_test(
         bamboo_home_dir: PathBuf,
     ) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_memory_store_and_startup(
-            bamboo_home_dir,
-            memory_store,
-            HostStartup::LegacyIngress,
-            None,
-        )
-        .await
+        HostStartup::LegacyIngress
+            .start(bamboo_home_dir, None)
+            .await
     }
 
     async fn new_with_memory_store_and_startup(
         bamboo_home_dir: PathBuf,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
+        memory_store: MemoryStore,
         startup: HostStartup,
         discovery: Option<&mut HeadlessDiscovery>,
     ) -> Result<Self, AppError> {
@@ -502,7 +473,7 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         config: Config,
         provider: Arc<dyn LLMProvider>,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
+        memory_store: MemoryStore,
     ) -> Result<Self, AppError> {
         let provider_name = config.provider.clone();
         let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
@@ -566,7 +537,7 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         config: Config,
         provider: Arc<dyn LLMProvider>,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
+        memory_store: MemoryStore,
     ) -> Result<Self, AppError> {
         HostInputs::injected(
             bamboo_home_dir,
@@ -679,7 +650,7 @@ impl AppState {
         } = ready;
         let HostInputs {
             bamboo_home_dir: data_dir,
-            config,
+            mut config,
             provider,
             registry,
             config_facade,
@@ -710,7 +681,6 @@ impl AppState {
         // Native Children use the same-process Tokio runtime and need no broker.
         // Only existing explicit process/remote configuration enables the legacy
         // mailbox bus; a stale broker.json or fabric directory does not opt in.
-        let mut config = config;
         let embedded_broker = maybe_embed_broker(&mut config, &data_dir).await;
 
         let config = Arc::new(RwLock::new(config));
@@ -763,8 +733,7 @@ impl AppState {
         })
         .await?;
 
-        let agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+        let agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>> = Arc::default();
         let live_retry = Arc::new(super::live_retry::LiveRetryBridge::default());
         // NOTE: the idle-eviction sweep for `agent_runners` is spawned below,
         // once `session_event_senders` also exists, so it can drop both maps'
@@ -791,7 +760,7 @@ impl AppState {
         // Long-lived session event senders map (UI subscriptions + background tasks).
         // Notify needs this channel when building the base tools.
         let session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+            Arc::default();
         let actor_event_hub = Arc::new(super::actor_events::ActorEventHub::default());
 
         // Shared bundle of always-on notification relay deps (see
@@ -924,12 +893,16 @@ impl AppState {
         // The workflow engine executes against the base tool surface. The
         // caller-facing workflow_run tool is overlaid onto the root surface
         // later, preventing a workflow from recursively dispatching itself.
+        let permissions = permission_checker.permission_config();
+        let model_limits = config_facade
+            .as_ref()
+            .map(|facade| facade.registry().model_limits.clone());
         let workflow_runs = crate::workflow::WorkflowRunAccess::new_with_permission_config(
             &data_dir,
             base_tools.clone(),
             skill_manager.clone(),
             session_repo.clone(),
-            permission_checker.permission_config(),
+            permissions.clone(),
         )
         .await
         .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?
@@ -975,11 +948,10 @@ impl AppState {
             .memory_store(memory_store.clone())
             .default_tools(base_tools.clone())
             .project_context_resolver(project_context_resolver.clone());
-        if let Some(facade) = &config_facade {
-            agent_builder =
-                agent_builder.model_limits_section(facade.registry().model_limits.clone());
+        if let Some(limits) = &model_limits {
+            agent_builder = agent_builder.model_limits_section(limits.clone());
         }
-        if let Some(permission_config) = permission_checker.permission_config() {
+        if let Some(permission_config) = permissions.clone() {
             agent_builder = agent_builder.permission_config(permission_config);
         }
         let agent = Arc::new(
@@ -1038,14 +1010,7 @@ impl AppState {
             bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
             super::planned_update::ManagedUpdateRuntime {
-                boot_refusal: super::planned_update::unsupported_host_routes(
-                    &config_snapshot,
-                    false,
-                ),
-                immediate_boot_refusal: super::planned_update::unsupported_host_routes(
-                    &config_snapshot,
-                    true,
-                ),
+                routes: super::planned_update::HostRoutes::capture(&config_snapshot),
                 memory: memory_maintenance_admission.clone(),
                 lifecycle_hooks,
             }
@@ -1067,10 +1032,7 @@ impl AppState {
                 session_messenger.clone(),
                 project_store.clone(),
             )
-            .with_canonical_store(
-                session_store.clone(),
-                permission_checker.permission_config(),
-            )
+            .with_canonical_store(session_store.clone(), permissions.clone())
             .with_shutdown_token(mcp_proxy_shutdown.clone())
             .with_question_coordinator(parent_question_coordinator.clone()),
         );
@@ -1081,7 +1043,7 @@ impl AppState {
             config.clone(),
             Some(approval_registry.clone()),
             Some(parent_approval_reviewer.clone()),
-            permission_checker.permission_config(),
+            permissions.clone(),
             Some(codex_run_tokens.clone()),
             native_tool_ceiling,
         );
@@ -1141,8 +1103,6 @@ impl AppState {
             .set_spawn_scheduler(&spawn_scheduler)
             .await;
 
-        let tools_with_task = base_tools.clone();
-
         let schedule_store = init_schedule_store(&data_dir).await?;
 
         // Bind the ledger's reminder bridge now that the schedule store exists.
@@ -1162,8 +1122,8 @@ impl AppState {
                 schedule_store: schedule_store.clone(),
                 workflow_runs: Some(workflow_runs.clone()),
                 agent: schedule_runtime.agent,
-                tools: tools_with_task.clone(),
-                permission_config: permission_checker.permission_config(),
+                tools: base_tools.clone(),
+                permission_config: permissions,
                 sessions_cache: sessions.clone(),
                 agent_runners: agent_runners.clone(),
                 session_event_senders: session_event_senders.clone(),
@@ -1279,21 +1239,18 @@ impl AppState {
             project_store: project_store.clone(),
             parent_request_replies: parent_approval_reviewer,
         }
-        .build(tools_with_task.clone());
+        .build(base_tools.clone());
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
         let editor = Arc::new(std::sync::OnceLock::new());
         let tools = crate::tools::extensions::overlay(tools, editor.clone(), skill_manager.clone());
         let tools = crate::tools::ticket_tools::overlay(tools, tickets.clone());
-        let workflow_run_tool =
-            Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone()));
-        let tools = with_tool(tools, workflow_run_tool);
-        let tools = with_tool(
+        let tools = with_tools(
             tools,
-            Arc::new(crate::tools::BrowserTool::new(browser.clone())),
-        );
-        let tools = with_tool(
-            tools,
-            Arc::new(crate::tools::BrowserEvalTool::new(browser.clone())),
+            [
+                Arc::new(crate::workflow::WorkflowRunTool::new(workflow_runs.clone())),
+                Arc::new(crate::tools::BrowserTool::new(browser.clone())),
+                Arc::new(crate::tools::BrowserEvalTool::new(browser.clone())),
+            ],
         );
         let paced_loops = Arc::new(super::paced_loop::PacedLoops::new(
             session_store.clone(),
@@ -1302,17 +1259,16 @@ impl AppState {
             session_inbox.clone(),
             child_completion_coordinator.clone(),
         ));
-        let tools = with_tool(
+        let tools = with_tools(
             tools,
-            Arc::new(super::paced_loop::SessionLoopTool::new(Arc::downgrade(
-                &paced_loops,
-            ))),
-        );
-        let tools = with_tool(
-            tools,
-            Arc::new(super::paced_loop::ScheduleLoopWakeupTool::new(
-                Arc::downgrade(&paced_loops),
-            )),
+            [
+                Arc::new(super::paced_loop::SessionLoopTool::new(Arc::downgrade(
+                    &paced_loops,
+                ))),
+                Arc::new(super::paced_loop::ScheduleLoopWakeupTool::new(
+                    Arc::downgrade(&paced_loops),
+                )),
+            ],
         );
 
         child_completion_coordinator
@@ -1320,7 +1276,7 @@ impl AppState {
             .await;
 
         let tool_factory =
-            crate::tools::ToolSurfaceFactory::new(base_tools, tools_with_task, tools);
+            crate::tools::ToolSurfaceFactory::new(base_tools.clone(), base_tools, tools);
 
         let session_repo = make_repository();
 
@@ -1449,9 +1405,7 @@ impl AppState {
             project_store.clone(),
             provider_registry.clone(),
             config_io_lock.clone(),
-            config_facade
-                .as_ref()
-                .map(|facade| facade.registry().model_limits.clone()),
+            model_limits,
         );
         tickets.spawn_ready_worker(mcp_proxy_shutdown.clone());
         // Wire the spawner into the completion coordinator too, so a resumed run
@@ -1600,8 +1554,8 @@ impl AppState {
             model_catalog,
             title_gen_in_flight: Default::default(),
             pairing_codes: Arc::new(dashmap::DashMap::new()),
-            pairing_code_guard: Arc::new(crate::handlers::settings::PairingCodeGuard::default()),
-            root_password_guard: Arc::new(crate::handlers::settings::RootPasswordGuard::default()),
+            pairing_code_guard: Arc::default(),
+            root_password_guard: Arc::default(),
             codex_run_tokens,
             // remote-actor P2a (#181): empty in-memory agent registry.
         };

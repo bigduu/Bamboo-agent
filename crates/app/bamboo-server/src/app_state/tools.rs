@@ -31,7 +31,14 @@ use super::{AgentRunner, ScheduleManager, ScheduleStore};
 
 // Install a single overlay at a time. The outermost tool wins exact-name
 // routing and each layer still delegates permission checks to its base.
-pub(super) fn with_tool(
+pub(super) fn with_tools<const N: usize>(
+    base: Arc<dyn ToolExecutor>,
+    tools: [Arc<dyn bamboo_agent_core::tools::Tool>; N],
+) -> Arc<dyn ToolExecutor> {
+    tools.into_iter().fold(base, with_tool)
+}
+
+fn with_tool(
     base: Arc<dyn ToolExecutor>,
     tool: Arc<dyn bamboo_agent_core::tools::Tool>,
 ) -> Arc<dyn ToolExecutor> {
@@ -184,13 +191,14 @@ impl BaseTools {
             }),
         );
 
-        // compact_context is available to all sessions for manual compression.
-        let compact_tool = Arc::new(crate::tools::CompactContextTool);
-        let with_compact = with_tool(with_skills, compact_tool);
-
-        // archive_context is a distinct summary-free retrieval-window control.
-        let archive_tool = Arc::new(crate::tools::ArchiveContextTool);
-        let with_context_controls = with_tool(with_compact, archive_tool);
+        // Manual compression and summary-free archive control are separate tools.
+        let with_context_controls = with_tools(
+            with_skills,
+            [
+                Arc::new(crate::tools::CompactContextTool),
+                Arc::new(crate::tools::ArchiveContextTool),
+            ],
+        );
 
         // notify is available to all sessions (including headless/scheduled runs
         // with no live subscriber — that's the whole point of proactively
@@ -202,14 +210,14 @@ impl BaseTools {
             self.session_watchers,
             self.config.clone(),
         ));
-        let notify_tool = Arc::new(crate::tools::NotifyTool::new(notify_dispatcher));
-        let with_notify = with_tool(with_context_controls, notify_tool);
-
-        let base = with_tool(
-            with_notify,
-            Arc::new(crate::tools::diagnostics::BambooDiagnosticsTool::new(
-                self.diagnostics,
-            )),
+        let base = with_tools(
+            with_context_controls,
+            [
+                Arc::new(crate::tools::NotifyTool::new(notify_dispatcher)),
+                Arc::new(crate::tools::diagnostics::BambooDiagnosticsTool::new(
+                    self.diagnostics,
+                )),
+            ],
         );
         // One real assembly serves Agent defaults, schedules and the Base supplied
         // to Child execution. LocalChildTools still applies its own immutable
@@ -444,8 +452,10 @@ impl RootTools {
             self.project_store,
             workspace_resolver,
         ));
-        let tools_with_schedule = with_tool(tools_with_sub_agent, schedule_tasks_tool);
-        let tools_with_schedule = with_tool(tools_with_schedule, log_monitor_tool);
+        let tools_with_schedule = with_tools(
+            tools_with_sub_agent,
+            [schedule_tasks_tool, log_monitor_tool],
+        );
 
         // Session discovery and fresh Root creation already belong to the shared
         // Base. The Supervisor control port keeps its separate legacy authority.
