@@ -607,46 +607,31 @@ mod tests {
 
     #[actix_web::test]
     async fn rate_limiter_throttles_with_429_after_burst() {
-        use crate::rate_limit::RateLimit;
-        use actix_web::http::StatusCode;
-        use actix_web::{test, web, App, HttpResponse};
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use actix_web::test;
 
-        // burst=2: the first two requests from an IP pass, the rest are throttled.
         let conf = rate_limiter_config(1, 2, None, false);
         let app = test::init_service(
             App::new()
                 .wrap(RateLimit::new(&conf))
-                .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
+                .route("/", web::get().to(HttpResponse::Ok)),
         )
         .await;
 
-        let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 9999);
-        let (mut saw_ok, mut saw_429) = (false, false);
-        for _ in 0..6 {
-            let req = test::TestRequest::get().uri("/").peer_addr(ip).to_request();
-            match test::call_service(&app, req).await.status() {
-                StatusCode::OK => saw_ok = true,
-                StatusCode::TOO_MANY_REQUESTS => saw_429 = true,
-                other => panic!("unexpected status {other}"),
-            }
+        let client = ([203, 0, 113, 7], 9999).into();
+        let other = ([198, 51, 100, 9], 8888).into();
+        for (peer, expected) in [
+            (client, StatusCode::OK),
+            (client, StatusCode::OK),
+            (client, StatusCode::TOO_MANY_REQUESTS),
+            (other, StatusCode::OK),
+        ] {
+            let req = test::TestRequest::get().peer_addr(peer).to_request();
+            assert_eq!(
+                test::call_service(&app, req).await.status(),
+                expected,
+                "{peer}"
+            );
         }
-        assert!(saw_ok, "requests within the burst must pass");
-        assert!(saw_429, "requests beyond the burst must be 429'd (#13)");
-
-        // A DIFFERENT client IP has its OWN bucket — proving per-IP keying (a
-        // global bucket would 429 this too); guards against a regression to a
-        // global key extractor.
-        let other_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 8888);
-        let req = test::TestRequest::get()
-            .uri("/")
-            .peer_addr(other_ip)
-            .to_request();
-        assert_eq!(
-            test::call_service(&app, req).await.status(),
-            StatusCode::OK,
-            "a different IP gets its own fresh bucket (per-IP, not global)"
-        );
     }
 
     #[actix_web::test]
