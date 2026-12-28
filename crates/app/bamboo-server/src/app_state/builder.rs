@@ -1338,15 +1338,16 @@ impl AppState {
         );
 
         let ledger_store = account_sink.ledger_store(data_dir.clone());
+        let dream = bamboo_engine::auto_dream::AutoDreamContext {
+            session_store: session_store.clone(),
+            storage: storage.clone(),
+            memory: memory_store.clone(),
+            provider: provider_handle.clone(),
+            config: config.clone(),
+            provider_registry: provider_registry.clone(),
+        };
         bamboo_engine::auto_dream::spawn_auto_dream_task_with_notices(
-            bamboo_engine::auto_dream::AutoDreamContext {
-                session_store: session_store.clone(),
-                storage: storage.clone(),
-                memory: memory_store.clone(),
-                provider: provider_handle.clone(),
-                config: config.clone(),
-                provider_registry: provider_registry.clone(),
-            },
+            dream.clone(),
             Some(project_context_resolver.as_ref().clone()),
             memory_maintenance_admission.clone(),
             ledger_store.clone(),
@@ -1357,14 +1358,7 @@ impl AppState {
         // consolidation. No-op cost unless `memory.gardener_enabled` /
         // `memory.dedup_gardener_enabled` is set; an empty prefilter makes zero LLM calls.
         bamboo_engine::gardener::spawn_guarded_gardener_task(
-            bamboo_engine::auto_dream::AutoDreamContext {
-                session_store: session_store.clone(),
-                storage: storage.clone(),
-                memory: memory_store.clone(),
-                provider: provider_handle.clone(),
-                config: config.clone(),
-                provider_registry: provider_registry.clone(),
-            },
+            dream.clone(),
             project_context_resolver.clone(),
             memory_maintenance_admission.clone(),
         );
@@ -1374,14 +1368,7 @@ impl AppState {
         // and no-ops without one. The bridge handle is already bound above.
         bamboo_engine::ledger_gardener::spawn_guarded_ledger_gardener_task_with_ledger(
             bamboo_engine::ledger_gardener::LedgerGardenerContext {
-                dream: bamboo_engine::auto_dream::AutoDreamContext {
-                    session_store: session_store.clone(),
-                    storage: storage.clone(),
-                    memory: memory_store.clone(),
-                    provider: provider_handle.clone(),
-                    config: config.clone(),
-                    provider_registry: provider_registry.clone(),
-                },
+                dream,
                 schedule_bridge: Some(ledger_schedule_bridge.clone()),
             },
             memory_maintenance_admission,
