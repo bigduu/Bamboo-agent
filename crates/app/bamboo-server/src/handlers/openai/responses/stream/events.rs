@@ -23,9 +23,9 @@ pub(super) fn created_event(
     model: String,
     created_at: u64,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
-    ResponsesStreamEvent {
-        event_type: "response.created".to_string(),
-        response: Some(ResponsesCreateResponse {
+    ResponsesStreamEvent::lifecycle(
+        "response.created",
+        ResponsesCreateResponse {
             id: response_id,
             object: "response".to_string(),
             created_at,
@@ -33,9 +33,8 @@ pub(super) fn created_event(
             status: "in_progress".to_string(),
             output: Vec::new(),
             usage: None,
-        }),
-        ..Default::default()
-    }
+        },
+    )
 }
 
 pub(in crate::handlers::openai::responses) fn output_text_delta_event(
@@ -52,11 +51,7 @@ pub(in crate::handlers::openai::responses) fn output_text_delta_event(
 pub(super) fn completed_event(
     response: ResponsesCreateResponse,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
-    ResponsesStreamEvent {
-        event_type: "response.completed".to_string(),
-        response: Some(response),
-        ..Default::default()
-    }
+    ResponsesStreamEvent::lifecycle("response.completed", response)
 }
 
 /// A bare event skeleton for the per-item events below.

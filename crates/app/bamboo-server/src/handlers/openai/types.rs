@@ -224,6 +224,16 @@ pub(super) struct ResponsesStreamEvent<T> {
     pub(super) name: Option<String>,
 }
 
+impl<T> ResponsesStreamEvent<T> {
+    pub(super) fn lifecycle(event_type: &str, response: T) -> Self {
+        Self {
+            event_type: event_type.into(),
+            response: Some(response),
+            ..Self::default()
+        }
+    }
+}
+
 /// Manual impl (not derived) so it doesn't require `T: Default` — event
 /// constructors set only the fields their event type carries. #525.
 impl<T> Default for ResponsesStreamEvent<T> {
