@@ -509,7 +509,7 @@ async fn immediate_update_discards_partial_reply_and_resumes_from_saved_tool_his
     let shutdown = actix_web::rt::spawn(async move {
         let mut committed = None;
         managed
-            .run(server, Some(managed_state.clone()), &mut committed)
+            .run(server, &managed_state, &mut committed)
             .await
             .unwrap();
         managed_state.finish_shutdown(true).await;
@@ -1056,9 +1056,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
     let managed_state = state.clone();
     let managed = actix_web::rt::spawn(async move {
         let mut committed = None;
-        managed
-            .run(server, Some(managed_state), &mut committed)
-            .await
+        managed.run(server, &managed_state, &mut committed).await
     });
     let read_marker = |name: &str| {
         let path = control.path().join(name);

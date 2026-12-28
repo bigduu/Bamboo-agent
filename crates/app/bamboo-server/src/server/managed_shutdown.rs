@@ -1,7 +1,6 @@
 //! Cooperative shutdown for a desktop host's own Bamboo process.
 
 use actix_server::Server;
-use actix_web::web;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io;
@@ -90,26 +89,22 @@ impl ManagedShutdown {
     pub(super) async fn run(
         self,
         server: Server,
-        state: Option<web::Data<AppState>>,
+        state: &AppState,
         committed: &mut Option<ManagedShutdownCommit>,
     ) -> io::Result<()> {
-        if state.is_some() {
-            File::create_new(self.directory.join(UPDATE_CAPABILITY))?;
-            File::create_new(self.directory.join(IMMEDIATE_UPDATE_CAPABILITY))?;
-        }
+        File::create_new(self.directory.join(UPDATE_CAPABILITY))?;
+        File::create_new(self.directory.join(IMMEDIATE_UPDATE_CAPABILITY))?;
         File::create_new(self.directory.join("ready"))?;
         let handle = server.handle();
         tokio::pin!(server);
 
         tokio::select! {
             result = &mut server => result,
-            update = await_shutdown(&self.directory, state.as_ref().map(web::Data::get_ref)) => {
+            update = await_shutdown(&self.directory, state) => {
                 *committed = update;
-                if let Some(state) = &state {
-                    // Only a stop or an irreversible update commit reaches
-                    // this point. A cancelled preparation keeps checks active.
-                    state.personal_followups.stop();
-                }
+                // Only a stop or an irreversible update commit reaches
+                // this point. A cancelled preparation keeps checks active.
+                state.personal_followups.stop();
                 tracing::info!("Managed Bamboo shutdown requested");
                 let ((), result) = tokio::join!(handle.stop(true), server);
                 result
@@ -419,18 +414,8 @@ fn publish_result(directory: &Path, result: &UpdateResult) -> io::Result<()> {
     Ok(())
 }
 
-async fn await_shutdown(
-    directory: &Path,
-    state: Option<&AppState>,
-) -> Option<ManagedShutdownCommit> {
+async fn await_shutdown(directory: &Path, state: &AppState) -> Option<ManagedShutdownCommit> {
     let stop = Arc::<Path>::from(directory.join("stop"));
-    let Some(state) = state else {
-        while !poll_control_files(Some(stop.clone()), None).await.0 {
-            tokio::time::sleep(CONTROL_POLL).await;
-        }
-        return None;
-    };
-
     let mut protocol = UpdateProtocol {
         state,
         phase: UpdatePhase::Idle,
@@ -586,6 +571,11 @@ mod tests {
     async fn stop_marker_allows_a_serving_request_to_finish() {
         let directory = tempfile::tempdir().unwrap();
         let shutdown = ManagedShutdown::new(directory.path().to_path_buf()).unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let state = AppState::new_for_managed_update(profile.path().to_owned())
+            .await
+            .unwrap()
+            .into_http_data();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let entered = Arc::new(Notify::new());
@@ -613,9 +603,10 @@ mod tests {
         .listen(listener)
         .unwrap()
         .run();
+        let managed_state = state.clone();
         let stopping = actix_web::rt::spawn(async move {
             let mut committed = None;
-            shutdown.run(server, None, &mut committed).await
+            shutdown.run(server, &managed_state, &mut committed).await
         });
         let request = actix_web::rt::spawn(async move {
             reqwest::Client::builder()
@@ -653,5 +644,6 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        state.shutdown().await;
     }
 }

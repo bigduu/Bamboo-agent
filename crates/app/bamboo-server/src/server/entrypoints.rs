@@ -601,11 +601,7 @@ async fn run_with_static_options(
     let result = match (shutdown, on_listening) {
         (Some(shutdown), _) => {
             shutdown
-                .run(
-                    server,
-                    Some(app_state_for_shutdown.clone()),
-                    &mut committed_update,
-                )
+                .run(server, &app_state_for_shutdown, &mut committed_update)
                 .await
         }
         (None, Some(notify)) => {
