@@ -952,6 +952,33 @@ impl ProjectContextSource for ProjectStoreContextSource {
 mod tests {
     use super::*;
 
+    #[actix_web::test]
+    async fn workspace_ambiguity_keeps_candidates_while_io_goes_back_to_the_caller() {
+        let candidates = vec![ProjectId::new(), ProjectId::new()];
+        let error = ProjectStoreError::AmbiguousWorkspace(bamboo_domain::WorkspaceAmbiguity {
+            workspace: "/shared".into(),
+            session_project_id: None,
+            candidate_project_ids: candidates.clone(),
+        });
+        let response = ProjectWorkspaceValidationError::Store(error)
+            .into_assignment_response()
+            .unwrap();
+        assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
+        let bytes = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "project_workspace_conflict");
+        assert_eq!(body["session_project_id"], "unassigned");
+        assert_eq!(body["candidate_project_ids"], serde_json::json!(candidates));
+
+        let error = ProjectStoreError::Io(std::io::Error::other("store offline"));
+        assert!(matches!(
+            ProjectWorkspaceValidationError::Store(error).into_assignment_response(),
+            Err(ProjectStoreError::Io(_))
+        ));
+    }
+
     async fn registered_manager() -> (
         tempfile::TempDir,
         ProjectStoreContextSource,

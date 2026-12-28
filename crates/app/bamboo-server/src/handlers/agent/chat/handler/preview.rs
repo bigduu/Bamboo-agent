@@ -397,3 +397,29 @@ impl Chat<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[actix_web::test]
+    async fn workspace_preview_keeps_private_store_diagnostics_out_of_the_response() {
+        let error = bamboo_projects::ProjectStoreError::InvalidPathComponent("private path".into());
+        assert!(error.to_string().contains("private path"));
+        let response = super::workspace_error(error.into());
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "error": {
+                    "type": "api_error",
+                    "message": "Failed to validate workspace Project ownership"
+                }
+            })
+        );
+    }
+}
