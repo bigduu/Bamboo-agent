@@ -10,13 +10,13 @@
 //! adapter. Ordinary built-in Children run as native tasks in the Host and
 //! retain the historical local actor identity for routing.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::placement_scheduler::PlacementScheduler;
+use crate::placement_scheduler::{PendingPoolSlot, PlacementScheduler};
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::tool_start_arguments_for_display;
@@ -546,14 +546,16 @@ impl ScopedPlacementRoute {
     async fn query(&self) -> Result<bamboo_broker::BrokerClient, AgentError> {
         let tls = bamboo_broker::client_config_trusting_cert(&self.ca_cert_file)
             .map_err(|_| remote_broker_unavailable())?;
-        bamboo_broker::BrokerClient::connect_with_tls(
+        let connect = bamboo_broker::BrokerClient::connect_with_tls(
             &self.endpoint,
             self.parent.clone(),
             &self.token,
             Some(tls),
-        )
-        .await
-        .map_err(|_| remote_broker_unavailable())
+        );
+        tokio::time::timeout(Duration::from_secs(30), connect)
+            .await
+            .map_err(|_| remote_broker_unavailable())?
+            .map_err(|_| remote_broker_unavailable())
     }
 }
 
@@ -653,29 +655,35 @@ impl ActivePlacementLease {
         actor_store: Arc<bamboo_storage::SessionStoreV2>,
         route: ScopedPlacementRoute,
         mailbox: String,
-        actor_id: String,
-        run_id: String,
-        project_id: Option<bamboo_domain::ProjectId>,
-        required_tools: BTreeSet<String>,
+        mut request: HostPlacementRequest,
+        pending: Option<PendingPoolSlot>,
         parent_cancel: &CancellationToken,
     ) -> Result<Self, AgentError> {
         let scheduler = PlacementScheduler::new(registry.clone());
-        let mut query = route.query().await?;
-        let observed = query
-            .observe_host_capacity(&mailbox, &route.worker_role)
-            .await
-            .map_err(|_| remote_broker_unavailable())?
-            .ok_or_else(remote_broker_unavailable)?;
-        let host = scheduler
-            .observe_scoped_host(
-                &mut query,
-                &observed.host_ref,
-                &mailbox,
-                &route.worker_role,
-                chrono::Duration::seconds(110),
-            )
-            .await
-            .map_err(|_| remote_broker_unavailable())?;
+        let observe = async {
+            let mut query = route.query().await?;
+            let observed = query
+                .observe_host_capacity(&mailbox, &route.worker_role)
+                .await
+                .map_err(|_| remote_broker_unavailable())?
+                .ok_or_else(remote_broker_unavailable)?;
+            let host = scheduler
+                .observe_scoped_host(
+                    &mut query,
+                    &observed.host_ref,
+                    &mailbox,
+                    &route.worker_role,
+                    chrono::Duration::seconds(110),
+                )
+                .await
+                .map_err(|_| remote_broker_unavailable())?;
+            Ok::<_, AgentError>((observed, host))
+        };
+        let (observed, host) = tokio::select! { biased;
+            _ = parent_cancel.cancelled() => return Err(AgentError::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(30), observe) =>
+                result.map_err(|_| remote_broker_unavailable())??,
+        };
         if host.capabilities.placement_class != bamboo_domain::ActorPlacementClass::Remote
             || host.connection_generation != observed.connection_generation
             || route
@@ -685,31 +693,40 @@ impl ActivePlacementLease {
         {
             return Err(remote_broker_unavailable());
         }
-        let now = chrono::Utc::now();
-        let request = HostPlacementRequest {
-            intent: HostPlacementIntent::PinnedHost {
-                host_ref: host.host_ref.clone(),
-            },
-            actor_id,
-            run_id,
-            project_id: project_id.clone(),
-            trust_zone: route.requirements.trust_zone.clone(),
-            workspace_label: route.requirements.workspace_label.clone(),
-            executor: "bamboo-runtime".into(),
-            required_tools,
-            network_zone: route.requirements.network_zone.clone(),
-            require_network_isolation: route.requirements.require_network_isolation,
-            preferred_host_ref: None,
-            now,
-            lease_expires_at: now + chrono::Duration::seconds(80),
+        let project_id = request.project_id.clone();
+        request.now = chrono::Utc::now();
+        request.lease_expires_at = request.now + chrono::Duration::seconds(80);
+        request.intent = HostPlacementIntent::PinnedHost {
+            host_ref: host.host_ref.clone(),
         };
-        if !request.eligible(&host) {
-            return Err(remote_broker_unavailable());
-        }
-        let lease = scheduler
-            .reserve(request)
-            .await
-            .map_err(|_| remote_broker_unavailable())?;
+        let lease = if let Some(slot) = pending {
+            // The fresh observation must still name the exact reservation. A
+            // reconnect cannot inherit a prior generation's selection.
+            let lease = &slot.reservation().lease;
+            if route.pinned_mailbox.is_some()
+                || slot.reservation().mailbox != mailbox
+                || lease.actor_id != request.actor_id
+                || lease.run_id != request.run_id
+                || lease.host_ref != host.host_ref
+                || lease.connection_generation != host.connection_generation
+                || host.slots.get(&lease.slot) != Some(lease)
+                || !host
+                    .capabilities
+                    .allows_permission_mode(request.effective_permission_mode)
+            {
+                return Err(remote_broker_unavailable());
+            }
+            slot.into_lease()
+        } else {
+            if route.pinned_mailbox.is_none() {
+                return Err(remote_broker_unavailable());
+            }
+            registry
+                .reserve_fenced_slot(request, std::slice::from_ref(&host))
+                .await
+                .map_err(|_| remote_broker_unavailable())?
+                .lease
+        };
         let placement_ref = bamboo_domain::ActorPlacementRef {
             class: bamboo_domain::ActorPlacementClass::Remote,
             lease_id: lease.lease_id.clone(),
@@ -2568,18 +2585,14 @@ impl ActorChildRunner {
         })
     }
 
-    async fn select_scoped_worker(
+    async fn reserve_scoped_worker(
         &self,
         route: &ScopedPlacementRoute,
         registry: &bamboo_storage::v2::FileHostRegistry,
-        actor_id: &str,
-        project_id: Option<bamboo_domain::ProjectId>,
-        required_tools: &BTreeSet<String>,
+        request: HostPlacementRequest,
         attempt: &mut super::pool_decision::Attempt<'_>,
-    ) -> Result<String, AgentError> {
-        if let Some(mailbox) = &route.pinned_mailbox {
-            return Ok(mailbox.clone());
-        }
+        cancel: &CancellationToken,
+    ) -> Result<PendingPoolSlot, AgentError> {
         if let Some(config) = &self.live_provider_config {
             let current = config.read().await;
             attempt.paused = super::pool_decision::PausedWorkers::from_config(
@@ -2588,29 +2601,19 @@ impl ActorChildRunner {
                 &route.worker_role,
             );
         }
-        let mut query = route.query().await?;
-        let now = chrono::Utc::now();
-        let request = HostPlacementRequest {
-            intent: HostPlacementIntent::Pool {
-                pool_id: route.worker_role.clone(),
-            },
-            actor_id: actor_id.to_owned(),
-            run_id: "selection".into(),
-            project_id,
-            trust_zone: route.requirements.trust_zone.clone(),
-            workspace_label: route.requirements.workspace_label.clone(),
-            executor: "bamboo-runtime".into(),
-            required_tools: required_tools.clone(),
-            network_zone: route.requirements.network_zone.clone(),
-            require_network_isolation: route.requirements.require_network_isolation,
-            preferred_host_ref: None,
-            now,
-            lease_expires_at: now + chrono::Duration::seconds(80),
+        let mut query = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            result = route.query() => result?,
         };
         PlacementScheduler::new(registry.clone())
-            .select_pool_worker(&mut query, request, attempt)
+            .reserve_pool_worker(&mut query, request, attempt, cancel)
             .await
-            .map_err(|_| remote_broker_unavailable())
+            .map_err(|error| match error {
+                crate::placement_scheduler::PlacementSchedulerError::Cancelled => {
+                    AgentError::Cancelled
+                }
+                _ => remote_broker_unavailable(),
+            })
     }
 }
 
@@ -3461,13 +3464,42 @@ impl ExternalChildRunner for ActorChildRunner {
         } else {
             None
         };
-        let scoped_tools = scoped_route.as_ref().map(|route| {
-            let mut tools = route.requirements.required_tools.clone();
+        let scoped_request = if let Some(route) = strict_remote {
+            let run_id = session_inbox_runtime
+                .as_ref()
+                .ok_or_else(remote_broker_unavailable)?
+                .router
+                .current_run_id(&job.child_session_id)
+                .await
+                .ok_or_else(remote_broker_unavailable)?;
+            let mut required_tools = route.requirements.required_tools.clone();
             if let Some(ceiling) = &spec.capabilities.native_tool_ceiling {
-                tools.extend(ceiling.tools.iter().cloned());
+                required_tools.extend(ceiling.tools.iter().cloned());
             }
-            tools
-        });
+            let now = chrono::Utc::now();
+            Some(HostPlacementRequest {
+                intent: HostPlacementIntent::Pool {
+                    pool_id: route.worker_role.clone(),
+                },
+                actor_id: session.id.clone(),
+                run_id,
+                project_id: project_id.clone(),
+                trust_zone: route.requirements.trust_zone.clone(),
+                workspace_label: route.requirements.workspace_label.clone(),
+                executor: "bamboo-runtime".into(),
+                required_tools,
+                effective_permission_mode: policy_resolution
+                    .ok_or_else(remote_broker_unavailable)?
+                    .effective,
+                network_zone: route.requirements.network_zone.clone(),
+                require_network_isolation: route.requirements.require_network_isolation,
+                preferred_host_ref: None,
+                now,
+                lease_expires_at: now + chrono::Duration::seconds(80),
+            })
+        } else {
+            None
+        };
 
         // Fixed targets are known now. Pool assignment waits for a delivery receipt.
         if let Some(placement_meta) = self.placement_stamp_for(&spec) {
@@ -3480,11 +3512,12 @@ impl ExternalChildRunner for ActorChildRunner {
         // check and handling the Run (a tiny TOCTOU window) — its Run then sits
         // queued with no server. The first-frame watchdog in `drive` surfaces that
         // as `WorkerUnresponsive`; we reap the dead worker and re-acquire ONCE
-        // (which spawns fresh / reuses the next live one). Remote/schedulable have
-        // no spawn fallback, so they never retry.
+        // (which spawns fresh / reuses the next live one). Pool discovery
+        // can retry before reservation. A remote Run is never resent here.
         let mut attempt = 0u8;
         let (result, actor) = loop {
             let execution_epoch = self.next_execution_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut pending_pool_slot = None;
             let (actor, mut client) = match kind {
                 PlacementKind::Remote => {
                     let route = scoped_route
@@ -3538,18 +3571,19 @@ impl ExternalChildRunner for ActorChildRunner {
                     let registry = scoped_registry
                         .as_ref()
                         .ok_or_else(remote_broker_unavailable)?;
-                    let mailbox_id = self
-                        .select_scoped_worker(
+                    let pending = self
+                        .reserve_scoped_worker(
                             route,
                             registry,
-                            &session.id,
-                            project_id.clone(),
-                            scoped_tools
-                                .as_ref()
+                            scoped_request
+                                .clone()
                                 .ok_or_else(remote_broker_unavailable)?,
                             decision.as_mut().ok_or_else(remote_broker_unavailable)?,
+                            &cancel_token,
                         )
                         .await?;
+                    let mailbox_id = pending.reservation().mailbox.clone();
+                    pending_pool_slot = Some(pending);
                     let tls = bamboo_broker::client_config_trusting_cert(&route.ca_cert_file)
                         .map_err(|_| remote_broker_unavailable())?;
                     let connect =
@@ -3760,6 +3794,8 @@ impl ExternalChildRunner for ActorChildRunner {
                         .await;
                 if current.as_ref().ok() != lineage.as_ref()
                     || bound_activation_run_id.as_deref().is_none_or(str::is_empty)
+                    || scoped_request.as_ref().map(|r| r.run_id.as_str())
+                        != bound_activation_run_id.as_deref()
                     || cancel_token.is_cancelled()
                 {
                     if let (Some(binding), Some(run_id)) = (
@@ -4012,12 +4048,10 @@ impl ExternalChildRunner for ActorChildRunner {
                         .ok_or_else(remote_broker_unavailable)?
                         .clone(),
                     actor.mailbox_id.clone(),
-                    session.id.clone(),
-                    bound_activation_run_id
+                    scoped_request
                         .clone()
                         .ok_or_else(remote_broker_unavailable)?,
-                    project_id.clone(),
-                    scoped_tools.clone().ok_or_else(remote_broker_unavailable)?,
+                    pending_pool_slot,
                     &cancel_token,
                 )
                 .await;

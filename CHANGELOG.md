@@ -15,6 +15,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Scoped worker pools support per-machine permission modes, atomic slot
+  selection across concurrent parents and bounded retries before reservation.
+
 - Use the default Supervisor conversation as Personal Bot to check a personal
   agenda, track replies you are waiting for and manage one-off to-dos and
   reminders. Existing conversations keep their history and title (#5129).

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::{collections::HashSet, sync::Arc};
 use tokio::time::Instant;
 
-use crate::core::AuthenticatedHost;
+use crate::core::{is_unfenced_execution, requires_fenced_execution, AuthenticatedHost};
 use crate::{BrokerError, BrokerResult, ClientFrame};
 
 pub const MAX_PEER_POLICY_BYTES: usize = 64 * 1024;
@@ -70,6 +70,15 @@ fn denied() -> BrokerError {
 }
 
 impl PeerPolicy {
+    /// A sender's destination grant cannot circumvent the receiving worker's
+    /// mode restriction, including while that worker has no live subscription.
+    pub(crate) fn denies_unfenced_execution(&self, to: &str, kind: InboxKind) -> bool {
+        is_unfenced_execution(kind)
+            && self.0.iter().any(|peer| {
+                peer.mailbox == to && requires_fenced_execution(peer.host_capabilities.as_ref())
+            })
+    }
+
     pub fn from_json(bytes: &[u8]) -> BrokerResult<Self> {
         let input: PolicyInput = if bytes.len() <= MAX_PEER_POLICY_BYTES {
             serde_json::from_slice(bytes).map_err(|_| denied())?
@@ -78,6 +87,7 @@ impl PeerPolicy {
         };
         let mut credentials = HashSet::new();
         let mut mailboxes = HashSet::new();
+        let mut capacity_hosts = HashSet::new();
         if input.peers.is_empty() || input.peers.len() > 64 {
             return Err(denied());
         }
@@ -91,6 +101,8 @@ impl PeerPolicy {
                 || !mailbox_identifier(&peer.mailbox)
                 || peer.role.as_deref().is_some_and(|s| !identifier(s))
                 || peer.host_capabilities.is_some() != peer.max_slots.is_some()
+                // The durable registry has one slot ledger per host identity.
+                || (peer.max_slots.is_some() && !capacity_hosts.insert(&peer.host))
                 || peer
                     .host_capabilities
                     .as_ref()
@@ -382,6 +394,16 @@ mod tests {
         only_capabilities["peers"][0]["max_slots"] = json!(0);
         assert!(parsed(only_capabilities.clone()).is_err());
         only_capabilities["peers"][0]["max_slots"] = json!(1);
+        assert!(parsed(only_capabilities.clone()).is_ok());
+        let mut other = only_capabilities["peers"][0].clone();
+        other["mailbox"] = json!("worker-b");
+        other["credential"] = json!("worker-fixture-credential-000000002");
+        only_capabilities["peers"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        assert!(parsed(only_capabilities.clone()).is_err());
+        only_capabilities["peers"][1]["host"] = json!("another-host");
         assert!(parsed(only_capabilities).is_ok());
     }
 }

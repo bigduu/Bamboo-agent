@@ -1131,6 +1131,46 @@ creating a run. The parent can retry with a new launch generation.
 | `remote_placements` / `schedulable_placements` | Pin a role to a remote route or select an eligible worker from a scoped pool. A fixed route takes precedence. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
 
+### Permission limits for remote workers
+
+Add `allowed_permission_modes` to each worker's `host_capabilities` in the
+scoped broker peer policy. Configure both machines explicitly when they have
+different permissions. For example, a review worker could use the first list
+below and a development worker the second.
+
+| Worker | `allowed_permission_modes` |
+|---|---|
+| Review | `["plan", "default"]` |
+| Development | `["plan", "default", "acceptEdits"]` |
+
+The broker matches the **effective** mode after Host policy resolution.
+Modes are exact values. The other supported values are `"dontAsk"`, `"auto"`
+and `"bypassPermissions"`. An empty list blocks all execution. Omission keeps
+the legacy behavior without this additional filter. Null and unknown modes
+are invalid. Update the Host and broker before enabling this field.
+
+The list limits admission to fenced Runs. An explicitly restricted target
+also rejects ordinary Run, Ask and Task execution. The list grants no OS
+permissions, credentials or tools. Configure project, workspace, network,
+executor and tool requirements separately. The `tools` list describes
+placement capabilities. Keep execution restrictions on each worker.
+
+The Host discovers connected, authorized destinations for each pool request.
+It selects and reserves capacity atomically by active slots divided by
+configured slots. At equal load it prefers narrower mode and tool lists,
+then fewer previous reservations, then stable host identity. Counts refer to
+this Host's registry. Use one slot per serial runtime and independent
+authenticated parent mailboxes for concurrent routes. One mailbox has one
+reply reader. Each worker advertising slots needs a unique `host` identity
+across the brokers used by the same Host registry. A scoped broker rejects
+duplicate capacity identities at startup.
+
+If capacity or presence changes before reservation, the Host can query the
+pool twice more after 100 ms and 300 ms. It never changes the requested
+mode, redirects a pinned worker or resends a Run after possible delivery.
+When every candidate fails the mode check, the placement decision reports
+`permission_mode` and no Run is dispatched.
+
 ### Private broker certificates
 
 For an external WSS broker, set `tls_ca_cert` beside `endpoint` in the

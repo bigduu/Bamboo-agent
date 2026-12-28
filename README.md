@@ -121,6 +121,8 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 
 To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
 
+In a shared pool, set [permission limits per worker](./docs/config-reference.md#permission-limits-for-remote-workers). Bamboo balances work across eligible machines using their available slots.
+
 ### Keep a task moving
 
 - **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery).

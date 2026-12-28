@@ -45,7 +45,7 @@ static AUDIT_REVISION_CLOCK: AtomicU64 = AtomicU64::new(0);
 /// This type lives in the domain crate so the evaluator, engine, actor
 /// transport and external executors share the exact same precedence resolver.
 /// `bamboo_config::PermissionMode` remains a public re-export of this type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionMode {
     /// Default interactive mode: prompt for all dangerous operations.
