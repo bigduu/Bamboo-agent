@@ -15,6 +15,16 @@ mod diagnostics;
 #[path = "bamboo/nofile_limit.rs"]
 mod nofile_limit;
 
+use bamboo_infrastructure::telemetry::TelemetryGuard;
+#[path = "bamboo/admin.rs"]
+mod admin;
+#[path = "bamboo/serve.rs"]
+mod serve;
+#[path = "bamboo/startup.rs"]
+mod startup;
+#[path = "bamboo/workers.rs"]
+mod workers;
+
 #[derive(Parser)]
 #[command(name = "bamboo")]
 #[command(version)]
@@ -1468,460 +1478,38 @@ fn exit_cli_startup_error(
     exit_after_telemetry(telemetry, code);
 }
 
-async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
+fn report<E: std::fmt::Display>(telemetry: &mut TelemetryGuard, result: Result<(), E>) {
+    if let Err(error) = result {
+        eprintln!("{error}");
+        exit_after_telemetry(telemetry, 1);
+    }
+}
+
+async fn run(telemetry: &mut TelemetryGuard) {
+    use bamboo_agent::admin_cli;
     let cli = Cli::parse();
-    if cli.headless_json && cli.command.is_some() {
-        exit_cli_startup_error(telemetry, true, "--json requires a headless -p run", 2);
-    }
-    let headless_json_output = cli.command.is_none()
-        && cli.prompt.is_some()
-        && (cli.stream_json || cli.headless_json)
-        && !cli.echo;
-
-    // `--config <path>` seeds `BAMBOO_DATA_DIR` (only when unset) with the data
-    // directory it resolves to, so every flow that falls back to
-    // `bamboo_config::paths::resolve_bamboo_dir()` (i.e. did not receive its own
-    // explicit `--data-dir` / `ConnArgs::data_dir`) picks it up — that covers
-    // `-p`, `serve`, `init`, `doctor`, `config`, `actor`, `mcp list`/`skills list`,
-    // and every admin verb's `ConnArgs`. A subcommand's own explicit `--data-dir`
-    // still wins (it's passed directly, not through the env fallback), and an
-    // already-set `BAMBOO_DATA_DIR` wins over `--config` too — same
-    // "explicit env wins" precedent as `--log-level`/`RUST_LOG` below.
-    if let Some(path) = cli.config.as_deref() {
-        match resolve_config_data_dir(path) {
-            Ok(dir) => {
-                if std::env::var_os("BAMBOO_DATA_DIR").is_none() {
-                    // SAFETY: main thread, before any async runtime work reads the env.
-                    unsafe {
-                        std::env::set_var("BAMBOO_DATA_DIR", dir.as_os_str());
-                    }
-                }
-            }
-            Err(e) => {
-                exit_cli_startup_error(
-                    telemetry,
-                    headless_json_output,
-                    &format!("invalid --config '{}': {e}", path.display()),
-                    2,
-                );
-            }
-        }
-    }
-
-    // `--log-level` (or `-v`/`-vv` when `--log-level` is absent) seeds `RUST_LOG`
-    // (only when unset) so every logging path — the fmt subscribers below AND
-    // `serve`'s file logging — honors it uniformly. An explicit `RUST_LOG` still
-    // wins. Validated to a plain level here (use `RUST_LOG` directly for
-    // target-scoped directives).
-    let requested_log_level = requested_log_level(cli.log_level.as_deref(), cli.verbose);
-    if let Some(level) = requested_log_level {
-        const LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
-        if !LEVELS.contains(&level.to_ascii_lowercase().as_str()) {
-            exit_cli_startup_error(
-                telemetry,
-                headless_json_output,
-                &format!(
-                    "invalid --log-level '{level}' (expected: {})",
-                    LEVELS.join(" | ")
-                ),
-                2,
-            );
-        }
-    }
-    if let Some(level) =
-        log_level_to_seed(std::env::var_os("RUST_LOG").is_some(), requested_log_level)
-    {
-        // SAFETY: consistent with the other env seeding in this file. We run
-        // before any logging subscriber is installed and while the tokio
-        // worker threads (already spawned by the runtime builder) are parked and
-        // read no env, so this write races nothing in practice.
-        unsafe {
-            std::env::set_var("RUST_LOG", level);
-        }
-    }
-
-    // Initialize logging (file + stdout, with rotation). The standalone server
-    // owns its quiet-by-default policy; embedding applications do not need to
-    // pass a log-level argument based on how the binary was built.
-    match &cli.command {
-        Some(Commands::Serve(ServeArgs {
-            background: true, ..
-        })) => {}
-        Some(Commands::Serve(ServeArgs {
-            data_dir,
-            supervisor_scope_native_confirmation,
-            ..
-        })) => {
-            let home = data_dir
-                .clone()
-                .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
-            if *supervisor_scope_native_confirmation {
-                bamboo_agent::server::logging::init_server_logging_with_home_to_stderr(&home);
-            } else {
-                bamboo_agent::server::logging::init_server_logging_with_home(&home);
-            }
-        }
-        Some(Commands::Config { .. }) => {
-            // No file logging for config subcommand; stdout only.
-            tracing_subscriber::fmt()
-                .with_target(true)
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .init();
-        }
-        Some(Commands::Tui { .. }) => {
-            // No logging subscriber: the TUI owns the terminal (raw mode +
-            // alternate screen), so a stdout/stderr fmt layer would garble the
-            // display. Matches the standalone `bamboo-tui` binary, which
-            // installs none.
-        }
-        Some(Commands::Acp(_))
-        | Some(Commands::AcpAdapters { .. })
-        | Some(Commands::SubagentWorker { .. })
-        | Some(Commands::CodexProviderToken { .. })
-        | Some(Commands::Actor { .. })
-        | Some(Commands::Broker { .. })
-        | Some(Commands::BrokerAgent { .. })
-        | Some(Commands::Health { .. })
-        | Some(Commands::Status { .. })
-        | Some(Commands::Sessions { .. })
-        | Some(Commands::Stop { .. })
-        | Some(Commands::Respond { .. })
-        | Some(Commands::Session { .. })
-        | Some(Commands::History { .. })
-        | Some(Commands::Schedules { .. })
-        | Some(Commands::Skills { .. })
-        | Some(Commands::Mcp { .. })
-        | Some(Commands::Plugin { .. })
-        | Some(Commands::Init { .. })
-        | Some(Commands::Doctor { .. })
-        | Some(Commands::Completions { .. })
-        | Some(Commands::Tickets { .. })
-        | None => {
-            // Worker/CLI logs go to stderr only: stdin/stdout are part of the
-            // bootstrap & streaming protocol and must stay clean. (`None` is
-            // the top-level `-p` quick run, or bare `bamboo` -> help.)
-            let sink = diagnostics::writer(cli.command.is_none());
-            tracing_subscriber::fmt()
-                .with_writer(move || sink.clone())
-                .with_target(true)
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-                )
-                .init();
-        }
-    }
-
-    // Top-level quick run: `bamboo -p "<prompt>"` — a complete headless server.
-    let command = match cli.command {
-        Some(command) => command,
-        None => {
-            let Some(prompt) = cli.prompt else {
-                use clap::CommandFactory;
-                let _ = Cli::command().print_help();
-                exit_after_telemetry(telemetry, 2);
-            };
-
-            // `bamboo -p -` reads the prompt from stdin (pipe-friendly).
-            let prompt = if prompt == "-" {
-                use std::io::Read as _;
-                let mut buf = String::new();
-                if std::io::stdin().read_to_string(&mut buf).is_err() {
-                    exit_cli_startup_error(
-                        telemetry,
-                        headless_json_output,
-                        "failed to read prompt from stdin",
-                        1,
-                    );
-                }
-                let trimmed = buf.trim().to_string();
-                if trimmed.is_empty() {
-                    exit_cli_startup_error(
-                        telemetry,
-                        headless_json_output,
-                        "empty prompt on stdin",
-                        1,
-                    );
-                }
-                trimmed
-            } else {
-                prompt
-            };
-
-            // --echo stays a bare actor-chain smoke (no server, no key).
-            if cli.echo {
-                let args = bamboo_agent::actor_cli::ActorRunArgs {
-                    prompt,
-                    model: cli.model,
-                    role: "cli".to_string(),
-                    workspace: cli.workspace,
-                    data_dir: cli.data_dir,
-                    echo: true,
-                    raw: cli.stream_json,
-                };
-                if let Err(e) = bamboo_agent::actor_cli::run(args).await {
-                    eprintln!("run failed: {e}");
-                    exit_after_telemetry(telemetry, 1);
-                }
-                return;
-            }
-
-            // Full headless server: same data-dir conventions as `serve`.
-            let bamboo_home_dir = cli
-                .data_dir
-                .clone()
-                .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
-            bamboo_config::paths::init_bamboo_dir(bamboo_home_dir.clone());
-            // SAFETY: main thread, before any async runtime work reads the env.
-            unsafe {
-                std::env::set_var("BAMBOO_DATA_DIR", bamboo_home_dir.as_os_str());
-            }
-
-            let args = bamboo_agent::headless::HeadlessArgs {
-                prompt,
-                session: cli.session,
-                model: cli.model,
-                workspace: cli.workspace,
-                project_id: cli.project_id,
-                data_dir: bamboo_home_dir,
-                stream_json: cli.stream_json,
-                permission_mode: cli.permission_mode,
-                reasoning_effort: cli.reasoning_effort,
-                skill_mode: cli.skill_mode,
-                provider: cli.provider,
-                timeout_secs: cli.timeout,
-                protect_workspace_originals: cli.protect_workspace_originals,
-                artifacts_dir: cli.artifacts_dir,
-                recovery_dir: cli.recovery_dir,
-                recovery_roots: cli.recovery_root,
-            };
-            let result = if cli.headless_json {
-                bamboo_agent::headless::run_json(args).await
-            } else {
-                bamboo_agent::headless::run(args).await
-            };
-            if let Err(e) = result {
-                eprintln!("run failed: {e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-            return;
-        }
+    let headless_json_output = startup::configure(&cli, telemetry);
+    let Some(command) = cli.command else {
+        return startup::quick(cli, headless_json_output, telemetry).await;
     };
-
     match command {
         Commands::AcpAdapters { command, data_dir } => {
-            use bamboo_server::acp_runtime::Adapter;
-            let data = data_dir.unwrap_or_else(bamboo_config::paths::bamboo_dir);
-            let mut reports = Vec::new();
-            for adapter in Adapter::ALL {
-                let status = match &command {
-                    AdapterCommand::Status => adapter.status_in(&data).await,
-                    AdapterCommand::Install { adapter: chosen } => {
-                        if !matches!(
-                            (chosen.as_str(), adapter),
-                            ("all", _) | ("claude", Adapter::Claude) | ("codex", Adapter::Codex)
-                        ) {
-                            continue;
-                        }
-                        match adapter.install(&data).await {
-                            Ok(status) => status,
-                            Err(error) => {
-                                eprintln!("{} installation failed: {error}", adapter.package());
-                                exit_after_telemetry(telemetry, 1);
-                            }
-                        }
-                    }
-                };
-                reports.push(status);
-            }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&reports).expect("adapter status")
-            );
+            workers::adapters(command, data_dir, telemetry).await
         }
         Commands::Acp(args) => {
             let data_dir = args
                 .data_dir
                 .clone()
                 .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
-            bamboo_config::paths::init_bamboo_dir(data_dir.clone());
-            // SAFETY: this is process startup, before the ACP runtime starts its tasks.
-            unsafe {
-                std::env::set_var("BAMBOO_DATA_DIR", data_dir.as_os_str());
-            }
+
+            startup::bind_data_dir(&data_dir);
             if let Err(error) = bamboo_agent::headless::acp::serve(args, data_dir).await {
                 eprintln!("ACP failed: {error}");
                 exit_after_telemetry(telemetry, 1);
             }
         }
-        Commands::Serve(args) => {
-            let bamboo_home_dir = args
-                .data_dir
-                .clone()
-                .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
-            if args.background {
-                if let Err(error) = background_serve::launch(&bamboo_home_dir, args).await {
-                    eprintln!("Failed to start Bamboo in the background: {error}");
-                    exit_after_telemetry(telemetry, 1);
-                }
-                return;
-            }
-            let ServeArgs {
-                port,
-                bind,
-                static_dir,
-                workers,
-                require_password,
-                password,
-                password_file,
-                parent_pid,
-                supervisor_scope_native_confirmation,
-                background_ready_file,
-                ..
-            } = args;
-            let is_background_child = background_ready_file.is_some();
-            let password = if is_background_child {
-                match background_serve::read_password() {
-                    Ok(password) => password,
-                    Err(error) => {
-                        eprintln!("Cannot read Bamboo background startup parameters: {error}");
-                        exit_after_telemetry(telemetry, 1);
-                    }
-                }
-            } else {
-                password
-            };
 
-            // Stabilize the data dir for the lifetime of this process.
-            bamboo_config::paths::init_bamboo_dir(bamboo_home_dir.clone());
-            // Keep runtime path resolution consistent: most helpers derive their base dir from
-            // BAMBOO_DATA_DIR / `${HOME}/.bamboo` via `core::paths::bamboo_dir()`.
-            // SAFETY: Called on the main thread before any async runtime work begins,
-            // so no concurrent reads of the env are possible.
-            unsafe {
-                std::env::set_var("BAMBOO_DATA_DIR", bamboo_home_dir.as_os_str());
-            }
-
-            // Load config (with env var overrides already applied)
-            // If --data-dir is specified, load from that directory.
-            let mut config = bamboo_llm::Config::from_data_dir(Some(bamboo_home_dir.clone()));
-
-            // Apply CLI argument overrides (highest priority)
-            if let Some(p) = port {
-                config.server.port = p;
-            }
-            if let Some(b) = bind {
-                config.server.bind = b;
-            }
-            if let Some(s) = static_dir {
-                config.server.static_dir = Some(s);
-            }
-            if let Some(w) = workers {
-                config.server.workers = w;
-            }
-
-            // Map config-level worker count into an env var that the server entrypoints can
-            // consume without requiring breaking signature changes.
-            // SAFETY: Still on the main thread before async work begins.
-            if workers.is_some() || std::env::var("BAMBOO_WORKERS").is_err() {
-                unsafe {
-                    std::env::set_var("BAMBOO_WORKERS", config.server.workers.to_string());
-                }
-            }
-
-            // Orphan guard: when spawned as a sidecar, watch the parent process and
-            // exit if it goes away — normal exit OR SIGKILL/force-quit, which run no
-            // cleanup. Polled on a dedicated OS thread so it is independent of the
-            // async runtime (once actix-web is serving it owns the runtime) and of
-            // how the parent wired our stdio — a Tauri sidecar does not hand us a
-            // pipe whose EOF we could watch, so a PID poll is the portable signal.
-            if let Some(ppid) = parent_pid {
-                bamboo_agent::process_owner::spawn_orphan_guard(ppid, "bamboo-sidecar", None, None);
-            }
-            // Desktop notification sink default posture (see
-            // `notify_sinks::desktop::desktop_enabled`): a sidecar runs under a
-            // native shell (e.g. Bodhi) that owns notification UX, so the
-            // desktop sink's "auto" default flips off in that mode. Set once,
-            // here, before the Actix runtime starts.
-            bamboo_agent::server::notify_sinks::set_sidecar_mode(parent_pid.is_some());
-
-            // Start server using the unified config
-            if supervisor_scope_native_confirmation {
-                eprintln!("Starting Bamboo server at {}", config.server_addr());
-            } else {
-                println!("Starting Bamboo server at {}", config.server_addr());
-            }
-            // v2-P1 (#181): honor `server.tls` for in-process TLS termination
-            // (fail-fast on bad/missing certs); absent → unchanged plaintext.
-            let tls = config.server.tls.clone();
-            let shutdown_directory = parent_pid.and_then(|_| {
-                std::env::var_os(bamboo_agent::server::MANAGED_SHUTDOWN_DIR_ENV).map(PathBuf::from)
-            });
-            let result = if let Some(directory) = shutdown_directory {
-                bamboo_agent::server::run_with_managed_shutdown(
-                    bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
-                    tls,
-                    supervisor_scope_native_confirmation,
-                    directory,
-                )
-                .await
-            } else if supervisor_scope_native_confirmation {
-                bamboo_agent::server::run_with_native_scope_confirmation(
-                    bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
-                    tls,
-                )
-                .await
-            } else if parent_pid.is_none() {
-                use bamboo_agent::server::StartupPassword;
-
-                let startup_password = match password {
-                    Some(password) => StartupPassword::Set(password),
-                    None => StartupPassword::Initialize {
-                        required: require_password
-                            || password_file.is_some()
-                            || ((is_background_child || access_password::is_interactive())
-                                && !bamboo_server::config::is_loopback_bind(&config.server.bind)),
-                        read_initial_password: Box::new(move || {
-                            access_password::read_initial_password(password_file.as_deref())
-                        }),
-                    },
-                };
-                bamboo_agent::server::run_with_startup_access_password(
-                    bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
-                    tls,
-                    startup_password,
-                    background_ready_file.map(background_serve::notify_listening),
-                )
-                .await
-            } else {
-                bamboo_agent::server::run_with_bind_and_static_tls(
-                    bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
-                    tls,
-                )
-                .await
-            };
-
-            if let Err(e) = result {
-                eprintln!("Failed to start server: {}", e);
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
+        Commands::Serve(args) => serve::run(args, telemetry).await,
         Commands::Tui {
             server_url,
             session_id,
@@ -1950,12 +1538,9 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 keymap,
             })
             .await;
-            if let Err(e) = result {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
 
+            report(telemetry, result);
+        }
         Commands::Completions { shell } => {
             use clap::CommandFactory;
             let mut cmd = Cli::command();
@@ -1964,26 +1549,8 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
         }
 
         Commands::SubagentWorker { print_capabilities } => {
-            if print_capabilities {
-                let report = bamboo_subagent::WorkerCapabilityReport::current();
-                println!(
-                    "{}",
-                    serde_json::to_string(&report)
-                        .expect("worker capability report must serialize")
-                );
-                return;
-            }
-            let result = bamboo_agent::subagent_worker::run().await;
-            if let Err(e) = &result {
-                eprintln!("subagent-worker failed: {e}");
-            }
-            if let SubagentWorkerProcessAction::HardExit(code) =
-                subagent_worker_process_action(&result)
-            {
-                std::process::exit(code);
-            }
+            workers::worker(print_capabilities).await
         }
-
         Commands::CodexProviderToken { path } => {
             match bamboo_agent::acp_worker::codex::read_codex_provider_token(&path) {
                 Ok(token) => println!("{token}"),
@@ -2000,266 +1567,10 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 exit_after_telemetry(telemetry, 1);
             }
         }
-        Commands::Actor { command } => {
-            let result = match command {
-                ActorCommands::Run {
-                    prompt,
-                    model,
-                    role,
-                    workspace,
-                    data_dir,
-                    echo,
-                    raw,
-                } => {
-                    bamboo_agent::actor_cli::run(bamboo_agent::actor_cli::ActorRunArgs {
-                        prompt,
-                        model,
-                        role,
-                        workspace,
-                        data_dir,
-                        echo,
-                        raw,
-                    })
-                    .await
-                }
-                ActorCommands::Serve {
-                    role,
-                    id,
-                    model,
-                    workspace,
-                    data_dir,
-                    echo,
-                    bind,
-                    tls,
-                    cert_file,
-                    key_file,
-                    token,
-                } => {
-                    bamboo_agent::actor_cli::serve(bamboo_agent::actor_cli::ActorServeArgs {
-                        role,
-                        id,
-                        model,
-                        workspace,
-                        data_dir,
-                        echo,
-                        bind,
-                        tls,
-                        cert_file,
-                        key_file,
-                        token,
-                    })
-                    .await
-                }
-                ActorCommands::List => bamboo_agent::actor_cli::list().await,
-                ActorCommands::Call { agent, prompt, raw } => {
-                    bamboo_agent::actor_cli::call(bamboo_agent::actor_cli::ActorCallArgs {
-                        agent,
-                        prompt,
-                        raw,
-                    })
-                    .await
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("actor command failed: {e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
 
-        Commands::Broker { command } => {
-            let BrokerCommands::Serve {
-                bind,
-                token,
-                root,
-                peer_policy_stdin,
-                cert,
-                key,
-                max_connections,
-                messages_per_second,
-                message_burst,
-                max_pending_per_mailbox,
-            } = command;
-            let peer_policy = if peer_policy_stdin {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                let parsed = std::io::stdin()
-                    .lock()
-                    .take(bamboo_broker::MAX_PEER_POLICY_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()
-                    .and_then(|_| bamboo_broker::PeerPolicy::from_json(&bytes).ok());
-                let Some(policy) = parsed else {
-                    eprintln!("broker: invalid scoped peer policy");
-                    exit_after_telemetry(telemetry, 2);
-                };
-                let Ok(address) = bind.parse::<std::net::SocketAddr>() else {
-                    eprintln!("broker: scoped mode requires a numeric bind address");
-                    exit_after_telemetry(telemetry, 2);
-                };
-                if !address.ip().is_loopback() && cert.is_none() {
-                    eprintln!("broker: scoped non-loopback listener requires TLS");
-                    exit_after_telemetry(telemetry, 2);
-                }
-                Some(policy)
-            } else {
-                None
-            };
-            let token = if peer_policy.is_some() {
-                String::new()
-            } else {
-                match token
-                    .or_else(|| std::env::var("BAMBOO_BROKER_TOKEN").ok())
-                    .filter(|t| !t.is_empty())
-                {
-                    Some(t) => t,
-                    None => {
-                        eprintln!(
-                        "broker: a Bearer token is required (pass --token or set BAMBOO_BROKER_TOKEN)"
-                    );
-                        exit_after_telemetry(telemetry, 1);
-                    }
-                }
-            };
-            let root =
-                root.unwrap_or_else(|| bamboo_config::paths::resolve_bamboo_dir().join("broker"));
-            let listener = match tokio::net::TcpListener::bind(&bind).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("broker: failed to bind {bind}: {e}");
-                    exit_after_telemetry(telemetry, 1);
-                }
-            };
-            let addr = listener
-                .local_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_else(|_| bind.clone());
-            // #48: `--cert`/`--key` (clap `requires` enforces both-or-neither)
-            // switch the listener to `wss://`. `is_tls` only for the log line
-            // below — the boolean itself never gates anything security-relevant.
-            let is_tls = cert.is_some();
-            tracing::info!(
-                %addr,
-                root = %root.display(),
-                tls = is_tls,
-                max_connections,
-                messages_per_second,
-                message_burst,
-                max_pending_per_mailbox,
-                "bamboo broker serving"
-            );
-            let core = std::sync::Arc::new(
-                (if peer_policy.is_some() {
-                    bamboo_broker::BrokerCore::new_scoped(root)
-                } else {
-                    bamboo_broker::BrokerCore::new(root)
-                })
-                .with_max_pending_per_mailbox(max_pending_per_mailbox),
-            );
-            // Reclaim empty, unsubscribed mailbox dirs every 5 minutes.
-            let _gc = core
-                .clone()
-                .spawn_mailbox_gc(std::time::Duration::from_secs(300));
-            let limits = bamboo_broker::BrokerLimits {
-                max_connections,
-                // `parse_nonzero_u32` (the clap `value_parser` on both flags)
-                // already rejected `0` at CLI-parse time, so these are
-                // infallible here — no silent fallback needed.
-                messages_per_second: std::num::NonZeroU32::new(messages_per_second)
-                    .expect("clap value_parser rejects 0"),
-                message_burst: std::num::NonZeroU32::new(message_burst)
-                    .expect("clap value_parser rejects 0"),
-            };
-            let mut server = match peer_policy {
-                Some(policy) => bamboo_broker::BrokerServer::with_peer_policy(core, policy, limits),
-                None => bamboo_broker::BrokerServer::with_limits(core, token, limits),
-            };
-            // Fail-fast (#48): a bad/missing cert or key must abort startup, never
-            // silently downgrade to plaintext.
-            if let (Some(cert), Some(key)) = (&cert, &key) {
-                server = match server.with_tls(cert, key) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if peer_policy_stdin {
-                            eprintln!("broker: invalid scoped TLS configuration");
-                        } else {
-                            eprintln!("broker: failed to load TLS cert/key: {e}");
-                        }
-                        exit_after_telemetry(telemetry, 1);
-                    }
-                };
-            }
-            let server = std::sync::Arc::new(server);
-            if let Err(e) = server.serve(listener).await {
-                eprintln!("broker server failed: {e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
-        Commands::BrokerAgent { command } => {
-            let BrokerAgentCommands::Serve {
-                broker,
-                token,
-                id,
-                role,
-                model,
-                workspace,
-                echo,
-                mcp_proxy,
-                spec_stdin,
-                scoped_worker,
-                print_capabilities,
-                spec_file,
-                tls_ca_cert,
-            } = command;
-            if print_capabilities {
-                if !spec_stdin || spec_file.is_some() {
-                    eprintln!(
-                        "broker-agent capability probe requires --spec-stdin and forbids --spec-file"
-                    );
-                    exit_after_telemetry(telemetry, 2);
-                }
-                let report = bamboo_subagent::WorkerCapabilityReport::current();
-                println!(
-                    "{}",
-                    serde_json::to_string(&report)
-                        .expect("worker capability report must serialize")
-                );
-                return;
-            }
-            let token = match token
-                .or_else(|| std::env::var("BAMBOO_BROKER_TOKEN").ok())
-                .filter(|t| !t.is_empty())
-            {
-                Some(t) => t,
-                None => {
-                    eprintln!(
-                        "broker-agent: a Bearer token is required (pass --token or set BAMBOO_BROKER_TOKEN)"
-                    );
-                    exit_after_telemetry(telemetry, 1);
-                }
-            };
-            let result =
-                bamboo_agent::broker_agent::run(bamboo_agent::broker_agent::BrokerAgentArgs {
-                    broker,
-                    token,
-                    id,
-                    role,
-                    model,
-                    workspace,
-                    echo,
-                    mcp_proxy,
-                    spec_stdin,
-                    scoped_worker,
-                    spec_file,
-                    tls_ca_cert,
-                })
-                .await;
-            if let Err(e) = result {
-                eprintln!("broker-agent failed: {e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
+        Commands::Actor { command } => workers::actor(command, telemetry).await,
+        Commands::Broker { command } => workers::broker(command, telemetry).await,
+        Commands::BrokerAgent { command } => workers::broker_agent(command, telemetry).await,
         Commands::Init {
             data_dir,
             provider,
@@ -2316,8 +1627,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             } else if path {
                 println!("{}", bamboo_config::paths::config_json_path().display());
             } else {
-                let mut config = Config::new();
-                config.normalize_tool_settings();
+                let config = Config::new();
                 let config_value = match serialize_config_for_cli(config, show_secrets) {
                     Ok(value) => value,
                     Err(e) => {
@@ -2336,34 +1646,14 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             }
         }
 
-        Commands::Health { conn } => {
-            if let Err(e) = bamboo_agent::admin_cli::health(conn.into()).await {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
-        Commands::Status { conn } => {
-            if let Err(e) = bamboo_agent::admin_cli::status(conn.into()).await {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
+        Commands::Health { conn } => report(telemetry, admin_cli::health(conn.into()).await),
+        Commands::Status { conn } => report(telemetry, admin_cli::status(conn.into()).await),
         Commands::Sessions { conn } => {
-            if let Err(e) = bamboo_agent::admin_cli::sessions_list(conn.into()).await {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
+            report(telemetry, admin_cli::sessions_list(conn.into()).await)
         }
-
         Commands::Stop { session_id, conn } => {
-            if let Err(e) = bamboo_agent::admin_cli::stop(conn.into(), &session_id).await {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
+            report(telemetry, admin_cli::stop(conn.into(), &session_id).await)
         }
-
         Commands::Respond {
             session_id,
             answer,
@@ -2372,202 +1662,29 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             conn,
         } => {
             let result = if pending {
-                bamboo_agent::admin_cli::respond_pending(conn.into(), &session_id, json).await
+                admin_cli::respond_pending(conn.into(), &session_id, json).await
             } else {
                 // clap enforces `answer` is present when --pending is absent.
                 let answer = answer.unwrap_or_default();
-                bamboo_agent::admin_cli::respond(conn.into(), &session_id, &answer).await
+                admin_cli::respond(conn.into(), &session_id, &answer).await
             };
-            if let Err(e) = result {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
 
-        Commands::Session { command } => {
-            let result = match command {
-                SessionCommands::Show {
-                    session_id,
-                    json,
-                    conn,
-                } => bamboo_agent::admin_cli::session_show(conn.into(), &session_id, json).await,
-                SessionCommands::Delete {
-                    session_id,
-                    yes,
-                    conn,
-                } => bamboo_agent::admin_cli::session_delete(conn.into(), &session_id, yes).await,
-            };
-            if let Err(e) = result {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
+            report(telemetry, result);
         }
-
-        Commands::History { session_id, conn } => {
-            if let Err(e) = bamboo_agent::admin_cli::history(conn.into(), &session_id).await {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
-        Commands::Schedules { command } => {
-            use bamboo_agent::admin_cli;
-            let result = match command {
-                SchedulesCommands::List { json, conn } => {
-                    admin_cli::schedules_list(conn.into(), json).await
-                }
-                SchedulesCommands::Show {
-                    schedule_id,
-                    json,
-                    conn,
-                } => admin_cli::schedules_show(conn.into(), &schedule_id, json).await,
-                SchedulesCommands::Create {
-                    name,
-                    cron,
-                    every,
-                    daily,
-                    prompt,
-                    model,
-                    workspace,
-                    timezone,
-                    disabled,
-                    json,
-                    conn,
-                } => {
-                    admin_cli::schedules_create(
-                        conn.into(),
-                        admin_cli::ScheduleCreateArgs {
-                            name,
-                            cron,
-                            every,
-                            daily,
-                            prompt,
-                            model,
-                            workspace,
-                            timezone,
-                            disabled,
-                            json,
-                        },
-                    )
-                    .await
-                }
-                SchedulesCommands::Delete {
-                    schedule_id,
-                    yes,
-                    conn,
-                } => admin_cli::schedules_delete(conn.into(), &schedule_id, yes).await,
-                SchedulesCommands::Run { schedule_id, conn } => {
-                    admin_cli::schedules_run(conn.into(), &schedule_id).await
-                }
-                SchedulesCommands::Runs {
-                    schedule_id,
-                    json,
-                    conn,
-                } => admin_cli::schedules_runs(conn.into(), &schedule_id, json).await,
-            };
-            if let Err(e) = result {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
-        Commands::Skills { command } => {
-            let SkillsCommands::List { data_dir } = command;
-            if let Err(e) = bamboo_agent::read_cli::skills_list(data_dir).await {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
-        Commands::Mcp { command } => {
-            let result = match command {
-                // Offline read (no server) — unchanged.
-                McpCommands::List { data_dir } => bamboo_agent::read_cli::mcp_list(data_dir).await,
-                // Server-backed verbs over the /api/v1/mcp routes.
-                McpCommands::Status { conn, json } => {
-                    bamboo_agent::admin_cli::mcp_status(conn.into(), json).await
-                }
-                McpCommands::Connect { name, conn } => {
-                    bamboo_agent::admin_cli::mcp_connect(conn.into(), &name).await
-                }
-                McpCommands::Disconnect { name, conn } => {
-                    bamboo_agent::admin_cli::mcp_disconnect(conn.into(), &name).await
-                }
-                McpCommands::Refresh { name, conn } => {
-                    bamboo_agent::admin_cli::mcp_refresh(conn.into(), name.as_deref()).await
-                }
-                McpCommands::Tools { name, conn, json } => {
-                    bamboo_agent::admin_cli::mcp_tools(conn.into(), name.as_deref(), json).await
-                }
-                McpCommands::Add { json, conn } => {
-                    bamboo_agent::admin_cli::mcp_add(conn.into(), &json).await
-                }
-                McpCommands::Remove { name, yes, conn } => {
-                    bamboo_agent::admin_cli::mcp_remove(conn.into(), &name, yes).await
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
-
-        Commands::Plugin { command } => {
-            let result = match command {
-                PluginCommands::Install {
-                    source,
-                    sha256,
-                    allow_unverified,
-                    allow_untrusted_host,
-                    allow_unsigned,
-                    insecure,
-                    conn,
-                } => {
-                    bamboo_agent::plugin_cli::install(
-                        conn.into(),
-                        &source,
-                        sha256.as_deref(),
-                        allow_unverified,
-                        allow_untrusted_host,
-                        allow_unsigned,
-                        insecure,
-                    )
-                    .await
-                }
-                PluginCommands::List { conn, json } => {
-                    bamboo_agent::plugin_cli::list(conn.into(), json).await
-                }
-                PluginCommands::Remove { id, yes, conn } => {
-                    bamboo_agent::plugin_cli::remove(conn.into(), &id, yes).await
-                }
-                PluginCommands::Update {
-                    id,
-                    source,
-                    sha256,
-                    allow_unverified,
-                    allow_untrusted_host,
-                    allow_unsigned,
-                    insecure,
-                    conn,
-                } => {
-                    bamboo_agent::plugin_cli::update(
-                        conn.into(),
-                        &id,
-                        &source,
-                        sha256.as_deref(),
-                        allow_unverified,
-                        allow_untrusted_host,
-                        allow_unsigned,
-                        insecure,
-                    )
-                    .await
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("{e}");
-                exit_after_telemetry(telemetry, 1);
-            }
-        }
+        Commands::Session { command } => report(telemetry, command.run().await),
+        Commands::History { session_id, conn } => report(
+            telemetry,
+            admin_cli::history(conn.into(), &session_id).await,
+        ),
+        Commands::Schedules { command } => report(telemetry, command.run().await),
+        Commands::Skills {
+            command: SkillsCommands::List { data_dir },
+        } => report(
+            telemetry,
+            bamboo_agent::read_cli::skills_list(data_dir).await,
+        ),
+        Commands::Mcp { command } => report(telemetry, command.run().await),
+        Commands::Plugin { command } => report(telemetry, command.run().await),
     }
 }
 
