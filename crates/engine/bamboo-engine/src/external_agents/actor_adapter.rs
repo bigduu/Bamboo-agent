@@ -7846,30 +7846,52 @@ async fn ensure_active_nested_wait(
     {
         return Ok(true);
     }
+    // A peer can commit another Child while the wait writer settles the
+    // original batch. Refresh membership on this uncommon cleared-wait path
+    // before using any individual terminal status to allow completion.
+    store
+        .refresh_session_list_snapshot()
+        .await
+        .map_err(|error| {
+            AgentError::LLM(format!("nested child membership refresh failed: {error}"))
+        })?;
     let statuses = store
         .list_child_run_statuses(child_id)
         .await
         .map_err(|error| {
             AgentError::LLM(format!("nested child wait verification failed: {error}"))
         })?;
-    let mut still_active = false;
     for (id, status) in statuses {
-        if !status.as_deref().is_some_and(is_terminal_status)
-            && !store
+        if status.as_deref().is_some_and(is_terminal_status)
+            || store
                 .is_supervisor_observer_child(&latest, &id)
                 .await
                 .map_err(|error| {
                     AgentError::LLM(format!("nested Observer classification failed: {error}"))
                 })?
         {
-            still_active = true;
-            break;
+            continue;
         }
-    }
-    if still_active {
-        return Err(AgentError::LLM(
-            "nested child remains active without a durable parent wait".into(),
-        ));
+        // The wait writer checks the durable Child, but another store's
+        // cancellation may not have reached this Host's index yet. Recheck
+        // only conflicting rows, using the same parent-scoped control plane.
+        let settled = Storage::load_child_wait_session(store, &latest, &id, false)
+            .await
+            .map_err(|error| {
+                AgentError::LLM(format!("nested child wait verification failed: {error}"))
+            })?
+            .is_some_and(|child| {
+                child.parent_created_at == Some(latest.created_at)
+                    && child
+                        .last_run_status()
+                        .as_deref()
+                        .is_some_and(is_terminal_status)
+            });
+        if !settled {
+            return Err(AgentError::LLM(
+                "nested child remains active without a durable parent wait".into(),
+            ));
+        }
     }
     // Keep the current Run's suspend intent even if the last grandchild
     // finished and cleared the Host wait before SDK finalization. Its outcome
@@ -9915,6 +9937,8 @@ mod tests {
     use bamboo_domain::{RuntimeSessionPersistence, SessionInboxPort, Storage};
 
     include!("expired_plain_owner_tests.rs");
+
+    include!("nested_wait_tests.rs");
 
     include!("owned_cold_input_tests.rs");
 
