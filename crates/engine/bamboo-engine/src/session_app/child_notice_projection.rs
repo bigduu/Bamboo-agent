@@ -139,8 +139,10 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
 
 #[test]
 fn compact_child_notice_preserves_complete_frames_and_legacy_receipts_only() {
+    // An apparent footer in the answer is data, even with an incomplete frame.
+    let answer = "42\n\nEND_RESULT";
     for (guard, end) in [(true, true), (false, false), (true, false), (false, true)] {
-        let mut parent = super::read_notice_parent("42", true, 0);
+        let mut parent = super::read_notice_parent(answer, true, 0);
         let original = &parent.messages[1];
         let mut event: bamboo_domain::SessionMessageEnvelope =
             serde_json::from_value(original.metadata.as_ref().unwrap()["session_message"].clone())
@@ -165,7 +167,11 @@ fn compact_child_notice_preserves_complete_frames_and_legacy_receipts_only() {
         let projected = projected.unwrap();
         assert_eq!(projected.contains(RESULT_GUARD), guard);
         assert_eq!(projected.contains(RESULT_END), end);
-        assert!(projected.contains("\"terminal_ref\""));
+        let (_, payload) = projected.split_once("\n\nChild typed result:\n").unwrap();
+        let result = parse_host_json(payload.lines().next().unwrap()).unwrap();
+        assert_eq!(result["child_text"], answer);
+        assert!(result["host_observation"]["terminal_ref"].is_object());
+        assert!(result["host_observation"].get("terminal_source").is_none());
     }
 }
 
