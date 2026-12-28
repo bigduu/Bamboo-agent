@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use actix_web::{http::StatusCode, web, HttpResponse};
 use bamboo_skills::catalog::workflow_catalog_content_digest;
-use bamboo_skills::clone_publication::clone_marker_name;
-use bamboo_skills::legacy::LegacyWorkflowMigrationOutcome;
+use bamboo_skills::clone_publication::{clone_marker_name, CloneNodeIdentity};
+use bamboo_skills::legacy::{self, LegacyWorkflowMigrationOutcome};
 use bamboo_skills::store::builtin::{
     builtin_clone_files, builtin_workflow_catalog_entry, load_builtin_skill_bundles,
 };
@@ -88,6 +88,32 @@ fn public_workflow_catalog_snapshot(
     skill_catalog
 }
 
+// Open a store only after the caller has resolved its workspace policy.
+// Listing and migration intentionally disclose different Project errors.
+async fn workflow_store(
+    state: &AppState,
+    project: Option<&bamboo_domain::ProjectId>,
+    workspace: Option<&Path>,
+    unavailable: impl FnOnce(bamboo_projects::ProjectStoreError) -> AppError,
+) -> Result<Arc<SkillStore>, AppError> {
+    if let Some(project) = project {
+        // Recheck after validation. The Project can disappear during resolution.
+        state.project_store.get(project).map_err(unavailable)?;
+        let home = state.project_store.paths().project_home(project);
+        state
+            .skill_manager
+            .store_for_project_workspace(project, &home, workspace)
+            .await
+    } else {
+        state.skill_manager.store_for_workspace(workspace).await
+    }
+    .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))
+}
+
+fn unavailable_catalog_project(error: bamboo_projects::ProjectStoreError) -> AppError {
+    AppError::BadRequest(format!("Assigned Project is unavailable: {error}"))
+}
+
 /// Metadata-only catalog of Workflows, with the older combined view for clients
 /// which still use instruction selection and migration.
 pub async fn list_workflow_catalog(
@@ -123,9 +149,7 @@ pub async fn list_workflow_catalog(
             .as_ref()
             .map(|id| app_state.project_store.get(id))
             .transpose()
-            .map_err(|error| {
-                AppError::BadRequest(format!("Assigned Project is unavailable: {error}"))
-            })?;
+            .map_err(unavailable_catalog_project)?;
         let workspace = if persisted_workspace.is_none()
             && project
                 .as_ref()
@@ -141,35 +165,15 @@ pub async fn list_workflow_catalog(
             )
             .map_err(crate::project_context::ProjectWorkspaceValidationError::into_resource_error)?
         };
-        if let Some(project_id) = project_id {
-            app_state.project_store.get(&project_id).map_err(|error| {
-                AppError::BadRequest(format!("Assigned Project is unavailable: {error}"))
-            })?;
-            let project_home = app_state.project_store.paths().project_home(&project_id);
-            app_state
-                .skill_manager
-                .store_for_project_workspace(&project_id, &project_home, workspace.as_deref())
-                .await
-                .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?
-        } else if let Some(workspace) = workspace.as_ref() {
-            app_state
-                .skill_manager
-                .store_for_workspace(Some(workspace))
-                .await
-                .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?
-        } else {
-            app_state
-                .skill_manager
-                .store_for_workspace(None)
-                .await
-                .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?
-        }
+        workflow_store(
+            &app_state,
+            project_id.as_ref(),
+            workspace.as_deref(),
+            unavailable_catalog_project,
+        )
+        .await?
     } else {
-        app_state
-            .skill_manager
-            .store_for_workspace(None)
-            .await
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?
+        workflow_store(&app_state, None, None, unavailable_catalog_project).await?
     };
 
     let snapshot = if query.orchestration_only {
@@ -277,23 +281,19 @@ pub(super) async fn clone_target_scope(
                     )
                 })?
                 .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found"))?;
-            let project_id = match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(&session) {
-                bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                    project_id
-                }
-                bamboo_engine::project_context::SessionProjectIdentity::Unassigned => {
-                    return Err(json_error(
-                        StatusCode::BAD_REQUEST,
-                        "Project Workflow clone requires an assigned Project",
-                    ).into());
-                }
-                bamboo_engine::project_context::SessionProjectIdentity::Invalid { .. } => {
-                    return Err(json_error(
+            let project_id = crate::project_context::resource_project_id(&session)
+                .map_err(|_| {
+                    json_error(
                         StatusCode::CONFLICT,
                         "Session Project/workspace assignment is invalid",
-                    ).into());
-                }
-            };
+                    )
+                })?
+                .ok_or_else(|| {
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Project Workflow clone requires an assigned Project",
+                    )
+                })?;
             let persisted_workspace = crate::project_context::session_workspace_override(&session);
             let project = app_state.project_store.get(&project_id).map_err(|error| {
                 tracing::warn!(%error, "assigned Project is unavailable for Workflow clone");
@@ -658,6 +658,155 @@ pub async fn migrate_workflow(
     .await
 }
 
+struct MigrationTarget {
+    source_identity: String,
+    trusted_root: PathBuf,
+    published_source: WorkflowSource,
+}
+
+async fn optional_root(path: PathBuf) -> Result<Option<PathBuf>, AppError> {
+    match fs::canonicalize(path).await {
+        Ok(root) => Ok(Some(root)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(AppError::StorageError(error)),
+    }
+}
+
+async fn direct_legacy_source(
+    source: &Path,
+    base: &Path,
+    canonical_base: &Path,
+    directory: &str,
+) -> Result<Option<String>, AppError> {
+    let Some(root) = optional_root(base.join(directory)).await? else {
+        return Ok(None);
+    };
+    if !root.starts_with(canonical_base) || source.parent() != Some(root.as_path()) {
+        return Ok(None);
+    }
+    Ok(source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| format!("{directory}/{name}")))
+}
+
+fn plugin_legacy_source(source: &Path, plugins: &Path) -> Option<String> {
+    let relative = source.strip_prefix(plugins).ok()?;
+    let mut parts = relative.components();
+    let plugin = parts.next()?.as_os_str().to_str()?;
+    if parts.next()?.as_os_str() != "workflows" {
+        return None;
+    }
+    let file = parts.next()?.as_os_str().to_str()?;
+    parts
+        .next()
+        .is_none()
+        .then(|| format!("plugins/{plugin}/workflows/{file}"))
+}
+
+async fn migration_target(
+    state: &AppState,
+    source: &Path,
+    workspace: Option<&Path>,
+    project: Option<&bamboo_domain::ProjectId>,
+) -> Result<MigrationTarget, AppError> {
+    let home = fs::canonicalize(&state.app_data_dir).await?;
+    let local = if let Some(workspace) = workspace {
+        let canonical = fs::canonicalize(workspace).await?;
+        direct_legacy_source(source, workspace, &canonical, ".bamboo/workflows")
+            .await?
+            .map(|id| (id, canonical))
+    } else {
+        None
+    };
+    // Preserve lookup order. A failed lookup still matters even if an earlier
+    // layer matched. Only an absent directory is optional.
+    let global = direct_legacy_source(source, &state.app_data_dir, &home, "workflows").await?;
+    let plugins = optional_root(state.app_data_dir.join("plugins")).await?;
+    if let Some((source_identity, canonical)) = local {
+        let (trusted_root, published_source) = match project {
+            Some(project) => (
+                state.project_store.paths().project_home(project),
+                WorkflowSource::Project,
+            ),
+            None => (
+                workspace_publication_root(&canonical).await?,
+                WorkflowSource::Workspace,
+            ),
+        };
+        return Ok(MigrationTarget {
+            source_identity,
+            trusted_root,
+            published_source,
+        });
+    }
+    let source_identity = global
+        .or_else(|| plugin_legacy_source(source, plugins.as_deref()?))
+        .ok_or_else(|| {
+            AppError::Forbidden(
+                "Legacy workflow source is outside a supported migration scope".to_string(),
+            )
+        })?;
+    Ok(MigrationTarget {
+        source_identity,
+        trusted_root: state.app_data_dir.clone(),
+        published_source: WorkflowSource::User,
+    })
+}
+
+// A source can be replaced after selection, or while its contents are being
+// read. Validate the opened file, the current name and the catalog digest.
+async fn recheck_legacy_source(
+    path: &Path,
+    selected: CloneNodeIdentity,
+    accepted: &WorkflowCatalogEntry,
+) -> Option<String> {
+    let (content, opened) = legacy::read_legacy_markdown_workflow_with_identity(path)
+        .await
+        .ok()?;
+    let named = legacy::legacy_markdown_source_identity(path).await.ok()?;
+    let digest =
+        legacy::legacy_markdown_catalog_content_digest(accepted, path, &accepted.id, &content)
+            .ok()?;
+    (selected == opened && opened == named && digest == accepted.content_digest).then_some(content)
+}
+
+fn exact_migration(
+    metadata: &serde_json::Value,
+    source: &str,
+    digest: &str,
+    description: Option<&str>,
+) -> bool {
+    use serde_json::Value;
+    let prior = metadata.get("legacy_migration_description_override");
+    let same_description = match description.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(text) => prior.and_then(Value::as_str) == Some(text),
+        // A missing key does not prove the prior request had no override.
+        None => prior.is_some_and(Value::is_null),
+    };
+    same_description
+        && metadata.get("legacy_migration").and_then(Value::as_bool) == Some(true)
+        && metadata.get("original_source").and_then(Value::as_str) == Some(source)
+        && metadata
+            .get("legacy_source_content_digest")
+            .and_then(Value::as_str)
+            == Some(digest)
+}
+
+fn changed_source() -> HttpResponse {
+    json_error(
+        StatusCode::CONFLICT,
+        "Legacy workflow source changed; refresh the catalog before migrating",
+    )
+}
+
+fn migration_conflict() -> HttpResponse {
+    json_error(
+        StatusCode::CONFLICT,
+        "Workflow migration conflicts with an existing target Skill",
+    )
+}
+
 pub(super) async fn migrate_workflow_with_source_hook<F>(
     app_state: web::Data<AppState>,
     workflow_id: String,
@@ -680,20 +829,8 @@ where
         .await
         .map_err(AppError::StorageError)?
         .ok_or_else(|| AppError::NotFound(format!("Session '{session_id}'")))?;
-    let project_id =
-        match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
-            &session,
-        ) {
-            bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                Some(project_id)
-            }
-            bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-            bamboo_engine::project_context::SessionProjectIdentity::Invalid { .. } => {
-                return Err(AppError::BadRequest(
-                    "Session Project identity is invalid".to_string(),
-                ));
-            }
-        };
+    let project_id = crate::project_context::resource_project_id(&session)
+        .map_err(|_| AppError::BadRequest("Session Project identity is invalid".to_string()))?;
     let persisted_workspace = crate::project_context::session_workspace_override(&session);
     let workspace = crate::project_context::validate_workspace_assignment_with_resolver(
         &app_state.project_store,
@@ -701,36 +838,20 @@ where
         persisted_workspace.as_deref(),
         &app_state.workspace_resolver,
     )
-    .map_err(|error| match error {
-        crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
-        | crate::project_context::ProjectWorkspaceValidationError::Store(
-            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
-        )
-        | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
+    .map_err(|error| match error.into_resource_error() {
+        AppError::BadRequest(_) => {
             AppError::BadRequest("Session Project/workspace assignment is invalid".to_string())
         }
-        crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
-            AppError::InternalError(anyhow::anyhow!(error))
-        }
+        internal => internal,
     })?;
 
-    let store = if let Some(project_id) = project_id.as_ref() {
-        app_state
-            .project_store
-            .get(project_id)
-            .map_err(|_| AppError::BadRequest("Assigned Project is unavailable".to_string()))?;
-        let project_home = app_state.project_store.paths().project_home(project_id);
-        app_state
-            .skill_manager
-            .store_for_project_workspace(project_id, &project_home, workspace.as_deref())
-            .await
-    } else {
-        app_state
-            .skill_manager
-            .store_for_workspace(workspace.as_deref())
-            .await
-    }
-    .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+    let store = workflow_store(
+        &app_state,
+        project_id.as_ref(),
+        workspace.as_deref(),
+        |_| AppError::BadRequest("Assigned Project is unavailable".to_string()),
+    )
+    .await?;
     store
         .reload()
         .await
@@ -749,128 +870,41 @@ where
         ));
     }
 
+    let unavailable = || AppError::BadRequest("Legacy workflow source is unavailable".to_string());
     let catalog_source = store
         .get_legacy_workflow_source(&workflow_id)
         .await
-        .map_err(|_| AppError::BadRequest("Legacy workflow source is unavailable".to_string()))?;
+        .map_err(|_| unavailable())?;
     let selected_metadata = tokio::fs::symlink_metadata(&catalog_source)
         .await
-        .map_err(|_| AppError::BadRequest("Legacy workflow source is unavailable".to_string()))?;
+        .map_err(|_| unavailable())?;
     if selected_metadata.file_type().is_symlink() || !selected_metadata.is_file() {
-        return Ok(json_error(
-            StatusCode::CONFLICT,
-            "Legacy workflow source changed; refresh the catalog before migrating",
-        ));
+        return Ok(changed_source());
     }
     let canonical_source = tokio::fs::canonicalize(&catalog_source)
         .await
-        .map_err(|_| AppError::BadRequest("Legacy workflow source is unavailable".to_string()))?;
-    let selected_identity = bamboo_skills::legacy::legacy_markdown_source_identity(&catalog_source)
+        .map_err(|_| unavailable())?;
+    let selected_identity = legacy::legacy_markdown_source_identity(&catalog_source)
         .await
-        .map_err(|_| AppError::BadRequest("Legacy workflow source is unavailable".to_string()))?;
-    let canonical_app_data = tokio::fs::canonicalize(&app_state.app_data_dir).await?;
-    let canonical_workspace = match workspace.as_ref() {
-        Some(workspace) => Some(tokio::fs::canonicalize(workspace).await?),
-        None => None,
-    };
+        .map_err(|_| unavailable())?;
+    let MigrationTarget {
+        source_identity,
+        trusted_root,
+        published_source,
+    } = migration_target(
+        app_state.get_ref(),
+        &canonical_source,
+        workspace.as_deref(),
+        project_id.as_ref(),
+    )
+    .await?;
 
-    enum LegacySourceLayer {
-        Workspace,
-        User,
-    }
-    let workspace_source_identity = if let Some(workspace) = workspace.as_ref() {
-        let workspace_legacy = workspace.join(".bamboo/workflows");
-        match tokio::fs::canonicalize(&workspace_legacy).await {
-            Ok(root)
-                if canonical_workspace
-                    .as_ref()
-                    .is_some_and(|workspace| root.starts_with(workspace))
-                    && canonical_source.parent() == Some(root.as_path()) =>
-            {
-                canonical_source
-                    .file_name()
-                    .and_then(|filename| filename.to_str())
-                    .map(|filename| format!(".bamboo/workflows/{filename}"))
-            }
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(AppError::StorageError(error)),
-        }
-    } else {
-        None
-    };
-    let global_source_identity =
-        match tokio::fs::canonicalize(app_state.app_data_dir.join("workflows")).await {
-            Ok(root)
-                if root.starts_with(&canonical_app_data)
-                    && canonical_source.parent() == Some(root.as_path()) =>
-            {
-                canonical_source
-                    .file_name()
-                    .and_then(|filename| filename.to_str())
-                    .map(|filename| format!("workflows/{filename}"))
-            }
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(AppError::StorageError(error)),
-        };
-    let plugin_source_identity =
-        match tokio::fs::canonicalize(app_state.app_data_dir.join("plugins")).await {
-            Ok(root) => canonical_source
-                .strip_prefix(&root)
-                .ok()
-                .and_then(|relative| {
-                    let components: Vec<_> = relative.components().collect();
-                    if components.len() != 3 || components[1].as_os_str() != "workflows" {
-                        return None;
-                    }
-                    Some(format!(
-                        "plugins/{}/workflows/{}",
-                        components[0].as_os_str().to_str()?,
-                        components[2].as_os_str().to_str()?
-                    ))
-                }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(AppError::StorageError(error)),
-        };
-    let (source_identity, source_layer) = if let Some(identity) = workspace_source_identity {
-        (identity, LegacySourceLayer::Workspace)
-    } else if let Some(identity) = global_source_identity.or(plugin_source_identity) {
-        (identity, LegacySourceLayer::User)
-    } else {
-        return Err(AppError::Forbidden(
-            "Legacy workflow source is outside a supported migration scope".to_string(),
-        ));
-    };
-
-    let (trusted_root, published_source) = match source_layer {
-        LegacySourceLayer::User => (app_state.app_data_dir.clone(), WorkflowSource::User),
-        LegacySourceLayer::Workspace => {
-            if let Some(project_id) = project_id.as_ref() {
-                (
-                    app_state.project_store.paths().project_home(project_id),
-                    WorkflowSource::Project,
-                )
-            } else {
-                let workspace = canonical_workspace.as_ref().ok_or_else(|| {
-                    AppError::BadRequest(
-                        "Workspace legacy migration requires a session workspace".to_string(),
-                    )
-                })?;
-                (
-                    workspace_publication_root(workspace).await?,
-                    WorkflowSource::Workspace,
-                )
-            }
-        }
-    };
-
-    let existing_migration = skill_catalog.entries.iter().find(|entry| {
+    let migrated_to_target = |entry: &WorkflowCatalogEntry| {
         entry.id == workflow_id
             && entry.source == published_source
             && entry.migration_status == Some(LegacyWorkflowMigrationStatus::Migrated)
-    });
-
+    };
+    let existing_migration = skill_catalog.entries.iter().any(migrated_to_target);
     let target_rank = |source| match source {
         WorkflowSource::Builtin => 0,
         WorkflowSource::Plugin => 1,
@@ -878,65 +912,21 @@ where
         WorkflowSource::Project => 3,
         WorkflowSource::Workspace => 4,
     };
-    if existing_migration.is_none()
+    if !existing_migration
         && skill_catalog.entries.iter().any(|entry| {
             entry.id == workflow_id && target_rank(entry.source) >= target_rank(published_source)
         })
     {
-        return Ok(json_error(
-            StatusCode::CONFLICT,
-            "Workflow migration conflicts with an existing target Skill",
-        ));
+        return Ok(migration_conflict());
     }
 
     after_source_selection(&catalog_source);
-    let (source_content, read_identity) =
-        match bamboo_skills::legacy::read_legacy_markdown_workflow_with_identity(&catalog_source)
-            .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                return Ok(json_error(
-                    StatusCode::CONFLICT,
-                    "Legacy workflow source changed; refresh the catalog before migrating",
-                ));
-            }
-        };
-    let named_identity =
-        match bamboo_skills::legacy::legacy_markdown_source_identity(&catalog_source).await {
-            Ok(identity) => identity,
-            Err(_) => {
-                return Ok(json_error(
-                    StatusCode::CONFLICT,
-                    "Legacy workflow source changed; refresh the catalog before migrating",
-                ));
-            }
-        };
-    let live_digest = match bamboo_skills::legacy::legacy_markdown_catalog_content_digest(
-        accepted,
-        &catalog_source,
-        &workflow_id,
-        &source_content,
-    ) {
-        Ok(digest) => digest,
-        Err(_) => {
-            return Ok(json_error(
-                StatusCode::CONFLICT,
-                "Legacy workflow source changed; refresh the catalog before migrating",
-            ));
-        }
+    let Some(source_content) =
+        recheck_legacy_source(&catalog_source, selected_identity, accepted).await
+    else {
+        return Ok(changed_source());
     };
-    if selected_identity != read_identity
-        || read_identity != named_identity
-        || live_digest != accepted.content_digest
-    {
-        return Ok(json_error(
-            StatusCode::CONFLICT,
-            "Legacy workflow source changed; refresh the catalog before migrating",
-        ));
-    }
-
-    let prepared = bamboo_skills::legacy::prepare_legacy_markdown_workflow(
+    let prepared = legacy::prepare_legacy_markdown_workflow(
         &catalog_source,
         &source_identity,
         &workflow_id,
@@ -945,45 +935,22 @@ where
         payload.description.as_deref(),
     )
     .map_err(|_| AppError::BadRequest("Legacy workflow cannot be migrated".to_string()))?;
-    if let Some(migrated) = existing_migration {
-        let requested_description = payload
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|description| !description.is_empty());
-        let exact_migration = store
+    if existing_migration {
+        let same_request = store
             .get_skill(&workflow_id)
             .await
             .ok()
             .is_some_and(|skill| {
                 skill.metadata.as_ref().is_some_and(|metadata| {
-                    let description_matches = match requested_description {
-                        Some(description) => {
-                            metadata
-                                .get("legacy_migration_description_override")
-                                .and_then(serde_json::Value::as_str)
-                                == Some(description)
-                        }
-                        None => metadata
-                            .get("legacy_migration_description_override")
-                            .is_some_and(serde_json::Value::is_null),
-                    };
-                    metadata
-                        .get("legacy_migration")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                        && metadata
-                            .get("original_source")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(source_identity.as_str())
-                        && metadata
-                            .get("legacy_source_content_digest")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(accepted.content_digest.as_str())
-                        && description_matches
+                    exact_migration(
+                        metadata,
+                        &source_identity,
+                        &accepted.content_digest,
+                        payload.description.as_deref(),
+                    )
                 })
             });
-        if exact_migration {
+        if same_request {
             return Ok(HttpResponse::Ok()
                 .insert_header(("Cache-Control", "no-store"))
                 .json(MigrateWorkflowResponse {
@@ -995,13 +962,10 @@ where
         }
         tracing::warn!(
             workflow_id,
-            source = ?migrated.source,
+            source = ?published_source,
             "legacy migration target request identity is inconsistent"
         );
-        return Ok(json_error(
-            StatusCode::CONFLICT,
-            "Workflow migration conflicts with an existing target Skill",
-        ));
+        return Ok(migration_conflict());
     }
     if let Err(error) = validate_clone_bundle(&prepared.files) {
         tracing::error!(
@@ -1019,10 +983,7 @@ where
         Ok(_) => {}
         Err(ClonePublicationError::Conflict(reason)) => {
             tracing::warn!(workflow_id, reason, "legacy workflow migration conflict");
-            return Ok(json_error(
-                StatusCode::CONFLICT,
-                "Workflow migration conflicts with an existing target Skill",
-            ));
+            return Ok(migration_conflict());
         }
         Err(ClonePublicationError::Io(error)) => {
             tracing::error!(%error, workflow_id, "legacy workflow publication failed");
@@ -1047,12 +1008,10 @@ where
         .await
         .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
     let (published_skills, published_workflows) = store.command_catalog_snapshots().await;
-    let published = published_skills.entries.iter().any(|entry| {
-        entry.id == workflow_id
-            && entry.source == published_source
-            && entry.status == WorkflowStatus::Valid
-            && entry.migration_status == Some(LegacyWorkflowMigrationStatus::Migrated)
-    });
+    let published = published_skills
+        .entries
+        .iter()
+        .any(|entry| migrated_to_target(entry) && entry.status == WorkflowStatus::Valid);
     if !published {
         return Err(AppError::InternalError(anyhow::anyhow!(
             "Migrated workflow was not published in its canonical target layer"
@@ -1269,4 +1228,98 @@ fn legacy_response() -> actix_web::HttpResponseBuilder {
             "</api/v1/bamboo/workflow-catalog>; rel=\"successor-version\"",
         ));
     response
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::{direct_legacy_source, exact_migration, plugin_legacy_source};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn exact_retry_requires_an_explicit_description_decision() {
+        let mut meta = json!({
+            "legacy_migration":true, "original_source":"workflows/a.md",
+            "legacy_source_content_digest":"a1",
+        });
+        fn matches(m: &serde_json::Value, desc: Option<&str>) -> bool {
+            exact_migration(m, "workflows/a.md", "a1", desc)
+        }
+        assert!(!matches(&meta, None));
+        for value in [json!(""), json!(false), json!(0), json!([])] {
+            meta["legacy_migration_description_override"] = value;
+            assert!(!matches(&meta, None));
+        }
+        meta["legacy_migration_description_override"] = json!(null);
+        assert!(matches(&meta, None));
+        assert!(matches(&meta, Some(" \t ")));
+        assert!(!matches(&meta, Some("新说明")));
+        meta["legacy_migration_description_override"] = json!("新说明");
+        assert!(matches(&meta, Some(" 新说明 ")));
+        assert!(!matches(&meta, None));
+        assert!(!matches(&meta, Some("改动")));
+        for key in [
+            "legacy_migration",
+            "original_source",
+            "legacy_source_content_digest",
+        ] {
+            let mut changed = meta.clone();
+            changed[key] = json!("mismatch");
+            assert!(!matches(&changed, Some("新说明")));
+        }
+    }
+
+    #[test]
+    fn plugin_identity_accepts_only_a_direct_workflow_in_one_plugin() {
+        let plugins = Path::new("plugins");
+        for invalid in [
+            "a/workflows",
+            "a/workflows/b/c.md",
+            "a/skills/c.md",
+            "a/b/workflows/c.md",
+        ] {
+            assert_eq!(plugin_legacy_source(&plugins.join(invalid), plugins), None);
+        }
+        assert_eq!(
+            plugin_legacy_source(Path::new("other/a/workflows/c.md"), plugins),
+            None
+        );
+        assert_eq!(
+            plugin_legacy_source(&plugins.join("a/workflows/c.md"), plugins).as_deref(),
+            Some("plugins/a/workflows/c.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_source_requires_its_canonical_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let source = base.join("workflows/a.md");
+        assert_eq!(
+            direct_legacy_source(&source, &base, &base, "workflows")
+                .await
+                .unwrap(),
+            None
+        );
+        std::fs::create_dir(base.join("workflows")).unwrap();
+        assert_eq!(
+            direct_legacy_source(&source, &base, &base, "workflows")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("workflows/a.md")
+        );
+        assert_eq!(
+            direct_legacy_source(&source, &base, &base.join("other"), "workflows")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            direct_legacy_source(&base.join("workflows/b/a.md"), &base, &base, "workflows")
+                .await
+                .unwrap(),
+            None
+        );
+    }
 }
