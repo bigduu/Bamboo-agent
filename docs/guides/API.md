@@ -570,7 +570,9 @@ Name the owners, say when to reuse them, specify the evidence you need, and expl
 
 The flag enables delegation guidance. Dispatch still depends on the model, available tools, permissions and capacity. If parallel review is required every time, say so explicitly and ask for any blocked work to be reported. Include that requirement in your acceptance checks.
 
-A new default Worker can consider one further branch on its first decision when `SubAgent.create` is callable. Explicitly authorize the scope and budget in its assignment. The branch should justify a separate, verifiable result while the Worker does its own work in parallel. The Host checks capacity and depth. A named local profile such as `explorer` remains a leaf.
+Give the default Worker its own responsibility and authorize specific subtasks within budget. For example, tell the Worker to coordinate two independent `explorer` checks and combine their reports. It should send each explorer its own check and keep the coordination work. Passing the entire brief to another Worker can repeat the same assignment down the tree.
+
+On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. A named local profile such as `explorer` remains a leaf.
 
 When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
 
@@ -639,7 +641,9 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 
 `root_orchestration_prompt` 在普通主会话开启委派提示。能否实际派发还取决于模型的决定、工具、权限和容量。需要每批都并行时，请明确写“每批都由两名成员分别审核两个地区，如果无法并行，说明原因与未覆盖的范围”，并把这项要求纳入验收。
 
-新建的默认 Worker 在首次决策时，如果 `SubAgent.create` 可调用，可以考虑再分出一项工作。请在它的任务中明确授权范围和预算。只有工作量值得单独派发、结果可独立核验且 Worker 自己能并行处理另一部分时才继续分工。Host 仍会检查容量和深度。`explorer` 等本地命名角色不能继续派工。
+给默认 Worker 明确自己的职责、可转派的子任务和预算。例如，授权它协调两名 `explorer` 分别核查两个模块并汇总。它应自己负责协调，只给每位成员发送各自的核查任务。把整份任务原样交给另一名 Worker，可能造成逐层重复转派。
+
+如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。`explorer` 等本地命名角色不能继续派工。
 
 向内建 `explorer` 派工时，请逐项列出文件路径。如果它在同一批次完成一至四次完整读取并随即提交简短结论，Host 可以向派工的 Worker 提示实际读取次数。每条路径都必须与本次派工匹配，复用成员时也一样。计数不包含文件内容，不授予权限，结论仍需核验。
 

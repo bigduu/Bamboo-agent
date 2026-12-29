@@ -191,6 +191,9 @@ fn worker_splits_input_ownership_before_reading_and_checks_delivered_evidence_fi
         );
         assert!(frame.contains(&format!("<task-brief>\n{task}\n</task-brief>")));
         let policy = frame.split_once("## 3. Allowed actions").unwrap().1;
+        assert!(policy.contains(
+            "Do your part. Assign only subtasks with explicit assignment authorization."
+        ));
         assert!(policy.contains("one owner per input before reading"));
         assert!(policy.contains("Verify each criterion from delivered evidence first"));
         assert!(policy.contains("gaps, conflicts, changes or required checks"));
@@ -207,6 +210,7 @@ fn worker_splits_input_ownership_before_reading_and_checks_delivered_evidence_fi
         );
         assert!(frame.len() <= leaf.len() + 96);
         assert!(!leaf.contains("one owner per input"));
+        assert!(!leaf.contains("Assign only subtasks"));
         assert_eq!(
             leaf.contains("Read named files directly"),
             task != "Audit both"
