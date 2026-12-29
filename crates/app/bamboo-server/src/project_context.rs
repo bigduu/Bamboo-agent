@@ -980,9 +980,9 @@ mod tests {
             session_project_id: None,
             candidate_project_ids: candidates.clone(),
         });
-        let response = ProjectWorkspaceValidationError::Store(error)
-            .into_assignment_response()
-            .unwrap();
+        let response =
+            project_workspace_error_response(ProjectWorkspaceValidationError::Store(error))
+                .unwrap();
         assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
         let bytes = actix_web::body::to_bytes(response.into_body())
             .await
@@ -994,7 +994,7 @@ mod tests {
 
         let error = ProjectStoreError::Io(std::io::Error::other("store offline"));
         assert!(matches!(
-            ProjectWorkspaceValidationError::Store(error).into_assignment_response(),
+            project_workspace_error_response(ProjectWorkspaceValidationError::Store(error)),
             Err(ProjectStoreError::Io(_))
         ));
     }
