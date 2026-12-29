@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use bamboo_config::{cluster_fabric::ClusterFabricConfig, Config, SchedulablePlacement};
+use bamboo_tools::permission::{
+    config::canonicalize_path_for_matching, ParsedRule, PermissionMatcherKind,
+    PermissionRuleEffect, PermissionRuleScope, SerializablePermissionConfig,
+};
 use tokio::sync::RwLock;
 
 use super::actor_adapter::ResolvedSchedulablePlacement;
@@ -14,6 +18,68 @@ use crate::runtime::execution::ExternalChildRunner;
 
 pub(super) const POOL: &str = "swarm-paired";
 const ROLES: [&str; 4] = ["swarm-01", "swarm-02", "swarm-03", "swarm-04"];
+
+/// Project restrictions for one activation. The Worker has its own checkout
+/// path and replaces this in-memory policy on each Run. Never persist this
+/// projection or send the Host's remembered grants to the paired machine.
+pub(super) fn run_policy(
+    mut policy: SerializablePermissionConfig,
+    workspace: Option<&str>,
+) -> Result<SerializablePermissionConfig, &'static str> {
+    const REJECTED: &str = "remote_environment_host_path_or_grants_rejected";
+    let workspace = workspace.ok_or("remote_environment_workspace_missing")?;
+    let workspace = canonicalize_path_for_matching(workspace).ok_or(REJECTED)?;
+    // A local path may also be embedded in a command or a legacy glob.
+    // Only path-free patterns and HTTP(S) resources are portable here.
+    let portable = |value: &str| {
+        !value.contains(['/', '\\'])
+            || ((value.starts_with("https://") || value.starts_with("http://"))
+                && !value.chars().any(char::is_whitespace))
+    };
+    policy
+        .whitelist
+        .retain(|rule| !rule.allowed && !rule.is_expired());
+    for rule in &mut policy.whitelist {
+        if !portable(&rule.resource_pattern) {
+            return Err(REJECTED);
+        }
+        rule.expires_at = None;
+    }
+    for pattern in &policy.ask_rules {
+        let rule = ParsedRule::try_parse(pattern).map_err(|_| REJECTED)?;
+        if !rule.pattern.as_deref().is_none_or(portable) {
+            return Err(REJECTED);
+        }
+    }
+    for mut rule in std::mem::take(&mut policy.durable_rules) {
+        if rule.effect == PermissionRuleEffect::Allow || rule.is_expired() {
+            continue;
+        }
+        if rule.scope == PermissionRuleScope::Workspace {
+            let path = rule
+                .workspace_path
+                .as_deref()
+                .and_then(canonicalize_path_for_matching)
+                .ok_or(REJECTED)?;
+            if path != workspace {
+                continue;
+            }
+            rule.scope = PermissionRuleScope::Global;
+            rule.workspace_path = None;
+        }
+        if rule.matcher.kind == PermissionMatcherKind::PathSubtree || !portable(&rule.matcher.value)
+        {
+            return Err(REJECTED);
+        }
+        rule.validate().map_err(|_| REJECTED)?;
+        // Freeze live restrictions for this Run even across clock skew.
+        rule.expires_at = None;
+        policy.durable_rules.push(rule);
+    }
+    policy.default_session_permission_mode = None;
+    policy.supervisor_approval_handoff_since = None;
+    Ok(policy)
+}
 
 fn role_bit(role: &str) -> u8 {
     ROLES
@@ -184,9 +250,101 @@ pub(super) mod tests {
     use super::*;
     use bamboo_config::cluster_fabric::{Cluster, DeployProfile, Node, TrustLevel};
     use bamboo_domain::{PlacementBlocker, Session};
+    use bamboo_tools::permission::{
+        DurablePermissionRule, PermissionMatcher, PermissionRule, PermissionRuleSource,
+        PermissionType::{ExecuteCommand, WriteFile},
+    };
 
     use crate::external_agents::runtime::build_external_child_runner_with_live_config_and_codex_tokens;
     use crate::runtime::execution::SpawnJob;
+
+    fn workspace_rule(
+        workspace: &str,
+        effect: PermissionRuleEffect,
+        command: &str,
+    ) -> DurablePermissionRule {
+        DurablePermissionRule {
+            id: format!("rule-{effect:?}"),
+            permission_type: ExecuteCommand,
+            scope: PermissionRuleScope::Workspace,
+            workspace_path: Some(workspace.into()),
+            effect,
+            matcher: PermissionMatcher {
+                id: "prefix".into(),
+                kind: PermissionMatcherKind::CommandPrefix,
+                value: command.into(),
+            },
+            source: PermissionRuleSource::User,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn only_applicable_host_restrictions_follow_the_run_to_a_different_checkout() {
+        use PermissionRuleEffect::{Allow, AlwaysAsk, Deny};
+        let host = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let workspace = host.path().to_str().unwrap();
+        let different = other.path().to_str().unwrap();
+        let policy = SerializablePermissionConfig {
+            whitelist: vec![
+                PermissionRule::new(WriteFile, workspace, true),
+                PermissionRule::new(ExecuteCommand, "rm *", false),
+            ],
+            ask_rules: vec!["Bash(git clean *)".into()],
+            durable_rules: vec![
+                workspace_rule(workspace, Deny, "git push"),
+                workspace_rule(workspace, AlwaysAsk, "git commit"),
+                workspace_rule(workspace, Allow, "cargo"),
+                workspace_rule(different, Deny, "/other/private"),
+            ],
+            ..Default::default()
+        };
+        let projected = run_policy(policy.clone(), Some(workspace)).unwrap();
+        assert_eq!(projected.whitelist.len(), 1);
+        assert!(!projected.whitelist[0].allowed);
+        assert_eq!(projected.ask_rules, policy.ask_rules);
+        assert_eq!(projected.durable_rules.len(), 2);
+        for (effect, command) in [(Deny, "git push origin"), (AlwaysAsk, "git commit -m test")] {
+            assert!(projected.durable_rules.iter().any(|rule| {
+                rule.effect == effect && rule.matches(ExecuteCommand, command, Some(different))
+            }));
+        }
+        let wire = serde_json::to_string(&projected).unwrap();
+        assert!(!wire.contains("workspace_path") && !wire.contains("/other/private"));
+        assert_eq!(
+            policy.durable_rules[0].scope,
+            PermissionRuleScope::Workspace
+        );
+    }
+
+    #[test]
+    fn path_bound_restrictions_block_paired_dispatch_before_serialization() {
+        let host = tempfile::tempdir().unwrap();
+        let workspace = host.path().to_str().unwrap();
+        let mut policy = SerializablePermissionConfig::default();
+        let mut deny = workspace_rule(workspace, PermissionRuleEffect::Deny, workspace);
+        deny.permission_type = WriteFile;
+        deny.matcher.kind = PermissionMatcherKind::PathSubtree;
+        policy.durable_rules.push(deny);
+        let rejected = |policy| {
+            assert_eq!(
+                run_policy(policy, Some(workspace)).unwrap_err(),
+                "remote_environment_host_path_or_grants_rejected"
+            );
+        };
+        rejected(policy.clone());
+        policy.durable_rules[0].matcher.kind = PermissionMatcherKind::ExactResource;
+        rejected(policy.clone());
+        policy.durable_rules.clear();
+        policy
+            .whitelist
+            .push(PermissionRule::new(WriteFile, workspace, false));
+        rejected(policy.clone());
+        policy.whitelist.clear();
+        policy.ask_rules.push(format!("Bash(cat {workspace}/*)"));
+        rejected(policy);
+    }
 
     fn runner(config: &Config) -> Arc<dyn ExternalChildRunner> {
         build_external_child_runner_with_live_config_and_codex_tokens(

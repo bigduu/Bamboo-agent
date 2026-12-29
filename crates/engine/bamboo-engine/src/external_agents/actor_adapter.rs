@@ -3540,7 +3540,12 @@ impl ExternalChildRunner for ActorChildRunner {
                 config.mode(),
                 read_only_overlay,
             );
-            let policy = serde_json::to_value(config.to_serializable()).map_err(|error| {
+            let mut policy = config.to_serializable();
+            if strict_remote.is_some_and(|route| route.paired.is_some()) {
+                policy = super::paired_routes::run_policy(policy, session.workspace.as_deref())
+                    .map_err(|code| AgentError::LLM(code.into()))?;
+            }
+            let policy = serde_json::to_value(policy).map_err(|error| {
                 AgentError::LLM(format!(
                     "failed to serialize permission policy for external executor: {error}"
                 ))
