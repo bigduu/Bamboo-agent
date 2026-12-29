@@ -15,6 +15,7 @@ pub struct HeadlessRun {
     retired: tokio::sync::Notify,
     stopped: CancellationToken,
     commands: Arc<ExecCommandScope>,
+    last_response: Mutex<Option<(&'static str, usize)>>,
 }
 
 /// Keep a cancelled lineage alive until its queued launches and tasks retire.
@@ -55,6 +56,19 @@ impl HeadlessRunner {
 }
 
 impl SessionActivationRouter {
+    /// A child or a retiring runner for a previous prompt must not overwrite
+    /// the current invocation's result.
+    pub(crate) fn begin_headless_round(&self, session: &str) -> Option<Arc<HeadlessRun>> {
+        let commands = ExecCommandScope::current()?;
+        let run = self.headless.lock().upgrade()?;
+        if run.root != session || !Arc::ptr_eq(&commands, &run.commands) {
+            return None;
+        }
+        // A failed follow-up must not inherit a previous tool round's reason.
+        *run.last_response.lock() = None;
+        Some(run)
+    }
+
     pub(crate) fn has_live_headless_root(&self, id: &str) -> bool {
         self.headless
             .lock()
@@ -65,6 +79,7 @@ impl SessionActivationRouter {
     pub fn bind_headless_run(&self, root: String) -> Arc<HeadlessRun> {
         let run = Arc::new(HeadlessRun {
             commands: Arc::new(ExecCommandScope::headless(&root)),
+            last_response: Mutex::default(),
             root,
             runners: Mutex::default(),
             retired: tokio::sync::Notify::new(),
@@ -123,6 +138,15 @@ impl SessionActivationRouter {
 }
 
 impl HeadlessRun {
+    pub(crate) fn record_model_response(&self, reason: &'static str, tool_calls: usize) {
+        *self.last_response.lock() = Some((reason, tool_calls));
+    }
+
+    /// Normalized finish reason and number of calls in the last root response.
+    pub fn last_model_response(&self) -> Option<(&'static str, usize)> {
+        *self.last_response.lock()
+    }
+
     /// Counts of actual initial observations in this invocation.
     pub fn assumption_summary(&self) -> serde_json::Value {
         let mut summary = self.commands.assumption_summary();
@@ -210,6 +234,26 @@ impl HeadlessRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn last_model_response_belongs_to_the_current_root_round_only() {
+        let router = SessionActivationRouter::new();
+        let run = router.bind_headless_run("root".into());
+        run.commands
+            .scope(async {
+                let round = router.begin_headless_round("root").unwrap();
+                round.record_model_response("tool_calls", 1);
+                assert!(router.begin_headless_round("child").is_none());
+                assert_eq!(run.last_model_response(), Some(("tool_calls", 1)));
+                let next = router.begin_headless_round("root").unwrap();
+                assert_eq!(run.last_model_response(), None);
+                let replacement = router.bind_headless_run("root".into());
+                assert!(router.begin_headless_round("root").is_none());
+                next.record_model_response("length", 0);
+                assert_eq!(replacement.last_model_response(), None);
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn live_headless_root_excludes_children_and_cancelled_or_replaced_runs() {

@@ -666,6 +666,10 @@ async fn execute_observed_round(
     output_limit_recovery: Option<RoundRecoveryPolicy<'_>>,
 ) -> Result<RoundLlmExecutionOutput, AgentError> {
     // Clear the previous receipt even when preflight or admission fails.
+    let headless = config
+        .session_update_router
+        .as_ref()
+        .and_then(|router| router.begin_headless_round(session_id));
     let host_gold_attempt = config.host_gold_run.as_ref().map(|run| run.begin());
     let round_cap_summary = output_limit_recovery.is_some_and(|policy| policy.round_cap_summary);
     if round_cap_summary {
@@ -794,6 +798,9 @@ async fn execute_observed_round(
         && stream_output.content.trim().is_empty()
         && !openai_client_search_boundary;
     let finish_reason = completion.finish_reason();
+    if let Some(run) = headless {
+        run.record_model_response(finish_reason, stream_output.tool_calls.len());
+    }
     let task_split = output_limit_recovery.is_some_and(|policy| policy.task_split.is_some());
     let output_limited = rejected_output_limit(
         &stream_output,
