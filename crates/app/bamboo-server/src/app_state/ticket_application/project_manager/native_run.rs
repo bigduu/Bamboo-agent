@@ -14,8 +14,16 @@ pub(crate) struct Target {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CodingConsent {
+    AllowHostCommands,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::app_state::ticket_application) struct Selection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coding: Option<CodingConsent>,
     project_revision: u64,
     section_id: Option<String>,
     worktree: String,
@@ -42,6 +50,15 @@ pub(in crate::app_state::ticket_application) enum Initiator<'a> {
 }
 
 impl Initiator<'_> {
+    pub(in crate::app_state::ticket_application) fn owner_coding_operation(
+        &self,
+    ) -> Option<uuid::Uuid> {
+        match self {
+            Self::Owner(_, selection) if selection.coding.is_some() => Some(selection.operation_id),
+            _ => None,
+        }
+    }
+
     fn validate_now(&self) -> Result<()> {
         if let Self::Goal(_, _, selected) = self {
             if !selected.fence.valid() {
@@ -239,6 +256,10 @@ pub(crate) async fn run(
         .get(&target.work_id)
         .ok_or(Error::RevisionConflict)?;
     target.validate(&board, ticket, false)?;
+    let coding_available = ticket.contract.user_acceptance_required
+        && !ticket.contract.allowed_tools.contains("Write")
+        && ticket.required_new_files.is_empty()
+        && ticket.expected_artifact_sha256.is_none();
     let projects = state.project_store.clone();
     let options = tokio::task::spawn_blocking(move || {
         let choices = dispatch_worktrees(&projects, &project, None)
@@ -263,7 +284,8 @@ pub(crate) async fn run(
             .collect();
         Ok::<_, Error>(json!({
             "target": target, "project_revision": project.revision,
-            "sections": sections, "worktrees": worktrees
+            "sections": sections, "worktrees": worktrees,
+            "coding_available":coding_available
         }))
     })
     .await

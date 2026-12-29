@@ -5,6 +5,9 @@ use super::*;
 mod ci_wait;
 #[path = "manager_decisions.rs"]
 mod manager_decisions;
+#[cfg(unix)]
+#[path = "owner_coding.rs"]
+mod owner_coding;
 #[path = "parallel_children.rs"]
 mod parallel_children;
 #[path = "project_dispatch.rs"]

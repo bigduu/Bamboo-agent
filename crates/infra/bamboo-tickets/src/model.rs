@@ -389,6 +389,10 @@ impl ExistingWorkRoot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedWorkRoot {
+    /// Exact owner request for this managed Root only. Omitted on normal
+    /// starts, so existing dispatch identities retain their original bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_coding_operation: Option<uuid::Uuid>,
     pub operation_id: uuid::Uuid,
     pub caller: bamboo_domain::SessionCallerReference,
     pub scope_revision: u64,
@@ -401,6 +405,9 @@ pub struct ManagedWorkRoot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing: Option<ExistingWorkRoot>,
 }
+
+/// Additional native tools available only on an explicitly approved local Run.
+pub const MANAGED_CODING_TOOLS: [&str; 3] = ["Edit", "exec_command", "write_stdin"];
 
 impl ManagedWorkRoot {
     pub fn session_id(&self) -> Result<String, &'static str> {

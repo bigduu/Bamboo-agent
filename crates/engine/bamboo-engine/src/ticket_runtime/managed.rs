@@ -218,13 +218,28 @@ impl ManagedWorkRun {
             .take()
             .unwrap_or_else(|| agent.default_tools().clone());
         let names: Vec<_> = self.spec.contract.allowed_tools.iter().cloned().collect();
-        request.tools = Some(Arc::new(LocalFileExecutor::new(
+        let mut executor = LocalFileExecutor::new(
             tools,
             self.service.clone(),
             session.clone(),
             self.receipt.run_id.clone(),
             &names,
-        )?));
+        )?;
+        if self
+            .spec
+            .managed_root
+            .as_ref()
+            .is_some_and(|root| root.owner_coding_operation.is_some())
+        {
+            executor.enable_coding(
+                plan.clone(),
+                self.spec
+                    .workspace
+                    .clone()
+                    .ok_or_else(|| Error::ScopeDenied("Coding requires a workspace".into()))?,
+            )?;
+        }
+        request.tools = Some(Arc::new(executor));
         request.ticket_worker_plan = Some(plan);
         request.ticket_token_budget = Some(
             crate::ticket_token_budget::NativeWorkTokenBudget::managed_root(
