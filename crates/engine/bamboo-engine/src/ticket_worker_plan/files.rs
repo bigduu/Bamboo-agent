@@ -693,7 +693,13 @@ impl LocalFileExecutor {
             .map_err(denied)?;
         self.executor
             .inner
-            .execute_with_context_outcome(&bound, ctx)
+            .execute_with_context_outcome(
+                &bound,
+                ToolExecutionContext {
+                    pre_parsed_args: None,
+                    ..ctx
+                },
+            )
             .await
     }
 
