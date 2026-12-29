@@ -17968,7 +17968,7 @@ mod tests {
         assert!(commit.runtime.unwrap().cluster_fabric.nodes.is_empty());
     }
 
-    fn check_cluster_rebase(node_id: &str, fault: MigrationFault) {
+    fn check_cluster_rebase(node_id: &str, fault: MigrationFault, expected_winner: &str) {
         let dir = tempfile::tempdir().unwrap();
         crate::migrate_config_facade_layout(dir.path()).unwrap();
         let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
@@ -18003,7 +18003,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .expose(),
-            "concurrent-winner"
+            expected_winner
         );
         let (fresh, revision) = active_facade_config_and_cluster_revision(dir.path());
         assert_eq!(revision, 1);
@@ -18016,6 +18016,7 @@ mod tests {
         check_cluster_rebase(
             "pre-manifest-local",
             MigrationFault::BeforeExactCommitUnrelatedCredentialRace,
+            "concurrent-winner",
         );
     }
 
@@ -18025,6 +18026,7 @@ mod tests {
         check_cluster_rebase(
             "pre-staging-local",
             MigrationFault::BeforeExactStagingUnrelatedCredentialRace,
+            "concurrent-pre-staging-winner",
         );
     }
 
