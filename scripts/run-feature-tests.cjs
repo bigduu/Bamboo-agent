@@ -697,7 +697,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5253 updates two placement literals in the default ticket_runtime_files
 // capacity test. The ticket-runtime-fixtures case, all four feature contexts
 // and the 22 additive cases retain their existing owners.
-const FEATURE_SOURCE_SHA256 = "154517f9305413d0152d1840e1450262547be0a3371b0def8c38f88e5a6e004b";
+// Import uses the default Skills store (packages-1) and skill_import
+// integration target (server-tests-1). No additional feature gates or cases.
+const FEATURE_SOURCE_SHA256 = "c931c190c8194068be56e10091fbb2c26c3195fbc59a864403f4995905178719";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
