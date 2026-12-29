@@ -349,6 +349,73 @@ fn anthropic_counted_stream(
 }
 
 #[tokio::test]
+async fn headless_result_distinguishes_truncated_text_and_counts_only_this_prompts_tools() {
+    for flag in ["--json", "--stream-json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let file = dir.path().join("example.txt");
+        std::fs::write(&file, "tool result from the first round").unwrap();
+        let endpoint = format!("{}/v1/", server.uri());
+        let text = "I will call the tool now.";
+        let call = json!({"tool_calls":[{
+            "index":0, "id":"read-once", "type":"function",
+            "function":{"name":"Read","arguments":json!({"file_path":file}).to_string()}
+        }]});
+        for (delta, reason) in [
+            (call, "tool_calls"),
+            (json!({"content":text}), "length"),
+            (json!({"content":text}), "stop"),
+        ] {
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+            Mock::given(path("/v1/chat/completions"))
+                .and(method("POST"))
+                .respond_with(stream(format!(
+                    "data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+                )))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let launch = || {
+            let mut command = bamboo(dir.path());
+            gateway_environment(&mut command, "openai", &endpoint);
+            command.args(["--provider", "openai", "--timeout", "20", flag]);
+            command
+        };
+        let (cut, _) = machine_result(&run(launch().args(["-p", "Read the fixture"])).await, flag);
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| String::from_utf8_lossy(&r.body)
+                    .contains("tool result from the first round"))
+        );
+        assert_eq!(cut["status"], "finished");
+        assert_eq!(cut["result"], text);
+        assert_eq!(cut["finish_reason"], "length");
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["tool_call_count"], 1);
+        assert_eq!(cut["pending_tool_calls"], 0);
+        assert_eq!(cut["final_round_tool_call_count"], 0);
+
+        let id = cut["session_id"].as_str().unwrap();
+        let (done, _) = machine_result(
+            &run(launch().args(["-s", id, "-p", "Answer again"])).await,
+            flag,
+        );
+        assert_eq!(done["status"], "finished");
+        assert_eq!(done["result"], text);
+        assert_eq!(done["finish_reason"], "stop");
+        assert_eq!(done["truncated"], false);
+        assert_eq!(done["tool_call_count"], 0);
+        assert_eq!(done["pending_tool_calls"], 0);
+        assert_eq!(done["final_round_tool_call_count"], 0);
+    }
+}
+
+#[tokio::test]
 async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_inbox() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
@@ -583,6 +650,10 @@ async fn check_headless_result_usage(output_flag: &str) {
     assert_eq!(result["result"], ANSWER);
     assert!(result["error"].is_null());
     assert_eq!(result["usage"], terminal_usage(312, 46));
+    assert_eq!(result["finish_reason"], "end_turn");
+    assert_eq!(result["truncated"], false);
+    assert_eq!(result["tool_call_count"], 1);
+    assert_eq!(result["pending_tool_calls"], 0);
 
     // A saved legacy session can have usage from a previous turn without an
     // Actor activation. Its counters must not carry into the next execution.
@@ -631,6 +702,9 @@ async fn check_headless_result_usage(output_flag: &str) {
     }
     assert_eq!(result["session_id"], session_id);
     assert_eq!(result["status"], "error");
+    assert_eq!(result["finish_reason"], "max_tokens");
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["tool_call_count"], 0);
     assert!(result["error"]
         .as_str()
         .unwrap()
@@ -674,6 +748,15 @@ async fn headless_machine_startup_errors_emit_one_result_without_a_session() {
             assert!(result["result"].is_null());
             assert!(result["error"].as_str().unwrap().contains(error_text));
             assert_eq!(result["usage"], terminal_usage(0, 0));
+            for field in [
+                "finish_reason",
+                "truncated",
+                "tool_call_count",
+                "pending_tool_calls",
+                "final_round_tool_call_count",
+            ] {
+                assert_eq!(result.get(field), Some(&Value::Null));
+            }
             assert!(String::from_utf8_lossy(&output.stderr).contains(error_text));
         }
     }

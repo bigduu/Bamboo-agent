@@ -102,6 +102,17 @@ Use `--stream-json` (or `--raw`) for an NDJSON event stream that ends with the
 same `result` object. Choose one output flag per invocation. Both modes write
 logs to stderr and preserve the process exit code.
 
+A run can finish with a partial answer. Check `finish_reason` for the last
+root model response and `truncated` for an explicit output limit. For example,
+`length` sets `truncated` to `true` even when the model returned text. Both
+fields are `null` when the reason is unavailable.
+
+`final_round_tool_call_count` counts calls in that response. For the current
+prompt, `tool_call_count` counts recorded calls across rounds and
+`pending_tool_calls` counts those without a matching result. A failed tool
+result also settles a call. A promise in text counts as zero calls. Counts
+are `null` when the corresponding response or prompt history is unavailable.
+
 After argument parsing, startup failures also produce a `result` with
 `status: "error"` and a null `session_id` when no session was opened. For success
 and failure, `result.usage` contains `input_tokens`, `output_tokens` and
