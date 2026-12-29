@@ -600,7 +600,10 @@ impl LocalFileExecutor {
         plan: Arc<TicketWorkerPlan>,
         workspace: bamboo_tickets::ExecutionWorkspace,
     ) -> Result<()> {
-        for name in bamboo_tickets::MANAGED_CODING_TOOLS {
+        for name in bamboo_tickets::MANAGED_CODING_TOOLS
+            .into_iter()
+            .chain(["Read"])
+        {
             plan.service.authorize_tool(&plan.authority, name)?;
             if !self.is_builtin(name) {
                 return Err(Error::ScopeDenied(format!(
@@ -652,7 +655,7 @@ impl LocalFileExecutor {
         let mut args: Value = serde_json::from_str(&call.function.arguments)
             .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
         let mut bound = call.clone();
-        if name == "Edit" {
+        if matches!(name, "Edit" | "Read") {
             let relative = args
                 .get("file_path")
                 .and_then(Value::as_str)
@@ -664,7 +667,7 @@ impl LocalFileExecutor {
                 .and_then(|p| p.to_str())
                 .ok_or_else(|| {
                     ToolError::InvalidArguments(
-                        "Edit requires a file in the assigned checkout".into(),
+                        "Use an existing file in the assigned checkout".into(),
                     )
                 })?;
             plan.service
@@ -750,7 +753,7 @@ impl ToolExecutor for LocalFileExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolOutcome, ToolError> {
-        if bamboo_tickets::MANAGED_CODING_TOOLS.contains(&call.function.name.as_str()) {
+        if self.coding.is_some() && call.function.name != "Task" {
             return self.execute_coding(call, ctx).await;
         }
         self.executor.execute_with_context_outcome(call, ctx).await
@@ -772,6 +775,17 @@ impl ToolExecutor for LocalFileExecutor {
         self.executor.check_permissions_for(call, ctx).await
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
+        if self.coding.is_some() {
+            // Edit consumes the native Read snapshot. Expose that matching Read
+            // schema on coding Runs, leaving the paged Ticket protocol unchanged.
+            return self
+                .executor
+                .inner
+                .list_tools()
+                .into_iter()
+                .filter(|s| self.owns_exact_tool(&s.function.name))
+                .collect();
+        }
         self.executor.list_tools()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {

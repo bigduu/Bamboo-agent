@@ -134,7 +134,7 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
     );
     let check="grep -qx updated fixture.txt && git -c core.hooksPath=/dev/null -c user.name=Fixture -c user.email=test@example.invalid -c commit.gpgsign=false commit -m verified -- fixture.txt && git rev-parse HEAD";
     permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, check);
-    let forge = "printf 'https://forge.invalid/fixture/pull/1\\n'";
+    let forge = "echo https://forge.invalid/fixture/pull/1";
     permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, forge);
     model_tool(
         request,
@@ -147,6 +147,12 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
         .messages
         .iter()
         .any(|m| m.tool_call_id.as_deref() == Some("outside") && m.tool_success == Some(false)));
+    model_tool(request, "read", "Read", json!({"file_path":file}));
+    let request = receive!();
+    assert!(request
+        .messages
+        .iter()
+        .any(|m| m.tool_call_id.as_deref() == Some("read") && m.tool_success == Some(true)));
     model_tool(
         request,
         "edit",

@@ -152,7 +152,13 @@ impl Initiator<'_> {
     ) -> Result<()> {
         let replay = bamboo_orchestration::dispatch::published(board, key, &ticket.id)?.is_some();
         match self {
-            Self::Owner(target, _) => target.validate(board, ticket, replay),
+            Self::Owner(target, selection) => {
+                target.validate(board, ticket, replay)?;
+                if !replay && selection.coding.is_some() && !can_offer_coding(ticket) {
+                    return Err(Error::ScopeDenied("Coding requires a reviewable Ticket with Read and without bounded output requirements".into()));
+                }
+                Ok(())
+            }
             Self::Goal(_, revision, selection) => {
                 if replay || *revision != ticket.record_revision {
                     return Err(Error::RevisionConflict);
@@ -169,6 +175,14 @@ impl Initiator<'_> {
             Self::Manager(..) => Ok(()),
         }
     }
+}
+
+fn can_offer_coding(ticket: &Ticket) -> bool {
+    ticket.contract.user_acceptance_required
+        && ticket.contract.allowed_tools.contains("Read")
+        && !ticket.contract.allowed_tools.contains("Write")
+        && ticket.required_new_files.is_empty()
+        && ticket.expected_artifact_sha256.is_none()
 }
 
 impl Target {
@@ -256,10 +270,7 @@ pub(crate) async fn run(
         .get(&target.work_id)
         .ok_or(Error::RevisionConflict)?;
     target.validate(&board, ticket, false)?;
-    let coding_available = ticket.contract.user_acceptance_required
-        && !ticket.contract.allowed_tools.contains("Write")
-        && ticket.required_new_files.is_empty()
-        && ticket.expected_artifact_sha256.is_none();
+    let coding_available = can_offer_coding(ticket);
     let projects = state.project_store.clone();
     let options = tokio::task::spawn_blocking(move || {
         let choices = dispatch_worktrees(&projects, &project, None)
