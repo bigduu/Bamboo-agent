@@ -1171,6 +1171,52 @@ mode, redirects a pinned worker or resends a Run after possible delivery.
 When every candidate fails the mode check, the placement decision reports
 `permission_mode` and no Run is dispatched.
 
+### Restrict a pool to a cluster
+
+Use a Cluster Fabric group to narrow a scheduled role's authorized pool.
+For example, to keep builds on the team's Macs, set the following fields
+on an existing `subagents.schedulable_placements` entry. Retain its WSS
+endpoint, token environment variable, CA and placement requirements.
+
+```json
+{
+  "role": "builder",
+  "pool": "build-workers",
+  "broker_parent": {
+    "parent_mailbox": "build-parent",
+    "parent_role": "host",
+    "cluster": "team-macs"
+  }
+}
+```
+
+1. Register one node per isolated Worker in Cluster Fabric. Set
+   `deploy.default_role` to `build-workers` and add the nodes to `team-macs`.
+   Each Worker needs a unique identity, private data directory and checkout.
+2. In the scoped broker policy set each Worker peer's `host` to the **full
+   node ID** and its role to the pool. Grant the parent presence and fenced
+   Run access to the intended destinations. Give each serial Worker one
+   slot and set its permission modes. Start the scoped Workers separately.
+   Inventory changes do not launch processes or distribute credentials.
+3. Load the role bindings at Host startup. For four concurrent routes, use
+   four distinct roles with four independently authorized parent mailboxes
+   and credentials. Each can target the same cluster. Allow enough Child
+   concurrency and Root admissions. One mailbox has one reply reader.
+
+The Host reads current group membership for each selection and checks it
+again before dispatch. Only enabled, trusted nodes with a unique ID and
+matching pool qualify. Broker authorization, live presence, capacity, task
+permissions and environment checks still apply. Use the revision-checked
+node and cluster settings to change membership while the Host runs. Removing
+a member blocks new dispatches through this binding. Already accepted work
+can finish. Rotate or revoke broker access separately when needed.
+
+An empty, missing or ambiguous group has no eligible members. An embedded
+runner without a live configuration source cannot dispatch cluster-bound
+work. Omit `broker_parent.cluster` for the original pool behavior. Fixed
+routes take precedence and do not use this filter. Restart the Host to
+change the configured role, cluster binding or parent credentials.
+
 ### Private broker certificates
 
 For an external WSS broker, set `tls_ca_cert` beside `endpoint` in the
@@ -1216,6 +1262,10 @@ Check the decision’s own timestamp, role and pool before using the result.
   candidates. Their reasons appear in `blockers`.
 - `missing_tools` lists up to 16 required tool names. If it includes
   `session_message.send`, review the operator policy for the intended worker.
+- For a bound cluster, `cluster_members` counts enabled, trusted inventory
+  records for this pool at selection, including offline nodes.
+  `cluster_membership` in `blockers` indicates an excluded identity.
+  A paused or untrusted member can report `paused` or `trust`.
 - `dispatched` means the broker acknowledged the fenced Run. Completion and
   model activity are separate events. An unconfirmed delivery can still be
   pending. Check the original Run before considering another submission.

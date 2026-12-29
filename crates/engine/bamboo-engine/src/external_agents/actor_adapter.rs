@@ -538,11 +538,21 @@ struct ScopedPlacementRoute {
     ca_cert_file: PathBuf,
     parent: bamboo_subagent::AgentRef,
     worker_role: String,
+    cluster: Option<String>,
     pinned_mailbox: Option<String>,
     requirements: bamboo_config::OperatorPlacementRequirements,
 }
 
 impl ScopedPlacementRoute {
+    fn inventory(&self, config: &bamboo_config::Config) -> super::pool_decision::PoolInventory {
+        super::pool_decision::PoolInventory::from_config(
+            config,
+            &self.endpoint,
+            &self.worker_role,
+            self.cluster.as_deref(),
+        )
+    }
+
     async fn query(&self) -> Result<bamboo_broker::BrokerClient, AgentError> {
         let tls = bamboo_broker::client_config_trusting_cert(&self.ca_cert_file)
             .map_err(|_| remote_broker_unavailable())?;
@@ -2538,6 +2548,7 @@ impl ActorChildRunner {
                         role: peer.parent_role.clone(),
                     },
                     worker_role,
+                    cluster: None,
                     pinned_mailbox: Some(peer.worker_mailbox.clone()),
                     requirements: placement
                         .requirements
@@ -2577,6 +2588,7 @@ impl ActorChildRunner {
                 role: Some(parent.parent_role.clone()),
             },
             worker_role: placement.pool.clone(),
+            cluster: parent.cluster.clone(),
             pinned_mailbox: None,
             requirements: placement
                 .requirements
@@ -2594,12 +2606,15 @@ impl ActorChildRunner {
         cancel: &CancellationToken,
     ) -> Result<PendingPoolSlot, AgentError> {
         if let Some(config) = &self.live_provider_config {
-            let current = config.read().await;
-            attempt.paused = super::pool_decision::PausedWorkers::from_config(
-                &current,
-                &route.endpoint,
-                &route.worker_role,
-            );
+            let current = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                guard = config.read() => guard,
+            };
+            attempt.set_inventory(route.inventory(&current));
+        } else if route.cluster.is_some() {
+            // A startup snapshot cannot enforce a subsequent operator removal.
+            attempt.reject(bamboo_domain::PlacementBlocker::ClusterMembership);
+            return Err(remote_broker_unavailable());
         }
         let mut query = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
@@ -4138,14 +4153,9 @@ impl ExternalChildRunner for ActorChildRunner {
                         _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
                         guard = config.read() => guard,
                     };
-                    if super::pool_decision::PausedWorkers::from_config(
-                        &current,
-                        &lease.route.endpoint,
-                        &lease.route.worker_role,
-                    )
-                    .contains(&lease.host_ref, &lease.mailbox)
-                    {
-                        attempt.reject(bamboo_domain::PlacementBlocker::Paused);
+                    let inventory = lease.route.inventory(&current);
+                    if let Some(reason) = inventory.blocker(&lease.host_ref, &lease.mailbox) {
+                        attempt.reject(reason);
                         return Err(remote_broker_unavailable());
                     }
                     Some(current)
@@ -10701,6 +10711,7 @@ mod tests {
                     role: Some("host".into()),
                 },
                 worker_role: "worker".into(),
+                cluster: None,
                 pinned_mailbox: None,
                 requirements: Default::default(),
             },
