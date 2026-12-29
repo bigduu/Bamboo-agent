@@ -980,8 +980,8 @@ pub(crate) fn adopt_durable_background_exec_wait(session: &mut Session, latest: 
 /// launching the child. At runner finalization, the durable copy therefore
 /// owns later completion/rollback changes to that wait. Reconcile inside the
 /// same lock as the final save so completion cannot clear the wait between a
-/// read and a stale write. Untagged runner-created waits stay caller-owned:
-/// their first persistence attempt may have failed and this may be the retry.
+/// read and a stale write. An untagged runner wait stays caller-owned until
+/// its first write is confirmed. Finalization may itself be that first write.
 pub(crate) fn adopt_finalized_child_wait(
     session: &mut Session,
     latest: &Session,
@@ -1056,23 +1056,35 @@ pub(crate) fn adopt_finalized_child_wait(
     }
 }
 
-/// Intermediate persistence of a carried untagged wait owns neither its
-/// durable completion nor replacement. Only that exact captured wait is
-/// reconciled; a new wait armed by this run remains caller-owned.
+/// Only the exact published wait follows durable completion or replacement.
+/// A distinct first arm still belongs to its caller.
+pub(crate) fn matches_persisted_child_wait(
+    session: &Session,
+    latest: &Session,
+    inherited: &bamboo_domain::InheritedChildWait,
+) -> std::io::Result<bool> {
+    inherited.validate_session(session)?;
+    inherited.validate_session(latest)?;
+    ensure_conversation_generation_is_current(session, latest)?;
+    Ok(session
+        .agent_runtime_state
+        .as_ref()
+        .and_then(|state| state.waiting_for_children.as_ref())
+        == Some(inherited.wait()))
+}
+
 pub(crate) fn reconcile_inherited_child_wait(
     session: &mut Session,
     latest: &Session,
     inherited: &bamboo_domain::InheritedChildWait,
 ) -> std::io::Result<()> {
-    inherited.validate_session(session)?;
-    inherited.validate_session(latest)?;
-    ensure_conversation_generation_is_current(session, latest)?;
-    let Some(incoming) = session.agent_runtime_state.as_mut() else {
-        return Ok(());
-    };
-    if incoming.waiting_for_children.as_ref() != Some(inherited.wait()) {
+    if !matches_persisted_child_wait(session, latest, inherited)? {
         return Ok(());
     }
+    let incoming = session
+        .agent_runtime_state
+        .as_mut()
+        .expect("matched Child wait");
     incoming.waiting_for_children = latest
         .agent_runtime_state
         .as_ref()
@@ -1302,6 +1314,9 @@ fn unconditional_task_patch_would_regress(
 pub struct LockedSessionStore {
     storage: Arc<dyn Storage>,
     inherited_child_wait: Option<bamboo_domain::InheritedChildWait>,
+    // One terminal gate per execution. Kept separate from the reservation's
+    // immutable initial observation, including an initial absence of a wait.
+    published_root_wait: std::sync::OnceLock<Box<bamboo_domain::InheritedChildWait>>,
     child_actor_writer: Option<(
         bamboo_domain::ChildActorRuntimeWrite,
         Arc<dyn bamboo_domain::ActorDirectoryPort>,
@@ -1331,6 +1346,7 @@ impl LockedSessionStore {
         Self {
             storage,
             inherited_child_wait: None,
+            published_root_wait: Default::default(),
             root_actor_writer: None,
             supervisor_approval: None,
             child_actor_writer: None,
@@ -1355,6 +1371,7 @@ impl LockedSessionStore {
         Ok(Self {
             storage: self.storage.clone(),
             inherited_child_wait: self.inherited_child_wait.clone(),
+            published_root_wait: Default::default(),
             writers: self.writers.bind(&owner.fence.actor_id),
             root_actor_writer: Some((owner, publish)),
             supervisor_approval: None,
@@ -1376,6 +1393,7 @@ impl LockedSessionStore {
         Self {
             storage: self.storage.clone(),
             inherited_child_wait: Some(inherited),
+            published_root_wait: self.published_root_wait.clone(),
             root_actor_writer: self.root_actor_writer.clone(),
             supervisor_approval: self.supervisor_approval.clone(),
             child_actor_writer: self.child_actor_writer.clone(),
@@ -1388,9 +1406,46 @@ impl LockedSessionStore {
         &self,
         session: &Session,
     ) -> Option<&bamboo_domain::InheritedChildWait> {
+        if let Some(published) = self.published_root_wait.get() {
+            if session.id == published.session_id()
+                && session
+                    .agent_runtime_state
+                    .as_ref()
+                    .and_then(|state| state.waiting_for_children.as_ref())
+                    == Some(published.wait())
+            {
+                return Some(published);
+            }
+        }
         self.inherited_child_wait
             .as_ref()
             .filter(|wait| wait.session_id() == session.id)
+    }
+
+    fn remember_root_wait_publication(&self, committed: &Session) {
+        let Some((owner, _)) = &self.root_actor_writer else {
+            return;
+        };
+        if self.published_root_wait.get().is_some()
+            || owner.fence.actor_id != committed.id
+            || owner.created_at != committed.created_at
+            || committed
+                .metadata
+                .get("runtime.suspend_reason")
+                .map(String::as_str)
+                != Some("waiting_for_children")
+        {
+            return;
+        }
+        if let Some(wait) = bamboo_domain::InheritedChildWait::capture(committed) {
+            if self
+                .inherited_child_wait
+                .as_ref()
+                .is_none_or(|initial| initial.wait() != wait.wait())
+            {
+                let _ = self.published_root_wait.set(Box::new(wait));
+            }
+        }
     }
 
     async fn save_runtime_snapshot(
@@ -3004,6 +3059,11 @@ impl LockedSessionStore {
                 finalize_child_wait,
             )
             .await;
+        // The fenced Root path has adopted the physical writer's publication.
+        // Cache-on-error snapshots cannot establish that the wait was armed.
+        if result.is_ok() && !finalize_child_wait && startup_expected.is_none() {
+            self.remember_root_wait_publication(session);
+        }
         if may_publish_runtime_result(&result) {
             *original = candidate;
             publish(original, result.is_ok());
