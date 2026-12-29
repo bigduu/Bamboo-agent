@@ -2,6 +2,31 @@ use super::*;
 use bamboo_client_core::ToolResult;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use ratatui::{backend::TestBackend, Terminal};
+
+fn test_app() -> App {
+    App::new(BambooClient::new("http://127.0.0.1:0"))
+}
+
+// Preserve wide glyph continuation cells and trailing spaces exactly.
+fn flat_text(terminal: &Terminal<TestBackend>) -> String {
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn render_text(app: &App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::render(frame, app))
+        .unwrap();
+    flat_text(&terminal)
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::empty())
 }
@@ -133,7 +158,7 @@ fn active_question(
 }
 
 fn app_with_question(options: Vec<&str>) -> App {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-1".to_string());
     let options: Vec<String> = options.into_iter().map(String::from).collect();
     app.pending_question = Some(active_question(
@@ -183,7 +208,7 @@ fn sample_permission_request(
 }
 
 fn app_with_permission(allowed_decisions: Vec<PermissionDecisionKind>) -> App {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let session_id = "permission-session";
     let request_id = "permission-request";
     app.chat.session_id = Some(session_id.to_string());
@@ -218,7 +243,7 @@ fn app_with_permission(allowed_decisions: Vec<PermissionDecisionKind>) -> App {
 
 #[test]
 fn approvals_keep_project_workspace_identity_with_a_wrapped_resource() {
-    use ratatui::{backend::TestBackend, layout::Rect};
+    use ratatui::layout::Rect;
 
     let mut app = app_with_permission(vec![
         PermissionDecisionKind::AllowOnce,
@@ -479,9 +504,6 @@ fn global_permission_requires_matcher_then_a_second_confirmation_stage() {
 
 #[test]
 fn long_global_matcher_is_scrollable_at_60x20_before_confirmation() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut app = app_with_permission(vec![PermissionDecisionKind::AllowGlobal]);
     let ActiveQuestionKind::Permission(permission) =
         &mut app.pending_question.as_mut().unwrap().kind
@@ -519,13 +541,7 @@ fn long_global_matcher_is_scrollable_at_60x20_before_confirmation() {
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(
         text.contains("TAIL-MATCHER-642"),
         "tail was unreachable: {text}"
@@ -534,9 +550,6 @@ fn long_global_matcher_is_scrollable_at_60x20_before_confirmation() {
 
 #[test]
 fn exact_request_inspector_exposes_full_typed_contract_at_60x20() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut app = app_with_permission(vec![PermissionDecisionKind::AllowOnce]);
     let ActiveQuestionKind::Permission(permission) =
         &mut app.pending_question.as_mut().unwrap().kind
@@ -591,13 +604,7 @@ fn exact_request_inspector_exposes_full_typed_contract_at_60x20() {
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(
         text.contains("matched rule source: User"),
         "typed contract tail was unreachable: {text}"
@@ -606,9 +613,6 @@ fn exact_request_inspector_exposes_full_typed_contract_at_60x20() {
 
 #[test]
 fn focused_browser_approval_hides_resource_in_modal_and_inspectors() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     assert_eq!(
         serde_json::from_str::<PermissionType>(r#""browser_interaction""#).unwrap(),
         PermissionType::BrowserInteraction
@@ -639,17 +643,7 @@ fn focused_browser_approval_hides_resource_in_modal_and_inspectors() {
     assert!(!permission.inspector_text().contains("private-fingerprint"));
     permission.inspect_target = Some(PermissionInspectTarget::Request);
 
-    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let rendered = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let rendered = render_text(&app, 100, 32);
     assert!(!rendered.contains("private-fingerprint"));
     assert!(rendered.contains("<redacted>"));
 
@@ -753,7 +747,7 @@ fn focused_browser_tool_events_keep_private_input_out_of_chat_display() {
             "browser:17:dialog_respond:aaaaaaaaaaaaaaaaaaaaaaaa:accept:opaque",
         ),
     ] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.streaming = true;
         let mut args = serde_json::json!({"action":action,"expected_epoch":17});
         args[field] = serde_json::json!("private input");
@@ -900,7 +894,7 @@ fn focused_browser_tool_events_keep_private_input_out_of_chat_display() {
         "Browser input awaiting permission approval"
     );
 
-    let mut dropped_start = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut dropped_start = test_app();
     dropped_start.chat.streaming = true;
     dropped_start
         .handle_sse_event(AgentEvent::ToolComplete {
@@ -934,7 +928,7 @@ fn native_select_tool_events_hide_option_values_in_live_chat() {
         "selected_values":[private_value],
     });
     for tool_name in ["browser", "default::browser", "private-namespace::browser"] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.streaming = true;
         app.handle_sse_event(AgentEvent::ToolStart {
             tool_call_id: "select-call".to_string(),
@@ -984,7 +978,7 @@ fn browser_download_live_events_hide_selector_tokens_result_and_errors() {
     })
     .to_string();
     for tool_name in ["browser", "default::browser", "private-namespace::browser"] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.streaming = true;
         app.handle_sse_event(AgentEvent::ToolToken {
             tool_call_id: "download-call".to_string(),
@@ -1037,7 +1031,7 @@ fn browser_download_live_events_hide_selector_tokens_result_and_errors() {
         }
         assert!(!format!("{:?}", app.notifications).contains("private-namespace"));
 
-        let mut failed = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut failed = test_app();
         failed.chat.streaming = true;
         failed
             .handle_sse_event(AgentEvent::ToolStart {
@@ -1133,7 +1127,7 @@ fn browser_lifecycle_without_start_hides_unclassified_terminal_bytes() {
         ),
         (false, "private download error", "Tool failed"),
     ] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.streaming = true;
         app.handle_sse_event(AgentEvent::ToolLifecycle {
             tool_call_id: "missing-start".to_string(),
@@ -1169,7 +1163,7 @@ fn browser_lifecycle_without_start_hides_unclassified_terminal_bytes() {
 
 #[test]
 fn browser_approval_activity_hides_private_namespace() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolApprovalRequested {
         tool_call_id: "download-approval".to_string(),
@@ -1206,7 +1200,7 @@ fn browser_file_input_events_and_permission_inspector_hide_file_bytes() {
             ),
             "[browser arguments unavailable]"
         );
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.streaming = true;
         app.handle_sse_event(AgentEvent::ToolStart {
             tool_call_id: "file-call".to_string(),
@@ -1231,8 +1225,6 @@ fn browser_file_input_events_and_permission_inspector_hide_file_bytes() {
 
 #[test]
 fn browser_file_input_pending_modal_offers_usable_one_shot_choices() {
-    use ratatui::{backend::TestBackend, Terminal};
-
     let mut request = sample_permission_request(
         "file-chat",
         "file-call",
@@ -1258,7 +1250,7 @@ fn browser_file_input_pending_modal_offers_usable_one_shot_choices() {
         })),
         ..PendingQuestion::default()
     };
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("file-chat".to_string());
     app.pending_question = Some(ActiveQuestion::from_pending(
         "file:approval".to_string(),
@@ -1281,17 +1273,7 @@ fn browser_file_input_pending_modal_offers_usable_one_shot_choices() {
     assert_eq!(choice.request_id, "file-call");
     assert_eq!(choice.decision, PermissionDecisionKind::AllowOnce);
     assert_eq!(choice.matcher_id, None);
-    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let rendered = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let rendered = render_text(&app, 100, 25);
     assert!(rendered.contains("Allow once"), "{rendered}");
     assert!(rendered.contains("Deny once"), "{rendered}");
     assert!(!rendered.contains("Allow for session"), "{rendered}");
@@ -1301,8 +1283,6 @@ fn browser_file_input_pending_modal_offers_usable_one_shot_choices() {
 
 #[test]
 fn browser_download_pending_modal_offers_only_usable_one_shot_choices() {
-    use ratatui::{backend::TestBackend, Terminal};
-
     let mut request = sample_permission_request(
         "download-chat",
         "download-call",
@@ -1326,7 +1306,7 @@ fn browser_download_pending_modal_offers_only_usable_one_shot_choices() {
         tool_arguments: Some(serde_json::json!({"action":"download","expected_epoch":17})),
         ..PendingQuestion::default()
     };
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("download-chat".to_string());
     app.pending_question = Some(ActiveQuestion::from_pending(
         "download:approval".to_string(),
@@ -1353,17 +1333,7 @@ fn browser_download_pending_modal_offers_only_usable_one_shot_choices() {
     .unwrap();
     assert_eq!(choice.request_id, "download-call");
     assert_eq!(choice.matcher_id, None);
-    let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let rendered = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let rendered = render_text(&app, 100, 25);
     assert!(rendered.contains("Allow once"), "{rendered}");
     assert!(rendered.contains("Deny once"), "{rendered}");
     assert!(!rendered.contains("Allow for session"), "{rendered}");
@@ -1374,7 +1344,7 @@ fn browser_download_pending_modal_offers_only_usable_one_shot_choices() {
 #[test]
 fn native_select_result_without_tool_start_or_valid_json_hides_values() {
     let private_value = "private-option-value";
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolComplete {
         tool_call_id: "dropped-select-start".to_string(),
@@ -1426,9 +1396,6 @@ fn native_select_result_without_tool_start_or_valid_json_hides_values() {
 
 #[test]
 fn browser_eval_approval_hides_fingerprint_in_modal_and_child_inspectors() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let resource = "browser_eval:17:private-fingerprint";
     let mut app = app_with_permission(vec![PermissionDecisionKind::AllowOnce]);
     let ActiveQuestionKind::Permission(permission) =
@@ -1450,17 +1417,7 @@ fn browser_eval_approval_hides_fingerprint_in_modal_and_child_inspectors() {
     });
     assert!(!permission.inspector_text().contains("private-fingerprint"));
     permission.inspect_target = Some(PermissionInspectTarget::Request);
-    let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let rendered = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let rendered = render_text(&app, 100, 32);
     assert!(!rendered.contains("private-fingerprint"));
 
     let child = ChildApprovalQuestion {
@@ -1480,9 +1437,6 @@ fn browser_eval_approval_hides_fingerprint_in_modal_and_child_inspectors() {
 
 #[test]
 fn browser_eval_pending_modal_and_inspector_project_raw_arguments() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let code = "document.querySelector('#private-code').value";
     let url = "https://example.com/account?token=private-query";
     for tool_name in ["browser_eval", "default::browser_eval"] {
@@ -1511,7 +1465,7 @@ fn browser_eval_pending_modal_and_inspector_project_raw_arguments() {
             ..PendingQuestion::default()
         };
         let original_arguments = pending.tool_arguments.clone();
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.session_id = Some("permission-session".to_string());
         app.pending_question = Some(ActiveQuestion::from_pending(
             "test:eval-approval".to_string(),
@@ -1533,17 +1487,7 @@ fn browser_eval_pending_modal_and_inspector_project_raw_arguments() {
             "Run browser page JavaScript"
         );
         let inspector = permission.inspector_text();
-        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
-        terminal
-            .draw(|frame| crate::ui::render(frame, &app))
-            .unwrap();
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let rendered = render_text(&app, 100, 32);
         for private in [code, url, "private-fingerprint", "private-query"] {
             assert!(!inspector.contains(private));
             assert!(!rendered.contains(private));
@@ -1559,7 +1503,7 @@ fn browser_eval_pending_modal_and_inspector_project_raw_arguments() {
 #[test]
 fn browser_eval_clarification_event_hides_resource_before_pending_refresh() {
     for tool_name in ["browser_eval", "default::browser_eval"] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.session_id = Some("eval-clarification".to_string());
         app.chat.streaming = true;
         app.handle_sse_event(AgentEvent::NeedClarification {
@@ -1603,7 +1547,7 @@ fn browser_eval_live_tool_events_hide_code_url_and_page_result() {
         "value":page_value,
     })
     .to_string();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolStart {
         tool_call_id: "eval-call".to_string(),
@@ -1628,7 +1572,7 @@ fn browser_eval_live_tool_events_hide_code_url_and_page_result() {
         assert!(!format!("{displayed:?}").contains(private));
     }
 
-    let mut dropped_start = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut dropped_start = test_app();
     dropped_start.chat.streaming = true;
     dropped_start
         .handle_sse_event(AgentEvent::ToolComplete {
@@ -1643,7 +1587,7 @@ fn browser_eval_live_tool_events_hide_code_url_and_page_result() {
     assert_eq!(fallback.result.as_deref(), Some("Tool result hidden"));
     assert!(!format!("{fallback:?}").contains(page_value));
 
-    let mut error_app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut error_app = test_app();
     error_app.chat.streaming = true;
     error_app
         .handle_sse_event(AgentEvent::ToolStart {
@@ -1686,7 +1630,7 @@ fn browser_eval_live_tool_events_hide_code_url_and_page_result() {
 fn browser_eval_tool_tokens_never_enter_rendered_output() {
     for tool_name in ["browser_eval", "default::browser_eval"] {
         for token_before_start in [false, true] {
-            let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+            let mut app = test_app();
             app.chat.streaming = true;
             let prestart = "private page token before start";
             if token_before_start {
@@ -1735,7 +1679,7 @@ fn browser_eval_tool_tokens_never_enter_rendered_output() {
             assert!(app.chat.unclassified_tool_tokens.is_empty());
         }
 
-        let mut replay = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut replay = test_app();
         let mut pending = asst_msg("");
         pending.tool_calls.push(ToolCallDisplay {
             id: "replay-token".to_string(),
@@ -1761,7 +1705,7 @@ fn browser_eval_tool_tokens_never_enter_rendered_output() {
             .is_empty());
     }
 
-    let mut ordinary = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut ordinary = test_app();
     ordinary.chat.streaming = true;
     ordinary
         .handle_sse_event(AgentEvent::ToolToken {
@@ -1810,7 +1754,7 @@ fn namespaced_browser_eval_hides_live_result_error_and_approval_resource() {
         tool_arguments_for_display("DEFAULT::BROWSER_EVAL", &args.to_string()),
         serde_json::json!({"tool":"browser_eval","source":"[redacted]"}).to_string()
     );
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolStart {
         tool_call_id: "eval-call".to_string(),
@@ -1835,7 +1779,7 @@ fn namespaced_browser_eval_hides_live_result_error_and_approval_resource() {
         assert!(!format!("{displayed:?}").contains(private));
     }
 
-    let mut failed = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut failed = test_app();
     failed.chat.streaming = true;
     failed
         .handle_sse_event(AgentEvent::ToolStart {
@@ -1901,7 +1845,7 @@ fn replayed_browser_eval_terminal_errors_hide_payload_without_live_identity() {
     let private_error = "private-page-value from source";
     for tool_name in ["browser_eval", "default::browser_eval"] {
         for complete_event in [false, true] {
-            let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+            let mut app = test_app();
             let mut message = asst_msg("");
             message.tool_calls.push(ToolCallDisplay {
                 id: "eval-replay-call".to_string(),
@@ -1938,7 +1882,7 @@ fn replayed_browser_eval_terminal_errors_hide_payload_without_live_identity() {
         }
     }
 
-    let mut unknown = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut unknown = test_app();
     unknown.chat.run_status.restore_summary(false, true, None);
     unknown
         .handle_sse_event(AgentEvent::ToolError {
@@ -1956,7 +1900,7 @@ fn replayed_browser_eval_terminal_errors_hide_payload_without_live_identity() {
 #[test]
 fn first_progress_after_attach_retires_unfinished_replay_identity() {
     for success in [false, true] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.session_id = Some("resumed-session".to_string());
         let mut old = asst_msg("");
         old.tool_calls.push(ToolCallDisplay {
@@ -2009,7 +1953,7 @@ async fn replayed_browser_eval_reused_id_hides_terminal_error_without_live_ident
     let private_error = "private-page-value from source";
     for tool_name in ["browser_eval", "default::browser_eval"] {
         for complete_event in [false, true] {
-            let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+            let mut app = test_app();
             let session_id = "replayed-eval-session";
             app.chat.session_id = Some(session_id.to_string());
             let mut old = asst_msg("");
@@ -2094,7 +2038,7 @@ fn ordinary_tool_lifecycle_error_keeps_detail_for_terminal_event() {
             ),
         ] {
             for complete_event in [false, true] {
-                let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+                let mut app = test_app();
                 app.chat.streaming = true;
                 app.handle_sse_event(AgentEvent::ToolStart {
                     tool_call_id: "ordinary-call".to_string(),
@@ -2141,7 +2085,7 @@ fn ordinary_tool_lifecycle_error_keeps_detail_for_terminal_event() {
 
 #[test]
 fn terminal_read_card_keeps_projected_error_on_unmatched_reused_event() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolStart {
         tool_call_id: "reused-id".to_string(),
@@ -2175,7 +2119,7 @@ fn terminal_read_card_keeps_projected_error_on_unmatched_reused_event() {
 #[test]
 fn terminal_read_card_does_not_reemit_equal_error_from_dropped_start() {
     for complete_event in [false, true] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.chat.streaming = true;
         let detail = "same text as a later private page error";
         app.handle_sse_event(AgentEvent::ToolStart {
@@ -2239,7 +2183,7 @@ fn stale_run_status_does_not_expose_identityless_success_result() {
         );
     for raw in [valid, malformed] {
         for old_card in [false, true] {
-            let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+            let mut app = test_app();
             app.chat.streaming = true;
             app.chat
                 .run_status
@@ -2283,7 +2227,7 @@ fn stale_run_status_does_not_expose_identityless_success_result() {
         }
     }
 
-    let mut ordinary = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut ordinary = test_app();
     ordinary.chat.streaming = true;
     ordinary
         .handle_sse_event(AgentEvent::ToolStart {
@@ -2315,7 +2259,7 @@ fn unfinished_prior_round_tool_cannot_identify_reused_terminal_payload() {
                 if !complete_event && success {
                     continue;
                 }
-                let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+                let mut app = test_app();
                 app.chat.streaming = true;
                 app.chat.session_id = Some("same-session".to_string());
                 if !token_boundary {
@@ -2382,7 +2326,7 @@ fn unfinished_prior_round_tool_cannot_identify_reused_terminal_payload() {
 
 #[test]
 fn interleaved_model_tokens_keep_verified_same_round_tool_identities() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.session_id = Some("same-session".to_string());
     // Bamboo emits RunnerProgress before each round on an ordered SSE
@@ -2443,7 +2387,7 @@ fn reused_tool_id_uses_current_browser_eval_identity_for_errors() {
     let private_error = "private-page-value from source";
     for tool_name in ["browser_eval", "default::browser_eval"] {
         for complete_event in [false, true] {
-            let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+            let mut app = test_app();
             app.chat.streaming = true;
             app.chat.current_turn_id = Some("turn:first-round".to_string());
             app.handle_sse_event(AgentEvent::ToolStart {
@@ -2581,24 +2525,11 @@ fn every_non_global_remembered_scope_requires_exact_matcher_review() {
 
 #[test]
 fn typed_permission_narrow_render_shows_contract_and_only_allowed_decisions() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let app = app_with_permission(vec![
         PermissionDecisionKind::AllowOnce,
         PermissionDecisionKind::DenyOnce,
     ]);
-    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 60, 20);
     for expected in [
         "Typed permission decision",
         "Bash / execute_command",
@@ -2625,10 +2556,7 @@ fn typed_permission_narrow_render_shows_contract_and_only_allowed_decisions() {
 
 #[test]
 fn child_approval_narrow_render_keeps_origin_and_typed_choices_visible() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-session".to_string());
     app.handle_sse_event(AgentEvent::ChildApprovalChanged {
         parent_session_id: "parent-session".to_string(),
@@ -2645,17 +2573,7 @@ fn child_approval_narrow_render_keeps_origin_and_typed_choices_visible() {
         resolved_at: None,
     })
     .unwrap();
-    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 60, 20);
     for expected in [
         "Child approval request",
         "parent-session",
@@ -2676,10 +2594,7 @@ fn child_approval_narrow_render_keeps_origin_and_typed_choices_visible() {
 
 #[test]
 fn child_approval_exact_inspector_is_required_and_scrollable_at_60x20() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-session".to_string());
     app.handle_sse_event(AgentEvent::ChildApprovalChanged {
         parent_session_id: "parent-session".to_string(),
@@ -2728,13 +2643,7 @@ fn child_approval_exact_inspector_is_required_and_scrollable_at_60x20() {
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(
         text.contains("RESOURCE-TAIL-642"),
         "tail was unreachable: {text}"
@@ -2754,7 +2663,7 @@ fn child_approval_exact_inspector_is_required_and_scrollable_at_60x20() {
 
 #[tokio::test]
 async fn typed_permission_without_a_recoverable_contract_fails_closed() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("permission-session".to_string());
     app.pending_question = Some(ActiveQuestion::from_pending(
         "test:permission-unavailable".to_string(),
@@ -2792,7 +2701,7 @@ async fn typed_permission_without_a_recoverable_contract_fails_closed() {
 
 #[tokio::test]
 async fn missing_interaction_discriminator_never_downgrades_to_legacy_response() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("legacy-server-session".to_string());
     app.pending_question = Some(ActiveQuestion::from_pending(
         "test:unclassified-pending".to_string(),
@@ -2825,7 +2734,7 @@ async fn missing_interaction_discriminator_never_downgrades_to_legacy_response()
 
 #[tokio::test]
 async fn child_requested_signal_is_non_actionable_until_snapshot_hydrates_generation() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-1".to_string());
     app.handle_sse_event(AgentEvent::ChildApprovalRequested {
         child_session_id: "child-1".to_string(),
@@ -2873,7 +2782,7 @@ async fn child_requested_signal_is_non_actionable_until_snapshot_hydrates_genera
 
 #[tokio::test]
 async fn legacy_changed_zero_identity_is_non_actionable_until_snapshot_hydrates_generation() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-1".to_string());
     app.handle_sse_event(AgentEvent::ChildApprovalChanged {
         parent_session_id: "parent-1".to_string(),
@@ -2926,7 +2835,7 @@ async fn legacy_changed_zero_identity_is_non_actionable_until_snapshot_hydrates_
 
 #[tokio::test]
 async fn first_child_attempt_with_durable_version_is_actionable_and_terminally_removed() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-1".to_string());
     let changed = |status: &str, version: u64| AgentEvent::ChildApprovalChanged {
         parent_session_id: "parent-1".to_string(),
@@ -2960,7 +2869,7 @@ async fn first_child_attempt_with_durable_version_is_actionable_and_terminally_r
 
 #[tokio::test]
 async fn older_child_snapshot_revision_cannot_erase_newer_pending_state() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-1".to_string());
     app.child_approval_snapshot_epoch = 4;
     app.handle_event(AppEvent::ChildApprovalSnapshotLoaded {
@@ -2996,7 +2905,7 @@ async fn older_child_snapshot_revision_cannot_erase_newer_pending_state() {
 
 #[tokio::test]
 async fn concurrent_child_approvals_queue_and_stale_attempts_cannot_clear_newer_work() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-1".to_string());
     let changed = |child: &str, attempt: u32, request: &str, version: u64, status: &str| {
         AgentEvent::ChildApprovalChanged {
@@ -3100,7 +3009,7 @@ async fn parent_question_keeps_child_queued_until_parent_answer_completes() {
 
 #[tokio::test]
 async fn child_404_reconciles_snapshot_instead_of_retrying_a_stale_modal() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-1".to_string());
     app.handle_sse_event(AgentEvent::ChildApprovalChanged {
         parent_session_id: "parent-1".to_string(),
@@ -3195,7 +3104,7 @@ async fn reconnect_reconciles_a_generic_event_into_the_exact_typed_request() {
 
 #[tokio::test]
 async fn child_approval_from_an_old_parent_cannot_cross_a_session_switch() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent-old".to_string());
     app.handle_sse_event(AgentEvent::ChildApprovalRequested {
         child_session_id: "child-old".to_string(),
@@ -3244,11 +3153,8 @@ async fn child_approval_from_an_old_parent_cannot_cross_a_session_switch() {
 
 #[tokio::test]
 async fn global_allow_create_and_edit_require_independent_exact_confirmation() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let (tx, _rx) = mpsc::unbounded_channel();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.event_tx = Some(tx);
     app.config.permissions.snapshot = Some(permission_policy(4, Vec::new()));
     let mut created = permission_rule(
@@ -3284,13 +3190,7 @@ async fn global_allow_create_and_edit_require_independent_exact_confirmation() {
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(
         text.contains("MATCHER-TAIL-642"),
         "full matcher was not reachable: {text}"
@@ -3309,7 +3209,7 @@ async fn global_allow_create_and_edit_require_independent_exact_confirmation() {
     let mut edited = original.clone();
     edited.effect = PermissionRuleEffect::Allow;
     edited.matcher.value = "/expanded".to_string();
-    let mut edit_app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut edit_app = test_app();
     edit_app.config.permissions.snapshot = Some(permission_policy(8, vec![original]));
     edit_app.open_permission_editor(
         PermissionEditorMode::Edit {
@@ -3324,7 +3224,7 @@ async fn global_allow_create_and_edit_require_independent_exact_confirmation() {
 
 #[tokio::test]
 async fn permission_policy_409_preserves_draft_and_session_412_requires_reconfirmation() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let draft = r#"{"id":"keep-this-draft"}"#;
     app.permission_editor = Some(PermissionEditor {
         epoch: 12,
@@ -3396,7 +3296,7 @@ async fn permission_policy_409_preserves_draft_and_session_412_requires_reconfir
 
 #[tokio::test]
 async fn permission_policy_loads_are_epoch_guarded_and_revision_monotonic() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.permission_policy_epoch = 5;
     app.config.permissions.snapshot = Some(permission_policy(
         10,
@@ -3463,10 +3363,7 @@ async fn permission_policy_loads_are_epoch_guarded_and_revision_monotonic() {
 
 #[tokio::test]
 async fn delete_conflict_closes_confirmation_and_reopen_uses_full_current_rule() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let stale = permission_rule(
         "rule-1",
         PermissionRuleEffect::Allow,
@@ -3504,17 +3401,7 @@ async fn delete_conflict_closes_confirmation_and_reopen_uses_full_current_rule()
     assert_eq!(confirm.rule.scope, PermissionRuleScope::Workspace);
     assert_eq!(confirm.rule.matcher.value, "/workspace/current");
 
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 80, 24);
     for expected in ["Deny", "Workspace", "/workspace/current", "revision 4"] {
         assert!(text.contains(expected), "missing {expected:?}: {text}");
     }
@@ -3522,7 +3409,7 @@ async fn delete_conflict_closes_confirmation_and_reopen_uses_full_current_rule()
 
 #[tokio::test]
 async fn permission_mode_confirmation_is_invalidated_on_session_switch_and_new_session() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("old-session".to_string());
     app.permission_mode_epoch = 12;
     app.permission_mode_confirm = Some(PermissionModeConfirm {
@@ -3630,23 +3517,13 @@ async fn closed_questions_never_expose_custom_input() {
 
 #[test]
 fn modal_hints_follow_allow_custom_at_narrow_width() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut closed = app_with_question(vec!["One", "Two"]);
     closed.pending_question.as_mut().unwrap().allow_custom = false;
-    let backend = TestBackend::new(60, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, &closed))
         .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = flat_text(&terminal);
     assert!(!text.contains("custom"));
     assert!(text.contains("v inspect"));
 
@@ -3654,13 +3531,7 @@ fn modal_hints_follow_allow_custom_at_narrow_width() {
     terminal
         .draw(|frame| crate::ui::render(frame, &open))
         .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = flat_text(&terminal);
     assert!(text.contains("c custom answer"));
 }
 
@@ -3705,7 +3576,7 @@ async fn numeric_jump_reaches_and_submits_option_beyond_nine() {
     let options = (1..=12)
         .map(|number| format!("exact option {number}"))
         .collect::<Vec<_>>();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let (client, server) = spawn_answer_test_server("sess-1").await;
     app.client = client;
     app.chat.session_id = Some("sess-1".to_string());
@@ -3760,9 +3631,6 @@ async fn duplicate_labels_remain_distinct_ordered_choices() {
 
 #[test]
 fn long_unicode_question_and_option_are_inspectable_at_common_widths() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     for width in [60, 80, 120] {
         let question = format!(
             "START-问题🎋\n{}\nQUESTION_END",
@@ -3772,7 +3640,7 @@ fn long_unicode_question_and_option_are_inspectable_at_common_widths() {
             "OPTION_START\n{}\nOPTION_END",
             "选项 🌟 wrapped words ".repeat(80)
         );
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.pending_question = Some(active_question(
             "sess-1",
             question,
@@ -3781,21 +3649,14 @@ fn long_unicode_question_and_option_are_inspectable_at_common_widths() {
             false,
             "",
         ));
-        let backend = TestBackend::new(width, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
 
         app.pending_question.as_mut().unwrap().inspecting = true;
         app.pending_question.as_mut().unwrap().inspect_scroll = u16::MAX;
         terminal
             .draw(|frame| crate::ui::render(frame, &app))
             .unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
+        let text = flat_text(&terminal);
         assert!(text.contains("QUESTION_END"), "width {width}");
 
         let question_state = app.pending_question.as_mut().unwrap();
@@ -3804,23 +3665,14 @@ fn long_unicode_question_and_option_are_inspectable_at_common_widths() {
         terminal
             .draw(|frame| crate::ui::render(frame, &app))
             .unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
+        let text = flat_text(&terminal);
         assert!(text.contains("OPTION_END"), "width {width}");
     }
 }
 
 #[tokio::test]
 async fn inspector_scroll_normalizes_after_terminal_width_increases() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.pending_question = Some(active_question(
         "sess-1",
         "wrapped question words ".repeat(160),
@@ -3890,7 +3742,7 @@ async fn replay_preserves_draft_selection_and_submission_state() {
 
 #[test]
 fn question_ui_identity_survives_protocol_identity_hydration() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-legacy".to_string());
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::NeedClarification {
@@ -4107,7 +3959,7 @@ async fn legacy_custom_draft_does_not_cross_a_changed_question_contract() {
 
 #[test]
 fn question_draft_cache_is_bounded() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let oldest = QuestionDraftKey::new(
         "session-0".to_string(),
         Some("tool-0".to_string()),
@@ -4156,12 +4008,8 @@ async fn stale_pending_fetch_cannot_replace_another_session_question() {
 
 #[test]
 fn question_modal_renders_without_panicking() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let app = app_with_question(vec!["Approve", "Deny"]);
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
     terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
 
     // The rendered buffer should contain the question and an option label.
@@ -4173,9 +4021,6 @@ fn question_modal_renders_without_panicking() {
 }
 
 fn minimum_modal_fingerprint(app: &App) -> u64 {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, app))
@@ -4203,30 +4048,30 @@ fn minimum_modal_fingerprint(app: &App) -> u64 {
 fn every_modal_has_a_fixed_full_buffer_golden_at_minimum_size() {
     let mut actual = Vec::new();
 
-    let mut help = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut help = test_app();
     help.help_visible = true;
     actual.push(minimum_modal_fingerprint(&help));
 
-    let mut log = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut log = test_app();
     log.notifications_visible = true;
     log.status_message = "状态🧭e\u{301}".to_string();
     actual.push(minimum_modal_fingerprint(&log));
 
-    let mut delete = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut delete = test_app();
     delete.pending_delete = Some((
         "session-full-id".to_string(),
         "会话🧭e\u{301} long-unbroken-title".repeat(5),
     ));
     actual.push(minimum_modal_fingerprint(&delete));
 
-    let mut schedule_delete = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut schedule_delete = test_app();
     schedule_delete.pending_schedule_delete = Some((
         "schedule-full-id".to_string(),
         "计划🧭e\u{301} long-unbroken-name".repeat(5),
     ));
     actual.push(minimum_modal_fingerprint(&schedule_delete));
 
-    let mut schedule = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut schedule = test_app();
     schedule.schedule_form = Some(ScheduleForm {
         name: "nightly-计划".to_string(),
         timing: "0 0 * * *".to_string(),
@@ -4237,7 +4082,7 @@ fn every_modal_has_a_fixed_full_buffer_golden_at_minimum_size() {
     });
     actual.push(minimum_modal_fingerprint(&schedule));
 
-    let mut config = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut config = test_app();
     let mut textarea = TextArea::new(vec!["{ invalid JSON 配置🧭".to_string()]);
     apply_textarea_palette(&mut textarea, config.theme);
     config.config_editor = Some(ConfigEditor {
@@ -4250,7 +4095,7 @@ fn every_modal_has_a_fixed_full_buffer_golden_at_minimum_size() {
     question.pending_question.as_mut().unwrap().error = Some("Retry required".to_string());
     actual.push(minimum_modal_fingerprint(&question));
 
-    let mut model = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut model = test_app();
     model.model_picker = Some(model_picker(vec![catalog_model(
         "provider-a",
         "模型🧭e\u{301}",
@@ -4259,24 +4104,24 @@ fn every_modal_has_a_fixed_full_buffer_golden_at_minimum_size() {
     )]));
     actual.push(minimum_modal_fingerprint(&model));
 
-    let mut session = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut session = test_app();
     let mut summary = bare_session("session-完整-id");
     summary.title = "会话🧭e\u{301}".to_string();
     summary.model = "provider/model".to_string();
     session.session_picker = Some(contextual_session_picker(vec![summary]));
     actual.push(minimum_modal_fingerprint(&session));
 
-    let mut commands = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut commands = test_app();
     commands.open_command_palette(CommandPaletteTrigger::Global);
     actual.push(minimum_modal_fingerprint(&commands));
 
-    let mut task_plan = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut task_plan = test_app();
     task_plan.chat.session_id = Some("root".to_string());
     task_plan.chat.task_progress.begin_refresh("root");
     task_plan.task_plan = Some(TaskPlanOverlayState::default());
     actual.push(minimum_modal_fingerprint(&task_plan));
 
-    let mut subagents = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut subagents = test_app();
     subagents.chat.session_id = Some("root".to_string());
     let mut root = SessionTreeSummary::placeholder("root");
     root.kind = SessionTreeKind::Root;
@@ -4295,7 +4140,7 @@ fn every_modal_has_a_fixed_full_buffer_golden_at_minimum_size() {
     subagents.subagent_tree = Some(tree);
     actual.push(minimum_modal_fingerprint(&subagents));
 
-    let mut serve = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut serve = test_app();
     serve.serve_offer = Some(ServeOffer {
         url: format!("http://127.0.0.1:9562/{}", "long-path-".repeat(12)),
     });
@@ -4328,9 +4173,6 @@ fn every_modal_has_a_fixed_full_buffer_golden_at_minimum_size() {
 
 #[test]
 fn long_custom_question_tail_and_actions_are_visible_at_minimum_size() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut app = app_with_question(vec![]);
     let question = app.pending_question.as_mut().unwrap();
     assert!(question.custom.is_some());
@@ -4338,17 +4180,7 @@ fn long_custom_question_tail_and_actions_are_visible_at_minimum_size() {
         "{}CUSTOM_TAIL_终点🧭e\u{301}",
         "long-unbroken-".repeat(20)
     ));
-    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = render_text(&app, 60, 20);
     assert!(text.contains("CUSTOM_TAIL_"), "input tail missing:\n{text}");
     assert!(text.contains('终') && text.contains('点') && text.contains('🧭'));
     assert!(text.contains('▏'), "input cursor missing:\n{text}");
@@ -4360,10 +4192,7 @@ fn long_custom_question_tail_and_actions_are_visible_at_minimum_size() {
 
 #[tokio::test]
 async fn sse_clarification_stays_visible_and_owns_input_over_config_editor() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-1".to_string());
     app.config_editor = Some(ConfigEditor {
         textarea: tui_textarea::TextArea::new(vec!["CONFIG_EDITOR_SENTINEL".to_string()]),
@@ -4381,13 +4210,7 @@ async fn sse_clarification_stays_visible_and_owns_input_over_config_editor() {
 
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = flat_text(&terminal);
     assert!(text.contains("VISIBLE_SECURITY_DECISION"));
     assert!(text.contains("Clarification needed"));
 
@@ -4961,13 +4784,9 @@ async fn stopping_aborts_answer_waiting_for_sse_before_it_can_post() {
 /// of the interactive key hints.
 #[test]
 fn question_modal_shows_submitting_state() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut app = app_with_question(vec!["Approve", "Deny"]);
     app.pending_question.as_mut().unwrap().submitting = true;
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
 
     let buf = terminal.backend().buffer().clone();
@@ -4984,11 +4803,8 @@ fn question_modal_shows_submitting_state() {
 
 #[test]
 fn many_options_window_keeps_selection_visible() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let opts: Vec<String> = (1..=30).map(|n| format!("opt{n}")).collect();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let mut question = active_question(
         "sess-1",
         "Pick one".to_string(),
@@ -5000,8 +4816,7 @@ fn many_options_window_keeps_selection_visible() {
     question.selected = 24; // "25. opt25", deep in the list
     app.pending_question = Some(question);
 
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
     let buf = terminal.backend().buffer().clone();
     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
@@ -5015,13 +4830,11 @@ fn many_options_window_keeps_selection_visible() {
 #[tokio::test]
 async fn mouse_click_submits_the_exact_option_value() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
 
     let options = (1..=30)
         .map(|index| format!("exact option {index}"))
         .collect::<Vec<_>>();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let (client, server) = spawn_answer_test_server("sess-1").await;
     app.client = client;
     app.chat.session_id = Some("sess-1".to_string());
@@ -5033,8 +4846,7 @@ async fn mouse_click_submits_the_exact_option_value() {
         false,
         "",
     ));
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
@@ -5139,7 +4951,6 @@ async fn finish_selected_loop_get(app: &mut App, rx: &mut mpsc::UnboundedReceive
 #[tokio::test]
 async fn selected_session_loop_status_key_queries_only_selected_row_and_renders() {
     use crossterm::event::KeyEventKind;
-    use ratatui::backend::TestBackend;
     use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5394,7 +5205,7 @@ async fn selected_session_loop_status_discards_out_of_order_same_row_after_navig
 
 #[tokio::test]
 async fn loaded_event_applies_to_state_and_clears_loading() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.sessions.loading = true;
     app.handle_event(AppEvent::SessionsLoaded {
         observation_epoch: 1,
@@ -5425,7 +5236,7 @@ async fn loaded_event_applies_to_state_and_clears_loading() {
 
 #[tokio::test]
 async fn sessions_list_drops_an_older_response_that_finishes_last() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.sessions.loading = true;
     app.sessions.summary_observation_epoch = 2;
 
@@ -5461,7 +5272,7 @@ async fn sessions_list_drops_an_older_response_that_finishes_last() {
 #[tokio::test]
 async fn sessions_paging_keys_respect_next_offset_and_clamp() {
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     app.sessions.sessions = vec![bare_session("s1"), bare_session("s2")];
     app.sessions.selected = 1;
@@ -5503,7 +5314,7 @@ async fn sessions_paging_keys_respect_next_offset_and_clamp() {
 #[tokio::test]
 async fn sessions_delete_opens_confirm_modal_and_cancel_clears_it() {
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     app.sessions.sessions = vec![bare_session("s1")];
     app.sessions.selected = 0;
@@ -5529,7 +5340,7 @@ async fn sessions_delete_opens_confirm_modal_and_cancel_clears_it() {
 #[tokio::test]
 async fn sessions_delete_confirm_clears_modal() {
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.pending_delete = Some(("s1".to_string(), "My session".to_string()));
     app.handle_key(k(KeyCode::Char('y')));
     assert!(app.pending_delete.is_none());
@@ -5537,7 +5348,7 @@ async fn sessions_delete_confirm_clears_modal() {
 
 #[tokio::test]
 async fn successful_delete_of_active_session_resets_server_backed_chat_state() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     app.chat.project_id = Some("project-1".to_string());
     app.chat.model = "gpt-5".to_string();
@@ -5580,7 +5391,7 @@ async fn successful_delete_of_active_session_resets_server_backed_chat_state() {
 
 #[tokio::test]
 async fn successful_delete_of_opening_non_active_session_preserves_current_chat() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     app.chat.messages.push(ChatMessage {
         id: "keep-assistant".to_string(),
@@ -5617,7 +5428,7 @@ async fn successful_delete_of_opening_non_active_session_preserves_current_chat(
 
 #[tokio::test]
 async fn active_session_delete_is_blocked_while_chat_is_streaming() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     app.chat.streaming = true;
     app.pending_delete = Some(("active".to_string(), "Active".to_string()));
@@ -5634,7 +5445,7 @@ async fn active_session_delete_is_blocked_while_chat_is_streaming() {
 
 #[tokio::test]
 async fn enter_keeps_draft_while_active_session_delete_is_in_flight() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     app.deleting_session_id = Some("active".to_string());
     for character in "keep me".chars() {
@@ -5656,7 +5467,7 @@ async fn enter_keeps_draft_while_active_session_delete_is_in_flight() {
 /// topmost full-value inspector without destroying the underlying state.
 #[tokio::test]
 async fn help_is_suppressed_but_full_log_opens_over_a_modal() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.pending_delete = Some(("s1".to_string(), "My session".to_string()));
 
     app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()));
@@ -5670,19 +5481,11 @@ async fn help_is_suppressed_but_full_log_opens_over_a_modal() {
     );
     assert!(app.pending_delete.is_some(), "the modal must stay open");
 
-    use ratatui::backend::TestBackend;
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(text.contains("delete session id"));
     assert!(text.contains("s1"));
     assert!(text.contains(&format!(
@@ -5696,20 +5499,14 @@ async fn help_is_suppressed_but_full_log_opens_over_a_modal() {
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(text.contains("Delete session?"));
 }
 
 #[tokio::test]
 async fn ctrl_c_preempts_help_and_full_log() {
     for full_log in [false, true] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.help_visible = !full_log;
         app.notifications_visible = full_log;
         app.handle_event(AppEvent::Key(KeyEvent::new(
@@ -5722,7 +5519,7 @@ async fn ctrl_c_preempts_help_and_full_log() {
 
 #[tokio::test]
 async fn too_small_screen_ctrl_c_quits_once_even_with_hidden_streaming_overlay() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.help_visible = true;
     app.handle_event(AppEvent::Resize(50, 15));
@@ -5759,7 +5556,7 @@ fn asynchronous_question_owns_mouse_over_hidden_help() {
 #[test]
 fn mouse_wheel_scrolls_chat() {
     use crossterm::event::{MouseEvent, MouseEventKind};
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.chat.scroll_offset = 10;
     app.chat.auto_scroll = false;
@@ -5781,7 +5578,7 @@ fn mouse_wheel_scrolls_chat() {
 
 #[tokio::test]
 async fn below_minimum_size_blocks_input_but_keeps_background_state_live() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.handle_event(AppEvent::Resize(50, 15));
 
@@ -5803,7 +5600,7 @@ async fn below_minimum_size_blocks_input_but_keeps_background_state_live() {
 /// overshoot into a dead zone before the view moves back up.
 #[test]
 fn chat_scroll_down_clamps_to_max_scroll() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.chat.max_scroll.set(5);
 
@@ -5830,7 +5627,7 @@ fn schedule_form_cycles_and_validates() {
         KeyEvent::new(c, KeyModifiers::empty())
     }
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.schedule_form = Some(ScheduleForm::default());
 
     // Type into the name field, then Tab to the trigger selector.
@@ -5877,7 +5674,7 @@ async fn schedule_form_captures_keys_through_handle_key() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Schedules;
     app.handle_key(k(KeyCode::Char('n')));
     assert!(app.schedule_form.is_some(), "`n` opens the form");
@@ -6143,8 +5940,6 @@ fn schedule_editor_preview(app: &App, editor: &str, phase: &str) -> String {
 }
 
 fn schedule_editor_preview_at_width(app: &App, editor: &str, phase: &str, width: u16) -> String {
-    use ratatui::backend::TestBackend;
-
     let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, app))
@@ -7702,7 +7497,6 @@ async fn schedule_interval_closes_on_chat_departure_and_reconciles_the_exact_pen
 
 #[tokio::test]
 async fn schedule_toggle_key_updates_only_its_row_and_fences_an_older_catalog() {
-    use ratatui::backend::TestBackend;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::oneshot;
 
@@ -8529,7 +8323,7 @@ async fn schedule_runs_opens_selected_history_and_ignores_late_previous_reply() 
 
 #[tokio::test]
 async fn schedule_runs_ignores_a_prior_request_for_the_same_schedule() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.schedule_runs = Some(ScheduleRunsPane::new(
         "schedule".into(),
         "Schedule".into(),
@@ -8843,8 +8637,6 @@ async fn schedule_cancel_replies_are_scoped_to_the_exact_open_pane_and_run() {
 
 #[tokio::test]
 async fn selected_schedule_run_opens_authoritative_session_after_an_observation_retry() {
-    use ratatui::{backend::TestBackend, Terminal};
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
     let server = tokio::spawn(async move {
@@ -8903,17 +8695,7 @@ async fn selected_schedule_run_opens_authoritative_session_after_an_observation_
     assert_eq!(app.tab, Tab::Schedules);
     assert_eq!(app.chat.session_id.as_deref(), Some("current-session"));
 
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let frame: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let frame = render_text(&app, 80, 24);
     assert!(frame.contains("Opening Session…"), "{frame}");
     assert!(frame.contains("Esc close"), "{frame}");
 
@@ -9103,7 +8885,7 @@ async fn schedule_delete_requires_confirmation_owns_mouse_and_guards_in_flight()
         last_run: None,
         next_run: None,
     };
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Schedules;
     app.schedules.schedules = (0..6).map(schedule).collect();
     app.schedules.selected = 2;
@@ -9133,26 +8915,12 @@ async fn schedule_delete_requires_confirmation_owns_mouse_and_guards_in_flight()
 
 #[test]
 fn schedule_delete_confirmation_keeps_unicode_target_and_actions_at_minimum_size() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.pending_schedule_delete = Some((
         "schedule-full-id".to_string(),
         "计划🧭e\u{301} very long delete target ".repeat(8),
     ));
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 60, 20);
     assert!(text.contains("Delete schedule?"));
     // Ratatui stores a blank continuation cell after each double-width
     // glyph; assert the individual glyphs rather than a flat contiguous
@@ -9171,10 +8939,7 @@ fn schedule_delete_confirmation_keeps_unicode_target_and_actions_at_minimum_size
 
 #[test]
 fn schedule_form_and_config_editor_keep_inline_errors_actions_and_tail_at_minimum_size() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.schedule_form = Some(ScheduleForm {
         name: "name".to_string(),
         timing: "* * * * *".to_string(),
@@ -9187,13 +8952,7 @@ fn schedule_form_and_config_editor_keep_inline_errors_actions_and_tail_at_minimu
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = flat_text(&terminal);
     for needle in [
         "PROMPT_TAIL_",
         "Cron is required",
@@ -9216,13 +8975,7 @@ fn schedule_form_and_config_editor_keep_inline_errors_actions_and_tail_at_minimu
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = flat_text(&terminal);
     for needle in ["CONFIG_TAIL_", "Invalid JSON", "F2 save", "Esc cancel"] {
         assert!(
             text.contains(needle),
@@ -9237,7 +8990,7 @@ async fn config_editor_opens_validates_and_cancels() {
     let plain = |c| KeyEvent::new(c, KeyModifiers::empty());
     let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Config;
 
     // `e` with no config loaded just posts a status, opens nothing.
@@ -9278,7 +9031,7 @@ async fn config_editor_opens_validates_and_cancels() {
 #[tokio::test]
 async fn notifications_log_and_badge() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
 
     // An error records to the log, mirrors to the status line, bumps badge.
     app.notify(NoticeLevel::Error, "boom");
@@ -9306,11 +9059,8 @@ async fn notifications_log_and_badge() {
 
 #[test]
 fn notification_footer_survives_large_terminals_and_deep_scrollback() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     for (width, height) in [(120, 40), (200, 60)] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.notifications_visible = true;
         for index in 0..80 {
             app.notify(
@@ -9328,13 +9078,7 @@ fn notification_footer_survives_large_terminals_and_deep_scrollback() {
             terminal
                 .draw(|frame| crate::ui::render(frame, &app))
                 .unwrap();
-            let text: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
+            let text = flat_text(&terminal);
             assert!(
                 text.contains(&format!(
                     "{} close",
@@ -9348,24 +9092,11 @@ fn notification_footer_survives_large_terminals_and_deep_scrollback() {
 
 #[test]
 fn full_value_log_distinguishes_same_model_across_providers() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.model = "shared-model".to_string();
     app.chat.provider = Some("provider-b".to_string());
     app.notifications_visible = true;
-    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let text = render_text(&app, 60, 20);
     assert!(text.contains("shared-model"));
     assert!(text.contains("model provider"));
     assert!(text.contains("provider-b"));
@@ -9373,7 +9104,7 @@ fn full_value_log_distinguishes_same_model_across_providers() {
 
 #[test]
 fn notifications_log_is_capped() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     for i in 0..250 {
         app.notify(NoticeLevel::Info, format!("n{i}"));
     }
@@ -9385,7 +9116,7 @@ fn notifications_log_is_capped() {
 
 #[tokio::test]
 async fn subagent_lifecycle_tracks_children() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_execution_started = true;
     app.handle_sse_event(AgentEvent::SubAgentStarted {
@@ -9434,7 +9165,7 @@ async fn subagent_lifecycle_tracks_children() {
 
 #[tokio::test]
 async fn parent_completion_opens_composer_while_late_child_watcher_isolated_from_next_turn() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     app.event_tx = Some(event_tx);
     app.chat.session_id = Some("parent".to_string());
@@ -9519,7 +9250,7 @@ async fn parent_completion_opens_composer_while_late_child_watcher_isolated_from
 
 #[test]
 fn historical_running_child_does_not_hold_a_new_parent_turn_open() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
             id: "history:old-parent".to_string(),
@@ -9579,7 +9310,7 @@ fn historical_running_child_does_not_hold_a_new_parent_turn_open() {
 
 #[test]
 fn current_turn_child_alone_holds_parent_terminal_until_completion() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_execution_started = true;
     app.chat.current_turn_id = Some("turn:current".to_string());
@@ -9688,7 +9419,7 @@ fn supported_subagent_actions_identify_new_child_generations() {
 
 #[test]
 fn completed_child_id_can_begin_a_fresh_rerun_generation() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_execution_started = true;
     app.chat.current_turn_id = Some("turn:first-run".to_string());
@@ -9806,7 +9537,7 @@ fn completed_child_id_can_begin_a_fresh_rerun_generation() {
 
 #[test]
 fn resumed_completed_rerun_uses_latest_coalesced_lifecycle() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
             id: "history:old-parent".to_string(),
@@ -9904,7 +9635,7 @@ fn resumed_completed_rerun_uses_latest_coalesced_lifecycle() {
 
 #[test]
 fn pending_resident_create_keeps_any_intent_through_old_terminal_snapshot() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
             id: "history:old-parent".to_string(),
@@ -10017,7 +9748,7 @@ fn pending_resident_create_keeps_any_intent_through_old_terminal_snapshot() {
 
 #[test]
 fn replayed_active_child_does_not_consume_pending_resident_create() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
             id: "history:old-parent".to_string(),
@@ -10157,7 +9888,7 @@ fn replayed_active_child_does_not_consume_pending_resident_create() {
 
 #[test]
 fn resumed_latest_turn_child_holds_parent_terminal_until_completion() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
             id: "history:latest-user".to_string(),
@@ -10213,7 +9944,7 @@ fn resumed_latest_turn_child_holds_parent_terminal_until_completion() {
 /// `tool_call_id` it names, not on whichever entry is last in the list.
 #[tokio::test]
 async fn tool_events_pair_by_id_not_position() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolStart {
         tool_call_id: "a".into(),
@@ -10252,7 +9983,7 @@ async fn tool_events_pair_by_id_not_position() {
 
 #[test]
 fn completed_history_tool_id_can_be_reused_by_a_new_turn() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages.push(ChatMessage {
         id: "history:old-tool".to_string(),
         role: MessageRole::Assistant,
@@ -10301,7 +10032,7 @@ fn completed_history_tool_id_can_be_reused_by_a_new_turn() {
 
 #[test]
 fn sealed_live_tool_id_can_be_reused_by_the_next_round() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("turn:first-round".to_string());
     app.handle_sse_event(AgentEvent::ToolStart {
@@ -10347,7 +10078,7 @@ fn sealed_live_tool_id_can_be_reused_by_the_next_round() {
 
 #[test]
 fn failed_tool_complete_uses_error_state_in_live_reducer() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolStart {
         tool_call_id: "failed".into(),
@@ -10372,7 +10103,7 @@ fn failed_tool_complete_uses_error_state_in_live_reducer() {
 
 #[tokio::test]
 async fn structured_reducer_routes_interleaved_tools_and_persists_children() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent".to_string());
     app.chat.streaming = true;
     app.chat.current_execution_started = true;
@@ -10506,9 +10237,9 @@ fn live_tool_round_then_final_round_matches_real_split_history_order() {
         },
     ]);
 
-    let mut history_app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut history_app = test_app();
     history_app.chat.messages = mapped;
-    let mut live_app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut live_app = test_app();
     live_app.chat.streaming = true;
     live_app.chat.current_turn_id = Some("live-round-1".to_string());
     live_app
@@ -10574,7 +10305,7 @@ fn live_tool_round_then_final_round_matches_real_split_history_order() {
 
 #[test]
 fn long_single_line_tool_tokens_remain_bounded_scrollable_and_lossless() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     let output = "界".repeat(120);
     app.handle_sse_event(AgentEvent::ToolStart {
@@ -10628,7 +10359,7 @@ fn long_single_line_tool_tokens_remain_bounded_scrollable_and_lossless() {
 
 #[test]
 fn inspector_wrap_cache_reuses_large_static_payload_across_redraws() {
-    let app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let app = test_app();
     let payload = "界🙂payload".repeat(32_768);
 
     let (total, first) = app
@@ -10657,7 +10388,7 @@ fn inspector_wrap_cache_reuses_large_static_payload_across_redraws() {
 
 #[tokio::test]
 async fn streaming_composer_draft_survives_terminal_modal_tab_picker_and_reconnect() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent".to_string());
     app.chat.streaming = true;
     for character in ['j', 'k', 'g', 'G', ' ', '草', '稿'] {
@@ -10709,7 +10440,7 @@ async fn streaming_composer_draft_survives_terminal_modal_tab_picker_and_reconne
 
 #[test]
 fn expanding_one_block_does_not_change_siblings_or_the_new_block_default() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     for id in ["a", "b"] {
         app.handle_sse_event(AgentEvent::ToolStart {
@@ -10759,7 +10490,7 @@ fn expanding_one_block_does_not_change_siblings_or_the_new_block_default() {
 
 #[test]
 fn reasoning_only_and_subagent_only_turns_are_not_dropped() {
-    let mut reasoning = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut reasoning = test_app();
     reasoning.chat.streaming = true;
     reasoning.chat.current_reasoning = "private chain".to_string();
     reasoning.chat.current_terminal_status = Some("completed".to_string());
@@ -10770,7 +10501,7 @@ fn reasoning_only_and_subagent_only_turns_are_not_dropped() {
         Some("private chain")
     );
 
-    let mut child = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut child = test_app();
     child.chat.streaming = true;
     child.chat.sub_agents.push(SubAgentDisplay {
         child_session_id: "child-only".to_string(),
@@ -10786,7 +10517,7 @@ fn reasoning_only_and_subagent_only_turns_are_not_dropped() {
 
 #[tokio::test]
 async fn detached_scroll_accumulates_unseen_until_one_action_jump() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.auto_scroll = false;
     app.chat.scroll_offset = 11;
@@ -10810,7 +10541,7 @@ async fn detached_scroll_accumulates_unseen_until_one_action_jump() {
 
 #[tokio::test]
 async fn stale_block_focus_does_not_consume_the_next_composer_key() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.focused_block = Some("removed:question".to_string());
 
@@ -10824,7 +10555,7 @@ async fn stale_block_focus_does_not_consume_the_next_composer_key() {
 /// a fixed placeholder because its result has no verified tool identity.
 #[tokio::test]
 async fn tool_complete_for_unknown_id_inserts_defensively() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolComplete {
         tool_call_id: "ghost".into(),
@@ -10952,7 +10683,7 @@ async fn queued_input_reopens_its_own_pending_question() {
 
 #[tokio::test]
 async fn stop_while_waiting_for_a_queued_reply_only_detaches_the_observer() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
     app.begin_chat_turn("queued".into(), 0);
@@ -11009,7 +10740,7 @@ async fn receipt_only_chat_reads_its_own_history_without_opening_a_live_stream()
 
 #[tokio::test]
 async fn accepted_input_retains_its_session_and_reports_start_failure() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let turn_id = app.begin_chat_turn("accepted message".into(), 0);
     app.handle_event(AppEvent::ChatStarted {
         context_id: app.chat.context_id,
@@ -11031,7 +10762,7 @@ async fn accepted_input_retains_its_session_and_reports_start_failure() {
 
 #[tokio::test]
 async fn rejected_loop_command_preserves_the_exact_composer_draft() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("current-session".to_string());
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("current-turn".to_string());
@@ -11298,7 +11029,7 @@ async fn active_loop_watches_successive_occurrences_without_executing() {
 
 #[tokio::test]
 async fn acknowledged_loop_command_preserves_the_current_turn() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("current-session".to_string());
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("current-turn".to_string());
@@ -11338,7 +11069,7 @@ async fn acknowledged_loop_command_preserves_the_current_turn() {
 
 #[tokio::test]
 async fn chat_start_failure_preserves_a_terminal_block_for_the_optimistic_turn() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("live:assistant:7".to_string());
     let context_id = app.chat.context_id;
@@ -11362,7 +11093,7 @@ async fn chat_start_failure_preserves_a_terminal_block_for_the_optimistic_turn()
 
 #[tokio::test]
 async fn stale_chat_receipts_cannot_mutate_a_newer_turn() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("current-session".to_string());
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("new-turn".to_string());
@@ -11438,7 +11169,7 @@ async fn stop_requested_before_chat_response_cancels_only_the_acknowledged_run()
 /// `true` (the app itself does not exit).
 #[tokio::test]
 async fn stop_failure_still_finalizes_and_keeps_app_running() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.session_id = Some("s1".to_string());
     app.chat.current_turn_id = Some("turn-1".to_string());
@@ -11462,7 +11193,7 @@ async fn stop_failure_still_finalizes_and_keeps_app_running() {
 /// `StopFinished { result: Ok, .. }` finalizes streaming and reports "Stopped".
 #[tokio::test]
 async fn stop_success_finalizes_with_stopped_status() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.session_id = Some("s1".to_string());
     app.chat.current_turn_id = Some("turn-1".to_string());
@@ -11481,7 +11212,7 @@ async fn stop_success_finalizes_with_stopped_status() {
 
 #[tokio::test]
 async fn stale_stop_response_cannot_finalize_a_newer_turn() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.session_id = Some("s1".to_string());
     app.chat.current_turn_id = Some("live:assistant:stop".to_string());
@@ -11570,7 +11301,7 @@ async fn resumed_browser_eval_pending_status_uses_projected_question() {
             tool_arguments: Some(serde_json::json!({"code":code,"expected_url":url})),
             ..PendingQuestion::default()
         };
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.opening_session_id = Some(session_id.to_string());
         app.handle_event(AppEvent::SessionOpened {
             session_id: session_id.to_string(),
@@ -11608,7 +11339,7 @@ fn asst_msg(content: &str) -> ChatMessage {
 
 #[tokio::test]
 async fn focused_reply_opens_fence_picker_and_copies_the_selected_exact_body() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let code = "first line\r\n";
     let diagram = "\tA[中文 🧭] --> B\r\n".repeat(70);
     let reply = format!(
@@ -11651,7 +11382,7 @@ async fn focused_reply_opens_fence_picker_and_copies_the_selected_exact_body() {
 
 #[tokio::test]
 async fn fence_source_view_routes_scrolling_and_returns_to_the_same_selection() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let mut source = format!("\t界e\u{301}👩‍💻{} far end\r\n", "x".repeat(96));
     for line in 2..=90 {
         source.push_str(&format!("source line {line}\r\n"));
@@ -11743,7 +11474,7 @@ fn fence_source_pan_reaches_the_suffix_of_contextually_measured_text() {
 
 #[tokio::test]
 async fn fence_picker_rejects_replaced_source_and_closes_on_session_switch() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages.push(ChatMessage {
         id: "reply".into(),
         ..asst_msg("```rust\nfirst\n```")
@@ -11780,7 +11511,7 @@ async fn loop_history_for_another_context_preserves_the_fence_picker() {
         draining: false,
         question_recovery: LoopQuestionRecovery::None,
     };
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("visible".into());
     app.chat.loop_watch = Some(watch());
     app.chat.messages.push(ChatMessage {
@@ -11821,7 +11552,7 @@ async fn loop_history_for_another_context_preserves_the_fence_picker() {
 
 #[tokio::test]
 async fn streaming_reply_does_not_open_the_fence_picker() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("active".into());
     app.chat.current_response = "```rust\nlet value = 1;\n```".into();
@@ -11842,7 +11573,7 @@ async fn streaming_reply_does_not_open_the_fence_picker() {
 
 #[test]
 fn replayed_running_tool_and_child_update_history_without_duplicate_live_rows() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages.push(ChatMessage {
         id: "history:active".to_string(),
         role: MessageRole::Assistant,
@@ -11922,7 +11653,7 @@ fn replay_tool_reconciliation_is_scoped_to_the_latest_user_turn() {
         error: None,
         phase: "pending".to_string(),
     };
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
             id: "history:older-assistant".to_string(),
@@ -11968,7 +11699,7 @@ fn replay_tool_reconciliation_is_scoped_to_the_latest_user_turn() {
 /// when the session isn't currently running.
 #[tokio::test]
 async fn session_opened_installs_state_and_switches_tab() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     // Leftover scratch state from a previous session — must be wiped.
     app.chat.current_response = "stale partial".to_string();
@@ -12003,7 +11734,7 @@ async fn session_opened_installs_state_and_switches_tab() {
 /// of starting a chat against the previously visible session.
 #[tokio::test]
 async fn chat_enter_during_session_resume_preserves_draft_and_does_not_send() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("session-a".to_string());
     app.opening_session_id = Some("session-b".to_string());
     for character in "send after resume".chars() {
@@ -12025,7 +11756,7 @@ async fn chat_enter_during_session_resume_preserves_draft_and_does_not_send() {
 
 #[tokio::test]
 async fn out_of_order_session_open_result_is_ignored() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("current".to_string());
     app.opening_session_id = Some("newest".to_string());
 
@@ -12049,7 +11780,7 @@ async fn out_of_order_session_open_result_is_ignored() {
 
 #[tokio::test]
 async fn older_success_for_the_same_session_cannot_satisfy_a_newer_open() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("current".to_string());
     app.opening_session_id = Some("target".to_string());
     app.opening_session_epoch = 2;
@@ -12075,7 +11806,7 @@ async fn older_success_for_the_same_session_cannot_satisfy_a_newer_open() {
 
 #[tokio::test]
 async fn older_failure_for_the_same_session_cannot_cancel_a_newer_open() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("current".to_string());
     app.opening_session_id = Some("target".to_string());
     app.opening_session_epoch = 2;
@@ -12151,7 +11882,7 @@ async fn repeated_resume_aborts_the_previous_network_task() {
 
 #[tokio::test]
 async fn opening_another_session_keeps_the_previous_stream_in_background() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("old".to_string());
     let (sse_tx, sse_rx) = mpsc::channel::<SessionSseEvent>(SESSION_SSE_CHANNEL_CAPACITY);
     let old_tx = sse_tx.clone();
@@ -12180,7 +11911,7 @@ async fn opening_another_session_keeps_the_previous_stream_in_background() {
 
 #[test]
 fn stale_session_sse_event_cannot_mutate_the_current_session() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("new".to_string());
     let clarification = || AgentEvent::NeedClarification {
         question: "Old session question".to_string(),
@@ -12273,7 +12004,7 @@ async fn transport_failure_preserves_question_draft_and_answer_reattaches_stream
 
 #[tokio::test]
 async fn transport_failure_keeps_unknown_active_run_input_blocked_and_partial_output() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-transport".to_string());
     app.chat.streaming = true;
     app.chat.current_response = "partial 你好".to_string();
@@ -12302,7 +12033,7 @@ async fn transport_failure_keeps_unknown_active_run_input_blocked_and_partial_ou
 
 #[tokio::test]
 async fn stale_transport_failure_cannot_detach_a_new_stream_generation() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-1".to_string());
     app.sse_epoch = 8;
     app.sse_task = Some(tokio::spawn(std::future::pending()));
@@ -12321,7 +12052,7 @@ async fn stale_transport_failure_cannot_detach_a_new_stream_generation() {
 
 #[tokio::test]
 async fn clarification_boundary_complete_preserves_modal_and_draft() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-1".to_string());
     app.chat.streaming = true;
     app.handle_sse_event(AgentEvent::ToolStart {
@@ -12794,7 +12525,7 @@ async fn reconnect_recovers_a_clarification_created_during_the_sse_gap() {
 
 #[tokio::test]
 async fn older_reconciliation_response_cannot_supersede_newer_request() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-race".to_string());
     app.pending_reconcile_epoch = 2;
     let answer_epoch = app.answer_epoch;
@@ -12948,7 +12679,7 @@ async fn initial_sse_handshake_recovers_a_question_created_before_subscription()
 /// yet) — this asserts the flag flip, not a real connection.
 #[tokio::test]
 async fn session_opened_reattaches_when_running() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
 
     app.opening_session_id = Some("s1".to_string());
     app.handle_event(AppEvent::SessionOpened {
@@ -12967,7 +12698,7 @@ async fn session_opened_reattaches_when_running() {
 
 #[tokio::test]
 async fn session_opened_reattaches_for_running_children_without_locking_composer() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let (tx, _rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
 
@@ -13002,7 +12733,7 @@ async fn session_opened_reattaches_for_running_children_without_locking_composer
 /// notification.
 #[tokio::test]
 async fn session_opened_truncated_notifies() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
 
     app.opening_session_id = Some("s1".to_string());
     app.handle_event(AppEvent::SessionOpened {
@@ -13024,7 +12755,7 @@ async fn session_opened_truncated_notifies() {
 /// the SSE `NeedClarification` free-text-when-no-options rule.
 #[tokio::test]
 async fn session_opened_with_pending_question_opens_modal() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
 
     app.opening_session_id = Some("s1".to_string());
     app.handle_event(AppEvent::SessionOpened {
@@ -13053,7 +12784,7 @@ async fn session_opened_with_pending_question_opens_modal() {
 /// A failed resume surfaces an error and touches nothing else.
 #[tokio::test]
 async fn session_opened_failure_notifies_and_leaves_chat_untouched() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("old".to_string());
     app.chat.textarea.input(key(KeyCode::Char('d')));
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -13493,7 +13224,7 @@ fn screenshot_contents() -> ClipboardContents {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn ctrl_v_and_forwarded_cmd_v_attach_in_the_composer() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.event_tx = Some(tx);
     for modifier in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
@@ -13586,9 +13317,9 @@ async fn image_only_chat_sends_pixels_and_rejection_keeps_the_draft() {
 #[test]
 fn screenshot_remove_button_removes_only_its_attachment() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::{backend::TestBackend, layout::Rect};
+    use ratatui::layout::Rect;
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.insert_composer_text("/tmp/test/report.txt");
     app.finish_clipboard_paste(Ok(screenshot_contents()));
     app.chat.textarea.insert_str("Review");
@@ -13629,7 +13360,7 @@ fn screenshot_remove_button_removes_only_its_attachment() {
 /// stable Project membership.
 #[tokio::test]
 async fn ctrl_n_clears_session_but_keeps_model() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("s1".to_string());
     app.chat.model = "claude-sonnet-5".to_string();
     app.chat.provider = Some("anthropic".to_string());
@@ -13678,7 +13409,7 @@ async fn ctrl_n_clears_session_but_keeps_model() {
 /// isolated composer for the next session.
 #[tokio::test]
 async fn ctrl_n_parks_streaming_session_and_opens_fresh_context() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.history_loaded = true;
     app.chat.session_id = Some("s1".to_string());
@@ -13734,7 +13465,7 @@ async fn dismiss_status_and_reopen_use_resolved_global_bindings() {
 /// instead of spawning a doomed fetch.
 #[tokio::test]
 async fn ctrl_q_with_nothing_cached_and_no_session_notifies() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
     assert!(app.pending_question.is_none());
     let last = app.notifications.last().expect("notified");
@@ -13743,7 +13474,7 @@ async fn ctrl_q_with_nothing_cached_and_no_session_notifies() {
 
 #[tokio::test]
 async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-1".to_string());
     app.handle_event(AppEvent::PendingQuestionChecked {
         session_id: "sess-1".to_string(),
@@ -13776,7 +13507,7 @@ async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
 
 #[tokio::test]
 async fn pending_question_checked_notifies_when_absent() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("sess-1".to_string());
     app.handle_event(AppEvent::PendingQuestionChecked {
         session_id: "sess-1".to_string(),
@@ -13800,7 +13531,7 @@ async fn digit_on_chat_tab_types_into_textarea_not_tab_switch() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.handle_key(k(KeyCode::Char('3')));
     assert_eq!(
@@ -13817,7 +13548,7 @@ async fn digit_on_sessions_tab_still_switches_tab() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let k = |c| KeyEvent::new(c, KeyModifiers::empty());
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     app.handle_key(k(KeyCode::Char('3')));
     assert_eq!(
@@ -13832,7 +13563,7 @@ async fn digit_on_sessions_tab_still_switches_tab() {
 #[tokio::test]
 async fn alt_enter_inserts_newline_without_sending() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
 
     app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::empty()));
@@ -13857,12 +13588,12 @@ async fn question_mark_opens_help_except_on_chat() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let k = || KeyEvent::new(KeyCode::Char('?'), KeyModifiers::empty());
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     app.handle_key(k());
     assert!(app.help_visible, "'?' opens help on non-Chat tabs");
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.handle_key(k());
     assert!(
@@ -13876,7 +13607,7 @@ async fn question_mark_opens_help_except_on_chat() {
 #[tokio::test]
 async fn f1_opens_help_on_chat_tab() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::empty()));
     assert!(app.help_visible);
@@ -13891,7 +13622,7 @@ async fn f1_opens_help_on_chat_tab() {
 #[test]
 fn mouse_wheel_on_sessions_moves_selection() {
     use crossterm::event::{MouseEvent, MouseEventKind};
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     app.sessions.sessions = vec![
         bare_session("s1"),
@@ -13938,7 +13669,7 @@ fn contextual_session_picker(sessions: Vec<SessionSummary>) -> SessionPicker {
 
 #[tokio::test]
 async fn ctrl_p_opens_contextual_picker_and_escape_preserves_chat_draft() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.textarea.input(key(KeyCode::Char('d')));
     app.chat.textarea.input(key(KeyCode::Char('r')));
     app.chat.scroll_offset = 11;
@@ -13962,7 +13693,7 @@ async fn ctrl_p_opens_contextual_picker_and_escape_preserves_chat_draft() {
 
 #[tokio::test]
 async fn ctrl_p_opens_session_switcher_while_streaming() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.chat.streaming = true;
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
@@ -13979,7 +13710,7 @@ async fn session_picker_filters_title_model_id_and_status() {
     model_match.model = "gpt-5.6-sol".to_string();
     model_match.is_running = true;
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![title_match, model_match]));
     for character in "gpt".chars() {
         app.handle_session_picker_key(key(KeyCode::Char(character)));
@@ -14007,7 +13738,7 @@ async fn session_picker_filters_title_model_id_and_status() {
 
 #[tokio::test]
 async fn session_picker_pages_append_deduplicate_and_drop_stale_epochs() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![]));
     app.handle_event(AppEvent::SessionPickerPageLoaded {
         epoch: 7,
@@ -14060,7 +13791,7 @@ async fn session_picker_pages_append_deduplicate_and_drop_stale_epochs() {
 
 #[tokio::test]
 async fn session_picker_page_failure_stops_until_explicit_retry() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     let mut picker = contextual_session_picker(vec![bare_session("s1")]);
     picker.query = "match".to_string();
     picker.next_offset = Some(1);
@@ -14085,7 +13816,7 @@ async fn session_picker_page_failure_stops_until_explicit_retry() {
 
 #[tokio::test]
 async fn active_session_becomes_selected_when_a_later_page_arrives() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     app.session_picker = Some(contextual_session_picker(vec![]));
     for (offset, sessions, next_offset) in [
@@ -14119,7 +13850,7 @@ async fn active_session_becomes_selected_when_a_later_page_arrives() {
 
 #[tokio::test]
 async fn lazy_page_preserves_operator_selection_after_navigation() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     let mut picker = contextual_session_picker(vec![bare_session("s1"), bare_session("chosen")]);
     picker.selected = 1;
@@ -14154,7 +13885,7 @@ async fn lazy_page_preserves_operator_selection_after_navigation() {
 async fn fresh_version_rebases_an_untouched_rename_draft() {
     let mut original = bare_session("s1");
     original.title = "A".to_string();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![original]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14199,7 +13930,7 @@ async fn fresh_version_rebases_an_untouched_rename_draft() {
 async fn fresh_changed_title_does_not_authorize_a_dirty_stale_draft() {
     let mut original = bare_session("s1");
     original.title = "A".to_string();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![original]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14242,7 +13973,7 @@ async fn fresh_changed_title_does_not_authorize_a_dirty_stale_draft() {
 
 #[tokio::test]
 async fn rename_conflict_preserves_draft_and_exposes_retry() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14279,7 +14010,7 @@ async fn rename_conflict_preserves_draft_and_exposes_retry() {
 
 #[tokio::test]
 async fn successful_pin_updates_row_without_closing_picker() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Pinning {
         session_id: "s1".to_string(),
@@ -14306,7 +14037,7 @@ async fn successful_pin_updates_row_without_closing_picker() {
 
 #[tokio::test]
 async fn stale_mutation_response_cannot_satisfy_a_reopened_editor() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14351,7 +14082,7 @@ async fn contextual_delete_confirmation_owns_input_then_returns_to_picker() {
 
     let mut session = bare_session("s1");
     session.title = "Delete me".to_string();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![
         session,
         bare_session("s2"),
@@ -14381,7 +14112,7 @@ async fn contextual_delete_confirmation_owns_input_then_returns_to_picker() {
 
 #[tokio::test]
 async fn late_action_completion_cannot_erase_a_newer_rename_editor() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14410,7 +14141,7 @@ async fn late_action_completion_cannot_erase_a_newer_rename_editor() {
 fn session_picker_mouse_wheel_moves_filtered_selection() {
     use crossterm::event::{MouseEvent, MouseEventKind};
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(
         (0..6)
             .map(|index| bare_session(&format!("s{index}")))
@@ -14427,28 +14158,14 @@ fn session_picker_mouse_wheel_moves_filtered_selection() {
 
 #[test]
 fn session_picker_renders_at_sixty_columns() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut session = bare_session("session-12345678");
     session.title = "很长的 Unicode 会话标题 for narrow terminals".to_string();
     session.model = "claude-sonnet-5".to_string();
     session.pinned = true;
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![session]));
 
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 60, 20);
     assert!(text.contains("Session picker"));
     assert!(text.contains("Unicode") || text.contains("很长"));
     assert!(text.contains("★"));
@@ -14458,9 +14175,6 @@ fn session_picker_renders_at_sixty_columns() {
 
 #[test]
 fn session_picker_keeps_selection_error_and_both_footers_at_minimum_size() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let sessions = (0..30)
         .map(|index| {
             let mut session = bare_session(&format!("session-{index}"));
@@ -14468,24 +14182,13 @@ fn session_picker_keeps_selection_error_and_both_footers_at_minimum_size() {
             session
         })
         .collect::<Vec<_>>();
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(sessions));
     let picker = app.session_picker.as_mut().unwrap();
     picker.selected = 15;
     picker.error = Some("load failed; Ctrl+R remains reachable".to_string());
 
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 60, 20);
 
     for needle in ["15 🧭", "load failed", "F2 rename", "Delete del", "Esc"] {
         assert!(text.contains(needle), "missing {needle:?}:\n{text}");
@@ -14495,10 +14198,7 @@ fn session_picker_keeps_selection_error_and_both_footers_at_minimum_size() {
 
 #[test]
 fn session_rename_renders_only_the_title_input_cursor() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14511,18 +14211,11 @@ fn session_rename_renders_only_the_title_input_cursor() {
         error: None,
     };
 
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::layout::render_session_picker(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
 
     assert!(text.contains("Title:"));
     assert!(!text.contains("Search:"));
@@ -14531,10 +14224,7 @@ fn session_rename_renders_only_the_title_input_cursor() {
 
 #[test]
 fn session_rename_saving_hides_cursor_and_disabled_shortcuts() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Rename {
         session_id: "s1".to_string(),
@@ -14547,18 +14237,11 @@ fn session_rename_saving_hides_cursor_and_disabled_shortcuts() {
         error: None,
     };
 
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::layout::render_session_picker(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
 
     assert!(text.contains("Saving..."));
     assert!(!text.contains('▏'));
@@ -14569,10 +14252,7 @@ fn session_rename_saving_hides_cursor_and_disabled_shortcuts() {
 
 #[test]
 fn session_pin_saving_hides_disabled_shortcuts() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.session_picker = Some(contextual_session_picker(vec![bare_session("s1")]));
     app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Pinning {
         session_id: "s1".to_string(),
@@ -14582,18 +14262,11 @@ fn session_pin_saving_hides_disabled_shortcuts() {
         error: None,
     };
 
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::layout::render_session_picker(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
 
     assert!(text.contains("Pinning selected session..."));
     assert!(text.contains("Saving..."));
@@ -14663,7 +14336,7 @@ fn model_picker(models: Vec<CatalogModel>) -> ModelPicker {
 /// still choose the model explicitly for its next turn.
 #[tokio::test]
 async fn ctrl_o_opens_model_picker_on_chat_tab_only() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Sessions;
     app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     assert!(app.model_picker.is_none(), "Ctrl+O is Chat-tab only");
@@ -14679,7 +14352,7 @@ async fn ctrl_o_opens_model_picker_on_chat_tab_only() {
 
 #[tokio::test]
 async fn ctrl_o_targets_visible_session_while_streaming() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.tab = Tab::Chat;
     app.chat.streaming = true;
     app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
@@ -14701,7 +14374,7 @@ async fn model_picker_filters_150_grouped_entries_with_stable_selection() {
         })
         .collect::<Vec<_>>();
     let target_key = ("alpha-unique".to_string(), "model-117".to_string());
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(models));
     let target_index = app
         .model_picker
@@ -14729,7 +14402,7 @@ async fn model_picker_filters_150_grouped_entries_with_stable_selection() {
 
 #[tokio::test]
 async fn model_patch_failure_preserves_query_selection_and_underlying_chat() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("s1".to_string());
     app.chat.model = "old-model".to_string();
     app.chat.textarea.input(key(KeyCode::Char('d')));
@@ -14775,7 +14448,7 @@ async fn model_patch_failure_preserves_query_selection_and_underlying_chat() {
 
 #[tokio::test]
 async fn model_patch_conflict_preserves_full_draft_and_requires_refresh() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("s1".to_string());
     app.chat.model = "old-model".to_string();
     app.chat.provider = Some("old-provider".to_string());
@@ -14813,7 +14486,7 @@ async fn model_patch_conflict_preserves_full_draft_and_requires_refresh() {
 
 #[tokio::test]
 async fn successful_profile_patch_commits_only_the_exact_server_profile() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("s1".to_string());
     app.chat.model = "old-model".to_string();
     let selected = reasoning_model("openai", "reasoner", "Reasoner", "OpenAI");
@@ -14854,7 +14527,7 @@ async fn successful_profile_patch_commits_only_the_exact_server_profile() {
 
 #[tokio::test]
 async fn session_switch_invalidates_an_in_flight_model_patch() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("session-a".to_string());
     app.chat.model = "model-a".to_string();
     app.chat.provider = Some("provider-a".to_string());
@@ -14909,7 +14582,7 @@ fn duplicate_model_ids_require_provider_identity_for_current_group() {
         catalog_model("provider-a", "shared", "Shared A", "Provider A"),
         catalog_model("provider-b", "shared", "Shared B", "Provider B"),
     ];
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.model = "shared".to_string();
     app.model_picker = Some(model_picker(models));
 
@@ -14935,32 +14608,18 @@ fn duplicate_model_ids_require_provider_identity_for_current_group() {
 
 #[test]
 fn model_picker_renders_current_recent_and_provider_groups() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let current = catalog_model("openai", "current", "Current Model", "OpenAI");
     let recent = catalog_model("anthropic", "recent", "Recent Model", "Anthropic");
     let provider = catalog_model("local", "other", "Other Model", "Local");
     let mut models = vec![provider, recent.clone(), current];
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.model = "current".to_string();
     app.recent_models.push_back(model_key(&recent));
     let current = current_model_key(&models, app.chat.provider.as_deref(), &app.chat.model);
     sort_catalog_models(&mut models, current.as_ref(), &app.recent_models);
     app.model_picker = Some(model_picker(models));
 
-    let backend = TestBackend::new(120, 30);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 120, 30);
     assert!(text.contains("Current"));
     assert!(text.contains("Recent"));
     assert!(text.contains("Provider: Local"));
@@ -14972,7 +14631,7 @@ fn model_picker_renders_current_recent_and_provider_groups() {
 /// fields without collapsing identity into a synthetic string.
 #[tokio::test]
 async fn model_picker_navigation_and_enter_applies() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![
         catalog_model("openai", "gpt-4.1", "GPT-4.1", "OpenAI"),
         catalog_model(
@@ -15011,7 +14670,7 @@ async fn model_picker_navigation_and_enter_applies() {
 
 #[tokio::test]
 async fn reasoning_selector_visits_every_canonical_effort_and_clamps() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![reasoning_model(
         "openai", "reasoner", "Reasoner", "OpenAI",
     )]));
@@ -15051,7 +14710,7 @@ async fn reasoning_selector_visits_every_canonical_effort_and_clamps() {
 
 #[tokio::test]
 async fn unsupported_model_requires_explicit_default_before_apply() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.model = "reasoner".to_string();
     app.chat.provider = Some("openai".to_string());
     app.chat.reasoning_effort = Some(ReasoningEffort::High);
@@ -15094,7 +14753,7 @@ async fn unsupported_model_requires_explicit_default_before_apply() {
 /// there's nothing to apply, and the picker stays open.
 #[tokio::test]
 async fn model_picker_enter_while_loading_is_noop() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![]));
     app.model_picker.as_mut().unwrap().loading = true;
     app.handle_model_picker_key(key(KeyCode::Enter));
@@ -15106,7 +14765,7 @@ async fn model_picker_enter_while_loading_is_noop() {
 
 #[tokio::test]
 async fn model_picker_ctrl_r_refreshes_a_nonempty_catalog_with_no_matches() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.picker_epoch = 1;
     app.model_picker = Some(model_picker(vec![catalog_model(
         "openai", "gpt-4.1", "GPT-4.1", "OpenAI",
@@ -15133,10 +14792,7 @@ async fn model_picker_ctrl_r_refreshes_a_nonempty_catalog_with_no_matches() {
 
 #[test]
 fn model_picker_no_match_refreshing_hides_the_disabled_retry_shortcut() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![catalog_model(
         "openai", "gpt-4.1", "GPT-4.1", "OpenAI",
     )]));
@@ -15147,18 +14803,11 @@ fn model_picker_no_match_refreshing_hides_the_disabled_retry_shortcut() {
         picker.loading = true;
     }
 
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::layout::render_model_picker(frame, &app))
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
 
     assert!(text.contains("Refreshing model catalog..."));
     assert!(text.contains("Esc cancel"));
@@ -15168,7 +14817,7 @@ fn model_picker_no_match_refreshing_hides_the_disabled_retry_shortcut() {
 /// `Esc` closes the picker without touching `chat.model`.
 #[tokio::test]
 async fn model_picker_esc_leaves_model_unchanged() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.model = "old-model".to_string();
     app.chat.reasoning_effort = Some(ReasoningEffort::Medium);
     app.chat.textarea.input(key(KeyCode::Char('d')));
@@ -15196,7 +14845,7 @@ async fn model_picker_esc_leaves_model_unchanged() {
 /// Catalog failures remain recoverable without losing the query/selection.
 #[tokio::test]
 async fn catalog_loaded_err_stays_open_with_retry() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![]));
     app.model_picker.as_mut().unwrap().loading = true;
 
@@ -15219,7 +14868,7 @@ async fn catalog_loaded_err_stays_open_with_retry() {
 /// An empty catalog stays open with an explicit retry action.
 #[tokio::test]
 async fn catalog_loaded_empty_stays_open_with_retry() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![]));
     app.model_picker.as_mut().unwrap().loading = true;
 
@@ -15237,7 +14886,7 @@ async fn catalog_loaded_empty_stays_open_with_retry() {
 
 #[tokio::test]
 async fn catalog_reload_installs_the_versioned_stored_profile() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("s1".to_string());
     app.chat.model = "stale".to_string();
     app.model_picker = Some(model_picker(vec![]));
@@ -15273,7 +14922,7 @@ async fn catalog_reload_installs_the_versioned_stored_profile() {
 
 #[tokio::test]
 async fn stale_catalog_epoch_cannot_overwrite_the_visible_session_profile() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("s1".to_string());
     app.chat.model = "current".to_string();
     app.chat.provider = Some("current-provider".to_string());
@@ -15309,7 +14958,7 @@ async fn stale_catalog_epoch_cannot_overwrite_the_visible_session_profile() {
 /// (`Esc`) must not reopen it.
 #[tokio::test]
 async fn catalog_loaded_dropped_if_picker_already_closed() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     assert!(app.model_picker.is_none());
 
     app.handle_event(AppEvent::CatalogLoaded {
@@ -15329,16 +14978,12 @@ async fn catalog_loaded_dropped_if_picker_already_closed() {
 
 #[test]
 fn model_picker_renders_model_row() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![catalog_model(
         "openai", "gpt-4.1", "GPT-4.1", "OpenAI",
     )]));
 
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
     terminal.draw(|f| crate::ui::render(f, &app)).unwrap();
 
     let buf = terminal.backend().buffer().clone();
@@ -15353,29 +14998,15 @@ fn model_picker_renders_model_row() {
 
 #[test]
 fn model_picker_exposes_text_capabilities_and_reasoning_at_common_widths() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     for width in [60, 80, 120] {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+        let mut app = test_app();
         app.model_picker = Some(model_picker(vec![reasoning_model(
             "oa",
             "r",
             "A deliberately very long friendly model name",
             "A deliberately very long provider display name",
         )]));
-        let backend = TestBackend::new(width, 28);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| crate::ui::render(frame, &app))
-            .unwrap();
-        let text = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let text = render_text(&app, width, 28);
 
         for needle in [
             "oa/r",
@@ -15402,16 +15033,13 @@ fn model_picker_exposes_text_capabilities_and_reasoning_at_common_widths() {
 #[test]
 fn mouse_selects_model_reasoning_and_applies_the_profile() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
 
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![
         catalog_model("local", "plain", "Plain", "Local"),
         reasoning_model("openai", "reasoner", "Reasoner", "OpenAI"),
     ]));
-    let backend = TestBackend::new(100, 28);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
@@ -15470,10 +15098,7 @@ fn mouse_selects_model_reasoning_and_applies_the_profile() {
 
 #[test]
 fn chat_hud_distinguishes_reasoning_override_from_provider_default() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.model = "reasoner".to_string();
     app.chat.provider = Some("openai".to_string());
     app.chat.reasoning_effort = Some(ReasoningEffort::High);
@@ -15484,13 +15109,7 @@ fn chat_hud_distinguishes_reasoning_override_from_provider_default() {
             crate::ui::layout::render_status_info(frame, area, &app);
         })
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(text.contains("model openai/reasoner"));
     assert!(text.contains("reasoning high (override)"));
 
@@ -15501,13 +15120,7 @@ fn chat_hud_distinguishes_reasoning_override_from_provider_default() {
             crate::ui::layout::render_status_info(frame, area, &app);
         })
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(text.contains("reasoning provider default (default)"));
 
     app.chat.provider = None;
@@ -15517,23 +15130,14 @@ fn chat_hud_distinguishes_reasoning_override_from_provider_default() {
             crate::ui::layout::render_status_info(frame, area, &app);
         })
         .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = flat_text(&terminal);
     assert!(text.contains("model reasoner"));
     assert!(text.contains("reasoning provider default (default)"));
 }
 
 #[test]
 fn model_picker_keeps_no_match_recovery_and_error_at_minimum_size() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.model_picker = Some(model_picker(vec![catalog_model(
         "provider-with-long-id",
         "model-with-long-id",
@@ -15545,18 +15149,7 @@ fn model_picker_keeps_no_match_recovery_and_error_at_minimum_size() {
     picker.refresh_filter(None);
     picker.error = Some("catalog failed but recovery remains available".to_string());
 
-    let backend = TestBackend::new(60, 20);
-    let mut terminal = Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| crate::ui::render(frame, &app))
-        .unwrap();
-    let text = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect::<String>();
+    let text = render_text(&app, 60, 20);
 
     for needle in [
         "No models match",
@@ -15571,7 +15164,7 @@ fn model_picker_keeps_no_match_recovery_and_error_at_minimum_size() {
 
 #[tokio::test]
 async fn two_session_streams_reduce_out_of_order_without_foreground_overwrite() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("session-a".to_string());
     app.chat.history_loaded = true;
     app.chat.streaming = true;
@@ -15684,7 +15277,7 @@ async fn two_session_streams_reduce_out_of_order_without_foreground_overwrite() 
 
 #[tokio::test]
 async fn background_permission_is_queued_for_its_session_and_marks_unread() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("permission-a".to_string());
     app.chat.history_loaded = true;
     app.chat.streaming = true;
@@ -15739,7 +15332,7 @@ async fn background_permission_is_queued_for_its_session_and_marks_unread() {
 
 #[tokio::test]
 async fn background_delete_and_late_chat_failure_never_mutate_visible_session() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("turn-a".to_string());
     let context_a = app.chat.context_id;
@@ -15771,7 +15364,7 @@ async fn background_delete_and_late_chat_failure_never_mutate_visible_session() 
 
 #[tokio::test]
 async fn failed_background_first_chat_can_be_reopened_from_its_notification() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.streaming = true;
     app.chat.current_turn_id = Some("turn-local".to_string());
     app.chat.messages.push(asst_msg("original prompt"));
@@ -15806,7 +15399,7 @@ async fn failed_background_first_chat_can_be_reopened_from_its_notification() {
 
 #[tokio::test]
 async fn late_stop_result_finalizes_only_the_origin_session() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("stop-a".to_string());
     app.chat.history_loaded = true;
     app.chat.streaming = true;
@@ -15848,7 +15441,7 @@ async fn late_stop_result_finalizes_only_the_origin_session() {
 
 #[tokio::test]
 async fn stale_subscription_revisit_replaces_history_without_duplicates() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("stale-a".to_string());
     app.chat.history_loaded = true;
     app.chat.streaming = true;
@@ -15888,7 +15481,7 @@ async fn stale_subscription_revisit_replaces_history_without_duplicates() {
 
 #[tokio::test]
 async fn evicted_runs_use_one_status_path_for_reconnect_terminal_and_permission_updates() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     for index in 0..10_u64 {
         app.chat.session_id = Some(format!("session-{index:02}"));
         app.chat.history_loaded = true;
@@ -16024,7 +15617,7 @@ async fn evicted_runs_use_one_status_path_for_reconnect_terminal_and_permission_
 
 #[tokio::test]
 async fn evicted_parent_stays_running_until_its_last_child_finishes() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent".to_string());
     app.chat.history_loaded = true;
     app.chat.parent_terminal_pending = true;
@@ -16083,7 +15676,7 @@ async fn evicted_parent_stays_running_until_its_last_child_finishes() {
 
 #[tokio::test]
 async fn older_poll_cannot_roll_back_a_newer_sessions_summary() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("race".to_string());
     app.chat.history_loaded = true;
     app.chat.streaming = true;
@@ -16125,7 +15718,7 @@ async fn older_poll_cannot_roll_back_a_newer_sessions_summary() {
 
 #[tokio::test]
 async fn status_poll_skips_a_session_while_authoritative_resume_is_loading() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("opening".to_string());
     app.chat.history_loaded = true;
     app.chat.streaming = true;
@@ -16143,7 +15736,7 @@ async fn status_poll_skips_a_session_while_authoritative_resume_is_loading() {
 
 #[test]
 fn fresh_row_recovers_active_disconnected_status_without_live_sse() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
     app.chat.streaming = true;
     app.stream_disconnected = true;
@@ -16205,10 +15798,7 @@ async fn evicted_status_refresh_uses_one_in_flight_coordinator() {
 
 #[tokio::test]
 async fn many_sessions_keep_state_and_subscription_resources_bounded() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     for index in 0..40_u64 {
         app.chat.session_id = Some(format!("session-{index:02}"));
         app.chat.history_loaded = true;
@@ -16242,8 +15832,7 @@ async fn many_sessions_keep_state_and_subscription_resources_bounded() {
         .values()
         .any(|context| context.needs_history_refresh));
 
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
         .draw(|frame| crate::ui::render(frame, &app))
         .unwrap();
@@ -16252,7 +15841,7 @@ async fn many_sessions_keep_state_and_subscription_resources_bounded() {
 
 #[tokio::test]
 async fn background_sse_drain_preserves_explicit_lru_order() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     for index in 0..3_u64 {
         let session_id = format!("ordered-{index}");
         app.chat.session_id = Some(session_id.clone());
@@ -16354,7 +15943,7 @@ fn navigation_at_the_matcher_boundary_invalidates_the_prior_review() {
 
 #[test]
 fn snapshot_can_remove_a_missing_approval_only_after_its_submission_settles() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent".into());
     let snapshot = |revision, approvals| AppEvent::ChildApprovalSnapshotLoaded {
         epoch: 0,
@@ -16382,7 +15971,7 @@ fn snapshot_can_remove_a_missing_approval_only_after_its_submission_settles() {
 
 #[test]
 fn child_review_is_bound_to_the_actual_resource_even_with_the_same_version() {
-    let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
+    let mut app = test_app();
     app.chat.session_id = Some("parent".into());
     let snapshot = |revision, record| AppEvent::ChildApprovalSnapshotLoaded {
         epoch: 0,
