@@ -276,7 +276,40 @@ impl SessionStoreV2 {
         Ok(Some(writes))
     }
 
-    pub(super) async fn validate_unchanged_title(&self, expected: &Session) -> io::Result<()> {
+    pub(super) async fn publish_presentation_indexes(
+        &self,
+        session: &Session,
+        rel_path: String,
+        guards: &Arc<DefaultWriterGuards>,
+        pin: bool,
+    ) -> io::Result<()> {
+        if pin {
+            self.pending_pin_indexes
+                .insert(session.id.clone(), session.created_at);
+        }
+        // The presentation and its observations have committed. A failed
+        // search marker must not leave the live session list on the old pin.
+        let directory = self.abs_path_from_rel(&rel_path);
+        let publication = self
+            .publish_default_search_revision(&directory, guards)
+            .await;
+        if !pin && publication.is_err() {
+            return publication.map(|_| ());
+        }
+        self.upsert_index_from_session_inner(session, rel_path, false, None, Some(guards.clone()))
+            .await?;
+        let (path, revision) = publication?;
+        self.search_index_queue
+            .enqueue_upsert(session, path, revision);
+        self.pending_pin_indexes.remove(&session.id);
+        Ok(())
+    }
+
+    pub(super) async fn validate_unchanged_presentation(
+        &self,
+        expected: &Session,
+        confirm_pin: bool,
+    ) -> io::Result<()> {
         let lifecycle = self.lock_session_lifecycle_shared().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
         let session = self.acquire_session_maintenance_lock(&expected.id).await?;
@@ -292,8 +325,26 @@ impl SessionStoreV2 {
                 "canonical Session changed before title no-op validation",
             ));
         }
-        if self.ordinary_title_tree(&current).await? {
-            self.title_observation_rows(&current.root_session_id)
+        if !self.ordinary_title_tree(&current).await? {
+            return Ok(());
+        }
+        self.title_observation_rows(&current.root_session_id)
+            .await?;
+        if !confirm_pin {
+            return Ok(());
+        }
+        let pending = self
+            .pending_pin_indexes
+            .get(&current.id)
+            .is_some_and(|birth| *birth == current.created_at);
+        let stale = self.get_index_entry(&current.id).await.is_none_or(|entry| {
+            entry.created_at != current.created_at || entry.pinned != current.pinned
+        });
+        if pending || stale {
+            // No second metadata revision or event. Rebuild only the derived
+            // projections of this exact, guarded canonical session.
+            let rel = Self::default_writer_rel_path(&current)?;
+            self.publish_presentation_indexes(&current, rel, &guards, true)
                 .await?;
         }
         Ok(())

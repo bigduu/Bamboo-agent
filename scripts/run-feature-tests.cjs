@@ -701,7 +701,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // removal under default config tests. Four contexts and 22 additive cases remain.
 // #5338 shares credential recovery across normal and fault-injection builds.
 // The four feature contexts and their 22 additive tests keep their owners.
-const FEATURE_SOURCE_SHA256 = "7db7f7dad0b9dd964b8b68b7ee425ff8602029cdae1f8298a0092b195ff6f029";
+const FEATURE_SOURCE_SHA256 = "df4a102fa44520e3a9e3d69798ea55112c4dc4c7ee9be0a65952d61e8a0b82ce";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

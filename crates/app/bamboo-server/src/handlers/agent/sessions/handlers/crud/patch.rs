@@ -15,6 +15,8 @@ mod scope;
 mod category_tests;
 #[cfg(test)]
 mod peer_project_tests;
+#[cfg(test)]
+mod pin_tests;
 
 #[cfg(test)]
 mod patch_test_hooks {
@@ -139,6 +141,11 @@ async fn load_for_patch(
 fn metadata_patch_error(session_id: &str, error: MetadataError) -> Result<HttpResponse> {
     match error {
         MetadataError::NotFound(id) => Ok(session_not_found(&id)),
+        MetadataError::UnreadablePinWorkflow => Ok(crate::error::json_error_with_code(
+            actix_web::http::StatusCode::CONFLICT,
+            "session_pin_workflow_unreadable",
+            &error.to_string(),
+        )),
         MetadataError::VersionConflict { current, .. } => {
             Ok(precondition_failed(session_id, current))
         }
