@@ -46,6 +46,10 @@ async fn plugin_mutations_serialize_across_independent_file_handles() {
     let dir = tempfile::tempdir().unwrap();
     let (_state, installer) = new_installer(dir.path()).await;
     let guard = installer.begin_mutation().await.unwrap();
+    // A concurrent Unix fork can retain this open file description until
+    // exec. Keep it alive through handoff without depending on scheduling.
+    #[cfg(unix)]
+    let inherited = guard.writer.as_ref().unwrap().try_clone().unwrap();
     let contender = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -57,6 +61,8 @@ async fn plugin_mutations_serialize_across_independent_file_handles() {
     ));
     drop(guard);
     contender.try_lock().unwrap();
+    #[cfg(unix)]
+    drop(inherited);
     let mut pending = Box::pin(installer.begin_mutation());
     assert!(
         tokio::time::timeout(Duration::from_millis(75), &mut pending)

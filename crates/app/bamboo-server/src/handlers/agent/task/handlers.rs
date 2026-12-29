@@ -168,22 +168,6 @@ pub async fn get_task_list(
         })));
     };
 
-    let Some(task_list) = task_list.as_ref() else {
-        return Ok(HttpResponse::Ok().json(super::types::TaskListResponse {
-            session_id,
-            title: None,
-            items: Vec::new(),
-            progress: super::types::TaskProgress {
-                completed: 0,
-                total: 0,
-                percentage: 0,
-            },
-            version,
-            created_at: None,
-            updated_at: None,
-        }));
-    };
-
     Ok(HttpResponse::Ok().json(to_task_list_response(session_id, task_list, version)))
 }
 

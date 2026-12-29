@@ -6,6 +6,7 @@ use super::shared::{
 };
 use super::types::PatchMessageRequest;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_agent_core::Role;
 
 /// `PATCH /api/v1/sessions/{session_id}/messages/{message_id}`
@@ -30,10 +31,7 @@ pub async fn patch_message(
     }
 
     let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
 
     let Some(message) = session

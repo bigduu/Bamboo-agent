@@ -1,6 +1,7 @@
 mod headless_receipts;
 mod prompt_frame;
 mod request_draft;
+mod team_timing;
 
 use request_draft::{CheckpointFit, RequestChange, RequestDraft};
 
@@ -1273,6 +1274,53 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     .0
 }
 
+// First decision of a newly admitted chat only. A retained user row on
+// resume is not enough. Check the execution's writer and current input, and
+// require the same unmodified human message in this provider projection.
+fn first_chat_decision(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+) -> bool {
+    if !session.root_orchestration_prompt_enabled()
+        || session.task_list.is_some()
+        || !config.prior_team.is_empty()
+        || session.conversation_summary.is_some()
+        || session.has_runtime_wait()
+        || session.has_pending_question()
+        || session.has_pending_injected_messages()
+        || session.agent_runtime_state.as_ref().is_some_and(|state| {
+            state.round.current_round != 0
+                || state.round.total_tool_calls != 0
+                || state.round.total_subagents_spawned != 0
+        })
+        || config.active_goal().is_some()
+        || config.effective_counted_loop().is_some()
+        || config.paced_loop_turn.is_some()
+        || context.truncation_occurred
+        || !context.compressed_message_ids.is_empty()
+        || !ordinary_projection_root(session, config)
+    {
+        return false;
+    }
+    let Some((input, before)) = session.messages.split_last() else {
+        return false;
+    };
+    let Some(cursor) = session.session_inbox_admission() else {
+        return false;
+    };
+    cursor.len() == 1
+        && cursor.last_observed_sequence == 1
+        && cursor.last_admitted_sequence == 1
+        && before.iter().all(|row| row.role == Role::System)
+        && !input.compressed
+        && input.compression_level == 0
+        && context.messages.last() == Some(input)
+        && super::continuity::admitted_user(session, input)
+        && crate::runtime::managers::lifecycle::root_human_input_receipt(config, session)
+            .is_some_and(|receipt| receipt.generation == 1 && receipt.id.as_str() == input.id)
+}
+
 /// Only offer shell-specific checks when the bound executor owns the shell
 /// and the provider actually receives the prediction contract.
 fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[ToolSchema]) -> bool {
@@ -1308,6 +1356,28 @@ fn team_outcome(msg: &Message) -> bool {
             .metadata
             .as_ref()
             .is_some_and(|m| m["runtime_kind"] == "child_completion_resume")
+}
+
+/// Project only the provider copy. Never mutate the durable receipt or
+/// apply recovery instructions to user-supplied lookalikes.
+fn clipped_child_result(message: &Message) -> Option<String> {
+    use crate::session_app::child_result_frame::{clipped_result_notice, BUDGET_EVIDENCE_KEY};
+    if !team_outcome(message) || message.content_parts.is_some() {
+        return None;
+    }
+    let meta = message.metadata.as_ref()?;
+    let evidence = meta[BUDGET_EVIDENCE_KEY] == true
+        && meta["child_typed_result_included"] == true
+        && meta["child_final_response_included"] == false
+        && meta["hidden_from_ui"] == true
+        && meta["child_status"] == "completed"
+        && meta["child_completion_source_sha256"].is_string();
+    if (!evidence && meta["child_final_response_included"] != true)
+        || meta["child_output_truncated"] == true
+    {
+        return None;
+    }
+    clipped_result_notice(&message.content, meta["child_session_id"].as_str()?)
 }
 
 // Only existing, intact rows can shrink. Never restore content from an
@@ -1660,7 +1730,9 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut sticky_root_policy = None;
     let mut plain_root_task = false;
     let mut context_blocks = vec![build_session_identity_context_block(session)];
-    let mut orchestration = build_root_orchestration_context_block(session);
+    let selected_ordinary_root =
+        session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
+    let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
     let supervisor_policy_digest = orchestration
         .as_ref()
         .filter(|_| session.supervisor_incarnation_id().is_some())
@@ -1691,18 +1763,18 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if requested_family == Some(ProviderFamily::OpenAi)
         && native_protocol.is_none()
         && super::uses_sticky_fallback(loading_mode)
-        && (session.root_orchestration_prompt_enabled()
+        && (selected_ordinary_root
             || (orchestration.is_none()
                 && session
                     .task_list
                     .as_ref()
-                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())))
-        && ordinary_projection_root(session, config)
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())
+                && ordinary_projection_root(session, config)))
     {
         // OpenAI sticky fallback without an explicit native protocol can use
         // Chat or Responses. Project only the selected Root policy, never a
         // Worker handoff. Native replay is still resolved at its own anchors.
-        if session.root_orchestration_prompt_enabled() {
+        if selected_ordinary_root {
             sticky_root_policy = orchestration.clone();
         } else {
             plain_root_task = true;
@@ -1794,7 +1866,14 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut system_remainder_messages = Vec::new();
     let mut conversation_messages = Vec::new();
     let mut protected_history_notice = None;
+    let superseded = crate::session_app::child_session::delivery::superseded(
+        session,
+        &prepared_context.messages,
+    );
     for message in &prepared_context.messages {
+        if !superseded.is_empty() && team_outcome(message) && superseded.contains(&message.id) {
+            continue;
+        }
         if is_protected_history_omission_notice(message) {
             let mut notice = message.clone();
             notice.role = Role::User;
@@ -1806,7 +1885,11 @@ fn build_request_envelope_with_context_hashes<'a>(
                 system_remainder_messages.push(remainder_message);
             }
         } else {
-            conversation_messages.push(message.clone());
+            let mut visible = message.clone();
+            if let Some(redirect) = clipped_child_result(message) {
+                visible.content = redirect;
+            }
+            conversation_messages.push(visible);
         }
     }
     // Reuse only the compiled head. The live catalog, workspace, authority,
@@ -1824,7 +1907,16 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     if let Some(skill) = session.metadata.get("skill.context").filter(|skill| {
         let skill = skill.trim();
+        let suggestions_only = config.compact_read_context
+            && !standalone_discovery
+            && config.sdk_skill_execution_host.is_none()
+            && session.kind == bamboo_domain::SessionKind::Root
+            && crate::session_app::child_session::dispatch_schema::omits_suggestions(
+                session,
+                wire_tool_schemas,
+            );
         !workflow_is_active
+            && !suggestions_only
             && !skill.is_empty()
             && skill != bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
     }) {
@@ -1895,6 +1987,25 @@ fn build_request_envelope_with_context_hashes<'a>(
         // route facts stay outside the scope and the durable transcript.
         cache_scope["supervisor_policy_sha256"] = digest.into();
     }
+    // Keep the encoding in the cache boundary. A later task with the very
+    // same tools can still require the ordinary event format.
+    let compact_read = config.compact_read_context
+        && !standalone_discovery
+        && (matches!(
+            (session.kind, tool_schemas, wire_tool_schemas),
+            (
+                bamboo_domain::SessionKind::Root | bamboo_domain::SessionKind::Child,
+                [],
+                []
+            )
+        ) || matches!((session.kind, tool_schemas, wire_tool_schemas),
+            (kind, [tool], [wire]) if tool.function.name == wire.function.name
+                && matches!((kind, tool.function.name.as_str()),
+                    (bamboo_domain::SessionKind::Child, "Read")
+                        | (bamboo_domain::SessionKind::Root, "SubAgent"))));
+    if compact_read {
+        cache_scope["read_orientation_version"] = 3.into();
+    }
     let scope_digest = |scope: &serde_json::Value| {
         hex::encode(Sha256::digest(
             serde_json::to_vec(scope).expect("cache scope is serializable"),
@@ -1958,8 +2069,11 @@ fn build_request_envelope_with_context_hashes<'a>(
         session,
         context_blocks,
         &real_transcript,
-        cache_scope_sha256,
-        legacy_scope.as_deref(),
+        super::context_ledger::ProjectionScope {
+            key: cache_scope_sha256,
+            legacy: legacy_scope.as_deref(),
+            compact_read,
+        },
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;
@@ -2870,6 +2984,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.disconnect);
     let resume = disconnect.and_then(|receipt| receipt.get());
     let resuming = resume.is_some();
+    // Only the pipeline can grant a direct, single-Read member this permit.
+    let member_read = disconnect.is_some()
+        && config.compact_read_context
+        && session.kind == bamboo_domain::SessionKind::Child;
 
     let task_split = frame
         .output_limit_recovery
@@ -2909,13 +3027,25 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && !resuming
         && !buffer_acceptance
         && observation_progress_hint.is_none()
-        && (config.team_recheck.is_some() || child_batch_wait);
+        && (config.team_recheck.is_some()
+            || child_batch_wait
+            || session.root_orchestration_prompt_enabled());
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
-    let mut resume_hint = (resuming && config.run_deadline.is_some()).then_some(
+    let mut resume_hint = if resuming
+        && member_read
+        && session
+            .messages
+            .last()
+            .is_some_and(|m| m.role == Role::Tool)
+    {
+        Some("Use the completed Read above. Return the requested report only. Do not call any tools.")
+    } else {
+        (resuming && config.run_deadline.is_some()).then_some(
         "Host inference recovery\nUse completed results already present. Do not repeat side effects. Take the smallest useful authorized step now. Save verifiable progress before extended analysis, or finish concisely if the evidence suffices.",
-    );
+    )
+    };
     let recovery = frame.output_limit_recovery.and_then(|policy| policy.retry);
     let convergence_hint = task_split.map(|split| split.advisory).or_else(|| {
         recovery
@@ -2994,6 +3124,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 .or_else(|| {
                     if child_batch_wait {
                         capabilities::child_wait_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else if config.team_recheck.is_none()
+                        && matches!(selection, RequestToolSelection::Automatic)
+                        && first_chat_decision(session, config, request_context)
+                    {
+                        capabilities::input_ownership_advisory(
                             session,
                             config,
                             tool_schemas,
@@ -3332,6 +3473,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             output_plan,
             required_tool,
             RoundToolDispatch {
+                host_tool_origin: None,
                 desktop_error: None,
                 reads: Vec::new(),
                 mode: loading_mode,
@@ -3420,7 +3562,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         required_tool,
         final_usage,
     );
-    if task_split.is_some() || standalone_discovery {
+    // A compact report is tied to one Read receipt. Sibling members
+    // still run in parallel and the parent's dispatch remains batched.
+    let single_read = config.compact_read_context
+        && session.kind == bamboo_domain::SessionKind::Child
+        && matches!(tool_schemas,[only] if only.function.name=="Read");
+    if task_split.is_some() || standalone_discovery || single_read {
         planned.request_options.parallel_tool_calls = Some(false);
     }
     if !continuation_enabled {
@@ -3505,6 +3652,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     }
     let call_uuid = uuid::Uuid::new_v4();
     let call_id = call_uuid.to_string();
+    let team_timing = team_timing::capture(session, config, &prepared_envelope.ir);
     observation.model_call_id(&call_id);
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
@@ -3696,6 +3844,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     super::image_request::chat(&completion);
                     if desktop.is_some() {
                         tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider request");
+                    }
+                    if let Some(timing) = &team_timing {
+                        timing.request(call_uuid);
                     }
                     let request = llm.chat_stream_ir(
                         &prepared_envelope.ir,
@@ -3921,12 +4072,37 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let permit = fresh_permit
         .as_deref()
         .or_else(|| resume.map(|retry| retry.permit.as_ref()));
-    if let (Some(permit), Some(run)) = (permit, config.run_deadline) {
-        let available = run.remaining().saturating_sub(run.delivery_reserve());
+    if let Some(permit) = permit.filter(|_| config.run_deadline.is_some() || member_read) {
+        // A member may only inherit cancellation, without the root's clock.
+        // Never renew its connector budget. Bound silence before and during
+        // staged private output. A barrier restores the ordinary wait. Keep
+        // speculative tool work ineligible even if its scope later expands.
+        let remaining = permit.remaining();
+        let available = config.run_deadline.map_or(remaining, |run| {
+            remaining.min(run.remaining().saturating_sub(run.delivery_reserve()))
+        });
         timeout_context.allocate_private_wait(
-            permit.remaining().min(available),
+            available,
             std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
+            (member_read && reads.is_none()).then_some(std::time::Duration::from_secs(15)),
         );
+        // The parent's first token can take longer than a member's. Only
+        // tighten inactivity *after* a private delta, under the existing
+        // run deadline and dispatch permit. Never reissue public text.
+        if disconnect.is_some()
+            && !resuming
+            && config.compact_read_context
+            && session.kind == bamboo_domain::SessionKind::Root
+            && config.run_budget.max_total_tokens.is_none()
+            && reads.is_none()
+            && !standalone_discovery
+            && (base_tool_schemas.is_empty()
+                || crate::session_app::child_session::dispatch_schema::is_read_projection(
+                    base_tool_schemas,
+                ))
+        {
+            timeout_context.cap_staged_idle(std::time::Duration::from_secs(15));
+        }
     }
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();
@@ -4315,6 +4491,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             finish_reason,
             task_split.is_some() || tools_disabled,
         );
+    if team_timing.is_some() {
+        team_timing::reply(
+            call_uuid,
+            &stream_output.tool_calls,
+            response_rejected || incomplete_recovery,
+        );
+    }
     // Receipt classification conveys no dispatch permission. The policy
     // pipeline rechecks the actual calls after any response transformations.
     let read_usage = frame

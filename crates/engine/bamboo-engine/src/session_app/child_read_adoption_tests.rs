@@ -510,6 +510,48 @@ pub(super) mod read_adoption {
                 .contains("gaps, conflicts or required checks"));
             assert!(!message.content.contains("private-"));
             assert!(fits_child_result_budget(&message));
+
+            // A retry is part of this inbox assignment only for the narrow
+            // local contract. Neither a new task nor another tool may bridge
+            // the earlier dispatch to the later Read.
+            let mut scoped = parent.clone();
+            scoped.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Reply in one line NOTE=<filename>:<result> with one integer.".into();
+            let mut retry = child.clone();
+            let mut range = retry.messages[read + 1].clone();
+            range.id = "ranged-request".into();
+            let range_call = &mut range.tool_calls.as_mut().unwrap()[0];
+            range_call.id = "range".into();
+            range_call.function.arguments =
+                json!({"file_path":"private-path","limit":1}).to_string();
+            let mut fragment = retry.messages[read + 2].clone();
+            fragment.id = "ranged-receipt".into();
+            fragment.tool_call_id = Some("range".into());
+            fragment.metadata = Some(json!({"tool_name":"Read","success":true}));
+            retry.messages.splice(read + 1..read + 1, [range, fragment]);
+            retry.messages.pop();
+            let check = |p: &Session, c: &Session| {
+                crate::session_app::child_session::delivery::Report::prepare(p, c)
+            };
+            assert!(check(&parent, &retry).is_none());
+            assert!(check(&scoped, &retry).is_some());
+            for change in ["steer", "compressed", "mismatch", "different tool", "old"] {
+                let mut bad = retry.clone();
+                match change {
+                    "steer" => bad
+                        .messages
+                        .insert(read + 3, Message::user("different task")),
+                    "compressed" => bad.messages[read + 2].compressed = true,
+                    "mismatch" => bad.messages[read + 2].tool_call_id = Some("other".into()),
+                    "different tool" => {
+                        bad.messages[read + 1].tool_calls.as_mut().unwrap()[0]
+                            .function
+                            .name = "Glob".into()
+                    }
+                    "old" => bad.messages[read + 1].created_at = parent.created_at,
+                    _ => unreachable!(),
+                }
+                assert!(check(&scoped, &bad).is_none(), "{kind} {change}");
+            }
             // A local read and one delegated input are independent parts of the
             // request. The member need not cover both to contribute its part.
             let mut mixed = parent.clone();

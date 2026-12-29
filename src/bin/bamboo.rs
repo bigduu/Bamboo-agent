@@ -560,9 +560,7 @@ enum Commands {
         command: McpCommands,
     },
 
-    /// Manage plugins (bundled MCP servers/prompt presets/skills/workflows)
-    /// on a running server (`/api/v1/plugins`): `install`/`list`/`remove`/
-    /// `update`.
+    /// Manage plugins on a running server or inspect retained directories offline.
     Plugin {
         #[command(subcommand)]
         command: PluginCommands,
@@ -701,6 +699,16 @@ enum McpCommands {
 
 #[derive(Subcommand)]
 enum PluginCommands {
+    /// Inspect retained plugin directories offline. Never deletes or changes files.
+    Retained {
+        /// Local Bamboo data directory containing plugins/.
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Emit a machine-readable report.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Install a plugin from `npm:@scope/name@version`, a directory, a `.tar.gz`/`.tgz`/
     /// `.zip` archive, or an `http(s)://` URL (source kind auto-detected from
     /// the argument) — `POST /api/v1/plugins/install`. Fails if the plugin id
@@ -1669,6 +1677,10 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 return;
             }
 
+            if headless_json_output && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                bamboo_agent::server::notify_sinks::set_piped_json_output();
+            }
+
             // Full headless server: same data-dir conventions as `serve`.
             let bamboo_home_dir = cli
                 .data_dir
@@ -1758,6 +1770,8 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             }
         }
         Commands::Serve(args) => {
+            use bamboo_agent::server::{self, StartupPassword};
+
             let bamboo_home_dir = args
                 .data_dir
                 .clone()
@@ -1846,7 +1860,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             // native shell (e.g. Bodhi) that owns notification UX, so the
             // desktop sink's "auto" default flips off in that mode. Set once,
             // here, before the Actix runtime starts.
-            bamboo_agent::server::notify_sinks::set_sidecar_mode(parent_pid.is_some());
+            server::notify_sinks::set_sidecar_mode(parent_pid.is_some());
 
             // Start server using the unified config
             if supervisor_scope_native_confirmation {
@@ -1854,66 +1868,60 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             } else {
                 println!("Starting Bamboo server at {}", config.server_addr());
             }
-            // v2-P1 (#181): honor `server.tls` for in-process TLS termination
-            // (fail-fast on bad/missing certs); absent → unchanged plaintext.
-            let tls = config.server.tls.clone();
+
+            let port = config.server.port;
+            let static_dir = config.server.static_dir.take();
+            let tls = config.server.tls.take();
+            let bind = config.server.bind.as_str();
             let shutdown_directory = parent_pid.and_then(|_| {
-                std::env::var_os(bamboo_agent::server::MANAGED_SHUTDOWN_DIR_ENV).map(PathBuf::from)
+                std::env::var_os(server::MANAGED_SHUTDOWN_DIR_ENV).map(PathBuf::from)
             });
             let result = if let Some(directory) = shutdown_directory {
-                bamboo_agent::server::run_with_managed_shutdown(
+                server::run_with_managed_shutdown(
                     bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
+                    port,
+                    bind,
+                    static_dir,
                     tls,
                     supervisor_scope_native_confirmation,
                     directory,
                 )
                 .await
             } else if supervisor_scope_native_confirmation {
-                bamboo_agent::server::run_with_native_scope_confirmation(
+                server::run_with_native_scope_confirmation(
                     bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
+                    port,
+                    bind,
+                    static_dir,
                     tls,
                 )
                 .await
             } else if parent_pid.is_none() {
-                use bamboo_agent::server::StartupPassword;
-
                 let startup_password = match password {
                     Some(password) => StartupPassword::Set(password),
                     None => StartupPassword::Initialize {
                         required: require_password
                             || password_file.is_some()
                             || ((is_background_child || access_password::is_interactive())
-                                && !bamboo_server::config::is_loopback_bind(&config.server.bind)),
+                                && !bamboo_server::config::is_loopback_bind(bind)),
                         read_initial_password: Box::new(move || {
                             access_password::read_initial_password(password_file.as_deref())
                         }),
                     },
                 };
-                bamboo_agent::server::run_with_startup_access_password(
+                server::run_with_startup_access_password(
                     bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
+                    port,
+                    bind,
+                    static_dir,
                     tls,
                     startup_password,
                     background_ready_file.map(background_serve::notify_listening),
                 )
                 .await
             } else {
-                bamboo_agent::server::run_with_bind_and_static_tls(
-                    bamboo_home_dir,
-                    config.server.port,
-                    &config.server.bind,
-                    config.server.static_dir.clone(),
-                    tls,
-                )
-                .await
+                server::run_with_bind_and_static_tls(bamboo_home_dir, port, bind, static_dir, tls)
+                    .await
             };
 
             if let Err(e) = result {
@@ -2534,6 +2542,10 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     )
                     .await
                 }
+                PluginCommands::Retained { data_dir, json } => {
+                    let data = data_dir.unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
+                    bamboo_agent::plugin_cli::retained(&data, json)
+                }
                 PluginCommands::List { conn, json } => {
                     bamboo_agent::plugin_cli::list(conn.into(), json).await
                 }
@@ -2878,7 +2890,7 @@ mod tests {
             .find_subcommand("plugin")
             .expect("`plugin` must be in the subcommand tree");
         let verbs: Vec<&str> = plugin.get_subcommands().map(|c| c.get_name()).collect();
-        for expected in ["install", "list", "remove", "update"] {
+        for expected in ["install", "list", "remove", "update", "retained"] {
             assert!(verbs.contains(&expected), "missing `plugin {expected}`");
         }
     }
@@ -2892,6 +2904,7 @@ mod tests {
             vec!["bamboo", "plugin", "--help"],
             vec!["bamboo", "plugin", "install", "--help"],
             vec!["bamboo", "plugin", "list", "--help"],
+            vec!["bamboo", "plugin", "retained", "--help"],
             vec!["bamboo", "plugin", "remove", "--help"],
             vec!["bamboo", "plugin", "update", "--help"],
         ] {

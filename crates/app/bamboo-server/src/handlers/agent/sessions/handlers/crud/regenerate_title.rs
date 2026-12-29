@@ -2,6 +2,7 @@ use actix_web::{web, HttpResponse, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use crate::title_gen::{self, TitleGenerationOutcome};
 
 #[derive(Deserialize)]
@@ -35,10 +36,7 @@ pub async fn regenerate_session_title(
             crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
         })?;
     let Some(session) = session else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
 
     let result = title_gen::spawn_title_regeneration(state.into_inner(), &session);

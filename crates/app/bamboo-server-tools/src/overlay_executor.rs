@@ -21,6 +21,7 @@ enum OverlayRoute {
 pub struct OverlayToolExecutor {
     base: std::sync::Arc<dyn ToolExecutor>,
     overlay: std::sync::Arc<dyn Tool>,
+    native_subagent: bool,
     additional_permission_gate: Option<std::sync::Arc<dyn ToolExecutor>>,
     session_behavior_version: Option<Option<u32>>,
 }
@@ -30,8 +31,21 @@ impl OverlayToolExecutor {
         Self {
             base,
             overlay,
+            native_subagent: false,
             additional_permission_gate: None,
             session_behavior_version: None,
+        }
+    }
+
+    /// Only the host's concrete SubAgent can accept a deterministic review
+    /// continuation. An overlay with the same name and schema is not proof.
+    pub fn native_subagent(
+        base: std::sync::Arc<dyn ToolExecutor>,
+        tool: std::sync::Arc<crate::SubAgentTool>,
+    ) -> Self {
+        Self {
+            native_subagent: true,
+            ..Self::new(base, tool)
         }
     }
 
@@ -195,6 +209,7 @@ impl ToolExecutor for OverlayToolExecutor {
             std::sync::Arc::new(Self {
                 base,
                 overlay: self.overlay.clone(),
+                native_subagent: self.native_subagent,
                 additional_permission_gate: self.additional_permission_gate.clone(),
                 session_behavior_version: Some(session.session_version),
             }) as std::sync::Arc<dyn ToolExecutor>
@@ -323,6 +338,10 @@ impl ToolExecutor for OverlayToolExecutor {
         } else {
             self.base.exact_tool_owner(name)
         }
+    }
+
+    fn local_tool_is_native_builtin(&self, name: &str) -> bool {
+        self.native_subagent && name == "SubAgent"
     }
 
     fn local_execution_contract(&self, name: &str) -> Option<&'static str> {

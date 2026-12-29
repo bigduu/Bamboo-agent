@@ -1196,8 +1196,8 @@ pub struct DesktopChannelConfig {
     /// process, off when spawned as a sidecar under `--parent-pid` (a native
     /// shell such as Bodhi owns notification UX in that mode — desktop
     /// notifications from both the sidecar and the shell would double-fire).
-    /// `Some(_)` is an explicit user override of that default in either
-    /// direction.
+    /// Piped one-shot JSON runs also omit routine run and subagent completion
+    /// popups in auto mode. `Some(_)` explicitly overrides these defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 }

@@ -1,5 +1,6 @@
 //! Recoverable, message-free Root tool-mode operations.
 
+use super::operation_error;
 use actix_web::{web, HttpResponse};
 use bamboo_domain::{
     RootModeOperationAction, RootModeOperationDecision, RootModeOperationOutcome,
@@ -17,14 +18,6 @@ pub struct RootModeOperationBody {
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "RootThinkingMode::deserialize_selection")]
     thinking_mode: Option<RootThinkingMode>,
-}
-
-fn error(status: actix_web::http::StatusCode, code: &str, message: &str) -> HttpResponse {
-    HttpResponse::build(status)
-        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-        .json(serde_json::json!({
-            "error": { "type": "api_error", "code": code, "message": message }
-        }))
 }
 
 fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> HttpResponse {
@@ -48,7 +41,7 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
                     ),
                     RootModeOperationOutcome::Committed => unreachable!(),
                 };
-                return error(StatusCode::CONFLICT, code, message);
+                return operation_error(StatusCode::CONFLICT, code, message);
             }
             HttpResponse::Ok()
                 .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
@@ -79,27 +72,27 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
                 "current_thinking_mode": RootThinkingMode::from_enabled(current_enabled),
                 "root_tool_authority_revision": current_tool_revision,
             })),
-        RootModeOperationDecision::FencedBySuccessor { .. } => error(
+        RootModeOperationDecision::FencedBySuccessor { .. } => operation_error(
             StatusCode::PRECONDITION_FAILED,
             "root_mode_precondition_failed",
             "Root mode authority changed; read session detail before a new operation",
         ),
-        RootModeOperationDecision::NotFound => error(
+        RootModeOperationDecision::NotFound => operation_error(
             StatusCode::NOT_FOUND,
             "session_not_found",
             "Session not found",
         ),
-        RootModeOperationDecision::NotRoot => error(
+        RootModeOperationDecision::NotRoot => operation_error(
             StatusCode::BAD_REQUEST,
             "root_orchestration_requires_root",
             "Only a Root Session may change Root mode",
         ),
-        RootModeOperationDecision::BirthMismatch => error(
+        RootModeOperationDecision::BirthMismatch => operation_error(
             StatusCode::PRECONDITION_FAILED,
             "root_mode_birth_mismatch",
             "Session lifetime changed; read session detail before a new operation",
         ),
-        RootModeOperationDecision::OperationConflict => error(
+        RootModeOperationDecision::OperationConflict => operation_error(
             StatusCode::CONFLICT,
             "root_mode_operation_conflict",
             "Operation ID was already used with a different Root mode request",
@@ -114,7 +107,7 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
                 },
                 "message_id": message_id,
             })),
-        RootModeOperationDecision::FutureEpoch => error(
+        RootModeOperationDecision::FutureEpoch => operation_error(
             StatusCode::PRECONDITION_FAILED,
             "root_mode_precondition_failed",
             "Expected Root mode epoch is ahead of durable authority",
@@ -132,28 +125,28 @@ fn operation_io_error_response(io_error: std::io::Error) -> HttpResponse {
                 .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
             {
                 tracing::warn!(%io_error, "Root mode protected context mutation rejected");
-                error(
+                operation_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "root_mode_context_rejected",
                     "Root mode protected context mutation was rejected; keep this operation ID and retry recovery",
                 )
             } else {
                 tracing::warn!(%io_error, "Root mode storage capability unavailable");
-                error(
+                operation_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "root_mode_authority_unavailable",
                     "This storage backend does not support recoverable Root mode operations",
                 )
             }
         }
-        std::io::ErrorKind::InvalidInput => error(
+        std::io::ErrorKind::InvalidInput => operation_error(
             StatusCode::BAD_REQUEST,
             "invalid_root_mode_operation",
             "Root mode operation request is invalid",
         ),
         _ => {
             tracing::error!(%io_error, "Root mode operation failed at durable authority");
-            error(
+            operation_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "root_mode_outcome_unconfirmed",
                 "Root mode outcome could not be verified; keep this operation ID and retry recovery",
@@ -173,14 +166,14 @@ async fn run(
         match RootThinkingMode::resolve_selection(body.thinking_mode, body.enabled) {
             Ok(Some(enabled)) => enabled,
             Ok(None) => {
-                return error(
+                return operation_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_root_mode_operation",
                     "Provide thinking_mode or enabled",
                 )
             }
             Err(_) => {
-                return error(
+                return operation_error(
                     StatusCode::BAD_REQUEST,
                     "root_thinking_mode_conflict",
                     "thinking_mode and enabled conflict",
@@ -195,7 +188,7 @@ async fn run(
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
     {
-        return error(
+        return operation_error(
             StatusCode::BAD_REQUEST,
             "invalid_root_mode_operation",
             "Provide <expected_epoch>:<UUID> as operation ID and the Root birth token from session detail",
@@ -235,7 +228,7 @@ async fn run(
         Ok(Err(io_error)) => operation_io_error_response(io_error),
         Err(join_error) => {
             tracing::error!(%join_error, "Root mode operation owner failed");
-            error(
+            operation_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "root_mode_operation_failed",
                 "Root mode operation failed; recover its terminal status before retrying",

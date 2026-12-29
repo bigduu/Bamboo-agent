@@ -66,6 +66,9 @@ fn repeated_sticky_tool_surface_keeps_selected_root_guidance_stable() {
     ];
     let mode = CapabilityLoadingMode::StickyFallback;
     let (first, sent) = project(&mut root, &config, &tools, mode, None);
+    assert!(sent
+        .content
+        .contains("Before reading, choose who does each part."));
     let stamp = format!("event_id: {}\nprefix_epoch: {}\n", first.id, first.epoch);
     assert!(first.rendered_text.contains(&stamp));
     let stored = serde_json::to_string(&root).unwrap();
@@ -146,6 +149,20 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
         }
         let (event, sent) = project(&mut root, &config, &[], mode, native);
         assert_eq!(sent.content, event.rendered_text, "{case}");
+        assert_eq!(
+            sent.content
+                .contains("Before reading, choose who does each part."),
+            matches!(
+                case,
+                "explicit_native" | "progressive" | "legacy" | "other_family"
+            ),
+            "{case}"
+        );
+        if matches!(case, "worker" | "ticket" | "handoff") {
+            assert!(sent
+                .content
+                .contains("Own task boundaries, ordering, progress, integration"));
+        }
     }
 }
 

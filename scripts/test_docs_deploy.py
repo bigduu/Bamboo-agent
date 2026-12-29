@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
@@ -24,6 +25,34 @@ def pr(base, parent, merge, ref, head):
     return dict(number=29, merged_at="2026-12-18T15:00:00Z", merge_commit_sha=merge,
                 base=dict(ref=base, sha=parent),
                 head=dict(ref=ref, sha=head, repo=dict(full_name=deploy.REPO)))
+
+
+class PagesArchive(unittest.TestCase):
+    def test_manifest_rejects_aliases_and_file_directory_collisions(self):
+        for name in ("./entry", "a//b", ".hidden", "a/../b", "/abs", "entry/subpage"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                list(site.pages_members({"entry", name}))
+
+    def test_tar_matches_pages_directory_and_entry_paths(self):
+        with TemporaryDirectory() as root:
+            doc, out = Path(root) / "doc", Path(root) / "out"
+            nested = "bamboo_agent/" + "module_" * 15
+            (doc / nested).mkdir(parents=True)
+            (doc / nested / "index.html").write_bytes(b"nested")
+            (doc / "bamboo_agent/index.html").write_bytes(b"entry")
+            (doc / ".hidden").write_bytes(b"hidden")
+            site.package(doc, out, SOURCE)
+            archive = out / site.TAR
+            # Check the actual wire names, independently of the Python verifier.
+            listing = subprocess.check_output(["tar", "-tf", archive], text=True).splitlines()
+            self.assertEqual(listing, [
+                "./", "./" + site.SOURCE, "./bamboo_agent/", "./bamboo_agent/index.html",
+                f"./{nested}/", f"./{nested}/index.html", "./index.html",
+            ])
+            for name, content in (("index.html", site.REDIRECT), ("bamboo_agent/index.html", b"entry"),
+                                  (f"{nested}/index.html", b"nested")):
+                self.assertEqual(subprocess.check_output(["tar", "-xOf", archive, "./" + name]), content)
+            site.verify(archive, SOURCE)
 
 
 class Docs(unittest.TestCase):
@@ -248,25 +277,39 @@ class Docs(unittest.TestCase):
     def test_tar_paths_types_contents_and_duplicates(self):
         receipt = json.loads(self.receipt.read_bytes())
         with tarfile.open(self.archive) as tar:
-            originals = [(m.name, tar.extractfile(m).read()) for m in tar]
-        self.assertEqual(len(originals), 3)
-        for name, kind in [("../escape", tarfile.REGTYPE), ("link", tarfile.SYMTYPE),
-                           ("index.html", tarfile.REGTYPE), ("bamboo_agent/index.html", tarfile.REGTYPE)]:
-            with self.subTest(name=name), tarfile.open(self.archive, "w") as tar:
-                for path, content in originals:
-                    if path == name == "bamboo_agent/index.html":
-                        content = b"tampered"
-                    item = tarfile.TarInfo(path)
-                    item.size = len(content)
-                    tar.addfile(item, BytesIO(content))
-                if name != "bamboo_agent/index.html":
-                    item = tarfile.TarInfo(name)
-                    item.type = kind
-                    tar.addfile(item)
-            receipt["sha256"] = site.file_hash(self.archive)
-            self.receipt.write_text(json.dumps(receipt))
-            with self.assertRaises(ValueError):
-                site.verify(self.archive, SOURCE)
+            entries = [(m, tar.extractfile(m).read() if m.isfile() else b"") for m in tar]
+        root, metadata, directory, page, redirect = entries
+
+        def changed(entry, **updates):
+            item, data = deepcopy(entry)
+            for field, value in updates.items():
+                setattr(item, field, value)
+            return item, data
+
+        cases = {
+            "legacy flat archive": [changed(e, name=e[0].name[2:]) for e in (metadata, page, redirect)],
+            "missing root": entries[1:],
+            "missing directory": [root, metadata, page, redirect],
+            "late directory": [root, metadata, page, directory, redirect],
+            "duplicate directory": [root, metadata, directory, directory, page, redirect],
+            "directory mode": [root, metadata, changed(directory, mode=0o777), page, redirect],
+            "directory link": [root, metadata, changed(directory, type=tarfile.SYMTYPE, linkname=".."), page, redirect],
+            "traversal": [root, metadata, directory, changed(page, name="./../escape"), redirect],
+            "prefix": [root, metadata, directory, changed(page, name="bamboo_agent/index.html"), redirect],
+            "hard link": [root, metadata, directory, changed(page, type=tarfile.LNKTYPE, linkname="./index.html"), redirect],
+            "content": [root, metadata, directory, (page[0], b"tampered"), redirect],
+            "duplicate file": entries + [redirect],
+            "extra directory": entries + [changed(directory, name="./extra")],
+        }
+        for case, members in cases.items():
+            with self.subTest(case=case):
+                with tarfile.open(self.archive, "w", format=tarfile.GNU_FORMAT) as tar:
+                    for item, content in members:
+                        tar.addfile(item, BytesIO(content))
+                receipt["sha256"] = site.file_hash(self.archive)
+                self.receipt.write_text(json.dumps(receipt))
+                with self.assertRaises(ValueError):
+                    site.verify(self.archive, SOURCE)
 
 
 if __name__ == "__main__":

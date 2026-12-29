@@ -28,9 +28,9 @@ use crate::runtime::execution::session_events::get_or_create_event_sender;
 use crate::runtime::execution::spawn::{
     notify_child_startup_blocked, publish_child_completion, publish_child_completion_parts,
     watch_child_liveness, watchdog_policy_for_session, ChildLaunch, ChildLaunchGuard,
-    ChildPreparationError, ChildStartup, SpawnContext, SpawnJob,
-    ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
-    ROOT_WAIT_CANCELLED_MESSAGE,
+    ChildPreparationError, ChildStartup, ChildStartupWait, SpawnContext, SpawnJob,
+    RESUME_WAIT_CANCELLED_MESSAGE, ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
+    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE, ROOT_WAIT_CANCELLED_MESSAGE,
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
@@ -335,6 +335,7 @@ async fn run_child_spawn_inner(
     launch_guard: Option<ChildLaunchGuard>,
     startup: Option<ChildStartup>,
 ) -> Result<(), String> {
+    let dispatch_started = std::time::Instant::now();
     let ChildLaunch { job, headless } = launch;
     // Ensure both session event streams exist.
     let parent_tx =
@@ -642,12 +643,21 @@ async fn run_child_spawn_inner(
     // The native backend acquires its dedicated Actor writer before any
     // execution checkpoint. The legacy backend returns None and keeps its own
     // Worker-owned admission. Never silently retry a failed local bind remotely.
+    // A partial Inbox activation can overlap the next descendant's wait CAS.
+    // Do not expose the interval where the Actor has changed but the durable
+    // Host run still names its predecessor. Keep the storage fences intact.
+    // The snapshot may predate a wait registration as well as a clear.
+    let resume = reserved_activation.then(|| {
+        crate::session_app::child_completion_coordinator::session_resume_lock(&session.id)
+    });
+    let mut startup_wait = ChildStartupWait::new(resume.as_deref());
     let preparation = {
         use futures::FutureExt;
-        std::panic::AssertUnwindSafe(ctx.external_child_runner.try_prepare_child_execution(
+        std::panic::AssertUnwindSafe(ctx.external_child_runner.prepare_child_startup(
             &session,
             &run_id,
             execution_reservation.cancel_token().clone(),
+            &mut startup_wait,
         ))
         .catch_unwind()
         .await
@@ -658,14 +668,22 @@ async fn run_child_spawn_inner(
         Err(
             error @ (ChildPreparationError::RootAdmissionLimit
             | ChildPreparationError::RootActivationBudget
+            | ChildPreparationError::ResumeWaitCancelled
             | ChildPreparationError::RootWaitCancelled),
         ) => {
+            // Refusal cleanup can publish another completion.
+            drop(startup_wait);
             let reason = match error {
                 ChildPreparationError::RootActivationBudget => ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
                 ChildPreparationError::RootWaitCancelled => ROOT_WAIT_CANCELLED_MESSAGE,
+                ChildPreparationError::ResumeWaitCancelled => RESUME_WAIT_CANCELLED_MESSAGE,
                 _ => ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
             };
-            let status = if matches!(error, ChildPreparationError::RootWaitCancelled) {
+            let status = if matches!(
+                error,
+                ChildPreparationError::RootWaitCancelled
+                    | ChildPreparationError::ResumeWaitCancelled
+            ) {
                 "cancelled"
             } else {
                 "error"
@@ -706,6 +724,7 @@ async fn run_child_spawn_inner(
             return Err(format!("Child {} could not start. {error}", session.id));
         }
         Err(reason) => {
+            drop(startup_wait);
             // A refusal may concern an older execution whose physical stop is
             // unknown. Report this attempt without forging a terminal Child
             // snapshot, then retain router ownership for explicit recovery.
@@ -731,6 +750,7 @@ async fn run_child_spawn_inner(
     };
     let local_backend = prepared_persistence.is_some();
     if let Some(persistence) = prepared_persistence {
+        startup_wait.reconcile(&mut session, &run_id);
         ctx.agent = Arc::new(ctx.agent.with_execution_persistence(persistence));
     }
     if !local_backend {
@@ -760,6 +780,7 @@ async fn run_child_spawn_inner(
         runner.child_watchdog_policy = Some(watchdog_policy);
     }
 
+    let prepared = dispatch_started.elapsed();
     let mut host_bound = false;
     let startup_cancel = execution_reservation.cancel_token().clone();
     let publish_running = async {
@@ -845,6 +866,8 @@ async fn run_child_spawn_inner(
         let (retired, saved) = publish_running.await;
         (retired, saved, false)
     };
+    drop(startup_wait);
+    drop(resume);
     if let Err(error) = running_saved {
         if local_backend {
             use futures::FutureExt;
@@ -1023,7 +1046,13 @@ async fn run_child_spawn_inner(
     let task_backend = external_runner.clone();
     let task_session_id = session_id_clone.clone();
     let task_run_id = activation_run_id.clone();
+    let dispatched = dispatch_started.elapsed();
     let task = tokio::spawn(async move {
+        tracing::debug!(target: "bamboo.team_timing", phase = "activation_scheduled",
+            prepare_us = prepared.as_micros() as u64,
+            startup_us = dispatched.saturating_sub(prepared).as_micros() as u64,
+            queue_us = dispatch_started.elapsed().saturating_sub(dispatched).as_micros() as u64,
+            "Child execution scheduled");
         let (_headless_guard, commands) = headless_execution.unzip();
         let prior_message_ids = session.messages.iter().map(|m| m.id.clone()).collect();
         // Set the child model via the single authoritative pre-execution

@@ -1367,6 +1367,7 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                         false,
                         Some(root.created_at),
                         false,
+                        |session| coordinator.project_activity_hold(session).is_none(),
                     )
                     .await
                     .unwrap()

@@ -28,6 +28,8 @@ CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中�
 
 要持续跟进，打开 **简报与主动跟进**。可以设置早晚简报，也可以说“帮我盯着 Windows 验收工单，能复核时告诉我”。核对目标和信息来源后，点 **允许并开始跟进**。退出 Bamboo 后检查随即停止，重新打开要点 **恢复检查**，错过的简报不补发。详情见[跟进范围与限制](./docs/supervisor-identity.md#briefs-and-follow-ups)。
 
+在项目经理会话或工单看板里打开 **项目目标**，写下目标和验收标准。默认只跟进进度。勾选 **允许自动派工** 后，经理才可以启动范围内符合条件的就绪工单。个人助手的 **项目报告** 汇总进展和需要你处理的问题。退出后自动检查停止，重启后按项目恢复。参见[项目经理的跟进范围](./docs/supervisor-identity.md#project-manager-goals)。
+
 需要分工时，也可以在同一段对话里交办项目任务。
 
 > 检查「项目名」的候选版本「提交号」。目标不明确时先问我。一个会话跑构建，另一个照着安装指南走一遍。把日志和遗漏的步骤交给我，由我决定是否发布。
@@ -120,6 +122,8 @@ bamboo -p "读 README.md，只返回测试命令。"
 | 管理有先后依赖的交付 | 把[项目工作](./docs/guides/PROJECT_WORK_BOARD.md)拆成工单，设置依赖，检查产物并[验收提交](./docs/guides/TICKET_CONTROLS.md)。派发受宿主策略和可用执行容量限制。 |
 
 需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。
+
+多台机器共用一个资源池时，可以[分别限定每台机器允许的权限模式](./docs/config-reference.md#permission-limits-for-remote-workers)。Bamboo 会先筛选符合要求的机器，再按执行槽位的占用比例分配任务。
 
 ### 让任务持续推进
 

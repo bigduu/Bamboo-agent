@@ -406,6 +406,10 @@ async fn only_canonical_ticket_child_of_the_current_supervisor_avoids_orphan_wai
     let ordinary = Session::new_child_of("ordinary", &f.supervisor, "model", "ordinary");
     f.storage.save_session(&ordinary).await.unwrap();
     assert!(!is_independent_ticket_child(f.storage.as_ref(), &f.supervisor, &ordinary.id).await);
+    let mut ordinary_parent = f.supervisor.clone();
+    ordinary_parent.authority_identity =
+        Session::new("ordinary-parent", "model").authority_identity;
+    assert!(!is_independent_ticket_child(f.storage.as_ref(), &ordinary_parent, &f.child.id).await);
     let mut old_parent = f.supervisor.clone();
     old_parent.created_at -= chrono::Duration::seconds(1);
     assert!(!is_independent_ticket_child(f.storage.as_ref(), &old_parent, &f.child.id).await);

@@ -1,19 +1,6 @@
-//! Server error types and HTTP response handling
-//!
-//! This module provides a unified error handling system for the Actix-web server.
-//! All errors are converted to HTTP responses with appropriate status codes.
-//!
-//! # Error Types
-//!
-//! - `BadRequest`: Client errors (400)
-//! - `ToolNotFound`: Tool not available (404)
-//! - `ToolExecutionError`: Tool execution failed (400)
-//! - `ToolApprovalRequired`: Tool needs user approval (403)
-//! - `NotFound`: Resource not found (404)
-//! - `ProxyAuthRequired`: Proxy authentication needed (428)
-//! - `InternalError`: Server errors (500)
-//! - `StorageError`: File system errors (500)
-//! - `SerializationError`: JSON serialization errors (500)
+//! Native HTTP errors use a nested `error` object with a message, type and optional code.
+//! [`AppError`] selects the status and code for application failures. Handlers with
+//! extra response fields can embed [`error_value`] alongside those fields.
 
 use actix_web::{http::StatusCode, HttpResponse, ResponseError};
 use serde::Serialize;
@@ -92,6 +79,9 @@ pub enum AppError {
     #[error(transparent)]
     LegacyCredential(#[from] bamboo_config::config_crypto::LegacyCredentialError),
 
+    #[error("Internal server error: MCP runtime initialization failed before commit; retaining last-known-good generation")]
+    McpInitializationFailed,
+
     #[error("Internal server error: {0}")]
     InternalError(#[from] anyhow::Error),
 
@@ -103,126 +93,126 @@ pub enum AppError {
 }
 
 #[derive(Serialize)]
-struct JsonError {
-    message: String,
-    r#type: String,
+struct JsonError<'a> {
+    message: &'a str,
+    r#type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
+    code: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-struct JsonErrorWrapper {
-    error: JsonError,
+impl<'a> JsonError<'a> {
+    fn new(message: &'a str, code: Option<&'a str>) -> Self {
+        Self {
+            message,
+            r#type: "api_error",
+            code,
+        }
+    }
+
+    fn response(self, status: StatusCode) -> HttpResponse {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            error: JsonError<'a>,
+        }
+
+        HttpResponse::build(status).json(Envelope { error: self })
+    }
 }
 
-/// The value of the `"error"` key in bamboo's canonical error envelope
-/// (`{"error": {"message", "type", "code"}}`, matching [`AppError`]'s
-/// [`ResponseError::error_response`] body) — for the minority of handlers
-/// that are not (yet) modeled as an `AppError` variant but still need to
-/// return extra sibling fields alongside the error (e.g. `session_id`,
-/// `message_id`) that a bare `AppError` has no place for.
-///
-/// Prefer returning `Result<_, AppError>` directly when there are no extra
-/// sibling fields — this helper exists only to converge the remaining
-/// hand-written `HttpResponse::X().json(json!({"error": "<flat string>", ...}))`
-/// call sites (#251 finding 2) onto the SAME envelope shape as `AppError`,
-/// without forcing every one of them through a full `AppError` variant.
-///
-/// # Example
-/// ```ignore
-/// HttpResponse::NotFound().json(serde_json::json!({
-///     "error": error_value("Session not found"),
-///     "session_id": session_id,
-/// }))
-/// ```
+/// Build the nested `error` value for responses with sibling fields such as `session_id`.
 pub fn error_value(message: impl Into<String>) -> serde_json::Value {
-    serde_json::json!({ "message": message.into(), "type": "api_error" })
+    serde_json::json!(JsonError::new(&message.into(), None))
 }
 
-/// Build bamboo's canonical JSON error response for code paths that cannot
-/// return an [`AppError`] directly (most notably middleware and handlers that
-/// must preserve extra response headers).
+/// Return the standard JSON error for a handler or middleware that supplies the status.
 pub fn json_error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
-    json_error_with_code(status, message.into(), None)
+    JsonError::new(&message.into(), None).response(status)
 }
 
-/// Preserve an existing `actix_web::Result` signature while ensuring the
-/// framework error is rendered with bamboo's canonical JSON envelope instead
-/// of Actix's default `text/plain` convenience-error body.
+pub(crate) fn no_store_error(status: StatusCode, message: &str) -> HttpResponse {
+    use actix_web::http::header;
+
+    let mut response = JsonError::new(message, None).response(status);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Preserve the message as the Actix error cause and return a JSON 500 response.
 pub fn json_internal_server_error(message: impl Into<String>) -> actix_web::Error {
+    request_error(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+pub(crate) fn request_error(status: StatusCode, message: impl Into<String>) -> actix_web::Error {
     let message = message.into();
-    let response = json_error(StatusCode::INTERNAL_SERVER_ERROR, message.clone());
+    let response = JsonError::new(&message, None).response(status);
     actix_web::error::InternalError::from_response(message, response).into()
 }
 
-pub(crate) fn json_error_with_code(
-    status: StatusCode,
-    message: String,
-    code: Option<&str>,
-) -> HttpResponse {
-    HttpResponse::build(status).json(JsonErrorWrapper {
-        error: JsonError {
-            message,
-            r#type: "api_error".to_string(),
-            code: code.map(str::to_string),
-        },
-    })
+pub(crate) fn json_error_with_code(status: StatusCode, code: &str, message: &str) -> HttpResponse {
+    JsonError::new(message, Some(code)).response(status)
+}
+
+impl AppError {
+    fn status_and_code(&self) -> (StatusCode, Option<&'static str>) {
+        match self {
+            Self::BadRequest(_) | Self::ToolExecutionError(_) => (StatusCode::BAD_REQUEST, None),
+            Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, None),
+            Self::Forbidden(_) | Self::ToolApprovalRequired(_) => (StatusCode::FORBIDDEN, None),
+            Self::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, None),
+            Self::NotFound(_) | Self::ToolNotFound(_) => (StatusCode::NOT_FOUND, None),
+            Self::ProxyAuthRequired => (
+                StatusCode::PRECONDITION_REQUIRED,
+                Some("proxy_auth_required"),
+            ),
+            Self::ConfigRecoveryPending(_) => {
+                (StatusCode::CONFLICT, Some("config_recovery_pending"))
+            }
+            Self::DiscussionChanged => (StatusCode::CONFLICT, Some("discussion_revision_conflict")),
+            Self::ConfigFieldConflict => (StatusCode::CONFLICT, Some("config_field_conflict")),
+            Self::ConfigConflict { .. } => (StatusCode::CONFLICT, Some("config_revision_conflict")),
+            Self::MagpieHostChanged => (StatusCode::CONFLICT, Some("magpie_host_changed")),
+            Self::MagpieHandoffChanged => (StatusCode::CONFLICT, Some("magpie_handoff_changed")),
+            Self::ProviderInstanceInUse { .. } => {
+                (StatusCode::CONFLICT, Some("provider_instance_in_use"))
+            }
+            Self::ProviderCreateOperationConflict => (
+                StatusCode::CONFLICT,
+                Some("provider_create_operation_conflict"),
+            ),
+            Self::ProviderCreateOperationGone => {
+                (StatusCode::GONE, Some("provider_create_operation_gone"))
+            }
+            Self::LegacyCredential(error) => (StatusCode::SERVICE_UNAVAILABLE, Some(error.code())),
+            Self::McpInitializationFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("mcp_initialization_failed"),
+            ),
+            Self::InternalError(_) | Self::StorageError(_) | Self::SerializationError(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, None)
+            }
+        }
+    }
 }
 
 impl ResponseError for AppError {
     fn status_code(&self) -> StatusCode {
-        match self {
-            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
-            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
-            AppError::ToolNotFound(_) => StatusCode::NOT_FOUND,
-            AppError::ToolExecutionError(_) => StatusCode::BAD_REQUEST,
-            AppError::ToolApprovalRequired(_) => StatusCode::FORBIDDEN,
-            AppError::NotFound(_) => StatusCode::NOT_FOUND,
-            AppError::ProxyAuthRequired => StatusCode::PRECONDITION_REQUIRED,
-            AppError::ConfigRecoveryPending(_) => StatusCode::CONFLICT,
-            AppError::DiscussionChanged
-            | AppError::ConfigFieldConflict
-            | AppError::ConfigConflict { .. }
-            | AppError::MagpieHostChanged
-            | AppError::MagpieHandoffChanged => StatusCode::CONFLICT,
-            AppError::ProviderInstanceInUse { .. } => StatusCode::CONFLICT,
-            AppError::ProviderCreateOperationConflict => StatusCode::CONFLICT,
-            AppError::ProviderCreateOperationGone => StatusCode::GONE,
-            AppError::LegacyCredential(_) => StatusCode::SERVICE_UNAVAILABLE,
-            AppError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-            AppError::SerializationError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
+        self.status_and_code().0
     }
 
     fn error_response(&self) -> HttpResponse {
-        let status_code = self.status_code();
-        let code = match self {
-            AppError::ProxyAuthRequired => Some("proxy_auth_required"),
-            AppError::ConfigRecoveryPending(_) => Some("config_recovery_pending"),
-            AppError::DiscussionChanged => Some("discussion_revision_conflict"),
-            AppError::ConfigFieldConflict => Some("config_field_conflict"),
-            AppError::ConfigConflict { .. } => Some("config_revision_conflict"),
-            AppError::MagpieHostChanged => Some("magpie_host_changed"),
-            AppError::MagpieHandoffChanged => Some("magpie_handoff_changed"),
-            AppError::ProviderCreateOperationConflict => Some("provider_create_operation_conflict"),
-            AppError::ProviderCreateOperationGone => Some("provider_create_operation_gone"),
-            AppError::LegacyCredential(error) => Some(error.code()),
-            AppError::ProviderInstanceInUse { reference_paths } => {
-                return HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "message": self.to_string(),
-                        "type": "api_error",
-                        "code": "provider_instance_in_use",
-                    },
-                    "reference_paths": reference_paths,
-                }));
-            }
-            _ => None,
-        };
-        json_error_with_code(status_code, self.to_string(), code)
+        let (status, code) = self.status_and_code();
+        let message = self.to_string();
+        let error = JsonError::new(&message, code);
+        if let Self::ProviderInstanceInUse { reference_paths } = self {
+            return HttpResponse::build(status).json(serde_json::json!({
+                "error": error,
+                "reference_paths": reference_paths,
+            }));
+        }
+        error.response(status)
     }
 }
 
@@ -281,90 +271,177 @@ mod tests {
         assert_eq!(restored_body.as_ref(), body.as_bytes());
     }
 
-    #[test]
-    fn test_app_error_bad_request() {
-        let err = AppError::BadRequest("Invalid input".to_string());
-        assert_eq!(err.to_string(), "Bad request: Invalid input");
-        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
-    }
+    #[actix_web::test]
+    async fn app_error_http_contract() {
+        use bamboo_config::config_crypto::LegacyCredentialError;
+        use AppError::*;
 
-    #[test]
-    fn test_app_error_tool_not_found() {
-        let err = AppError::ToolNotFound("bash".to_string());
-        assert_eq!(err.to_string(), "Tool 'bash' not found");
-        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn test_app_error_tool_execution_error() {
-        let err = AppError::ToolExecutionError("Command failed".to_string());
-        assert_eq!(err.to_string(), "Tool execution failed: Command failed");
-        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn test_app_error_tool_approval_required() {
-        let err = AppError::ToolApprovalRequired("dangerous_tool".to_string());
-        assert_eq!(err.to_string(), "Tool requires approval: dangerous_tool");
-        assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
-    }
-
-    #[test]
-    fn test_app_error_not_found() {
-        let err = AppError::NotFound("Session".to_string());
-        assert_eq!(err.to_string(), "Session not found");
-        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn test_app_error_proxy_auth_required() {
-        let err = AppError::ProxyAuthRequired;
-        assert_eq!(err.to_string(), "Proxy authentication required");
-        assert_eq!(err.status_code(), StatusCode::PRECONDITION_REQUIRED);
-    }
-
-    #[test]
-    fn test_app_error_internal_error() {
-        let err = AppError::InternalError(anyhow::anyhow!("Something went wrong"));
-        assert!(err.to_string().contains("Something went wrong"));
-        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn test_app_error_storage_error() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
-        let err = AppError::StorageError(io_err);
-        assert!(err.to_string().contains("file not found"));
-        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn test_app_error_serialization_error() {
-        let json_err = serde_json::from_str::<i32>("invalid").unwrap_err();
-        let err = AppError::SerializationError(json_err);
-        assert!(err.to_string().contains("Serialization error"));
-        assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn test_error_response_bad_request() {
-        let err = AppError::BadRequest("Test error".to_string());
-        let response = err.error_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn test_error_response_tool_not_found() {
-        let err = AppError::ToolNotFound("tool".to_string());
-        let response = err.error_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn test_error_response_proxy_auth_includes_code() {
-        let err = AppError::ProxyAuthRequired;
-        let response = err.error_response();
-        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+        let json_error = serde_json::from_str::<i32>("invalid").unwrap_err();
+        let json_message = format!("Serialization error: {json_error}");
+        let cases = [
+            (
+                BadRequest("Invalid input".into()),
+                400,
+                "Bad request: Invalid input",
+                None,
+            ),
+            (
+                Unauthorized("login".into()),
+                401,
+                "Unauthorized: login",
+                None,
+            ),
+            (Forbidden("denied".into()), 403, "Forbidden: denied", None),
+            (
+                RateLimited("quota".into()),
+                429,
+                "Too many requests: quota",
+                None,
+            ),
+            (
+                ToolNotFound("bash".into()),
+                404,
+                "Tool 'bash' not found",
+                None,
+            ),
+            (
+                ToolExecutionError("Command failed".into()),
+                400,
+                "Tool execution failed: Command failed",
+                None,
+            ),
+            (
+                ToolApprovalRequired("dangerous_tool".into()),
+                403,
+                "Tool requires approval: dangerous_tool",
+                None,
+            ),
+            (NotFound("Session".into()), 404, "Session not found", None),
+            (
+                ProxyAuthRequired,
+                428,
+                "Proxy authentication required",
+                Some("proxy_auth_required"),
+            ),
+            (
+                ConfigRecoveryPending("config".into()),
+                409,
+                "Config recovery pending confirmation: config",
+                Some("config_recovery_pending"),
+            ),
+            (
+                DiscussionChanged,
+                409,
+                "Discussion or Project changed. Refresh before trying again.",
+                Some("discussion_revision_conflict"),
+            ),
+            (
+                ConfigFieldConflict,
+                409,
+                "The setting changed elsewhere. Reload and review your edit.",
+                Some("config_field_conflict"),
+            ),
+            (
+                ConfigConflict {
+                    expected: 3,
+                    actual: 5,
+                },
+                409,
+                "Configuration revision conflict: expected 3, actual 5",
+                Some("config_revision_conflict"),
+            ),
+            (
+                MagpieHostChanged,
+                409,
+                "The selected Bamboo Host changed; stop and explicitly select a Host again",
+                Some("magpie_host_changed"),
+            ),
+            (
+                MagpieHandoffChanged,
+                409,
+                "The Magpie selection changed; review the current selection before applying",
+                Some("magpie_handoff_changed"),
+            ),
+            (
+                ProviderInstanceInUse {
+                    reference_paths: vec!["models.default".into()],
+                },
+                409,
+                "Provider instance is still referenced by model defaults",
+                Some("provider_instance_in_use"),
+            ),
+            (
+                ProviderCreateOperationConflict,
+                409,
+                "Provider create operation already belongs to a different request",
+                Some("provider_create_operation_conflict"),
+            ),
+            (
+                ProviderCreateOperationGone,
+                410,
+                "The provider created by this operation has been removed",
+                Some("provider_create_operation_gone"),
+            ),
+            (
+                LegacyCredentialError::InvalidProxyAuth.into(),
+                503,
+                "legacy proxy authentication is invalid",
+                Some("invalid_legacy_proxy_auth"),
+            ),
+            (
+                McpInitializationFailed,
+                500,
+                "Internal server error: MCP runtime initialization failed before commit; retaining last-known-good generation",
+                Some("mcp_initialization_failed"),
+            ),
+            (
+                InternalError(anyhow::anyhow!("Something went wrong")),
+                500,
+                "Internal server error: Something went wrong",
+                None,
+            ),
+            (
+                StorageError(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "file not found",
+                )),
+                500,
+                "Storage error: file not found",
+                None,
+            ),
+            (
+                SerializationError(json_error),
+                500,
+                json_message.as_str(),
+                None,
+            ),
+        ];
+        for (error, status, message, code) in cases {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.status_code().as_u16(), status, "{error:?}");
+            let response = error.error_response();
+            assert_eq!(response.status(), error.status_code());
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                "application/json"
+            );
+            let mut expected =
+                serde_json::json!({"error": {"message": message, "type": "api_error"}});
+            if let Some(code) = code {
+                expected["error"]["code"] = code.into();
+            }
+            if matches!(error, ProviderInstanceInUse { .. }) {
+                expected["reference_paths"] = serde_json::json!(["models.default"]);
+            }
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                expected,
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -388,49 +465,58 @@ mod tests {
         assert!(matches!(app_error, AppError::SerializationError(_)));
     }
 
-    /// The canonical envelope is a nested `{"error": {"message", "type"}}` —
-    /// `AppError::error_response` and [`error_value`] must agree on the same
-    /// shape (modulo the extra sibling fields `error_value` callers add
-    /// alongside `"error"`). #251 (finding 2).
     #[actix_web::test]
-    async fn app_error_and_error_value_agree_on_envelope_shape() {
-        let resp = AppError::NotFound("Session".to_string()).error_response();
-        let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
-        let app_err_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(app_err_body["error"]["type"], "api_error");
-        assert!(app_err_body["error"]["message"].is_string());
+    async fn shared_json_error_helpers_use_the_canonical_envelope() {
+        let message = "Session not found";
+        let expected = serde_json::json!({"message": message, "type": "api_error"});
+        assert_eq!(error_value(message), expected);
 
-        let helper_error = error_value("Session not found");
-        assert_eq!(helper_error["type"], "api_error");
-        assert_eq!(helper_error["message"], "Session not found");
+        let missing = request_error(StatusCode::NOT_FOUND, message);
+        let internal = json_internal_server_error(message);
+        assert_eq!(missing.to_string(), message);
+        assert_eq!(internal.to_string(), message);
 
-        // Same "type" tag on both shapes.
-        assert_eq!(
-            app_err_body["error"]["type"], helper_error["type"],
-            "AppError and error_value must use the same error \"type\" tag"
-        );
+        let uncached = no_store_error(StatusCode::GONE, message);
+        assert_eq!(uncached.headers().get("cache-control").unwrap(), "no-store");
+        let cases = [
+            (AppError::NotFound("Session".into()).error_response(), 404),
+            (json_error(StatusCode::TOO_MANY_REQUESTS, message), 429),
+            (missing.error_response(), 404),
+            (internal.error_response(), 500),
+            (uncached, 410),
+        ];
+        for (response, status) in cases {
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                "application/json"
+            );
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            assert_eq!(
+                bytes.as_ref(),
+                br#"{"error":{"message":"Session not found","type":"api_error"}}"#
+            );
+        }
     }
 
     #[actix_web::test]
-    async fn shared_json_error_helpers_use_the_canonical_envelope() {
-        let response = json_error(StatusCode::TOO_MANY_REQUESTS, "slow down");
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    async fn coded_error_preserves_the_handler_message_and_code() {
+        let response =
+            json_error_with_code(StatusCode::BAD_REQUEST, "invalid_name", "Name is required");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
         let bytes = actix_web::body::to_bytes(response.into_body())
             .await
             .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["message"], "slow down");
-        assert_eq!(body["error"]["type"], "api_error");
-
-        let error = json_internal_server_error("storage failed");
-        let response = error.error_response();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = actix_web::body::to_bytes(response.into_body())
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["message"], "storage failed");
-        assert_eq!(body["error"]["type"], "api_error");
+        assert_eq!(
+            bytes.as_ref(),
+            br#"{"error":{"message":"Name is required","type":"api_error","code":"invalid_name"}}"#
+        );
     }
 
     /// Source-level tripwire for Bamboo's native HTTP surface. Vendor-compat
@@ -448,86 +534,64 @@ mod tests {
         .unwrap();
         let mut violations = Vec::new();
 
-        for entry in walkdir::WalkDir::new(source_root.join("handlers"))
+        let sources = walkdir::WalkDir::new(source_root.join("handlers"))
             .into_iter()
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "rs"))
-        {
-            let relative = entry.path().strip_prefix(&source_root).unwrap();
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if relative.starts_with("handlers/openai/")
-                || relative.starts_with("handlers/anthropic/")
-                || relative.starts_with("handlers/gemini/")
-                || relative.starts_with("handlers/agent/ws_v2/")
+            .map(walkdir::DirEntry::into_path)
+            .chain(std::iter::once(source_root.join("rate_limit.rs")))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"));
+
+        for path in sources {
+            let relative = path
+                .strip_prefix(&source_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if [
+                "handlers/openai/",
+                "handlers/anthropic/",
+                "handlers/gemini/",
+                "handlers/agent/ws_v2/",
+            ]
+            .iter()
+            .any(|prefix| relative.starts_with(prefix))
             {
                 continue;
             }
-            inspect_native_error_source(
-                entry.path(),
-                &relative,
-                &flat_error,
-                &actix_convenience_error,
-                &mut violations,
-            );
+
+            let source = std::fs::read_to_string(path).unwrap();
+            let location = |start: usize| {
+                let line = source[..start].matches('\n').count() + 1;
+                format!("{relative}:{line}")
+            };
+            for capture in flat_error.captures_iter(&source) {
+                let start = capture.get(0).unwrap().start();
+                let prefix = source[..start].rsplit('\n').next().unwrap();
+                let value = capture[1].trim_start();
+                if prefix.trim_start().starts_with("//")
+                    || value.starts_with("crate::error::error_value(")
+                    || value.starts_with("error_value(")
+                    || value.starts_with('{')
+                {
+                    continue;
+                }
+                violations.push(format!(
+                    "{}: flat error value starts with `{value}`",
+                    location(start)
+                ));
+            }
+            for matched in actix_convenience_error.find_iter(&source) {
+                violations.push(format!(
+                    "{}: Actix convenience error renders text/plain",
+                    location(matched.start())
+                ));
+            }
         }
-        inspect_native_error_source(
-            &source_root.join("rate_limit.rs"),
-            "rate_limit.rs",
-            &flat_error,
-            &actix_convenience_error,
-            &mut violations,
-        );
 
         assert!(
             violations.is_empty(),
             "native HTTP errors must use AppError/error_value/json_error; vendor SSE and WS frames are excluded:\n{}",
             violations.join("\n")
         );
-    }
-
-    fn inspect_native_error_source(
-        path: &std::path::Path,
-        relative: &str,
-        flat_error: &regex::Regex,
-        actix_convenience_error: &regex::Regex,
-        violations: &mut Vec<String>,
-    ) {
-        let source = std::fs::read_to_string(path).unwrap();
-        for capture in flat_error.captures_iter(&source) {
-            let matched = capture.get(0).unwrap();
-            let line_number = source[..matched.start()]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                + 1;
-            let line_start = source[..matched.start()]
-                .rfind('\n')
-                .map_or(0, |position| position + 1);
-            let line_end = source[matched.start()..]
-                .find('\n')
-                .map_or(source.len(), |position| matched.start() + position);
-            if source[line_start..line_end].trim_start().starts_with("//") {
-                continue;
-            }
-            let value = capture.get(1).unwrap().as_str().trim_start();
-            if !value.starts_with("crate::error::error_value(")
-                && !value.starts_with("error_value(")
-                && !value.starts_with('{')
-            {
-                violations.push(format!(
-                    "{relative}:{line_number}: flat error value starts with `{value}`"
-                ));
-            }
-        }
-        for matched in actix_convenience_error.find_iter(&source) {
-            let line_number = source[..matched.start()]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                + 1;
-            violations.push(format!(
-                "{relative}:{line_number}: Actix convenience error renders text/plain"
-            ));
-        }
     }
 }

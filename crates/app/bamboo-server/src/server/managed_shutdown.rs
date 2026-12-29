@@ -1,10 +1,9 @@
 //! Cooperative shutdown for a desktop host's own Bamboo process.
 
 use actix_server::Server;
-use actix_web::web;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,26 +89,22 @@ impl ManagedShutdown {
     pub(super) async fn run(
         self,
         server: Server,
-        state: Option<web::Data<AppState>>,
+        state: &AppState,
         committed: &mut Option<ManagedShutdownCommit>,
     ) -> io::Result<()> {
-        if state.is_some() {
-            File::create_new(self.directory.join(UPDATE_CAPABILITY))?;
-            File::create_new(self.directory.join(IMMEDIATE_UPDATE_CAPABILITY))?;
-        }
+        File::create_new(self.directory.join(UPDATE_CAPABILITY))?;
+        File::create_new(self.directory.join(IMMEDIATE_UPDATE_CAPABILITY))?;
         File::create_new(self.directory.join("ready"))?;
         let handle = server.handle();
         tokio::pin!(server);
 
         tokio::select! {
             result = &mut server => result,
-            update = await_shutdown(&self.directory, state.as_ref().map(web::Data::get_ref)) => {
+            update = await_shutdown(&self.directory, state) => {
                 *committed = update;
-                if let Some(state) = &state {
-                    // Only a stop or an irreversible update commit reaches
-                    // this point. A cancelled preparation keeps checks active.
-                    state.personal_followups.stop();
-                }
+                // A direct stop must revoke checks before HTTP drain.
+                // Update commits already did so when publishing the handoff.
+                state.proactive_shutdown.cancel();
                 tracing::info!("Managed Bamboo shutdown requested");
                 let ((), result) = tokio::join!(handle.stop(true), server);
                 result
@@ -207,14 +202,18 @@ struct UpdateProtocol<'a> {
 }
 
 impl UpdateProtocol<'_> {
+    fn revoke(&mut self, request: Uuid) {
+        self.revoked = Some(request);
+        self.phase = UpdatePhase::Idle;
+    }
+
     fn expire_preparation(&mut self) {
         if let UpdatePhase::Preparing {
             request, deadline, ..
         } = &self.phase
         {
             if Instant::now() >= *deadline {
-                self.revoked = Some(*request);
-                self.phase = UpdatePhase::Idle;
+                self.revoke(*request);
             }
         }
     }
@@ -283,8 +282,7 @@ impl UpdateProtocol<'_> {
                         message,
                     }),
                     Err(error) => {
-                        self.revoked = Some(request);
-                        self.phase = UpdatePhase::Idle;
+                        self.revoke(request);
                         Err(error)
                     }
                 }
@@ -300,20 +298,15 @@ impl UpdateProtocol<'_> {
 
     fn abort(&mut self, request: Uuid) -> io::Result<UpdateStatus> {
         match &self.phase {
-            UpdatePhase::Preparing { request: owner, .. } if *owner == request => {
-                self.revoked = Some(request);
-                self.phase = UpdatePhase::Idle;
-                Ok(UpdateStatus::Aborted)
-            }
-            UpdatePhase::Idle => {
-                self.revoked = Some(request);
-                Ok(UpdateStatus::Aborted)
-            }
+            UpdatePhase::Idle => (),
+            UpdatePhase::Preparing { request: owner, .. } if *owner == request => (),
             UpdatePhase::Committing { request: owner, .. } if *owner == request => {
-                Err(io::Error::other("The update already committed"))
+                return Err(io::Error::other("The update already committed"));
             }
-            _ => Err(io::Error::other("Another update owns the running process")),
+            _ => return Err(io::Error::other("Another update owns the running process")),
         }
+        self.revoke(request);
+        Ok(UpdateStatus::Aborted)
     }
 
     async fn commit(&mut self, request: Uuid) -> io::Result<UpdateStatus> {
@@ -341,8 +334,7 @@ impl UpdateProtocol<'_> {
                     return Ok(UpdateStatus::busy(error.to_string()));
                 }
                 Err(error) => {
-                    self.revoked = Some(request);
-                    self.phase = UpdatePhase::Idle;
+                    self.revoke(request);
                     return Err(error);
                 }
             };
@@ -396,23 +388,12 @@ impl UpdateProtocol<'_> {
 }
 
 fn read_command(path: &Path) -> io::Result<UpdateCommand> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > COMMAND_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid desktop update command",
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(COMMAND_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > COMMAND_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Desktop update command is too large",
-        ));
-    }
+    let bytes = planned_update_handoff::read_update_file(
+        path,
+        COMMAND_BYTES,
+        "Invalid desktop update command",
+        "Desktop update command is too large",
+    )?;
     let request: UpdateCommand = serde_json::from_slice(&bytes)?;
     if request.version != UPDATE_VERSION || request.request_id.is_nil() || request.sequence == 0 {
         return Err(io::Error::new(
@@ -430,18 +411,8 @@ fn publish_result(directory: &Path, result: &UpdateResult) -> io::Result<()> {
     Ok(())
 }
 
-async fn await_shutdown(
-    directory: &Path,
-    state: Option<&AppState>,
-) -> Option<ManagedShutdownCommit> {
+async fn await_shutdown(directory: &Path, state: &AppState) -> Option<ManagedShutdownCommit> {
     let stop = Arc::<Path>::from(directory.join("stop"));
-    let Some(state) = state else {
-        while !poll_control_files(Some(stop.clone()), None).await.0 {
-            tokio::time::sleep(CONTROL_POLL).await;
-        }
-        return None;
-    };
-
     let mut protocol = UpdateProtocol {
         state,
         phase: UpdatePhase::Idle,
@@ -597,6 +568,11 @@ mod tests {
     async fn stop_marker_allows_a_serving_request_to_finish() {
         let directory = tempfile::tempdir().unwrap();
         let shutdown = ManagedShutdown::new(directory.path().to_path_buf()).unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let state = AppState::new_for_managed_update(profile.path().to_owned())
+            .await
+            .unwrap()
+            .into_http_data();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let entered = Arc::new(Notify::new());
@@ -624,9 +600,10 @@ mod tests {
         .listen(listener)
         .unwrap()
         .run();
+        let managed_state = state.clone();
         let stopping = actix_web::rt::spawn(async move {
             let mut committed = None;
-            shutdown.run(server, None, &mut committed).await
+            shutdown.run(server, &managed_state, &mut committed).await
         });
         let request = actix_web::rt::spawn(async move {
             reqwest::Client::builder()
@@ -664,5 +641,6 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        state.shutdown().await;
     }
 }

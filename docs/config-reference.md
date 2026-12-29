@@ -711,7 +711,12 @@ never rotates identities to work around authentication.
 On a recognized disconnect, ordinary interactive and headless Chat Completions
 runs may retry once before answer text starts. Bamboo discards unpublished
 reasoning and indexed client function fragments. Only a successfully
-completed stream can dispatch those tools. See [upstream retries](guides/upstream-retries.md).
+completed stream can dispatch those tools. A direct member of a verified local
+Read team is also eligible during its first private inference before Read,
+provided Read is the only exposed tool, the command scope belongs to its
+parent if present, and no total token budget was set. The same connector
+permit, cancellation and deadline checks apply. This does not replay a Read,
+a corrective report or a completed assignment. See [upstream retries](guides/upstream-retries.md).
 
 ### OpenAI-compatible proxy heartbeats
 
@@ -1062,6 +1067,20 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+In an ordinary Standard session, handle quick checks locally unless the user
+requests delegation. Reuse a suitable member for related work. Named local
+profiles such as `explorer`, `reviewer` and `implementer` are leaf roles. Use
+`explorer` for a self-contained read-only investigation. If the investigation
+itself needs a team, start a default Worker with `SubAgent` and `intent=chat`.
+An existing leaf cannot become a coordinator through a follow-up.
+Omit `role` and `target` when creating this Worker. This selects the default
+route without guaranteeing permission to create a child. Check the Worker's
+own `SubAgent.create` capability before expecting a second level. Access to
+an existing conversation alone does not allow a new assignment.
+Explicitly authorize the scope and budget for further delegation in `message`.
+The Worker still needs permission and access to `SubAgent`. With the Root at
+depth 0, `subagents.max_spawn_depth` must be at least 2 for a grandchild.
+
 Set per-Root budgets on every Host sharing the store and restart them together.
 For example, set `max_admitted_per_root` to 2, `max_child_births_per_root` to 8
 and `max_child_activations_per_root` to 20 for two concurrent leases across up
@@ -1111,6 +1130,46 @@ creating a run. The parent can retry with a new launch generation.
 | `codex_allow_danger_bypass` | Second gate for disabling the OS sandbox. The live parent must also be in bypass mode; root workers always downgrade and warn. |
 | `remote_placements` / `schedulable_placements` | Pin a role to a remote route or select an eligible worker from a scoped pool. A fixed route takes precedence. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
+
+### Permission limits for remote workers
+
+Add `allowed_permission_modes` to each worker's `host_capabilities` in the
+scoped broker peer policy. Configure both machines explicitly when they have
+different permissions. For example, a review worker could use the first list
+below and a development worker the second.
+
+| Worker | `allowed_permission_modes` |
+|---|---|
+| Review | `["plan", "default"]` |
+| Development | `["plan", "default", "acceptEdits"]` |
+
+The broker matches the **effective** mode after Host policy resolution.
+Modes are exact values. The other supported values are `"dontAsk"`, `"auto"`
+and `"bypassPermissions"`. An empty list blocks all execution. Omission keeps
+the legacy behavior without this additional filter. Null and unknown modes
+are invalid. Update the Host and broker before enabling this field.
+
+The list limits admission to fenced Runs. An explicitly restricted target
+also rejects ordinary Run, Ask and Task execution. The list grants no OS
+permissions, credentials or tools. Configure project, workspace, network,
+executor and tool requirements separately. The `tools` list describes
+placement capabilities. Keep execution restrictions on each worker.
+
+The Host discovers connected, authorized destinations for each pool request.
+It selects and reserves capacity atomically by active slots divided by
+configured slots. At equal load it prefers narrower mode and tool lists,
+then fewer previous reservations, then stable host identity. Counts refer to
+this Host's registry. Use one slot per serial runtime and independent
+authenticated parent mailboxes for concurrent routes. One mailbox has one
+reply reader. Each worker advertising slots needs a unique `host` identity
+across the brokers used by the same Host registry. A scoped broker rejects
+duplicate capacity identities at startup.
+
+If capacity or presence changes before reservation, the Host can query the
+pool twice more after 100 ms and 300 ms. It never changes the requested
+mode, redirects a pinned worker or resends a Run after possible delivery.
+When every candidate fails the mode check, the placement decision reports
+`permission_mode` and no Run is dispatched.
 
 ### Private broker certificates
 
@@ -1292,6 +1351,18 @@ auto-reconnect backoff (`enabled`, `initial_backoff_ms`, `max_backoff_ms`,
 the server's advertised tools are actually exposed (empty `allowed_tools` =
 all allowed). Run `bamboo mcp --help` for the management commands.
 For SDK integration, see the [MCP client example](../examples/mcp_client.rs).
+
+When Bamboo starts with saved MCP settings, an unreachable server stays
+enabled and reports a connection error. Other servers can still publish
+their tools. For example, if a remote document service is offline, you can
+keep using a local filesystem server. Reconnect the document service when
+it recovers, or disable it to keep its settings without starting it.
+
+Adding an enabled server, enabling a server, or replacing a live connection
+still requires successful initialization. If Bamboo returns
+`mcp_initialization_failed`, the previous settings and live tools remain in
+effect. Save a new server with `enabled: false` to configure it before it is
+reachable.
 
 Set `task_tools` on a server to list the exact original names of non-interactive
 tools that can use the [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).

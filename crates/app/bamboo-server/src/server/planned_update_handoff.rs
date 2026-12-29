@@ -163,22 +163,30 @@ fn persist_immutable(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<
 }
 
 fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_update_file(
+        path,
+        max_bytes,
+        "Invalid planned update record",
+        "Planned update handoff is too large",
+    )
+}
+
+pub(super) fn read_update_file(
+    path: &Path,
+    max_bytes: u64,
+    invalid: &'static str,
+    too_large: &'static str,
+) -> io::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid planned update record",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, invalid));
     }
     let mut bytes = Vec::new();
     File::open(path)?
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Planned update handoff is too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
     }
     Ok(bytes)
 }
@@ -315,15 +323,24 @@ pub(super) async fn resume(
                 continue;
             }
             RootReplay::Retry => {
-                if let Err(error) = state
+                let dispatched = match state
                     .child_completion_coordinator
                     .resume_planned_update_root(root)
                     .await
                 {
-                    tracing::warn!(session_id = %root.session_id, %error, "Planned update session recovery remains pending");
-                }
+                    Ok(dispatched) => dispatched,
+                    Err(error) => {
+                        tracing::warn!(session_id = %root.session_id, %error, "Planned update session recovery remains pending");
+                        false
+                    }
+                };
                 if matches!(observe_root(state, root).await, RootReplay::Advanced) {
-                    report.resumed += 1;
+                    if dispatched {
+                        report.resumed += 1;
+                    } else {
+                        // A legacy Manager handoff can finish without a model turn.
+                        report.advanced += 1;
+                    }
                     continue;
                 }
             }

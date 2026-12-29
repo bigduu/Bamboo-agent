@@ -53,11 +53,7 @@ pub(crate) fn observable_member(parent: &Session, child: &Session) -> bool {
             .supervisor_management
             .as_ref()
             .is_some_and(|s| s.classifies_observer(parent, child))
-        && matches!(
-            child.subagent_type().as_deref(),
-            Some("worker" | "explorer")
-        )
-        && super::named_profile::validate_named_profile(child).is_ok()
+        && super::named_profile::supports_member_report(parent, child)
         && ordinary_result_contract(child)
         && !child
             .metadata
@@ -87,11 +83,75 @@ fn read_before_answer(
     child: &Session,
     source: &crate::execution::ChildCompletionSource,
 ) -> Option<String> {
-    use super::super::child_completion_coordinator::READ_ACTIVATION;
     use bamboo_domain::Role;
     let [.., request, receipt, answer] = child.messages.as_slice() else {
         return None;
     };
+    (source.status == "completed"
+        && source.error_sha256.is_none()
+        && source.child_session_id == child.id
+        && source.parent_session_id == parent.id
+        && !source.activation_run_id.is_empty()
+        && answer.role == Role::Assistant
+        && answer.content.len() <= SHORT_ANSWER_BYTES
+        && source.result_message_id.as_ref() == Some(&answer.id)
+        && plain_child_report_message(answer))
+    .then_some(())?;
+    read_path(parent, child, request, receipt, &source.activation_run_id)
+}
+
+/// Supplement an already verified full receipt only when the immediately
+/// preceding single Read was a range of that same file. The range itself
+/// never grants a receipt or authorizes a new tool execution.
+pub(crate) fn full_read_follows_range(child: &Session) -> bool {
+    use bamboo_domain::Role;
+    let [.., first, partial, current, _] = child.messages.as_slice() else {
+        return false;
+    };
+    let (Some([range]), Some([full])) =
+        (first.tool_calls.as_deref(), current.tool_calls.as_deref())
+    else {
+        return false;
+    };
+    if first.role != Role::Assistant
+        || partial.role != Role::Tool
+        || partial.tool_success != Some(true)
+        || partial.tool_call_id.as_deref() != Some(range.id.as_str())
+        || range.id.is_empty()
+        || range.id == full.id
+        || range.function.name != "Read"
+        || full.function.name != "Read"
+        || range.function.arguments.len() > 16 * 1024
+        || full.function.arguments.len() > 16 * 1024
+        || !partial
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["tool_name"] == "Read" && m["success"] == true)
+    {
+        return false;
+    }
+    let (Ok(args), Ok(target)) = (
+        unique_json(&range.function.arguments),
+        unique_json(&full.function.arguments),
+    ) else {
+        return false;
+    };
+    args["file_path"].is_string()
+        && args["file_path"] == target["file_path"]
+        && ["limit", "offset"]
+            .iter()
+            .any(|&k| args[k].as_u64().is_some_and(|n| n > 0))
+}
+
+pub(super) fn read_path(
+    parent: &Session,
+    child: &Session,
+    request: &Message,
+    receipt: &Message,
+    run: &str,
+) -> Option<String> {
+    use super::super::child_completion_coordinator::READ_ACTIVATION;
+    use bamboo_domain::Role;
     let Some([call]) = request.tool_calls.as_deref() else {
         return None;
     };
@@ -103,11 +163,7 @@ fn read_before_answer(
     let Value::String(path) = args.get_mut("file_path")?.take() else {
         return None;
     };
-    (source.status == "completed"
-        && source.error_sha256.is_none()
-        && source.child_session_id == child.id
-        && source.parent_session_id == parent.id
-        && !source.activation_run_id.is_empty()
+    (!run.is_empty()
         && request.role == Role::Assistant
         && !call.id.is_empty()
         && !path.trim().is_empty()
@@ -126,8 +182,8 @@ fn read_before_answer(
         && receipt.tool_success == Some(true)
         && meta["tool_name"] == "Read"
         && meta["success"] == true
-        && meta[READ_ACTIVATION] == source.activation_run_id
-        && child.host_run_id() == Some(source.activation_run_id.as_str())
+        && meta[READ_ACTIVATION] == run
+        && child.host_run_id() == Some(run)
         && child.host_run_matches_launch()
         && !child.has_runtime_wait()
         && child.last_run_error().is_none()
@@ -135,10 +191,6 @@ fn read_before_answer(
         && [request, receipt].iter().all(|m| {
             !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
         })
-        && answer.role == Role::Assistant
-        && answer.content.len() <= SHORT_ANSWER_BYTES
-        && source.result_message_id.as_ref() == Some(&answer.id)
-        && plain_child_report_message(answer)
         && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
         && !parent.is_project_manager_session()
         && observable_member(parent, child))
@@ -155,6 +207,9 @@ pub(crate) fn read_observation(
     let path = read_before_answer(parent, child, source)?;
     let mut evidence = json!({"read_succeeded":true});
     if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
+        if super::delivery::Report::validated_reply(parent, child, &assignment.message, &path) {
+            evidence["report_validated"] = json!(true);
+        }
         if let Some((index, total)) = assignment.position {
             evidence["call_in_batch"] = json!(index);
             evidence["batch_size"] = json!(total);
@@ -663,7 +718,7 @@ fn parse_report(content: &str) -> Result<Value, ReportProblem> {
     Ok(value)
 }
 
-pub(super) fn unique_json(content: &str) -> Result<Value, &'static str> {
+pub(crate) fn unique_json(content: &str) -> Result<Value, &'static str> {
     serde_json::from_str::<Unique>(content)
         .map(|value| value.0)
         .map_err(|_| "report_malformed")

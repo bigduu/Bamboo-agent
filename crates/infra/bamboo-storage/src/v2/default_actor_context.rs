@@ -4,6 +4,13 @@
 use super::*;
 use bamboo_domain::{ActorDirectoryEntry, ActorLogicalState, SessionAuthorityConflict};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StageMode {
+    Replace,
+    ActiveRoot,
+    ActiveChild,
+}
+
 pub(super) enum MainWrite {
     Resident(Vec<u8>),
     Scoped(Vec<u8>, Option<Vec<u8>>),
@@ -895,14 +902,23 @@ impl SessionStoreV2 {
         bytes: Vec<u8>,
         rows: Option<Vec<u8>>,
         guards: &Arc<DefaultWriterGuards>,
-        incremental: bool,
+        mode: StageMode,
     ) -> io::Result<StagedDefault> {
         let path = path.to_owned();
         let retained = guards.clone();
         let submitted = Instant::now();
         Self::default_writer_job(guards, move || {
             let started = Instant::now();
-            let replacement = Self::prepare_default(&path, &bytes, rows, incremental)?;
+            let incremental = mode == StageMode::ActiveRoot;
+            let replacement = if mode == StageMode::ActiveChild {
+                // Use the same bounded, checked JSONL suffix as an active
+                // Root, inside the atomically renamed Main. The Child never
+                // receives the Root-only append log or linked runtime.
+                let history = history_log::prepare_transaction(&path, &bytes, rows, true)?;
+                StagedReplacement::prepare(&path, &bytes, Some(history))?
+            } else {
+                Self::prepare_default(&path, &bytes, rows, incremental)?
+            };
             let search = StagedReplacement::is_search_marker(&path);
             if incremental && !search {
                 tracing::debug!(

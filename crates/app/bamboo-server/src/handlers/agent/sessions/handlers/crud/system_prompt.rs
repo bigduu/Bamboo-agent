@@ -1,14 +1,9 @@
 use actix_web::{web, HttpResponse, Result};
 
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 
 use super::super::super::types::SessionSystemPromptResponse;
-
-fn project_snapshot_error(
-    error: bamboo_engine::project_context::ProjectContextError,
-) -> HttpResponse {
-    crate::project_context::project_context_error_response(error)
-}
 
 /// `GET /api/v1/sessions/{session_id}/system-prompt`
 pub async fn get_system_prompt_snapshot(
@@ -30,10 +25,7 @@ pub async fn get_system_prompt_snapshot(
             })? {
             Some(session) => session,
             None => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": session_id
-                })));
+                return Ok(session_not_found(&session_id));
             }
         },
     };
@@ -48,7 +40,9 @@ pub async fn get_system_prompt_snapshot(
         .refresh_session_prompt_read_only(&mut session)
         .await
     {
-        return Ok(project_snapshot_error(error));
+        return Ok(crate::project_context::project_context_error_response(
+            error,
+        ));
     }
 
     let default_prompt =

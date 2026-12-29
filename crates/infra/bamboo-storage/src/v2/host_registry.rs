@@ -9,9 +9,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bamboo_domain::{
-    select_worker_host, HostPlacementRequest, HostRegistryError, RegisteredWorkerHost,
-    WorkerHostRegistration, WorkerRunReservation, WorkerRunReservationCheck, WorkerSlotLease,
-    HOST_REGISTRY_SCHEMA_VERSION, MAX_REGISTERED_HOSTS,
+    HostPlacementRequest, HostRegistryError, RegisteredWorkerHost, WorkerHostRegistration,
+    WorkerRunReservation, WorkerRunReservationCheck, WorkerSlotLease, HOST_REGISTRY_SCHEMA_VERSION,
+    MAX_REGISTERED_HOSTS,
 };
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -223,8 +223,38 @@ impl FileHostRegistry {
         &self,
         request: HostPlacementRequest,
     ) -> Result<WorkerSlotLease, HostRegistryError> {
+        self.reserve_within(request, None).await.map(|r| r.lease)
+    }
+
+    /// Scope atomic selection to the exact destinations the authenticated
+    /// parent could use. The registry can also contain unrelated peers.
+    pub async fn reserve_fenced_slot(
+        &self,
+        request: HostPlacementRequest,
+        observed: &[RegisteredWorkerHost],
+    ) -> Result<WorkerRunReservation, HostRegistryError> {
+        let destinations = observed
+            .iter()
+            .map(|host| {
+                (
+                    host.host_ref.clone(),
+                    (host.mailbox.clone(), host.connection_generation.clone()),
+                )
+            })
+            .collect();
+        self.reserve_within(request, Some(destinations)).await
+    }
+
+    async fn reserve_within(
+        &self,
+        mut request: HostPlacementRequest,
+        destinations: Option<BTreeMap<String, (String, String)>>,
+    ) -> Result<WorkerRunReservation, HostRegistryError> {
         request.validate()?;
         self.transact(move |state| {
+            if destinations.is_some() {
+                request.now = Utc::now();
+            }
             // ActorSession identity may not occupy two WorkerHosts or slots at
             // once, including a retry with a different Run ID. This check and
             // slot selection share the same cross-process file lock.
@@ -236,7 +266,17 @@ impl FileHostRegistry {
             }) {
                 return Err(HostRegistryError::Busy);
             }
-            let selected = select_worker_host(&state.hosts, &request)?;
+            let selected = request.select_from(state.hosts.values().filter(|host| {
+                destinations.as_ref().is_none_or(|allowed| {
+                    host.capabilities.placement_class == bamboo_domain::ActorPlacementClass::Remote
+                        && allowed
+                            .get(&host.host_ref)
+                            .is_some_and(|(mailbox, generation)| {
+                                &host.mailbox == mailbox
+                                    && &host.connection_generation == generation
+                            })
+                })
+            }))?;
             let host_ref = selected.host_ref.clone();
             let slot = selected
                 .first_free_slot(request.now)
@@ -268,7 +308,14 @@ impl FileHostRegistry {
             };
             host.next_slot_epoch = epoch;
             host.slots.insert(slot, lease.clone());
-            Ok((lease, true))
+            Ok((
+                WorkerRunReservation {
+                    lease,
+                    mailbox: host.mailbox.clone(),
+                    role: host.role.clone(),
+                },
+                true,
+            ))
         })
         .await
     }

@@ -28,6 +28,8 @@ Personal Bot can save the task in your personal Ledger and schedule a reminder. 
 
 For ongoing checks, open **Briefs & follow-ups**. You can set morning and evening briefings or ask “Watch the Windows acceptance ticket until it’s ready for review.” Check the proposed goal and source, then choose **Allow and start**. [Follow-ups](./docs/supervisor-identity.md#briefs-and-follow-ups) stop when Bamboo exits. Choose **Resume checks** after relaunch. Missed briefings are skipped.
 
+Open **Project goal** from a Project Manager conversation or its board. Set a goal and acceptance criteria. By default the Manager observes progress. You can authorize it to start eligible Ready Tickets within scope. Read updates and blockers in Personal Bot's **Project reports**. After Bamboo exits, resume each [Project Manager](./docs/supervisor-identity.md#project-manager-goals) explicitly.
+
 For project work, you can ask the same conversation to coordinate separate sessions.
 
 > Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
@@ -120,6 +122,8 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 | Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
 
 To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
+
+In a shared pool, set [permission limits per worker](./docs/config-reference.md#permission-limits-for-remote-workers). Bamboo balances work across eligible machines using their available slots.
 
 ### Keep a task moving
 

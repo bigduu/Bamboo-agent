@@ -598,6 +598,7 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
                 tools: BTreeSet::from(["Write".into()]),
                 network_zones: BTreeSet::new(),
                 network_isolation: false,
+                allowed_permission_modes: None,
             },
         })
         .await
@@ -613,6 +614,7 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
         required_tools: BTreeSet::from(["Write".into()]),
         network_zone: None,
         require_network_isolation: false,
+        effective_permission_mode: bamboo_domain::PermissionMode::Default,
         preferred_host_ref: None,
         now,
         lease_expires_at: now + chrono::Duration::seconds(1),

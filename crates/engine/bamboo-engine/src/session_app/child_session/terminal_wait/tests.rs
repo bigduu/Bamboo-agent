@@ -320,6 +320,179 @@ fn batch_position_uses_the_launch_pair_even_when_receipts_arrive_out_of_order() 
     }
 }
 
+#[test]
+fn an_inline_completion_shares_the_notices_source_key_only_for_a_declared_review() {
+    let (mut parent, child) = fixture("WEST_OK 170");
+    assert!(current(&parent, &child)
+        .unwrap()
+        .get("child_completion_source_sha256")
+        .is_none());
+    parent.messages[0].content =
+        "Bamboo-Team-Review: {\"owner\":\"west\",\"review\":\"audit\",\"followup\":\"fix\"}\nCompare bills.".into();
+    let source = ChildCompletionSource::from_committed_session(&child).unwrap();
+    let row = current(&parent, &child).unwrap();
+    assert_eq!(row["untrusted_text"], "WEST_OK 170");
+    assert_eq!(
+        row["child_completion_source_sha256"],
+        hex::encode(Sha256::digest(serde_json::to_vec(&source).unwrap()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
+    use super::super::delivery::assigned_local_read;
+    let (mut saved, mut child) = fixture("OLD");
+    saved.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.".into();
+    child.messages.pop();
+    child
+        .metadata
+        .insert("spawned_by".into(), "SubAgent".into());
+    child.set_host_run_id("run");
+    child.set_last_run_status("running");
+    let mut earlier = saved.clone();
+    earlier.messages.pop();
+    assert!(assigned_local_read(&saved, &child, || async { panic!("unnecessary reload") }).await);
+    assert!(
+        assigned_local_read(&earlier, &child, || std::future::ready(Some(saved.clone()))).await
+    );
+    assert!(!assigned_local_read(&earlier, &child, || async { None }).await);
+    for mode in [
+        "actor",
+        "request",
+        "edit",
+        "request_time",
+        "failure",
+        "generation",
+    ] {
+        let mut changed = saved.clone();
+        match mode {
+            "actor" => {
+                changed.messages.last_mut().unwrap().content =
+                    json!({"actor_id":"other","observed_status":"running_in_background"})
+                        .to_string()
+            }
+            "request" => changed.messages[0].id = "other".into(),
+            "edit" => changed.messages[0].content.push(' '),
+            "request_time" => changed.messages[0].created_at -= chrono::Duration::seconds(1),
+            "failure" => changed.messages.last_mut().unwrap().tool_success = Some(false),
+            "generation" => changed.created_at += chrono::Duration::seconds(1),
+            _ => unreachable!(),
+        }
+        let mut sequence = [changed, saved.clone()].into_iter();
+        assert!(
+            !assigned_local_read(&earlier, &child, || std::future::ready(sequence.next())).await,
+            "{mode}"
+        );
+        assert_eq!(sequence.len(), 1, "{mode}");
+    }
+    let mut empty = earlier.clone();
+    empty.messages.pop();
+    let mut views = [
+        empty.clone(),
+        earlier.clone(),
+        earlier.clone(),
+        saved.clone(),
+    ]
+    .into_iter();
+    assert!(assigned_local_read(&empty, &child, || std::future::ready(views.next())).await);
+    assert_eq!(views.len(), 0);
+    let mut reads = 0;
+    assert!(
+        !assigned_local_read(&earlier, &child, || {
+            reads += 1;
+            std::future::ready(Some(earlier.clone()))
+        })
+        .await
+    );
+    assert_eq!(reads, 4);
+    let start = tokio::time::Instant::now();
+    let mut first = true;
+    assert!(
+        !assigned_local_read(&earlier, &child, || {
+            let immediate = std::mem::take(&mut first);
+            let snapshot = if immediate {
+                earlier.clone()
+            } else {
+                saved.clone()
+            };
+            async move {
+                if !immediate {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Some(snapshot)
+            }
+        })
+        .await
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(32));
+    child.add_message(Message::assistant("", None));
+    child.add_message(Message::user("different task"));
+    assert!(
+        !assigned_local_read(&earlier, &child, || async { panic!("not a fresh launch") }).await
+    );
+}
+
+#[tokio::test]
+async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
+    use super::super::{delivery::first_read, helpers::format_child_assignment};
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let path = work.join("ledger.log");
+    let (mut root, mut member) = fixture("OLD");
+    root.set_workspace_path_meta(work.to_str().unwrap());
+    member.set_workspace_path_meta(work.to_str().unwrap());
+    let task = "Read ledger.log";
+    root.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Each must read ledger.log separately. Reply in one line DATA=<filename>.log:<result> with one integer.".into();
+    root.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = json!({"message":task}).to_string();
+    member.messages.pop();
+    member
+        .metadata
+        .insert("responsibility".into(), "Audit".into());
+    member
+        .metadata
+        .insert("assignment_prompt".into(), task.into());
+    member
+        .metadata
+        .insert("spawned_by".into(), "SubAgent".into());
+    member.messages[0].content = format_child_assignment("West", "Audit", "worker", task);
+    member.set_host_run_id("run");
+    member.set_last_run_status("running");
+    assert!(first_read(&root, &member).await.is_none());
+    std::fs::create_dir(&path).unwrap();
+    assert!(first_read(&root, &member).await.is_none());
+    std::fs::remove_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        let other = work.join("other.log");
+        std::fs::write(&other, b"x").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(first_read(&root, &member).await.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::write(&path, b"1").unwrap();
+    let call = first_read(&root, &member).await.expect("authorized");
+    assert_eq!(call.function.name, "Read");
+    assert_eq!(
+        serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+        json!({"file_path":path})
+    );
+    let mut changed = root.clone();
+    changed.messages[0]
+        .content
+        .push_str(" Do not read ledger.log.");
+    assert!(first_read(&changed, &member).await.is_none());
+    let mut changed = root.clone();
+    changed.messages.pop();
+    assert!(first_read(&changed, &member).await.is_none());
+    let mut changed = member.clone();
+    changed.messages[0].content.push_str(" Edit.");
+    assert!(first_read(&root, &changed).await.is_none());
+    member.add_message(Message::user("Read ledger.log"));
+    assert!(first_read(&root, &member).await.is_none());
+}
+
 fn subagent_call(id: &str, args: Value) -> Message {
     Message::assistant(
         "",

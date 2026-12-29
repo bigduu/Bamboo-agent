@@ -2,6 +2,7 @@ use actix_web::{web, HttpResponse, Result};
 use bamboo_agent_core::Session;
 
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 
 use super::super::super::types::{ActivateDiscoverableToolsRequest, DiscoverableToolsResponse};
 
@@ -18,10 +19,7 @@ pub async fn list_discoverable_tools(
     let session = match state.storage.load_session(&session_id).await {
         Ok(Some(s)) => s,
         Ok(None) => {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id
-            })));
+            return Ok(session_not_found(&session_id));
         }
         Err(error) => {
             return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
@@ -91,10 +89,7 @@ async fn update_discoverable_tools(
             crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
         })?
     else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
 
     update(&mut session);

@@ -179,6 +179,12 @@ pub struct TiktokenTokenCounter {
 }
 
 impl TiktokenTokenCounter {
+    /// Initialize the process-wide bundled vocabulary off the request path.
+    /// No text is counted. The normal fallback and cache are shared.
+    pub fn preload() {
+        let _ = o200k_encoder();
+    }
+
     /// Create with a custom metadata overhead.
     pub fn new(metadata_overhead: u32) -> Self {
         Self { metadata_overhead }

@@ -260,13 +260,22 @@ pub(crate) async fn is_independent_ticket_child(
     parent: &Session,
     child_id: &str,
 ) -> bool {
+    // The exemption requires both identities to be the same Supervisor.
+    // An ordinary parent cannot qualify. Avoid reacquiring the parent
+    // maintenance lock for each of its children under the resume lock.
+    if !matches!(
+        parent.authority_identity,
+        SessionAuthorityIdentity::Supervisor { .. }
+    ) || parent.kind != SessionKind::Root
+        || parent.parent_session_id.is_some()
+        || parent.root_session_id != parent.id
+    {
+        return false;
+    }
     let Ok((binding, canonical_parent)) = verified_scope_binding(storage, &parent.id).await else {
         return false;
     };
-    if parent.kind != SessionKind::Root
-        || parent.parent_session_id.is_some()
-        || parent.root_session_id != parent.id
-        || canonical_parent.created_at != parent.created_at
+    if canonical_parent.created_at != parent.created_at
         || canonical_parent.authority_identity != parent.authority_identity
     {
         return false;

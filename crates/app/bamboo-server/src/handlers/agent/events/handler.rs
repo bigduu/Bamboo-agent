@@ -1,10 +1,11 @@
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
+use actix_web::{web, HttpRequest, Responder};
 use serde::Deserialize;
 
 use super::stream::{live_stream_response, terminal_response};
 use super::subscription::subscribe_with_runner_snapshot;
 use super::terminal::{terminal_event_for_status, terminal_event_if_ready};
 use crate::app_state::{AgentStatus, AppState};
+use crate::handlers::agent::sessions::session_not_found;
 
 /// Upper bound for the client-supplied token-coalescing window (milliseconds).
 ///
@@ -58,10 +59,7 @@ pub async fn handler(
         .is_none()
     {
         tracing::warn!("[{}] Session not found for events subscription", session_id);
-        return HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        }));
+        return session_not_found(&session_id);
     }
 
     let (sender, receiver, runner_snapshot) =

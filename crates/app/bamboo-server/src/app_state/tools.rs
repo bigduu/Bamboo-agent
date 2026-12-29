@@ -23,12 +23,11 @@ use bamboo_server_tools::framework_session_tools::{
     assemble_framework_session_tools_with_tickets, FrameworkMessagingTools,
 };
 use bamboo_skills::SkillManager;
-use bamboo_storage::LockedSessionStore;
 use bamboo_storage::SessionStoreV2;
 
 use super::init::PermissionChecker;
 use super::watchers::SessionWatchers;
-use super::{AgentRunner, ScheduleManager, ScheduleStore, SpawnScheduler};
+use super::{AgentRunner, ScheduleManager, ScheduleStore};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_base_tools(
@@ -397,52 +396,23 @@ pub(super) fn build_root_tools(
     schedule_manager: Arc<ScheduleManager>,
     session_store: Arc<SessionStoreV2>,
     storage: Arc<dyn Storage>,
-    persistence: Arc<LockedSessionStore>,
+    adapter: Arc<crate::tools::ChildSessionAdapter>,
     session_messenger: Arc<bamboo_engine::SessionMessenger>,
     root_creator: Arc<
         dyn bamboo_server_tools::session_control::root_creation::SupervisedRootCreatePort,
     >,
     root_run: Arc<dyn bamboo_server_tools::session_control::root_run::SupervisedRootRunPort>,
-    spawn_scheduler: Arc<SpawnScheduler>,
-    sessions: bamboo_engine::SessionCache,
-    agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
-    session_event_senders: Arc<
-        RwLock<HashMap<String, broadcast::Sender<bamboo_agent_core::AgentEvent>>>,
-    >,
-    subagent_model_resolver: crate::tools::OptionalSubagentModelResolver,
     config: Arc<RwLock<Config>>,
     provider_registry: Arc<bamboo_llm::ProviderRegistry>,
     broker: Option<bamboo_config::BrokerClientConfig>,
     fabric_deployer: Arc<bamboo_server_tools::FabricDeployer>,
     project_store: Arc<bamboo_projects::ProjectStore>,
     workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
-    browser: Arc<crate::browser::BrowserManager>,
     parent_request_replies: Arc<dyn bamboo_server_tools::ParentRequestReplyPort>,
 ) -> (
     Arc<dyn ToolExecutor>,
     Arc<dyn bamboo_agent_core::tools::Tool>,
 ) {
-    // Shared adapter for the unified child session tool.
-    let adapter = Arc::new(crate::tools::ChildSessionAdapter {
-        browser: Some(browser),
-        session_store: session_store.clone(),
-        storage: storage.clone(),
-        persistence: persistence.clone(),
-        session_messenger: Some(session_messenger.clone()),
-        scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
-            &spawn_scheduler,
-        )),
-        sessions_cache: sessions,
-        agent_runners: agent_runners.clone(),
-        session_event_senders,
-        subagent_model_resolver,
-        config: config.clone(),
-        project_store: Some(project_store.clone()),
-        workspace_resolver: workspace_resolver.clone(),
-        parent_wait_slots: Arc::new(dashmap::DashMap::new()),
-        recovered_launches: Arc::new(dashmap::DashMap::new()),
-    });
-
     // Root sessions can create and manage child sessions via unified SubAgent tool.
     // The adapter satisfies both ports the tool depends on (`ChildSessionPort`
     // for session lifecycle, `SubagentResolutionPort` for subagent_type config).
@@ -452,9 +422,11 @@ pub(super) fn build_root_tools(
             provider_registry,
         )))
         .with_parent_request_replies(parent_request_replies);
-    let tools_with_sub_agent: Arc<dyn ToolExecutor> = Arc::new(
-        crate::tools::OverlayToolExecutor::new(base_tools, Arc::new(sub_agent_tool.clone())),
-    );
+    let tools_with_sub_agent: Arc<dyn ToolExecutor> =
+        Arc::new(crate::tools::OverlayToolExecutor::native_subagent(
+            base_tools,
+            Arc::new(sub_agent_tool.clone()),
+        ));
 
     // Root sessions can manage schedules via `scheduler`.
     // Background schedule runs intentionally use `tools_for_schedules` above and therefore

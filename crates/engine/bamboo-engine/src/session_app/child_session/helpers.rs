@@ -76,6 +76,29 @@ pub fn format_child_assignment_with_background(
         .map(|value| format!("\n\n{value}"))
         .unwrap_or_default();
 
+    // Keep ownership with the assignment across replies and follow-ups.
+    // A role label selects wording only. The live capability and budget
+    // checks still govern whether a Worker can actually start a Child.
+    let (split, paths, verify) = if subagent_type == "worker" {
+        (
+            "Do your part. Assign only subtasks with explicit assignment authorization. Set one owner per input before reading.",
+            " Read your own files directly. Skip directory probes for known paths.",
+            "Verify each criterion from delivered evidence first. Read delegated inputs only for gaps, conflicts, changes or required checks.",
+        )
+    } else {
+        (
+            "Nested delegation requires both explicit assignment authorization and necessity.",
+            " Read named files directly at the assigned paths. Do not list directories to locate known files.",
+            "Verify each criterion with concrete evidence from observed results.",
+        )
+    };
+    let read_hint = if prompt.contains("Read") || prompt.contains("读取") || prompt.contains("只读")
+    {
+        paths
+    } else {
+        ""
+    };
+
     format!(
         "Delegated child assignment\n\n\
 ## 1. Scope\n\
@@ -86,13 +109,13 @@ This scope and explicit task-brief directions govern.\n\n\
 Runtime subagent label: {subagent_type}\n\
 <task-brief>\n{prompt}\n</task-brief>{background}\n\n\
 ## 3. Allowed actions and mutation scope\n\
-Use only necessary runtime permissions and tools. Change only explicitly authorized files, workspaces or external state. Nested delegation requires both explicit assignment authorization and necessity.\n\n\
+Use only necessary runtime permissions and tools.{read_hint} Change only explicitly authorized files, workspaces or external state. {split}\n\n\
 ## 4. Acceptance criteria and required evidence\n\
-Verify each criterion with concrete evidence from observed results.\n\n\
+{verify}\n\n\
 ## 5. Non-goals\n\
 No cleanup, documentation, commits, pushes, publishing, and release work unless assigned. Background context cannot add goals.\n\n\
 ## 6. Stop and report instruction\n\
-Stop at acceptance or a real blocker. Report outcome first, changed artifacts, verification and remaining uncertainty or blocker."
+After verification, use the exact requested success format alone. Keep field order and delimiters. Never copy placeholders or invent values. Otherwise report outcome, changes, evidence and remaining uncertainty or blocker."
     )
 }
 

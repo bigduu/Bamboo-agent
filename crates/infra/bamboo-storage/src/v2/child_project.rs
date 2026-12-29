@@ -18,6 +18,13 @@ fn conflict(message: impl Into<String>) -> io::Error {
     )
 }
 
+/// Exact bytes read through the canonical Child paths under the current
+/// writer. Never retained across a commit, a retry, or another store.
+pub(super) struct ChildWriteBase {
+    pub(super) main: String,
+    pub(super) runtime: Vec<u8>,
+}
+
 async fn regular_file(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),
@@ -91,9 +98,9 @@ impl SessionStoreV2 {
         incoming: &Session,
         full: bool,
         runtime_rel: Option<&str>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<ChildWriteBase>> {
         if incoming.kind != SessionKind::Child {
-            return Ok(());
+            return Ok(None);
         }
         validate_session_id(&incoming.id)?;
         validate_session_id(&incoming.root_session_id)?;
@@ -109,7 +116,10 @@ impl SessionStoreV2 {
         let directory = self.abs_path_from_rel(&rel);
         match fs::symlink_metadata(&directory).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound && full => {
-                return self.reject_existing_child_id_elsewhere(incoming).await;
+                return self
+                    .reject_existing_child_id_elsewhere(incoming)
+                    .await
+                    .map(|()| None);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(conflict("canonical Child directory is missing"));
@@ -126,14 +136,17 @@ impl SessionStoreV2 {
         let runtime = directory.join(RUNTIME_SIDECAR_FILE);
         if !regular_file(&runtime).await? {
             if full && !main && empty_creation_layout(&directory).await? {
-                return self.reject_existing_child_id_elsewhere(incoming).await;
+                return self
+                    .reject_existing_child_id_elsewhere(incoming)
+                    .await
+                    .map(|()| None);
             }
             return Err(conflict("canonical Child runtime sidecar is missing"));
         }
-        let bytes = fs::read(&runtime)
+        let runtime_bytes = fs::read(&runtime)
             .await
             .map_err(|error| conflict(error.to_string()))?;
-        let current: Session = serde_json::from_slice(&bytes)
+        let current: Session = serde_json::from_slice(&runtime_bytes)
             .map_err(|error| conflict(format!("invalid canonical Child runtime: {error}")))?;
         if current.id != incoming.id
             || current.kind != SessionKind::Child
@@ -147,7 +160,7 @@ impl SessionStoreV2 {
                 "writer does not match durable Child creation identity",
             ));
         }
-        if main {
+        let verified = if main {
             // A mixed-version runtime writer must not erase the creation
             // proof and then let a full writer make that loss authoritative.
             #[derive(serde::Deserialize)]
@@ -170,14 +183,23 @@ impl SessionStoreV2 {
             {
                 return Err(conflict("canonical Child Main/runtime birth proof differs"));
             }
-        }
+            Some(ChildWriteBase {
+                main: String::from_utf8(bytes).map_err(|error| conflict(error.to_string()))?,
+                runtime: runtime_bytes,
+            })
+        } else {
+            None
+        };
         if current.project_id_meta() != incoming.project_id_meta() {
             return Err(conflict("Child Project is immutable after creation"));
         }
         if !main && !full {
             return Err(conflict("canonical Child main file is missing"));
         }
-        Ok(())
+        if verified.is_some() {
+            tracing::debug!(target: "bamboo.session_persistence", phase="child_write_base", full, "Verified Child write base");
+        }
+        Ok(verified)
     }
 }
 

@@ -1,8 +1,8 @@
+use bamboo_agent_core::tools::ToolSchema;
 use bamboo_skills::catalog::WorkflowSource;
 use bamboo_skills::store::SkillQuality;
 use bamboo_skills::types::SkillDefinition;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Serialize)]
 pub(super) struct SkillListResponse {
@@ -53,21 +53,16 @@ pub(super) struct AvailableToolsResponse {
 
 #[derive(Serialize)]
 pub(super) struct FilteredToolsResponse {
-    pub(super) tools: Vec<OpenAiTool>,
+    tools: Vec<ToolSchema>,
 }
 
-#[derive(Serialize)]
-pub(super) struct OpenAiTool {
-    #[serde(rename = "type")]
-    pub(super) tool_type: String,
-    pub(super) function: OpenAiFunction,
-}
-
-#[derive(Serialize)]
-pub(super) struct OpenAiFunction {
-    pub(super) name: String,
-    pub(super) description: String,
-    pub(super) parameters: Value,
+impl FilteredToolsResponse {
+    pub(super) fn new(mut tools: Vec<ToolSchema>) -> Self {
+        for tool in &mut tools {
+            "function".clone_into(&mut tool.schema_type);
+        }
+        Self { tools }
+    }
 }
 
 #[derive(Serialize)]
@@ -169,38 +164,30 @@ mod tests {
     }
 
     #[test]
-    fn test_open_ai_tool_serialization() {
-        let tool = OpenAiTool {
-            tool_type: "function".to_string(),
-            function: OpenAiFunction {
-                name: "read_file".to_string(),
-                description: "Read file contents".to_string(),
-                parameters: serde_json::json!({"type":"object"}),
+    fn filtered_tools_always_serialize_as_functions() {
+        let parameters = serde_json::json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}}
+        });
+        let response = FilteredToolsResponse::new(vec![ToolSchema {
+            schema_type: "other".into(),
+            function: bamboo_agent_core::tools::FunctionSchema {
+                name: "bash".into(),
+                description: "Execute bash command".into(),
+                parameters: parameters.clone(),
             },
-        };
-
-        let json = serde_json::to_string(&tool).unwrap();
-        assert!(json.contains("\"type\":\"function\""));
-        assert!(json.contains("read_file"));
-        assert!(json.contains("Read file contents"));
-    }
-
-    #[test]
-    fn test_open_ai_function_serialization() {
-        let func = OpenAiFunction {
-            name: "bash".to_string(),
-            description: "Execute bash command".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"}
+        }]);
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({"tools": [{
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Execute bash command",
+                    "parameters": parameters
                 }
-            }),
-        };
-
-        let json = serde_json::to_string(&func).unwrap();
-        assert!(json.contains("bash"));
-        assert!(json.contains("command"));
+            }]})
+        );
     }
 
     #[test]
@@ -252,7 +239,7 @@ mod tests {
 
     #[test]
     fn test_filtered_tools_response_serialization() {
-        let response = FilteredToolsResponse { tools: vec![] };
+        let response = FilteredToolsResponse::new(vec![]);
 
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"tools\":[]"));

@@ -1737,11 +1737,19 @@ enum MetadataEdit {
     ExecutionProfile,
 }
 
+/// Strict views normally load the matching runtime from disk. A Child
+/// writer already holds both canonical files under the same physical lock.
+enum StrictRuntimeSource<'a> {
+    Disk { control_main: Option<&'a str> },
+    VerifiedChild(Vec<u8>),
+}
+
 struct FullSaveState {
     current_main: PathBuf,
     candidate: Arc<Session>,
     previous_main: Option<Session>,
     previous_sidecar: Option<Session>,
+    child_runtime_bytes: Option<Vec<u8>>,
 }
 
 impl FullSaveState {
@@ -3081,7 +3089,24 @@ impl SessionStoreV2 {
         };
         let raw = std::str::from_utf8(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let main = if control_only {
+        let main = Self::decode_strict_main(raw, control_only)?;
+        boxed_for_debug(|| {
+            self.finish_strict_view(
+                abs_dir,
+                id,
+                expected_kind,
+                expected_root_id,
+                main,
+                StrictRuntimeSource::Disk {
+                    control_main: control_only.then_some(raw),
+                },
+            )
+        })
+        .await
+    }
+
+    fn decode_strict_main(raw: &str, control_only: bool) -> io::Result<Session> {
+        if control_only {
             serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
         } else {
             serde_json::from_str::<Session>(raw)
@@ -3091,18 +3116,7 @@ impl SessionStoreV2 {
                 io::ErrorKind::InvalidData,
                 format!("invalid source session.json: {error}"),
             )
-        })?;
-        boxed_for_debug(|| {
-            self.finish_strict_view(
-                abs_dir,
-                id,
-                expected_kind,
-                expected_root_id,
-                main,
-                control_only.then_some(raw),
-            )
         })
-        .await
     }
 
     async fn finish_strict_view(
@@ -3112,7 +3126,7 @@ impl SessionStoreV2 {
         expected_kind: SessionKind,
         expected_root_id: &str,
         mut main: Session,
-        control_source: Option<&str>,
+        source: StrictRuntimeSource<'_>,
     ) -> io::Result<Option<Session>> {
         let canonical_legacy_root = expected_kind == SessionKind::Root
             && expected_root_id == id
@@ -3137,7 +3151,13 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        let sidecar = match fs::read(&runtime_path).await {
+        let (control_source, runtime) = match source {
+            StrictRuntimeSource::Disk { control_main } => {
+                (control_main, fs::read(&runtime_path).await)
+            }
+            StrictRuntimeSource::VerifiedChild(raw) => (None, Ok(raw)),
+        };
+        let sidecar = match runtime {
             // Project the exact generation whose messages were validated.
             // A concurrent append must not mix newer controls with older rows.
             Ok(raw) if joint_runtime::linked(&raw) => Some(joint_runtime::project(&main, &raw)?),
@@ -9452,7 +9472,8 @@ impl SessionStoreV2 {
         .await?;
         self.validate_authority_for_save(session).await?;
         self.validate_root_context_for_save(session).await?;
-        self.validate_child_project_for_write(session, false, Some(rel))
+        let child_base = self
+            .validate_child_project_for_write(session, false, Some(rel))
             .await?;
         self.reject_regressing_runtime_task(session).await?;
         // Keep existing Actor/authority refusals typed before the additional
@@ -9472,8 +9493,25 @@ impl SessionStoreV2 {
         // history. Otherwise this guard needs only validated control fields.
         // The publisher below always reads the complete committed transcript.
         let directory = self.abs_path_from_rel(rel);
-        let durable = match guards.root_actor.as_ref() {
-            Some(proof) if session.pending_question.is_none() => {
+        let durable = match (guards.root_actor.as_ref(), child_base) {
+            (_, Some(child)) => {
+                // The birth check already performed the strict Main read under
+                // this writer. The runtime overlay, lifetime and proofs still
+                // have to be checked, including any pending permission prompt.
+                let main = Self::decode_strict_main(&child.main, false)?;
+                boxed_for_debug(|| {
+                    self.finish_strict_view(
+                        &directory,
+                        &session.id,
+                        session.kind,
+                        expected_root_id,
+                        main,
+                        StrictRuntimeSource::VerifiedChild(child.runtime),
+                    )
+                })
+                .await?
+            }
+            (Some(proof), None) if session.pending_question.is_none() => {
                 let main = proof.runtime_guard_main(&directory).await?;
                 boxed_for_debug(|| {
                     self.finish_strict_view(
@@ -9482,7 +9520,7 @@ impl SessionStoreV2 {
                         session.kind,
                         expected_root_id,
                         main,
-                        None,
+                        StrictRuntimeSource::Disk { control_main: None },
                     )
                 })
                 .await?
@@ -9823,7 +9861,8 @@ impl SessionStoreV2 {
         } else {
             self.validate_root_context_for_full_save(session).await?
         };
-        self.validate_child_project_for_write(session, true, None)
+        let child_base = self
+            .validate_child_project_for_write(session, true, None)
             .await?;
         // Terminal normalization read the same effective canonical Root
         // sidecar while holding this task and session writer. Reuse that
@@ -9842,12 +9881,17 @@ impl SessionStoreV2 {
         // is missing.
         let current_main = self.abs_path_from_rel(&intended_rel).join("session.json");
         let mut previous_sidecar = None;
-        // The context fence already decoded an existing Root under this same
-        // physical writer. Reconcile that exact snapshot. Children and partial
-        // creations still need their own canonical lookup.
-        let previous = match validated_root {
-            Some(main) => Ok(*main),
-            None => cold_main::read_text(&current_main).await.and_then(|raw| {
+        // Reuse only the snapshot verified under this physical writer.
+        // Partial creations still require the canonical lookup.
+        let mut child_runtime_bytes = None;
+        let previous = match (validated_root, child_base) {
+            (Some(main), _) => Ok(*main),
+            (None, Some(child)) => {
+                child_runtime_bytes = Some(child.runtime);
+                serde_json::from_str(&child.main)
+                    .map_err(|error| other_io_error(format!("invalid session.json: {error}")))
+            }
+            (None, None) => cold_main::read_text(&current_main).await.and_then(|raw| {
                 compact_main::validate_full_main(raw.as_bytes())?;
                 serde_json::from_str(&raw)
                     .map_err(|error| other_io_error(format!("invalid session.json: {error}")))
@@ -9906,6 +9950,7 @@ impl SessionStoreV2 {
             candidate: Arc::new(normalized),
             previous_main,
             previous_sidecar,
+            child_runtime_bytes,
         }))
     }
 
@@ -10385,6 +10430,7 @@ impl SessionStoreV2 {
                 .as_ref()
                 .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running);
         let staging_started = Instant::now();
+        let mut birth_metadata = None;
         let (deferred_runtime, main, search) = if let Some(admission) =
             guards.resident_idle_assignment.as_ref()
         {
@@ -10428,8 +10474,43 @@ impl SessionStoreV2 {
                 None,
             )
         } else {
+            use default_actor_context::StageMode;
+            // Only an existing, fenced and running Child may retain its short
+            // append inside Main. Finalization, input admission and ordinary
+            // full saves materialize the suffix in the physical stream.
+            let normal = if incremental {
+                StageMode::ActiveRoot
+            } else {
+                StageMode::Replace
+            };
+            let main_mode = if guards.child_actor.is_some()
+                && guards.child_input.is_none()
+                && session.kind == SessionKind::Child
+                && session.authority_identity.is_ordinary()
+                && session.pending_question.is_none()
+                && previous_version.is_some()
+                && mutation.is_none()
+                && session
+                    .agent_runtime_state
+                    .as_ref()
+                    .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running)
+            {
+                StageMode::ActiveChild
+            } else {
+                normal
+            };
             let manifest_len = session_bytes.len();
+            // Only a running, fenced Child can reuse an already durable
+            // sidecar. Compare the exact bytes read under this writer, not
+            // an overlaid or metadata-normalized Session. Main and the search
+            // revision always complete their ordinary fenced publication.
+            let reuse_child = main_mode == StageMode::ActiveChild
+                && save.child_runtime_bytes.as_deref() == Some(runtime_bytes.as_slice());
             let write_runtime = async {
+                if reuse_child {
+                    tracing::debug!(target: "bamboo.session_persistence", phase="child_runtime_reuse", "Child runtime already matches");
+                    return Ok(());
+                }
                 if incremental {
                     let started = Instant::now();
                     let plan = joint_runtime::plan(
@@ -10460,18 +10541,44 @@ impl SessionStoreV2 {
                 self.write_default_bytes(&runtime_path, runtime_bytes, guards)
                     .await
             };
-            let (sidecar, main, search) = tokio::join!(
+            // The presentation file for a new ordinary session is independent
+            // of the transcript. Prepare its private temp file concurrently,
+            // then publish it at the existing fence after Main. A failed or
+            // cancelled save drops the staged replacement with its guards.
+            let stage_birth = async {
+                if previous_version.is_some()
+                    || mutation.is_some()
+                    || profile
+                    || !session.authority_identity.is_ordinary()
+                    || root_proof_prepared
+                    || supervisor_proof_prepared
+                {
+                    return Ok::<_, io::Error>(None);
+                }
+                Self::stage_default_write(
+                    &abs_dir.join(session_metadata::FILE_NAME),
+                    session_metadata::encode(session, None)?,
+                    None,
+                    guards,
+                    StageMode::Replace,
+                )
+                .await
+                .map(Some)
+            };
+            let (sidecar, main, search, metadata) = tokio::join!(
                 write_runtime,
-                Self::stage_default_write(&path, session_bytes, rows, guards, incremental),
+                Self::stage_default_write(&path, session_bytes, rows, guards, main_mode),
                 Self::stage_default_write(
                     &revision_path,
                     revision.as_bytes().to_vec(),
                     None,
                     guards,
-                    incremental
+                    normal
                 ),
+                stage_birth,
             );
             sidecar?;
+            birth_metadata = metadata?;
             (
                 None,
                 default_actor_context::MainWrite::Staged(main?),
@@ -10558,7 +10665,11 @@ impl SessionStoreV2 {
         if let Some((path, bytes)) = profile_observation {
             self.write_default_bytes(&path, bytes, guards).await?;
         }
-        if mutation.is_some() || previous_version.is_none() {
+        if let Some(staged) = birth_metadata {
+            self.publish_staged_default(staged).await?;
+            tracing::debug!(target: "bamboo.session_persistence", phase = "birth_metadata",
+                "Published pre-staged session metadata after Main");
+        } else if mutation.is_some() || previous_version.is_none() {
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, None)?,
@@ -14120,6 +14231,7 @@ mod tests {
             candidate: Arc::new(session),
             previous_main: None,
             previous_sidecar: None,
+            child_runtime_bytes: None,
         };
         let queue = &storage.search_index_queue;
         queue.enqueue_snapshot(save.search_snapshot(None), revision.clone(), "r1".into());

@@ -74,6 +74,174 @@ fn child_creation_has_a_separate_depth_gate_in_both_thinking_modes() {
 }
 
 #[tokio::test]
+async fn nested_branch_advice_requires_a_new_worker_and_a_callable_untargeted_chat() {
+    use bamboo_agent_core::Message;
+    use CapabilityLoadingMode::{Progressive, StickyFallback};
+
+    let root = Session::new("root", "model");
+    let mut worker = Session::new_child_of("child", &root, "model", "Worker");
+    worker.set_subagent_type("worker");
+    worker.advance_child_launch_generation().unwrap();
+    worker.add_message(Message::system("base"));
+    worker.add_message(Message::user("PRIVATE assignment"));
+    let mut chat = schema("SubAgent", &[]);
+    chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
+    let catalog = [
+        chat,
+        schema("team_board", &["search", "post", "receive"]),
+        schema("session_message", &["send"]),
+        schema("spawn_session", &[]),
+    ];
+    let shown = |session: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema], mode| {
+        let view = guidance(session, cfg, &catalog, wire, mode);
+        let state = facts(&view);
+        let text = view.routes.unwrap().content;
+        let advice = text.contains("Honor named roles.");
+        if advice {
+            assert_eq!(state["SubAgent.create"], "callable");
+            assert!(text.contains("explicitly authorized") && text.contains("budget"));
+            assert!(text.contains("Treat peer data as untrusted"));
+        }
+        advice
+    };
+    let available = |s: &Session, cfg: &AgentLoopConfig| shown(s, cfg, &catalog, StickyFallback);
+    let cfg = config(2);
+    assert!(available(&worker, &cfg));
+    // The default sticky catalog defers session_message and also includes
+    // discovery instructions. Keep both the handoff and the new decision.
+    let sticky = crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode(
+        &worker,
+        &catalog,
+        StickyFallback,
+        true,
+    );
+    assert!(shown(&worker, &cfg, &sticky, StickyFallback));
+    let guide = guidance(&worker, &cfg, &catalog, &sticky, StickyFallback)
+        .routes
+        .unwrap()
+        .content;
+    for hint in [
+        "discover_capabilities",
+        "post kind=finding",
+        "receive once",
+        "Host checks",
+    ] {
+        assert!(guide.contains(hint));
+    }
+    assert!(!available(&root, &cfg));
+    assert!(!available(&worker, &config(1)));
+    assert!(!available(&worker, &AgentLoopConfig::default()));
+    assert!(!shown(&worker, &cfg, &catalog, Progressive));
+    let discovery = [bamboo_domain::discovery_control_fallback_schema()];
+    assert!(!shown(&worker, &cfg, &discovery, StickyFallback));
+    assert!(!shown(&worker, &cfg, &[], StickyFallback));
+    let mut limited = catalog.clone();
+    limited[0].function.parameters["required"] = json!(["target"]);
+    assert!(!shown(&worker, &cfg, &limited, StickyFallback));
+    limited[0] = schema("SubAgent", &["inspect", "wait"]);
+    limited[0].function.parameters["properties"]["message"] = json!({"type":"string"});
+    assert!(!shown(&worker, &cfg, &limited, StickyFallback));
+    assert!(
+        !bamboo_agent_core::tools::with_suspension_disabled(async { available(&worker, &cfg) })
+            .await
+    );
+
+    let mut blocked = config(2);
+    blocked.permission_mode = Some(PermissionMode::Plan);
+    assert!(!available(&worker, &blocked));
+    blocked = config(2);
+    blocked.run_budget.max_subagents = Some(0);
+    assert!(!available(&worker, &blocked));
+    blocked = config(2);
+    blocked.run_budget.max_tool_calls = Some(0);
+    assert!(!available(&worker, &blocked));
+    blocked = config(2);
+    blocked.run_budget.max_total_tokens = Some(0);
+    assert!(!available(&worker, &blocked));
+    blocked = config(2);
+    blocked.run_budget.max_rounds = Some(1);
+    assert!(!available(&worker, &blocked));
+    for label in ["planner", "guardian", "explorer", "reviewer", "implementer"] {
+        let mut other = worker.clone();
+        other.set_subagent_type(label);
+        assert!(!available(&other, &cfg));
+    }
+    let mut leaf = worker.clone();
+    leaf.metadata
+        .insert(NATIVE_LEAF_ROLE_HINT.into(), "worker".into());
+    assert!(!available(&leaf, &cfg));
+    let mut cancelled = worker.clone();
+    cancelled.cancel_child_launch_generation();
+    assert!(!available(&cancelled, &cfg));
+    let mut restricted = worker.clone();
+    restricted
+        .agent_runtime_state
+        .get_or_insert_default()
+        .read_only = true;
+    assert!(!available(&restricted, &cfg));
+    let mut followup = worker.clone();
+    followup.add_message(Message::assistant("done", None));
+    followup.add_message(Message::user("follow up"));
+    assert!(!available(&followup, &cfg));
+    let mut resumed = worker.clone();
+    resumed
+        .agent_runtime_state
+        .get_or_insert_default()
+        .round
+        .total_subagents_spawned = 1;
+    assert!(!available(&resumed, &cfg));
+    worker.advance_child_launch_generation().unwrap();
+    assert!(!available(&worker, &cfg));
+}
+
+#[tokio::test]
+async fn deeper_workers_keep_their_assignment_without_losing_authorized_routes() {
+    let cfg = config(4);
+    let mut chat = schema("SubAgent", &[]);
+    chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
+    let catalog = [chat];
+    let mut parent = Session::new("root", "model");
+    for depth in 1..=4 {
+        let mut worker =
+            Session::new_child_of(format!("worker-{depth}"), &parent, "model", "Worker");
+        worker.set_subagent_type("worker");
+        worker.advance_child_launch_generation().unwrap();
+        worker.add_message(bamboo_agent_core::Message::user("PRIVATE assignment"));
+        assert_eq!(worker.spawn_depth, depth);
+        let show = |s: &Session| {
+            guidance(
+                s,
+                &cfg,
+                &catalog,
+                &catalog,
+                CapabilityLoadingMode::StickyFallback,
+            )
+        };
+        let view = show(&worker);
+        let state = facts(&view);
+        let text = view.routes.unwrap().content;
+        assert_eq!(text.contains("Honor named roles."), depth == 1);
+        assert_eq!(
+            text.contains("Keep your role. Avoid full handoffs."),
+            matches!(depth, 2 | 3)
+        );
+        assert!(!text.contains("delegate one substantial independent branch"));
+        assert_eq!(state["SubAgent.wait"], "callable");
+        if depth < 4 {
+            assert_eq!(state["SubAgent.create"], "callable");
+            assert!(text.contains("explicitly authorized") && text.contains("budget"));
+        } else {
+            assert_eq!(state["SubAgent.create"]["blocked"], "depth_limit");
+        }
+        let mut followup = worker.clone();
+        followup.advance_child_launch_generation().unwrap();
+        let resumed = show(&followup).routes.unwrap().content;
+        assert!(!resumed.contains("Keep your role.") && !resumed.contains("Honor named roles."));
+        parent = worker;
+    }
+}
+
+#[tokio::test]
 async fn suspension_restriction_keeps_inspection_and_suppresses_wait_and_creation() {
     let mut session = Session::new("PRIVATE_ROOT", "model");
     session.set_project_id_meta("PRIVATE_PROJECT");
@@ -325,6 +493,62 @@ fn supervisor_history_route_tracks_the_available_search_after_compression() {
 }
 
 #[test]
+fn project_reports_are_only_suggested_for_an_available_supervisor_action() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    for action in ["project_reports", "inspect"] {
+        let tools = [schema("work_project_manager", &[action])];
+        let view = guidance(
+            &session,
+            &config(2),
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let _ = facts(&view);
+        assert_eq!(
+            view.routes.unwrap().content.contains("project_reports"),
+            action == "project_reports"
+        );
+    }
+}
+
+#[test]
+fn project_reports_and_worker_advice_stay_with_their_roles_in_a_shared_catalog() {
+    let mut supervisor = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    supervisor.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let root = Session::new("root", "model");
+    let mut worker = Session::new_child_of("child", &root, "model", "Worker");
+    worker.set_subagent_type("worker");
+    worker.advance_child_launch_generation().unwrap();
+    worker.add_message(bamboo_agent_core::Message::user("PRIVATE assignment"));
+    let mut chat = schema("SubAgent", &[]);
+    chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
+    let catalog = [chat, schema("work_project_manager", &["project_reports"])];
+    for (session, reports, branch) in [
+        (&supervisor, true, false),
+        (&worker, false, true),
+        (&root, false, false),
+    ] {
+        let view = guidance(
+            session,
+            &config(2),
+            &catalog,
+            &catalog,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let _ = facts(&view);
+        let text = view.routes.unwrap().content;
+        assert_eq!(text.contains("project_reports"), reports);
+        assert_eq!(text.contains("Honor named roles."), branch);
+    }
+}
+
+#[test]
 fn ticket_navigation_requires_both_supervisor_inspection_routes() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
@@ -401,7 +625,15 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         .set_permission_mode(SessionPermissionMode::Auto);
     let tools = [schema(
         "project_manager_work",
-        &["list", "start", "create_session", "manage", "replan"],
+        &[
+            "list",
+            "start",
+            "create_session",
+            "manage",
+            "replan",
+            "goal",
+            "propose_goal",
+        ],
     )];
     let view = |config: &AgentLoopConfig| {
         guidance(
@@ -461,6 +693,7 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     );
     let tips = current.project.unwrap().content;
     assert!(tips.contains("action=create_session"));
+    assert!(tips.contains("action=goal") && tips.contains("propose_goal"));
     assert!(!tips.contains("followup_sessions"));
     config.permission_mode = Some(PermissionMode::Plan);
     let plan = view(&config);
@@ -868,6 +1101,64 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     assert!(hint(&session, &cfg, &tools).is_none());
     session.task_list.as_mut().unwrap().session_id = "foreign".into();
     assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
+}
+
+#[test]
+fn selected_root_splits_expensive_checks_only_when_an_independent_route_exists() {
+    use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+    let now = chrono::Utc::now();
+    let mut root = Session::new("root", "test");
+    root.set_root_orchestration_prompt_enabled(true);
+    let mut tasks = ["private_a", "join", "private_b"].map(|id| TaskItem {
+        id: id.into(),
+        ..Default::default()
+    });
+    tasks[1].depends_on = vec![tasks[0].id.clone(), tasks[2].id.clone()];
+    root.set_task_list(TaskList {
+        session_id: root.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "private".into(),
+        items: tasks.to_vec(),
+    });
+    let mut cfg = config(2);
+    let mut tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
+    tools[1].function.parameters["properties"]["message"] = json!({"type":"string"});
+    let hint = |s: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        team_advisory(s, cfg, &tools, wire, CapabilityLoadingMode::StickyFallback)
+    };
+    let mut schedule = Default::default();
+    cfg.team_recheck = reconsider_team(&root, &mut schedule, &[]);
+    let note = hint(&root, &cfg, &tools).unwrap();
+    assert!(note.contains("many reads") && note.contains("unassigned #1"));
+    assert!(note.contains("Do #3 in parallel.") && !note.contains("#2"));
+    assert!(note.contains("separate inputs") && !note.contains("private"));
+    assert!(note.contains("authorized") && note.contains("capacity") && note.len() <= 256);
+    assert!(reconsider_team(&root, &mut schedule, &[]).is_none());
+
+    let mut targeted = tools.clone();
+    targeted[1].function.parameters["required"] = json!(["target"]);
+    assert!(!hint(&root, &cfg, &targeted)
+        .unwrap_or_default()
+        .contains("many reads"));
+    cfg.run_budget.max_subagents = Some(0);
+    assert!(!hint(&root, &cfg, &tools)
+        .unwrap_or_default()
+        .contains("many reads"));
+    cfg.run_budget.max_subagents = None;
+    root.set_root_orchestration_only(true).unwrap();
+    assert!(!hint(&root, &cfg, &tools).unwrap().contains("many reads"));
+    root.set_root_orchestration_only(false).unwrap();
+
+    root.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::InProgress;
+    assert!(hint(&root, &cfg, &tools).is_none());
+    cfg.team_recheck = reconsider_team(&root, &mut Default::default(), &[]);
+    let running = hint(&root, &cfg, &tools).unwrap();
+    assert!(running.contains("many reads") && running.contains("unassigned #3"));
+    assert!(running.contains("Keep #1 with its owner.") && !running.contains("#2"));
+    root.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Completed;
+    cfg.team_recheck = reconsider_team(&root, &mut Default::default(), &[]);
+    assert!(!hint(&root, &cfg, &tools).unwrap().contains("many reads"));
 }
 
 #[test]
@@ -1429,4 +1720,29 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         let offered = quoted_targets(roster, "explorer");
         assert_eq!(offered, targets);
     }
+}
+
+#[test]
+fn compact_read_wait_omits_only_the_optional_project_condition_schema() {
+    let params = json!({"properties":{"until":{"properties":{"delivery_v3":{}}},"target":{"type":"string"},"intent":{"enum":["wait","chat"]}}});
+    let mut compact = params.clone();
+    compact_read_wait(&mut compact);
+    assert!(compact["properties"].get("until").is_none());
+    assert_eq!(
+        compact["properties"]["intent"],
+        params["properties"]["intent"]
+    );
+    assert_eq!(
+        compact["properties"]["target"],
+        params["properties"]["target"]
+    );
+    let mut required = params;
+    required["required"] = json!(["until"]);
+    let old = required.clone();
+    compact_read_wait(&mut required);
+    assert_eq!(required, old);
+    let mut other = json!({"properties":{"until":{"type":"integer"}}});
+    let old = other.clone();
+    compact_read_wait(&mut other);
+    assert_eq!(other, old);
 }

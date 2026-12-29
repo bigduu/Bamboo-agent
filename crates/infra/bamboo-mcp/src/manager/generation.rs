@@ -455,9 +455,18 @@ impl ExpectedPublication {
     }
 }
 
+/// Diagnostic only. A failed server never owns a transport, tool or alias.
+#[derive(Clone)]
+pub(super) struct StartupFailure {
+    pub(super) fingerprint: [u8; 32],
+    pub(super) message: String,
+}
+
+#[derive(Clone)]
 pub(crate) struct McpRuntimeGeneration {
     pub(crate) revision: u64,
     pub(crate) servers: BTreeMap<String, Arc<ServerPublication>>,
+    pub(super) startup_failures: BTreeMap<String, StartupFailure>,
     pub(crate) index: Arc<IndexState>,
     schemas: Arc<[ToolSchema]>,
 }
@@ -478,6 +487,7 @@ impl McpRuntimeGeneration {
         Arc::new(Self {
             revision: 0,
             servers: BTreeMap::new(),
+            startup_failures: BTreeMap::new(),
             index: Arc::new(IndexState::default()),
             schemas: Arc::from([]),
         })
@@ -508,10 +518,13 @@ impl McpRuntimeGeneration {
         require_runtime: bool,
     ) -> Result<Arc<Self>> {
         let mut servers = base.servers.clone();
+        let mut startup_failures = base.startup_failures.clone();
         for server_id in removals {
             servers.remove(server_id);
+            startup_failures.remove(server_id);
         }
         for publication in replacements {
+            startup_failures.remove(&publication.server_id);
             servers.insert(publication.server_id.clone(), publication.clone());
         }
 
@@ -536,6 +549,7 @@ impl McpRuntimeGeneration {
         Ok(Arc::new(Self {
             revision: index.revision(),
             servers,
+            startup_failures,
             index: Arc::new(index),
             schemas: schemas.into(),
         }))
@@ -717,6 +731,13 @@ impl McpRuntimeSnapshot {
     }
 
     pub fn server_info(&self, server_id: &str) -> Option<RuntimeInfo> {
+        if let Some(failure) = self.generation.startup_failures.get(server_id) {
+            return Some(RuntimeInfo {
+                status: crate::types::ServerStatus::Error,
+                last_error: Some(failure.message.clone()),
+                ..RuntimeInfo::default()
+            });
+        }
         let publication = self.generation.servers.get(server_id)?;
         let mut info = publication.runtime.runtime.info.try_read().ok()?.clone();
         info.tool_count = publication.tool_count();

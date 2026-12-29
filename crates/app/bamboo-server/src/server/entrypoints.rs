@@ -6,21 +6,23 @@ use std::{
 use super::managed_shutdown::ManagedShutdown;
 use actix_files as fs;
 use actix_web::{
-    dev::{fn_service, ServiceRequest, ServiceResponse},
-    App, HttpResponse,
+    body::MessageBody,
+    dev::{fn_service, ServiceFactory, ServiceRequest, ServiceResponse},
+    web, App, HttpResponse,
 };
 use tracing::{error, info};
 
 use super::h1::build_h1_server;
 use super::listeners::{build_bind_listeners, build_desktop_listeners, resolve_worker_count};
 use super::tailscale::{restrict_ingress, TailscaleAccess};
-use super::tls::build_rustls_config;
+use super::tls::http_transport;
 use crate::app_state::AppState;
 use crate::config::{
     build_cors, build_security_headers, configure_body_limits, is_loopback_bind,
-    production_rate_limiter, require_limiter_for_nonloopback, wrap_governor_and_cors,
+    production_rate_limiter, wrap_governor_and_cors, ClientIpKeyExtractor,
 };
 use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
+use crate::rate_limit::RateLimiterConfig;
 use crate::routes::configure_routes;
 use crate::services::frontend_package::{
     ensure_current_frontend_dir_in, frontend_package_env_is_configured,
@@ -49,14 +51,12 @@ fn log_running_server(scheme: &str, bind: &str, port: u16, addresses: &[SocketAd
     }
 }
 
-/// Whether `path` belongs to bamboo's API surface (as opposed to a SPA
-/// frontend route the static-file fallback should serve `index.html` for).
-///
-/// Used by the shared SPA fallback for desktop and production/Docker serve
-/// paths so the allow-list can't drift between them — previously each
-/// closure hand-duplicated this list and neither included `/v2/` (the pairing/
-/// device/WS-multiplex prefix), so an unmatched `/v2/*` path would silently
-/// fall through to `index.html` instead of a real 404. #251 (finding 7).
+fn server_error(error: std::io::Error) -> String {
+    error!("Server error: {error}");
+    format!("Server error: {error}")
+}
+
+/// Unmatched API paths must never fall through to the SPA index.
 fn is_api_path(path: &str) -> bool {
     path.starts_with("/api/")
         || path.starts_with("/v1/")
@@ -66,11 +66,45 @@ fn is_api_path(path: &str) -> bool {
         || path.starts_with("/gemini/")
 }
 
+/// Standalone servers and embedded frontends share the same middleware order.
+/// Each caller registers its routes after any mode-specific middleware.
+pub(super) fn network_app(
+    state: &web::Data<AppState>,
+    limiter: &RateLimiterConfig<ClientIpKeyExtractor>,
+    bind: &str,
+    port: u16,
+) -> App<
+    impl ServiceFactory<
+        ServiceRequest,
+        Config = (),
+        Response = ServiceResponse<impl MessageBody>,
+        Error = actix_web::Error,
+        InitError = (),
+    >,
+> {
+    let app = App::new()
+        .configure(configure_body_limits)
+        .app_data(state.clone());
+    wrap_governor_and_cors(app, limiter, !is_loopback_bind(bind), bind, port)
+        .wrap(build_security_headers())
+        .wrap(actix_web::middleware::from_fn(
+            crate::config::add_asset_cache_headers,
+        ))
+}
+
 pub(super) fn static_files(static_path: &Path) -> fs::Files {
     fs::Files::new("/", static_path)
         .index_file("index.html")
         .prefer_utf8(true)
         .disable_content_disposition()
+}
+
+fn configure_routes_with_frontend(cfg: &mut web::ServiceConfig, dir: Option<&Path>) {
+    configure_routes(cfg);
+    if let Some(path) = dir {
+        info!("Serving static files from: {:?}", path);
+        cfg.service(frontend_files(path));
+    }
 }
 
 /// Desktop and standalone frontends also serve the SPA for deep links.
@@ -79,24 +113,13 @@ fn frontend_files(static_path: &Path) -> fs::Files {
     static_files(static_path).default_handler(fn_service(move |req: ServiceRequest| {
         let index_file = index_file.clone();
         async move {
-            if is_api_path(req.path()) {
-                return Ok(ServiceResponse::new(
-                    req.into_parts().0,
-                    HttpResponse::NotFound().finish(),
-                ));
+            if !is_api_path(req.path()) {
+                if let Ok(file) = fs::NamedFile::open(index_file) {
+                    let response = file.into_response(req.request());
+                    return Ok(req.into_response(response));
+                }
             }
-
-            let (http_req, _) = req.into_parts();
-            match fs::NamedFile::open(index_file) {
-                Ok(file) => Ok(ServiceResponse::new(
-                    http_req.clone(),
-                    file.into_response(&http_req),
-                )),
-                Err(_) => Ok(ServiceResponse::new(
-                    http_req,
-                    HttpResponse::NotFound().finish(),
-                )),
-            }
+            Ok(req.into_response(HttpResponse::NotFound().finish()))
         }
     }))
 }
@@ -139,21 +162,17 @@ fn resolve_runtime_static_dir(
         .map_err(|e| format!("Failed to prepare Bamboo frontend assets: {e}"))?;
     let frontend_dir = canonicalize_static_dir(&status.frontend_dir)?;
 
-    if status.refreshed {
-        info!(
-            "Refreshed Bamboo frontend assets at {} (version {}, hash {})",
-            frontend_dir.display(),
-            status.bundled_manifest.frontend_version,
-            status.bundled_manifest.bundle_hash
-        );
+    let action = if status.refreshed {
+        "Refreshed"
     } else {
-        info!(
-            "Using existing Bamboo frontend assets at {} (version {}, hash {})",
-            frontend_dir.display(),
-            status.bundled_manifest.frontend_version,
-            status.bundled_manifest.bundle_hash
-        );
-    }
+        "Using existing"
+    };
+    info!(
+        "{action} Bamboo frontend assets at {} (version {}, hash {})",
+        frontend_dir.display(),
+        status.bundled_manifest.frontend_version,
+        status.bundled_manifest.bundle_hash
+    );
 
     Ok(Some(frontend_dir))
 }
@@ -195,7 +214,7 @@ pub async fn run_with_tls(
     let workers = resolve_worker_count();
 
     let app_factory = move || {
-        let mut app = App::new()
+        App::new()
             .configure(configure_body_limits)
             .app_data(app_state.clone())
             .wrap(build_cors("127.0.0.1", port))
@@ -205,52 +224,29 @@ pub async fn run_with_tls(
             .wrap(actix_web::middleware::from_fn(
                 crate::config::add_asset_cache_headers,
             ))
-            .configure(configure_routes); // No rate limiting for desktop mode
-
-        if let Some(static_path) = &static_dir {
-            info!("Serving static files from: {:?}", static_path);
-            app = app.service(frontend_files(static_path));
-        }
-
-        app
+            .configure(|cfg| configure_routes_with_frontend(cfg, static_dir.as_deref()))
     };
 
-    // Fail-fast: when TLS is configured, build the rustls config up front so a
-    // bad/missing cert refuses startup instead of silently falling back to
-    // plaintext. `None` → unchanged plaintext H1 path.
-    let rustls_cfg = match &tls {
-        Some(tls) => Some(build_rustls_config(tls)?),
-        None => None,
-    };
-
+    let (scheme, rustls_cfg) = http_transport(tls.as_ref())?;
     let listeners = build_desktop_listeners(port)?;
     let addresses = bound_addresses(&listeners)?;
 
-    let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    let server = build_h1_server(
+        app_factory,
+        listeners,
+        workers,
+        rustls_cfg.clone(),
+        Some(app_state_for_shutdown.proactive_shutdown.clone()),
+    )
+    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
-    let scheme = if rustls_cfg.is_some() {
-        "https"
-    } else {
-        "http"
-    };
     log_running_server(scheme, "127.0.0.1", port, &addresses);
 
     crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
     let result = server.await;
 
-    // The server has stopped (actix handles SIGINT/SIGTERM, returning here on an
-    // intended stop). Gracefully stop AppState-owned background tasks — the #47
-    // MCP-proxy reconnect supervisor + MCP servers — instead of leaking them until
-    // process exit. Runs on both the clean and error exit paths. #119.
     app_state_for_shutdown.shutdown().await;
-
-    if let Err(e) = result {
-        error!("Server error: {}", e);
-        return Err(format!("Server error: {e}"));
-    }
-
-    Ok(())
+    result.map_err(server_error)
 }
 
 /// Run the unified server with custom bind address (Docker/production mode)
@@ -319,15 +315,11 @@ pub async fn run_with_bind_and_static_tls(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
 ) -> Result<(), String> {
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions::default(),
-    )
-    .await
+    let mode = ServeMode::Standalone {
+        startup_password: None,
+        on_listening: None,
+    };
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
 /// Start the standalone CLI listener with its access-password input policy.
@@ -341,19 +333,11 @@ pub async fn run_with_startup_access_password(
     startup_password: StartupPassword,
     on_listening: Option<ServeReadyNotifier>,
 ) -> Result<(), String> {
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions {
-            startup_password: Some(startup_password),
-            on_listening,
-            ..ServeOptions::default()
-        },
-    )
-    .await
+    let mode = ServeMode::Standalone {
+        startup_password: Some(startup_password),
+        on_listening,
+    };
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
 /// Explicit native UI channel for desktop hosts. This enables requests for
@@ -369,18 +353,8 @@ pub async fn run_with_native_scope_confirmation(
     if !is_loopback_bind(bind) {
         return Err("Native Supervisor confirmation requires a loopback desktop bind".into());
     }
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions {
-            native_scope: true,
-            ..ServeOptions::default()
-        },
-    )
-    .await
+    let mode = ServeMode::Native;
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
 /// Desktop server with a private, per-process shutdown directory.
@@ -398,27 +372,23 @@ pub async fn run_with_managed_shutdown(
     }
     let shutdown = ManagedShutdown::new(shutdown_directory)
         .map_err(|error| format!("Cannot initialize managed Bamboo shutdown: {error}"))?;
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions {
-            native_scope,
-            shutdown: Some(shutdown),
-            ..ServeOptions::default()
-        },
-    )
-    .await
+    let mode = ServeMode::Managed {
+        native_scope,
+        shutdown,
+    };
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
-#[derive(Default)]
-struct ServeOptions {
-    native_scope: bool,
-    shutdown: Option<ManagedShutdown>,
-    startup_password: Option<StartupPassword>,
-    on_listening: Option<ServeReadyNotifier>,
+enum ServeMode {
+    Standalone {
+        startup_password: Option<StartupPassword>,
+        on_listening: Option<ServeReadyNotifier>,
+    },
+    Native,
+    Managed {
+        native_scope: bool,
+        shutdown: ManagedShutdown,
+    },
 }
 
 /// Reports the scheme and bound addresses of a running standalone server.
@@ -435,35 +405,21 @@ pub enum StartupPassword {
     },
 }
 
-async fn run_with_static_options(
+async fn serve(
     bamboo_home_dir: PathBuf,
     port: u16,
     bind: &str,
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
-    options: ServeOptions,
+    mut mode: ServeMode,
 ) -> Result<(), String> {
-    let ServeOptions {
-        native_scope,
-        shutdown,
-        startup_password,
-        on_listening,
-    } = options;
     info!("Starting unified server on {}:{}...", bind, port);
 
-    // Loopback/desktop binds skip the limiter (see is_loopback_bind): the local
-    // frontend bursts ~45 asset requests on load. Network binds stay throttled.
-    let apply_rate_limit = !is_loopback_bind(bind);
-    // Bind-aware guard: a non-loopback bind must have the limiter applied (it is,
-    // below). Defends against a future edit that disables it for a routable bind.
-    // Checked BEFORE the async app-state/static-dir setup so a bad bind fails fast,
-    // consistent with `start_with_bind_tls`. #169, #428.
-    require_limiter_for_nonloopback(bind, apply_rate_limit)?;
-
+    let loopback = is_loopback_bind(bind);
     let static_dir = resolve_runtime_static_dir(&bamboo_home_dir, static_dir)?;
-    let rustls_cfg = tls.as_ref().map(build_rustls_config).transpose()?;
+    let (scheme, rustls_cfg) = http_transport(tls.as_ref())?;
 
-    let app_state = if shutdown.is_some() {
+    let app_state = if matches!(mode, ServeMode::Managed { .. }) {
         AppState::new_for_managed_update(bamboo_home_dir.clone()).await
     } else {
         AppState::new(bamboo_home_dir.clone()).await
@@ -471,6 +427,13 @@ async fn run_with_static_options(
     .map_err(|e| format!("Failed to initialize app state: {e}"))?;
     let mut require_password = false;
     let mut password_update = None;
+    let (native_scope, startup_password) = match &mut mode {
+        ServeMode::Standalone {
+            startup_password, ..
+        } => (false, startup_password.take()),
+        ServeMode::Native => (true, None),
+        ServeMode::Managed { native_scope, .. } => (*native_scope, None),
+    };
     if let Some(startup) = startup_password {
         let password_configured = app_state
             .config
@@ -482,7 +445,7 @@ async fn run_with_static_options(
         require_password = match &startup {
             StartupPassword::Set(_) => true,
             StartupPassword::Initialize { required, .. } => {
-                *required || (apply_rate_limit && password_configured)
+                *required || (!loopback && password_configured)
             }
         };
         if require_password {
@@ -511,55 +474,31 @@ async fn run_with_static_options(
     // below consumes `app_state`. #119.
     let app_state_for_shutdown = app_state.clone();
     let workers = resolve_worker_count();
-    let tailscale = if !apply_rate_limit
-        && rustls_cfg.is_none()
-        && static_dir.is_some()
-        && TailscaleAccess::supported()
-    {
-        match TailscaleAccess::bind(&bamboo_home_dir).await {
-            Ok((listener, access)) => {
-                listeners.push(listener);
-                Some(access)
+    let tailscale =
+        if loopback && rustls_cfg.is_none() && static_dir.is_some() && TailscaleAccess::supported()
+        {
+            match TailscaleAccess::bind(&bamboo_home_dir).await {
+                Ok((listener, access)) => {
+                    listeners.push(listener);
+                    Some(access)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Tailscale ingress unavailable");
+                    None
+                }
             }
-            Err(error) => {
-                tracing::warn!(%error, "Tailscale ingress unavailable");
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let tailscale_for_factory = tailscale.clone();
 
-    // Per-IP rate limiter for the network-exposed production server (#13). Built
-    // once and shared (Clone) across workers. It is wrapped so that a throttled
-    // request is rejected with 429 before any handler work runs.
+    // All workers must share a single per-IP budget.
     let rate_limiter = production_rate_limiter(require_password && static_dir.is_some());
-    let bind_for_cors = bind.to_string();
+    let bind_addr = bind.to_owned();
     let app_factory = move || {
-        // WRAP ORDER (#169 part 2, #428): Governor + CORS are applied together,
-        // in the fixed order enforced by the shared `wrap_governor_and_cors`
-        // helper (Governor inner, CORS outer) — see its doc comment in
-        // config.rs for why the order is load-bearing, and the
-        // `governor_*_cors_*` regression tests there, which exercise this SAME
-        // helper so a swap can no longer regress in only one call site.
-        let mut app = wrap_governor_and_cors(
-            App::new()
-                .configure(configure_body_limits)
-                .app_data(app_state.clone()),
-            &rate_limiter,
-            apply_rate_limit,
-            &bind_for_cors,
-            port,
-        )
-        .wrap(build_security_headers())
-        // Immutable long-cache for hashed `/assets/*` (Docker / `serve -s`
-        // path, fronted by a proxy/CDN — same fix as the other factories).
-        .wrap(actix_web::middleware::from_fn(
-            crate::config::add_asset_cache_headers,
-        ))
-        .wrap(actix_web::middleware::from_fn(restrict_ingress))
-        .configure(configure_routes);
+        let mut app = network_app(&app_state, &rate_limiter, &bind_addr, port)
+            .wrap(actix_web::middleware::from_fn(restrict_ingress))
+            .configure(|cfg| configure_routes_with_frontend(cfg, static_dir.as_deref()));
 
         if require_password {
             app = app.app_data(RequireAccessPassword);
@@ -567,22 +506,18 @@ async fn run_with_static_options(
         if let Some(access) = &tailscale_for_factory {
             app = app.app_data(access.clone());
         }
-        if let Some(static_path) = &static_dir {
-            info!("Serving static files from: {:?}", static_path);
-            app = app.service(frontend_files(static_path));
-        }
-
         app
     };
 
-    let server = build_h1_server(app_factory, listeners, workers, rustls_cfg.clone())
-        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    let server = build_h1_server(
+        app_factory,
+        listeners,
+        workers,
+        rustls_cfg.clone(),
+        Some(app_state_for_shutdown.proactive_shutdown.clone()),
+    )
+    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
 
-    let scheme = if rustls_cfg.is_some() {
-        "https"
-    } else {
-        "http"
-    };
     log_running_server(scheme, bind, port, &addresses);
     let native_channel = if native_scope {
         Some(
@@ -598,17 +533,16 @@ async fn run_with_static_options(
         .map(|access| TailscaleAccess::reconcile(access.clone(), app_state_for_shutdown.clone()));
     crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
     let mut committed_update = None;
-    let result = match (shutdown, on_listening) {
-        (Some(shutdown), _) => {
+    let result = match mode {
+        ServeMode::Managed { shutdown, .. } => {
             shutdown
-                .run(
-                    server,
-                    Some(app_state_for_shutdown.clone()),
-                    &mut committed_update,
-                )
+                .run(server, &app_state_for_shutdown, &mut committed_update)
                 .await
         }
-        (None, Some(notify)) => {
+        ServeMode::Standalone {
+            on_listening: Some(notify),
+            ..
+        } => {
             let mut server = server;
             // The first poll starts the Actix workers and accept loop. An
             // immediate startup error wins over the readiness notification.
@@ -621,9 +555,9 @@ async fn run_with_static_options(
                 },
             }
         }
-        (None, None) => server.await,
+        _ => server.await,
     };
-    app_state_for_shutdown.personal_followups.stop();
+    app_state_for_shutdown.proactive_shutdown.cancel();
     if let Some(reconcile) = reconcile {
         reconcile.abort();
         let _ = reconcile.await;
@@ -635,18 +569,12 @@ async fn run_with_static_options(
         channel.shutdown().await;
     }
 
-    // Gracefully stop AppState-owned background tasks (the #47 MCP-proxy reconnect
-    // supervisor + MCP servers) once the server stops, instead of leaking them
-    // until process exit. Runs on both the clean and error exit paths. #119.
     // A committed managed handoff has already drained the exact Child owner.
     app_state_for_shutdown
         .finish_shutdown(committed_update.is_some())
         .await;
 
-    if let Err(e) = result {
-        error!("Server error: {}", e);
-        return Err(format!("Server error: {e}"));
-    }
+    result.map_err(server_error)?;
     #[cfg(target_os = "macos")]
     app_state_for_shutdown.browser.ensure_native_shutdown()?;
     if let Some(committed) = committed_update {
@@ -670,6 +598,35 @@ mod tests {
             run_with_native_scope_confirmation(absent.clone(), 0, "0.0.0.0", None, None).await;
         assert!(result.is_err());
         assert!(!absent.exists());
+    }
+
+    #[actix_web::test]
+    async fn standalone_reports_bound_ports_and_propagates_readiness_failure() {
+        let home = tempdir().unwrap();
+        let frontend = tempdir().unwrap();
+        let server = run_with_startup_access_password(
+            home.path().to_owned(),
+            0,
+            "127.0.0.1",
+            Some(frontend.path().to_owned()),
+            None,
+            StartupPassword::Initialize {
+                required: false,
+                read_initial_password: Box::new(|| panic!("loopback must not prompt")),
+            },
+            Some(Box::new(|scheme, addresses| {
+                assert_eq!(scheme, "http");
+                assert!(addresses.iter().any(SocketAddr::is_ipv4));
+                assert!(addresses
+                    .iter()
+                    .all(|addr| addr.ip().is_loopback() && addr.port() != 0));
+                Err(std::io::Error::other("readiness failed"))
+            })),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), server)
+            .await
+            .expect("the notification error must stop the server");
+        assert_eq!(result.unwrap_err(), "Server error: readiness failed");
     }
 
     #[test]
@@ -727,8 +684,7 @@ mod tests {
                 .wrap(actix_web::middleware::from_fn(
                     crate::config::add_asset_cache_headers,
                 ))
-                .configure(crate::routes::configure_routes)
-                .service(frontend_files(static_dir.path())),
+                .configure(|cfg| configure_routes_with_frontend(cfg, Some(static_dir.path()))),
         )
         .await;
         let uri = "/assets/app-abcdef.js";
@@ -818,20 +774,7 @@ mod tests {
         }
     }
 
-    /// #512: every prior route/allow-list test (`routes::tests`,
-    /// `is_api_path_covers_every_registered_version_prefix` above) exercises
-    /// `configure_routes`/`is_api_path` in isolation — never together, and
-    /// never with the `actix_files::Files` SPA-fallback service actually
-    /// mounted the way the real `run`/`run_with_bind_and_static_tls` server
-    /// factories mount it. That gap matters: `Files::new("/", ..)` is
-    /// registered LAST (after `.configure(configure_routes)`), and its
-    /// `default_handler` is the ONLY thing standing between an unmatched path
-    /// and the SPA `index.html`. A route-table assertion can't see that
-    /// interaction; only a real `test::call_service` against the exact same
-    /// composed `App` can. This test builds that composition (routes +
-    /// Files-with-`is_api_path`-gated-fallback, using the shared service in
-    /// `run_with_tls`/`run_with_bind_and_static_tls` above) and drives every
-    /// native-API prefix plus the SPA fallback through it end-to-end.
+    /// Use the production registration order so a catch-all cannot hide API routes.
     #[actix_web::test]
     async fn full_app_assembly_forwards_every_api_prefix_and_still_serves_spa_fallback() {
         use actix_web::http::StatusCode;
@@ -843,8 +786,7 @@ mod tests {
 
         let app = test::init_service(
             App::new()
-                .configure(crate::routes::configure_routes)
-                .service(frontend_files(static_dir.path())),
+                .configure(|cfg| configure_routes_with_frontend(cfg, Some(static_dir.path()))),
         )
         .await;
 

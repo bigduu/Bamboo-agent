@@ -20,6 +20,7 @@ mod output_limit_split;
 mod pipeline;
 mod session_model;
 mod startup;
+mod team_check;
 
 #[cfg(test)]
 mod acceptance_tests;

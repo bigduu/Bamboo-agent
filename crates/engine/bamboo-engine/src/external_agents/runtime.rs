@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use crate::runtime::execution::spawn::{ChildPreparationError, NativeTaskStartup};
+use crate::runtime::execution::spawn::{
+    ChildPreparationError, ChildStartupWait, NativeTaskStartup,
+};
 use crate::runtime::execution::{ExternalChildRunner, SessionInboxRuntimeBinding, SpawnJob};
 use async_trait::async_trait;
 use bamboo_a2a::A2AJsonRpcClient;
@@ -245,11 +247,23 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         cancel: CancellationToken,
     ) -> Result<Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>, ChildPreparationError>
     {
+        self.prepare_child_startup(session, run_id, cancel, &mut ChildStartupWait::default())
+            .await
+    }
+
+    async fn prepare_child_startup(
+        &self,
+        session: &bamboo_agent_core::Session,
+        run_id: &str,
+        cancel: CancellationToken,
+        wait: &mut ChildStartupWait<'_>,
+    ) -> Result<Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>, ChildPreparationError>
+    {
         self.check_observer_route(session).await?;
         for runner in &self.runners {
             if runner.should_handle(session).await {
                 return runner
-                    .try_prepare_child_execution(session, run_id, cancel)
+                    .prepare_child_startup(session, run_id, cancel, wait)
                     .await;
             }
         }

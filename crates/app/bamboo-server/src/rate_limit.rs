@@ -374,10 +374,6 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    /// A trivial always-succeeds key extractor keyed on a fixed IP, used to
-    /// unit-test the burst/refill behavior of [`RateLimitMiddleware`]
-    /// directly (independent of `config::ClientIpKeyExtractor`, which has
-    /// its own dedicated tests in `config.rs`).
     #[derive(Clone)]
     struct FixedKeyExtractor(IpAddr);
 

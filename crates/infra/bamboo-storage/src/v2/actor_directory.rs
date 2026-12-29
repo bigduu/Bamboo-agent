@@ -1320,7 +1320,7 @@ impl SessionStoreV2 {
                 bamboo_domain::SessionKind::Root,
                 id,
                 pair.main.clone_without_transcript(),
-                None,
+                super::StrictRuntimeSource::Disk { control_main: None },
             )
         })
         .await

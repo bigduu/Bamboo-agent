@@ -33,10 +33,63 @@ pub(crate) struct Request {
 
 pub(in crate::app_state::ticket_application) enum Initiator<'a> {
     Manager(&'a SessionCallerReference, u64),
+    Goal(
+        &'a SessionCallerReference,
+        u64,
+        &'a goal_dispatch::Selection<'a>,
+    ),
     Owner(&'a Target, &'a Selection),
 }
 
 impl Initiator<'_> {
+    fn validate_now(&self) -> Result<()> {
+        if let Self::Goal(_, _, selected) = self {
+            if !selected.fence.valid() {
+                return Err(Error::RevisionConflict);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::app_state::ticket_application) fn validate_commit(
+        &self,
+        app: &TicketApplication,
+    ) -> Result<()> {
+        if let Self::Goal(_, _, selected) = self {
+            selected.fence.validate_commit(app)?;
+        }
+        Ok(())
+    }
+
+    /// Only automatic starts retain the existing Project admission fence.
+    /// Use it for the synchronous Ticket transaction, never across enqueue.
+    pub(in crate::app_state::ticket_application) fn retain_for_start(
+        &self,
+        app: &TicketApplication,
+        project: &ProjectManifest,
+    ) -> Result<Option<bamboo_projects::ProjectManagerAdmissionLease>> {
+        if !matches!(self, Self::Goal(..)) {
+            return Ok(None);
+        }
+        let lease = app
+            .project_work_host()?
+            .creator
+            .projects
+            .retain_for_manager_admission(&project.id)
+            .map_err(|_| Error::RevisionConflict)?;
+        let current = &lease.manifest;
+        if current.revision != project.revision
+            || current.status != bamboo_domain::ProjectStatus::Active
+            || current.project_manager != project.project_manager
+            || current.project_path != project.project_path
+            || current.created_at != project.created_at
+        {
+            return Err(Error::RevisionConflict);
+        }
+        self.validate_commit(app)?;
+        Ok(Some(lease))
+    }
+
     pub(in crate::app_state::ticket_application) async fn verify(
         &self,
         app: &TicketApplication,
@@ -44,6 +97,10 @@ impl Initiator<'_> {
     ) -> Result<()> {
         let current = match self {
             Self::Manager(caller, _) => app.verify_project_manager(caller).await?,
+            Self::Goal(caller, _, selected) => {
+                selected.fence.verify(app, project).await?;
+                app.verify_project_manager(caller).await?
+            }
             Self::Owner(..) => {
                 active_project(&app.project_work_host()?.creator.projects, &project.id)?
             }
@@ -54,6 +111,12 @@ impl Initiator<'_> {
         Ok(())
     }
     pub(super) fn validate_workspace(&self, workspace: &ExecutionWorkspace) -> Result<()> {
+        self.validate_now()?;
+        if let Self::Goal(_, _, selected) = self {
+            if &selected.workspace != workspace {
+                return Err(Error::RevisionConflict);
+            }
+        }
         if let Self::Owner(_, selection) = self {
             if selection.worktree != workspace.worktree
                 || selection.head != workspace.base_commit
@@ -73,6 +136,13 @@ impl Initiator<'_> {
         let replay = bamboo_orchestration::dispatch::published(board, key, &ticket.id)?.is_some();
         match self {
             Self::Owner(target, _) => target.validate(board, ticket, replay),
+            Self::Goal(_, revision, selection) => {
+                if replay || *revision != ticket.record_revision {
+                    return Err(Error::RevisionConflict);
+                }
+                selection.validate(board, ticket)?;
+                ensure_startable(board, ticket)
+            }
             Self::Manager(_, revision) if !replay => {
                 if *revision != ticket.record_revision {
                     return Err(Error::RevisionConflict);
