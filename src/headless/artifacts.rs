@@ -174,6 +174,11 @@ impl RunArtifacts {
         Ok(artifacts)
     }
 
+    /// Attribute preflight failures to the resolved session without recording a turn.
+    pub(super) fn bind_session(&mut self, session_id: &str) {
+        self.report.session_id = Some(session_id.to_owned());
+    }
+
     pub(super) fn admit_prompt(
         &mut self,
         session: &Session,
@@ -183,7 +188,6 @@ impl RunArtifacts {
         configured_permission_mode: Option<PermissionMode>,
         originals: Option<&super::originals::Snapshot>,
     ) -> io::Result<()> {
-        self.report.session_id = Some(session.id.clone());
         self.first_message_id = Some(message_id);
         self.previous_diagnostic = session.last_run_diagnostic().map(|d| d.diagnostic_id());
         self.configured_permission_mode = configured_permission_mode;
