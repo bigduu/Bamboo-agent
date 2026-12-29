@@ -2084,6 +2084,7 @@ mod tests {
     use crate::proto::{BrokerFrame, ClientFrame};
     use crate::server::BrokerServer;
     use bamboo_subagent::{AskBody, AskMode};
+    use chrono::Utc;
     use futures_util::{SinkExt, StreamExt};
     use std::time::Duration;
     use tokio::net::TcpListener;
@@ -2548,7 +2549,6 @@ mod tests {
     #[tokio::test]
     async fn queued_fenced_run_fails_worker_admission_after_slot_wait_and_replacement() {
         use crate::core::AuthenticatedHost;
-        use chrono::Utc;
 
         let dir = tempfile::tempdir().unwrap();
         let core = Arc::new(BrokerCore::new(dir.path()));
