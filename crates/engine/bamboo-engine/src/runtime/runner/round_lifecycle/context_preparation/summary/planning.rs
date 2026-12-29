@@ -147,7 +147,7 @@ impl Pass<'_> {
                 if user_command {
                     return Err(AgentError::Budget(reason.to_string()));
                 }
-                return Ok(false);
+                Ok(false)
             }
 
             CompressionPlanError::ProtectedContentExceedsTarget { .. }

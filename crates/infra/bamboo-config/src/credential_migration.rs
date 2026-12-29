@@ -4638,23 +4638,25 @@ fn persist_exact_credential_transaction_inner(
             Ok(LiveClusterTransaction::Committed(live)) => live,
             Err(error) => return recovery_failure(None, &error),
         };
-        let recovery = (|| {
-            #[cfg(any(test, feature = "test-utils"))]
-            if take_cluster_exact_commit_test_fault(
-                data_dir,
-                ClusterExactCommitTestFault::AfterManifestRecoveryFailure,
-            ) {
-                return Err(ConfigStoreError::Validation(
-                    "injected cluster exact transaction recovery failure".to_string(),
-                ));
-            }
+        #[cfg(any(test, feature = "test-utils"))]
+        let fail_recovery = take_cluster_exact_commit_test_fault(
+            data_dir,
+            ClusterExactCommitTestFault::AfterManifestRecoveryFailure,
+        );
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let fail_recovery = false;
+        let recovery = if fail_recovery {
+            Err(ConfigStoreError::Validation(
+                "injected cluster exact transaction recovery failure".to_string(),
+            ))
+        } else {
             recover_committed_with_cluster_tracker(
                 data_dir,
                 cluster_install_tracker.as_ref(),
                 #[cfg(test)]
                 None,
             )
-        })();
+        };
         if cluster_install_tracker
             .as_ref()
             .is_some_and(|tracker| tracker.outcome() != ClusterInstallOutcome::CommitIntent)

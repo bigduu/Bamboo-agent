@@ -16,7 +16,7 @@ impl Pass<'_> {
         plan.active_usage_after_percent =
             bamboo_compression::context_window_usage_percent(projected_tokens, compression_window);
         plan.projection = Some(bamboo_domain::CompressionProjection {
-            before: before,
+            before,
             after: projected_tokens,
         });
         plan.context_pressure_after = budget.context_pressure(projected_tokens);
