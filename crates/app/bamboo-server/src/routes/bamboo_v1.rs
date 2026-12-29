@@ -323,28 +323,7 @@ fn skill_routes(cfg: &mut web::ServiceConfig) {
         "/bamboo/skills/local-install-target",
         web::get().to(skill::get_local_install_target),
     )
-    .route("/skills", web::get().to(skill::list_skills))
-    .route(
-        "/skills/reuse-drafts/candidates",
-        web::get().to(skill::list_reuse_draft_candidates),
-    )
-    .route(
-        "/skills/reuse-drafts/candidates/{id}",
-        web::get().to(skill::get_reuse_draft_candidate_preview),
-    )
-    .route(
-        "/skills/available-tools",
-        web::get().to(skill::get_available_tools),
-    )
-    .route(
-        "/skills/filtered-tools",
-        web::get().to(skill::get_filtered_tools),
-    )
-    .route(
-        "/skills/available-workflows",
-        web::get().to(skill::get_available_workflows),
-    )
-    .route("/skills/{id}", web::get().to(skill::get_skill));
+    .configure(skill::config);
 }
 
 fn provider_routes(cfg: &mut web::ServiceConfig) {
