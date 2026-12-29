@@ -66,7 +66,7 @@ pub(super) async fn track_task_progress(
     progress::track_task_progress(task_context, event_tx, session, tool_call, result, round).await;
 }
 
-pub(super) async fn maybe_handle_taskwrite(
+pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     tool_call: &ToolCall,
     result: &ToolResult,
     session: &mut Session,

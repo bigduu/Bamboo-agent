@@ -55,11 +55,14 @@ fn fixture(
 #[tokio::test]
 async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
     let _lock = isolate_prompt_safe_env_cache().await;
-    for (reported, prior, marker) in [
-        (false, false, "[Input ownership]"),
-        (true, false, "[Member findings]"),
-        (false, true, "[Input ownership]"),
-        (true, true, "[Member findings]"),
+    for (reported, prior, local_read, marker) in [
+        (false, false, false, "[Input ownership]"),
+        (true, false, false, "[Member findings]"),
+        (false, true, false, "[Input ownership]"),
+        (true, true, false, "[Member findings]"),
+        (false, false, true, "[Input ownership]"),
+        (true, false, true, "[Member findings]"),
+        (true, true, true, "[Member findings]"),
     ] {
         let (mut root, config, tools) = fixture(reported);
         if prior {
@@ -76,6 +79,23 @@ async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
                 "actor_id":actor, "observed_status":"queued", "delivery_message_id":"private-id"
             })
             .to_string();
+        }
+        if local_read {
+            root.messages[1]
+                .tool_calls
+                .as_mut()
+                .unwrap()
+                .push(ToolCall {
+                    id: "local".into(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: "Read".into(),
+                        arguments: json!({"file_path":"/private-entry.py"}).to_string(),
+                    },
+                });
+            let mut read = Message::tool_result("local", "from private-dependency import value");
+            read.metadata = Some(json!({"tool_name":"Read","success":true}));
+            root.messages.insert(3, read);
         }
         let prepared = browser_history_prepared(&root);
         let llm = mock_llm(vec![LLMChunk::Done]);
@@ -118,6 +138,10 @@ async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
         assert!(!note.content.contains("private-"));
         assert!(!note.content.contains("prior/"));
         assert!(note.content.contains("required checks"));
+        assert_eq!(
+            note.content.contains("Never guess paths"),
+            reported && local_read
+        );
     }
 }
 
@@ -163,7 +187,31 @@ fn simultaneous_local_read_then_wait_resume_preserves_only_current_ownership() {
     root.session_inbox_admission_mut()
         .record(serde_json::from_value(id).unwrap(), 2);
     root.add_message(report);
-    assert!(hint(&root).unwrap().starts_with("[Member findings]"));
+    let advice = hint(&root).unwrap();
+    assert!(advice.starts_with("[Member findings]"));
+    assert!(advice.contains("unverified"));
+    assert!(advice.contains("authorized path"));
+    assert!(advice.contains("your own Read results"));
+    assert!(advice.contains("Never guess paths"));
+    assert!(
+        super::super::handoff::advice(&root, &config, &browser_history_prepared(&root), &[])
+            .is_none()
+    );
+    let mut next = root.clone();
+    let input = SessionMessageEnvelope::user_input(&next.id, "New request");
+    next.add_message(input.to_provider_message().unwrap());
+    next.session_inbox_admission_mut().record(input.id, 3);
+    assert!(hint(&next).is_none());
+
+    // A failed local Read is not evidence of a path. Keep the ordinary
+    // report reminder. An unpaired tool result suppresses the reminder.
+    root.messages[3].tool_success = Some(false);
+    assert!(!hint(&root).unwrap().contains("Never guess paths"));
+    root.messages[3].tool_success = Some(true);
+    root.messages[3].metadata.as_mut().unwrap()["success"] = false.into();
+    assert!(!hint(&root).unwrap().contains("Never guess paths"));
+    root.messages[3].tool_call_id = None;
+    assert!(hint(&root).is_none());
 }
 
 #[test]
