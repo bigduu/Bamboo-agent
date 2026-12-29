@@ -5504,7 +5504,7 @@ async fn run_pipeline_inner(
                 if matches!(split_request.as_ref(), Some((SplitStage::Plan, _)))
                     && llm_output.can_resume_truncated_messages
                 {
-                    // The model has already spent its single planning request.
+                    // A truncated plan cannot be corrected as a complete response.
                     // Try one bounded action using the existing checkpoint.
                     split_recovery
                         .as_mut()
@@ -5537,11 +5537,7 @@ async fn run_pipeline_inner(
                         .or_else(|| output_limit_recovery.filter(|attempt| reasoning_only && attempt.is_convergence()))
                         .filter(|candidate| candidate.allows_task_split());
                     if let Some(candidate) = split_candidate {
-                        if remaining_tokens.is_none_or(|remaining| {
-                            candidate.output_limit().is_some_and(|output| {
-                                previous_prompt_tokens.saturating_add(output).saturating_mul(2) <= remaining
-                            })
-                        })
+                        if super::output_limit_split::has_plan_budget(candidate, previous_prompt_tokens, remaining_tokens)
                             && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
                             && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
                         {
@@ -5621,7 +5617,14 @@ async fn run_pipeline_inner(
                 }
 
                 if *stage == SplitStage::Plan {
-                    if let Err(error) = split.accept_plan(&stream_output.content) {
+                    let remaining = recovery_token_limit.map(|limit| {
+                        let mut spent = state.runtime_state.round.clone();
+                        round_activity.apply_to_round(&mut spent);
+                        limit.saturating_sub(run_tokens_used(&spent))
+                    });
+                    let can_correct = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
+                        && super::output_limit_split::has_plan_budget(split.retry, split.prompt_floor, remaining);
+                    if let Err(error) = split.accept_plan(&stream_output.content, can_correct) {
                         terminal_error = Some(error);
                         break;
                     }

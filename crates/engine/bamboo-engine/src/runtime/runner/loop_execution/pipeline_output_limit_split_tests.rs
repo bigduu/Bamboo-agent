@@ -1169,9 +1169,108 @@ async fn pipeline_output_limit_split_stops_at_token_and_round_limits() {
 }
 
 #[tokio::test]
-async fn pipeline_output_limit_split_rejects_unbounded_or_failed_plans() {
+async fn pipeline_output_limit_split_corrects_a_private_plan_within_five_requests() {
+    let rejected = r#"[{"step":"private rejected text"}]"#;
+    let corrected = json!(["x".repeat(320), "Check the fixture"]).to_string();
+    let run = run_compatible(
+        vec![
+            limit(),
+            text(rejected),
+            text(&corrected),
+            text("CHECKPOINT: Read the fixture."),
+            text("CHECKPOINT: Verified."),
+            text("Final report."),
+        ],
+        Default::default(),
+    )
+    .await;
+    assert!(run.result.unwrap());
+    assert_eq!(run.tools.call_count(), 0);
+    let correction = &run.requests[2];
+    let prompt = correction["messages"].to_string();
+    assert!(prompt.contains("step 1 must be a string"));
+    assert!(prompt.contains("at most 2 distinct steps"));
+    assert!(correction
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty));
+    assert!(run.requests[5]["messages"]
+        .to_string()
+        .contains("Bamboo runtime recovery report"));
+    assert_eq!(run.usage.total_completion_tokens, CAP + 35);
+    assert_eq!(run.usage.total_prompt_tokens, 31 * 6);
+    assert!(run
+        .requests
+        .iter()
+        .all(|body| !body.to_string().contains("private rejected text")));
+    assert!(run
+        .session
+        .messages
+        .iter()
+        .all(|message| !message.content.contains("private rejected text")));
+    assert!(!run.events.iter().any(|event| matches!(event, AgentEvent::Token {content} if content.contains("private rejected text"))));
+}
+
+#[tokio::test]
+async fn pipeline_output_limit_split_reports_the_second_failure_without_another_retry() {
+    let oversized = json!(["ok", "界".repeat(107)]).to_string();
+    for (plan, reason) in [
+        (oversized.as_str(), "step 2 is 321 bytes, limit 320"),
+        (r#"["a","b","c"]"#, "plan has 3 steps, limit 2"),
+        (r#"["a"," a "]"#, "step 2 duplicates"),
+        (r#"[" "]"#, "step 1 is empty"),
+        (r#"{"private":true}"#, "expected a JSON array of strings"),
+        (r#"[null]"#, "step 1 must be a string"),
+        ("[private", "invalid JSON at line"),
+        (&"x".repeat(1017), "plan is 1017 bytes, limit 1016"),
+    ] {
+        let run = run_compatible(
+            vec![limit(), text(r#"["one","two","three","four"]"#), text(plan)],
+            Default::default(),
+        )
+        .await;
+        assert!(run.requests[2]["messages"]
+            .to_string()
+            .contains("plan has 4 steps, limit 3"));
+        let error = run.result.unwrap_err();
+        assert!(matches!(error, AgentError::LLMNonRetryable(_)));
+        let diagnostic = error.to_string();
+        assert!(
+            diagnostic.contains("plan was invalid") && diagnostic.contains(reason),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("private"));
+        assert_eq!(run.tools.call_count(), 0);
+        assert_eq!(run.session.messages.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn pipeline_output_limit_split_correction_needs_budget_for_a_report() {
+    for budget in [
+        bamboo_config::RunBudgetConfig {
+            max_rounds: Some(3),
+            ..Default::default()
+        },
+        bamboo_config::RunBudgetConfig {
+            max_total_tokens: Some(3 * (CAP + 31)),
+            ..Default::default()
+        },
+    ] {
+        let run = run_compatible(vec![limit(), text("not JSON")], budget).await;
+        assert!(run
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("invalid JSON at line"));
+        assert_eq!(run.usage.total_completion_tokens, CAP + 7);
+        assert_eq!(run.tools.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn pipeline_output_limit_split_never_corrects_tools_or_provider_failures() {
     for (reply, reason) in [
-        (text(r#"["one","two","three","four"]"#), "plan was invalid"),
         (
             tool("plan_must_not_execute", 8),
             "tool outside the current step",

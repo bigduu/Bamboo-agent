@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use bamboo_agent_core::{AgentError, Message, Role};
 use bamboo_domain::capability_loading::resolve_tool_reference_name;
@@ -56,8 +56,56 @@ pub(super) enum Stage {
     Report,
 }
 
+// Keep private model output out of diagnostics and subsequent requests.
+// Measure the complete response before decoding and each trimmed step in UTF-8.
+fn parse_plan(text: &str, step_limit: usize) -> Result<VecDeque<String>, String> {
+    const MAX_PLAN_BYTES: usize = MAX_STEPS * (MAX_STEP_BYTES + 8) + 32;
+    if text.len() > MAX_PLAN_BYTES {
+        return Err(format!(
+            "plan is {} bytes, limit {MAX_PLAN_BYTES}",
+            text.len()
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
+        format!(
+            "invalid JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    let items = value.as_array().ok_or("expected a JSON array of strings")?;
+    if items.len() > step_limit {
+        return Err(format!(
+            "plan has {} steps, limit {step_limit}",
+            items.len()
+        ));
+    }
+    let mut steps = VecDeque::new();
+    for (index, item) in items.iter().enumerate() {
+        let number = index + 1;
+        let step = item
+            .as_str()
+            .ok_or_else(|| format!("step {number} must be a string"))?
+            .trim();
+        if step.is_empty() {
+            return Err(format!("step {number} is empty"));
+        }
+        if step.len() > MAX_STEP_BYTES {
+            return Err(format!(
+                "step {number} is {} bytes, limit {MAX_STEP_BYTES}",
+                step.len()
+            ));
+        }
+        if steps.iter().any(|prior| prior == step) {
+            return Err(format!("step {number} duplicates an earlier step"));
+        }
+        steps.push_back(step.to_owned());
+    }
+    Ok(steps)
+}
+
 enum Phase {
-    Plan,
+    Plan { correction: Option<String> },
     Work(VecDeque<String>),
     Report,
     Finished,
@@ -71,14 +119,33 @@ pub(super) struct SplitRecovery {
     requests: usize,
 }
 
+// Both the first plan and a correction need room for a reply afterwards.
+pub(super) fn has_plan_budget(
+    retry: OutputLimitRecovery,
+    prompt: u64,
+    remaining: Option<u64>,
+) -> bool {
+    remaining.is_none_or(|tokens| {
+        retry
+            .output_limit()
+            .is_some_and(|output| prompt.saturating_add(output).saturating_mul(2) <= tokens)
+    })
+}
+
 impl SplitRecovery {
     pub fn new(retry: OutputLimitRecovery, prompt_floor: u64) -> Self {
         Self {
             retry,
             prompt_floor,
-            phase: Phase::Plan,
+            phase: Phase::Plan { correction: None },
             requests: 0,
         }
+    }
+
+    // The current plan request is already charged. Reserve the final report
+    // before offering a step count, including on the single correction turn.
+    fn step_limit(&self) -> usize {
+        MAX_STEPS.min(MAX_REQUESTS.saturating_sub(self.requests + 1))
     }
 
     pub fn next_request(&mut self) -> Result<(Stage, String), AgentError> {
@@ -95,17 +162,21 @@ impl SplitRecovery {
         }
         self.requests += 1;
         let request = match &self.phase {
-            Phase::Plan => (
-                Stage::Plan,
-                format!(
+            Phase::Plan { correction } => {
+                let limit = self.step_limit();
+                let mut prompt = format!(
                     "Bamboo runtime recovery plan. Use the original request, current task list, \
                      and confirmed tool results above. Split the unfinished work into at most \
-                     {MAX_STEPS} distinct steps in dependency order. Each step must fit one \
+                     {limit} distinct steps in dependency order. Each step must fit one \
                      tool call or a short answer, and be at most {MAX_STEP_BYTES} UTF-8 bytes. \
-                     Return only a JSON array of step descriptions. Return [] if there is no \
+                     Return only a JSON array of strings. Return [] if there is no \
                      useful step left to perform. This request is for planning only.",
-                ),
-            ),
+                );
+                if let Some(reason) = correction {
+                    prompt.push_str(&format!(" Correct the previous format error: {reason}."));
+                }
+                (Stage::Plan, prompt)
+            }
             Phase::Work(steps) => (
                 Stage::Work,
                 format!(
@@ -131,36 +202,30 @@ impl SplitRecovery {
         Ok(request)
     }
 
-    pub fn accept_plan(&mut self, text: &str) -> Result<(), AgentError> {
-        let invalid =
-            || AgentError::LLMNonRetryable("output-limit recovery plan was invalid".into());
-        if text.len() > MAX_STEPS * (MAX_STEP_BYTES + 8) + 32 {
-            return Err(invalid());
-        }
-        let plan: Vec<String> = serde_json::from_str(text).map_err(|_| invalid())?;
-        let mut seen = HashSet::new();
-        if plan.len() > MAX_STEPS
-            || plan.iter().any(|step| {
-                let step = step.trim();
-                step.is_empty() || step.len() > MAX_STEP_BYTES || !seen.insert(step)
-            })
-        {
-            return Err(invalid());
-        }
-        self.phase = if plan.is_empty() {
-            Phase::Report
-        } else {
-            Phase::Work(
-                plan.into_iter()
-                    .map(|step| step.trim().to_owned())
-                    .collect(),
-            )
+    pub fn accept_plan(&mut self, text: &str, can_correct: bool) -> Result<(), AgentError> {
+        self.phase = match parse_plan(text, self.step_limit()) {
+            Ok(steps) if steps.is_empty() => Phase::Report,
+            Ok(steps) => Phase::Work(steps),
+            Err(reason)
+                if can_correct && matches!(self.phase, Phase::Plan { correction: None }) =>
+            {
+                // Return through the normal round, cancellation and token gates.
+                tracing::warn!(%reason, "Requesting one output-limit plan correction");
+                Phase::Plan {
+                    correction: Some(reason),
+                }
+            }
+            Err(reason) => {
+                return Err(AgentError::LLMNonRetryable(format!(
+                    "output-limit recovery plan was invalid: {reason}"
+                )))
+            }
         };
         Ok(())
     }
 
     pub fn continue_after_truncated_plan(&mut self) {
-        debug_assert!(matches!(self.phase, Phase::Plan));
+        debug_assert!(matches!(self.phase, Phase::Plan { .. }));
         self.phase = Phase::Work(VecDeque::from([
             "Complete the next useful unfinished action. If all work is done, confirm it from the evidence."
                 .into(),
