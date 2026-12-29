@@ -50,7 +50,7 @@ pub(super) struct AttemptObservation {
     deadline: Option<Instant>,
 }
 
-fn millis(duration: Duration) -> u64 {
+pub(super) fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 

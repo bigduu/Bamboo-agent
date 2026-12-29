@@ -354,7 +354,13 @@ pub(super) fn claim_physical_request() -> Result<(), LLMError> {
             .map_err(|_| LLMError::RequestFailed("Work token reservation permits one physical model send; a new Host reservation is required".into()))
     }).unwrap_or(Ok(()))?;
     if STREAM_RETRY.try_with(|_| ()).is_ok() {
-        retry_started();
+        // offer_stream_retry only permits an immediate replacement after
+        // the first HTTP attempt returned successful headers.
+        super::RetryStart {
+            attempt: 2,
+            delay: Duration::ZERO,
+        }
+        .record();
     }
     Ok(())
 }

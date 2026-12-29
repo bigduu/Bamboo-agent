@@ -97,7 +97,7 @@ impl RemainingInitialRequestAttempt {
         if let Ok(observer) = INITIAL_HTTP_RETRY_OBSERVER.try_with(Arc::clone) {
             observer.before_attempt().await;
         }
-        let response = send_managed_attempt(self.deadline, self.attempt_timeout, false, build)
+        let response = send_managed_attempt(self.deadline, self.attempt_timeout, None, build)
             .await
             .result?;
         check_work_text_response(response).map(Some)
@@ -184,11 +184,29 @@ fn check_work_text_response(response: Response) -> Result<Response, LLMError> {
     Ok(response)
 }
 
+// Carry the scheduled delay across the wait. Report it only when the retry
+// actually starts, since cancellation or the deadline may prevent a send.
+struct RetryStart {
+    attempt: u32,
+    delay: Duration,
+}
+
+impl RetryStart {
+    fn record(self) {
+        scope::retry_started();
+        tracing::info!(
+            attempt = self.attempt,
+            retry_delay_ms = diagnostics::millis(self.delay),
+            "LLM HTTP retry started"
+        );
+    }
+}
+
 // The timeout owns only the headers future, never the successful SSE body.
 async fn send_managed_attempt(
     deadline: Option<Instant>,
     attempt_timeout: Duration,
-    retry: bool,
+    retry: Option<RetryStart>,
     build: impl FnOnce() -> RequestBuilder,
 ) -> RetryAttempt<Result<Response, LLMError>> {
     let started = Instant::now();
@@ -198,8 +216,8 @@ async fn send_managed_attempt(
             "initial upstream request time budget exhausted".into(),
         )));
     }
-    if retry {
-        scope::retry_started();
+    if let Some(retry) = retry {
+        retry.record();
     }
     let attempt_deadline = deadline
         .map(|deadline| deadline.min(started + attempt_timeout))
@@ -254,8 +272,8 @@ where
         0,
         None,
         |retry| async move {
-            if retry {
-                scope::retry_started();
+            if let Some(retry) = retry {
+                retry.record();
             }
             let sent = match crate::http_client::build_provider_request(build()) {
                 Ok((client, request)) => client.execute(request).await,
@@ -332,7 +350,7 @@ async fn retry_initial_request<T, F, Fut, D>(
     on_decision: D,
 ) -> (T, u32)
 where
-    F: Fn(bool) -> Fut,
+    F: Fn(Option<RetryStart>) -> Fut,
     Fut: Future<Output = RetryAttempt<T>>,
     D: Fn(&mut RetryAttempt<T>, RetryDecision),
 {
@@ -350,7 +368,7 @@ where
         waiting: false,
     };
     let mut index: u32 = initial_index;
-    let mut after_backoff = false;
+    let mut after_backoff = None;
     loop {
         let mut outcome = if let Some(failure) = opening_failure.take() {
             // This attempt already consumed a send and returned its headers.
@@ -359,7 +377,7 @@ where
             if let Some(observer) = &observer {
                 observer.before_attempt().await;
             }
-            attempt(after_backoff).await
+            attempt(after_backoff.take()).await
         };
         let decision = outcome.decision(config, index, attempt_limit);
         // Anthropic records its own final stop after live continuation is
@@ -400,8 +418,11 @@ where
         } else {
             tokio::time::sleep(delay).await;
         }
-        after_backoff = true;
         index = index.saturating_add(1);
+        after_backoff = Some(RetryStart {
+            attempt: index.saturating_add(1),
+            delay,
+        });
     }
 }
 

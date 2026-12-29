@@ -765,3 +765,171 @@ async fn returned_client_error_keeps_first_attempt_info_evidence() {
     assert!(log.contains("response_returned"));
     assert!(log.contains(&budget.diagnostic_id.to_string()));
 }
+
+async fn retry_log(run: impl std::future::Future<Output = ()>) -> String {
+    let capture = InfoCapture::default();
+    let _listener = tracing::subscriber::set_default(capture.clone());
+    // Keep the local subscriber effective during concurrent callsite rebuilds.
+    let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    tracing::callsite::rebuild_interest_cache();
+    run.await;
+    capture.0.text()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn generic_retry_start_carries_the_attempt_and_delay() {
+    for managed in [true, false] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let observer = Arc::new(InitialHttpRetryObserver::default());
+        let client = reqwest::Client::new();
+        let cfg = config(3);
+        let build = || client.post(server.uri()).body("{}");
+        let log = retry_log(observe_initial_http_retries(observer.clone(), async {
+            let response = if managed {
+                send_provider_request(&cfg, "generic", build).await.unwrap()
+            } else {
+                send_with_retry(&cfg, "generic", build).await.unwrap()
+            };
+            assert_eq!(response.status(), 200);
+        }))
+        .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert_eq!(observer.retry_counts(), (2, false));
+        assert_eq!(log.matches("LLM HTTP retry started").count(), 2);
+        assert!(log.contains("attempt=2;retry_delay_ms="));
+        let delay = observer.last().unwrap().delay.as_millis();
+        assert!(
+            log.contains(&format!("attempt=3;retry_delay_ms={delay};")),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn header_timeout_reports_the_retry_that_reaches_the_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let log = retry_log(async {
+        let (response, _) = send_managed_request(
+            &config(2),
+            "generic",
+            InitialRequestLimits {
+                total_budget: Duration::from_secs(4),
+                attempt_timeout: Duration::from_millis(500),
+            },
+            || client.post(server.uri()),
+        )
+        .await;
+        assert_eq!(response.unwrap().status(), 200);
+    })
+    .await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(log.matches("LLM HTTP retry started").count(), 1);
+    assert!(log.contains("attempt=2;retry_delay_ms="), "{log}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_an_admitted_stream_replacement_reports_an_immediate_retry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let cfg = config(2);
+    let build = || client.post(server.uri()).body("{}");
+    let observer = Arc::new(InitialHttpRetryObserver::default());
+    let log = retry_log(observe_initial_http_retries(observer.clone(), async {
+        send_provider_request(&cfg, "generic", build).await.unwrap();
+        let permit = observer.check_stream_retry().unwrap();
+        permit
+            .scope(send_provider_request(&cfg, "generic", build))
+            .await
+            .unwrap();
+        assert!(permit
+            .scope(send_provider_request(&cfg, "generic", build))
+            .await
+            .is_err());
+    }))
+    .await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(log.matches("LLM HTTP retry started").count(), 1);
+    assert!(log.contains("attempt=2;retry_delay_ms=0"), "{log}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_retry_start_for_a_fallback_or_a_missed_deadline() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let build = || client.post(server.uri()).body("{}");
+    let log = retry_log(async {
+        let (_, fallback) =
+            send_provider_request_with_remaining_attempt(&config(2), "generic", build)
+                .await
+                .unwrap();
+        assert!(fallback.unwrap().send(build).await.unwrap().is_some());
+        let expired = send_managed_attempt(
+            Some(Instant::now()),
+            Duration::from_secs(1),
+            Some(RetryStart {
+                attempt: 2,
+                delay: Duration::from_millis(1),
+            }),
+            build,
+        )
+        .await;
+        assert!(expired.result.is_err());
+    })
+    .await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert!(!log.contains("LLM HTTP retry started"), "{log}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_during_backoff_does_not_report_a_retry_start() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "5"))
+        .mount(&server)
+        .await;
+    let observer = Arc::new(InitialHttpRetryObserver::default());
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let notify = waiting.clone();
+    observer.report_progress(move |_| notify.notify_one());
+    let log = retry_log(async {
+        let cfg = config(2);
+        let client = reqwest::Client::new();
+        tokio::select! {
+            _ = waiting.notified() => {}
+            _ = observe_initial_http_retries(observer.clone(),
+                send_provider_request(&cfg, "generic", || client.post(server.uri()))
+            ) => panic!("request finished before cancellation"),
+        }
+    })
+    .await;
+    assert_eq!(observer.retry_counts(), (0, false));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(!log.contains("LLM HTTP retry started"), "{log}");
+}
