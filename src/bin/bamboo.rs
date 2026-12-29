@@ -1200,6 +1200,12 @@ enum BrokerAgentCommands {
         #[arg(long, requires_all = ["workspace", "role"], conflicts_with_all = ["echo","spec_stdin","spec_file","mcp_proxy"])]
         scoped_worker: bool,
 
+        /// Internal owner-supervised pairing. The credential arrives over
+        /// stdin; losing the supervisor ends this worker's authority.
+        #[arg(long, hide = true, requires = "scoped_worker", conflicts_with = "token",
+            value_parser = ["plan", "default", "accept_edits", "bypass"])]
+        paired_mode: Option<String>,
+
         /// Print the non-secret worker capability document and exit before
         /// reading a provision spec or connecting to the broker.
         #[arg(long, hide = true)]
@@ -2222,6 +2228,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 mcp_proxy,
                 spec_stdin,
                 scoped_worker,
+                paired_mode,
                 print_capabilities,
                 spec_file,
                 tls_ca_cert,
@@ -2241,6 +2248,32 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 );
                 return;
             }
+            let paired_mode = paired_mode
+                .as_deref()
+                .and_then(bamboo_domain::PermissionMode::from_audit_str);
+            let token = if paired_mode.is_some() {
+                use std::io::{BufRead, Read};
+                let mut line = String::new();
+                if std::io::stdin()
+                    .lock()
+                    .take(66)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.len() != 65
+                    || !line.ends_with('\n')
+                    || !line[..64].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    eprintln!("paired worker bootstrap failed");
+                    exit_after_telemetry(telemetry, 1);
+                }
+                std::thread::spawn(|| {
+                    let _ = std::io::stdin().read(&mut [0u8]);
+                    std::process::exit(0);
+                });
+                Some(line.trim_end().to_string())
+            } else {
+                token
+            };
             let token = match token
                 .or_else(|| std::env::var("BAMBOO_BROKER_TOKEN").ok())
                 .filter(|t| !t.is_empty())
@@ -2253,8 +2286,8 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     exit_after_telemetry(telemetry, 1);
                 }
             };
-            let result =
-                bamboo_agent::broker_agent::run(bamboo_agent::broker_agent::BrokerAgentArgs {
+            let result = bamboo_agent::broker_agent::run_with_admission(
+                bamboo_agent::broker_agent::BrokerAgentArgs {
                     broker,
                     token,
                     id,
@@ -2267,8 +2300,10 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     scoped_worker,
                     spec_file,
                     tls_ca_cert,
-                })
-                .await;
+                },
+                paired_mode,
+            )
+            .await;
             if let Err(e) = result {
                 eprintln!("broker-agent failed: {e}");
                 exit_after_telemetry(telemetry, 1);

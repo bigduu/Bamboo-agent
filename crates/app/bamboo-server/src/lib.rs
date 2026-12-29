@@ -124,6 +124,7 @@ mod lifecycle_hooks;
 mod local_child_skills;
 pub mod logging;
 pub mod notify_sinks;
+mod pairing;
 mod permission_audit;
 pub mod plugin_installer;
 pub mod plugin_source;

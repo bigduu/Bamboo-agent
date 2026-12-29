@@ -36,6 +36,8 @@ Task-oriented, kept current with the shipped codebase.
 
 ## Remote sub-agents
 
+- [Pair a LAN worker and verify a Swarm run](swarm-pairing.md)
+
 - [Host Child execution](../crates/engine/bamboo-engine/src/external_agents/local_task.rs) and [Actor adapter](../crates/engine/bamboo-engine/src/external_agents/actor_adapter.rs)
 - [Worker provisioning](../crates/infra/bamboo-subagent/src/provision.rs) and [discovery](../crates/infra/bamboo-subagent/src/discovery.rs)
 - [Broker protocol](../crates/app/bamboo-broker/src/proto.rs) and [server](../crates/app/bamboo-broker/src/server.rs)

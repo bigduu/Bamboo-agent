@@ -367,6 +367,14 @@ fn provider_routes(cfg: &mut web::ServiceConfig) {
 
 fn cluster_routes(cfg: &mut web::ServiceConfig) {
     cfg.route(
+        "/bamboo/settings/pairing",
+        web::get().to(crate::pairing::status),
+    )
+    .route(
+        "/bamboo/settings/pairing/{action}",
+        web::post().to(crate::pairing::action),
+    )
+    .route(
         "/bamboo/settings/placement-decision",
         web::get().to(settings::pool_decision),
     )
