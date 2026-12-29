@@ -1462,7 +1462,9 @@ impl ChildExecutor for BambooRuntimeExecutor {
         steer: SteerInbox,
         cancel: CancellationToken,
     ) -> ChildOutcome {
-        self.run_activation(run, events, steer, cancel)
+        // Keep the activation future out of the async-trait poll frame on
+        // small debug stacks. The caller still owns cancellation and polling.
+        bamboo_domain::future::boxed_for_debug(|| self.run_activation(run, events, steer, cancel))
             .await
             .unwrap_or_else(ChildOutcome::error)
     }
@@ -1497,13 +1499,14 @@ impl BambooRuntimeExecutor {
             })
             .transpose()
             .map_err(|_| "invalid RunSpec reasoning_effort")?;
-        let mut session = self
-            .prepare_activation(
+        let mut session = bamboo_domain::future::boxed_for_debug(|| {
+            self.prepare_activation(
                 &run,
                 remote_workspace.as_ref().map(|v| v.path.as_str()),
                 reasoning_effort,
             )
-            .await?;
+        })
+        .await?;
 
         if self.initial_input_release_required {
             // The broker must see the durable posture before release controls.
@@ -1583,8 +1586,8 @@ impl BambooRuntimeExecutor {
             event_tx,
             cancel.clone(),
         );
-        let builder = self
-            .configure_request(
+        let builder = bamboo_domain::future::boxed_for_debug(|| {
+            self.configure_request(
                 builder,
                 &mut session,
                 &run,
@@ -1592,7 +1595,8 @@ impl BambooRuntimeExecutor {
                 reasoning_effort,
                 tree_host,
             )
-            .await?;
+        })
+        .await?;
         if initial_release_deadline.is_some_and(|deadline| chrono::Utc::now() >= deadline) {
             return Err("initial release expired before SDK admission".into());
         }

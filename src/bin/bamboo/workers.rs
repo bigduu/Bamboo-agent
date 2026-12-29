@@ -93,7 +93,9 @@ pub(super) async fn broker(command: BrokerCommands, telemetry: &mut TelemetryGua
     // switch the listener to `wss://`. `is_tls` only for the log line
     // below — the boolean itself never gates anything security-relevant.
     let is_tls = cert.is_some();
+    // Launchers read the bound address from the original CLI tracing target.
     tracing::info!(
+        target: "bamboo",
         %addr,
         root = %root.display(),
         tls = is_tls,
