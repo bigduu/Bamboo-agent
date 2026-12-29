@@ -134,7 +134,15 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
     );
     let check="grep -qx updated fixture.txt && git -c core.hooksPath=/dev/null -c user.name=Fixture -c user.email=test@example.invalid -c commit.gpgsign=false commit -m verified -- fixture.txt && git rev-parse HEAD";
     permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, check);
-    let forge = "echo https://forge.invalid/fixture/pull/1";
+    // Only the forge response is simulated. Git must publish the tested commit
+    // to a real disposable bare repository over the local file transport.
+    let remote = root.join("review.git");
+    native_work::git(&root, &["init", "--bare", remote.to_str().unwrap()]);
+    native_work::git(
+        checkout,
+        &["remote", "add", "fixture", remote.to_str().unwrap()],
+    );
+    let forge = "git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.file.allow=always push --quiet fixture HEAD:refs/heads/review && echo https://forge.invalid/fixture/pull/1";
     permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, forge);
     model_tool(
         request,
@@ -194,6 +202,10 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
         .messages
         .iter()
         .any(|m| m.content.contains("https://forge.invalid/fixture/pull/1")));
+    assert_eq!(
+        native_work::git(&remote, &["rev-parse", "refs/heads/review"]),
+        head
+    );
     let handoff = format!(
         "Verified fixture.txt using grep. Commit {head}. https://forge.invalid/fixture/pull/1"
     );
