@@ -538,11 +538,21 @@ struct ScopedPlacementRoute {
     ca_cert_file: PathBuf,
     parent: bamboo_subagent::AgentRef,
     worker_role: String,
+    cluster: Option<String>,
     pinned_mailbox: Option<String>,
     requirements: bamboo_config::OperatorPlacementRequirements,
 }
 
 impl ScopedPlacementRoute {
+    fn inventory(&self, config: &bamboo_config::Config) -> super::pool_decision::PoolInventory {
+        super::pool_decision::PoolInventory::from_config(
+            config,
+            &self.endpoint,
+            &self.worker_role,
+            self.cluster.as_deref(),
+        )
+    }
+
     async fn query(&self) -> Result<bamboo_broker::BrokerClient, AgentError> {
         let tls = bamboo_broker::client_config_trusting_cert(&self.ca_cert_file)
             .map_err(|_| remote_broker_unavailable())?;
@@ -621,6 +631,32 @@ fn remote_activation_finish(
     }
 }
 
+// A parent checkpoint can invalidate the ancestor witness while siblings
+// finish together. Only PrefixConflict proves this append did not publish.
+// Keep the identical message, Child prefix and live fence on every attempt.
+async fn retry_actor_reply_prefix_conflict<T, Check>(
+    mut checkpoint: impl FnMut() -> Check,
+) -> Result<T, bamboo_storage::ActorTranscriptAppendError>
+where
+    Check: std::future::Future<Output = Result<T, bamboo_storage::ActorTranscriptAppendError>>,
+{
+    for delay_ms in [10, 20, 40] {
+        let result = checkpoint().await;
+        if !matches!(
+            &result,
+            Err(bamboo_storage::ActorTranscriptAppendError::PrefixConflict)
+        ) {
+            return result;
+        }
+        tracing::debug!(
+            delay_ms,
+            "retrying unpublished Actor reply after prefix conflict"
+        );
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    checkpoint().await
+}
+
 /// Commit a remote reply through the current Actor fence before marking the
 /// activation terminal. The SDK's later status save may then carry exactly
 /// the canonical main transcript instead of trying an unfenced append.
@@ -631,18 +667,37 @@ async fn append_fenced_remote_reply(
     text: &str,
 ) -> Result<(), AgentError> {
     let message = bamboo_agent_core::Message::assistant(text, None);
-    let committed = actor_store
-        .append_actor_transcript(bamboo_storage::ActorTranscriptAppend {
-            fence: fence.clone(),
-            expected_created_at: session.created_at,
-            expected_conversation_generation: session.conversation_generation_observation(),
-            expected_messages: session.messages.clone(),
-            expected_provider_transcript: session.provider_transcript.clone(),
-            messages: vec![message],
-            native_groups: Vec::new(),
-        })
-        .await
-        .map_err(|error| AgentError::LLM(format!("remote actor reply commit failed: {error}")))?;
+    let request = bamboo_storage::ActorTranscriptAppend {
+        fence: fence.clone(),
+        expected_created_at: session.created_at,
+        expected_conversation_generation: session.conversation_generation_observation(),
+        expected_messages: session.messages.clone(),
+        expected_provider_transcript: session.provider_transcript.clone(),
+        messages: vec![message],
+        native_groups: Vec::new(),
+    };
+    let committed =
+        retry_actor_reply_prefix_conflict(|| actor_store.append_actor_transcript(request.clone()))
+            .await
+            .map_err(|error| {
+                use bamboo_storage::ActorTranscriptAppendError::*;
+                let code = match &error {
+                    Authority(_) => "authority",
+                    InvalidSource => "invalid_source",
+                    PrefixConflict => "prefix_conflict",
+                    ConversationChanged => "conversation_changed",
+                    UnsupportedPayload => "unsupported_payload",
+                    CounterOverflow => "counter_overflow",
+                    BeforePublication(_) => "before_publication",
+                    OutcomeUnconfirmed(_) => "outcome_unconfirmed",
+                };
+                tracing::warn!(
+                    stage = "remote_reply_commit",
+                    code,
+                    "remote Actor reply not confirmed"
+                );
+                AgentError::LLM(format!("remote actor reply commit failed: {error}"))
+            })?;
     session.messages = committed.messages;
     session.provider_transcript = committed.provider_transcript;
     session.updated_at = committed.updated_at;
@@ -2538,6 +2593,7 @@ impl ActorChildRunner {
                         role: peer.parent_role.clone(),
                     },
                     worker_role,
+                    cluster: None,
                     pinned_mailbox: Some(peer.worker_mailbox.clone()),
                     requirements: placement
                         .requirements
@@ -2577,6 +2633,7 @@ impl ActorChildRunner {
                 role: Some(parent.parent_role.clone()),
             },
             worker_role: placement.pool.clone(),
+            cluster: parent.cluster.clone(),
             pinned_mailbox: None,
             requirements: placement
                 .requirements
@@ -2594,12 +2651,15 @@ impl ActorChildRunner {
         cancel: &CancellationToken,
     ) -> Result<PendingPoolSlot, AgentError> {
         if let Some(config) = &self.live_provider_config {
-            let current = config.read().await;
-            attempt.paused = super::pool_decision::PausedWorkers::from_config(
-                &current,
-                &route.endpoint,
-                &route.worker_role,
-            );
+            let current = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                guard = config.read() => guard,
+            };
+            attempt.set_inventory(route.inventory(&current));
+        } else if route.cluster.is_some() {
+            // A startup snapshot cannot enforce a subsequent operator removal.
+            attempt.reject(bamboo_domain::PlacementBlocker::ClusterMembership);
+            return Err(remote_broker_unavailable());
         }
         let mut query = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
@@ -4138,14 +4198,9 @@ impl ExternalChildRunner for ActorChildRunner {
                         _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
                         guard = config.read() => guard,
                     };
-                    if super::pool_decision::PausedWorkers::from_config(
-                        &current,
-                        &lease.route.endpoint,
-                        &lease.route.worker_role,
-                    )
-                    .contains(&lease.host_ref, &lease.mailbox)
-                    {
-                        attempt.reject(bamboo_domain::PlacementBlocker::Paused);
+                    let inventory = lease.route.inventory(&current);
+                    if let Some(reason) = inventory.blocker(&lease.host_ref, &lease.mailbox) {
+                        attempt.reject(reason);
                         return Err(remote_broker_unavailable());
                     }
                     Some(current)
@@ -5304,24 +5359,10 @@ impl PlainActorActivation {
                 messages: vec![message.clone()],
                 native_groups: Vec::new(),
             };
-            let mut retries = 0;
-            *session = loop {
-                let result = self.store.append_actor_transcript(request.clone()).await;
-                if matches!(
-                    &result,
-                    Err(bamboo_storage::ActorTranscriptAppendError::PrefixConflict)
-                ) && retries < 3
-                {
-                    // Parent writes may change the ancestor witness before
-                    // publication. Retry this exact reply and Child prefix;
-                    // never reload/adopt a different transcript or replay an
-                    // unconfirmed write. Storage rechecks the same live fence.
-                    tokio::time::sleep(Duration::from_millis(10 << retries)).await;
-                    retries += 1;
-                    continue;
-                }
-                break result;
-            }
+            *session = retry_actor_reply_prefix_conflict(|| {
+                self.store.append_actor_transcript(request.clone())
+            })
+            .await
             .map_err(|error| {
                 tracing::warn!(
                     %error,
@@ -10701,6 +10742,7 @@ mod tests {
                     role: Some("host".into()),
                 },
                 worker_role: "worker".into(),
+                cluster: None,
                 pinned_mailbox: None,
                 requirements: Default::default(),
             },
@@ -10754,6 +10796,46 @@ mod tests {
             remote_activation_finish(&cancelled, Some(TerminalStatus::Completed)),
             ActorActivationFinish::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn remote_reply_retries_only_unpublished_prefix_conflicts() {
+        use bamboo_storage::ActorTranscriptAppendError::*;
+
+        let mut attempts = 0;
+        let saved = retry_actor_reply_prefix_conflict(|| {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(PrefixConflict)
+            } else {
+                Ok("saved")
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!((saved, attempts), ("saved", 3));
+
+        attempts = 0;
+        let conflict = retry_actor_reply_prefix_conflict::<(), _>(|| {
+            attempts += 1;
+            std::future::ready(Err(PrefixConflict))
+        })
+        .await;
+        assert!(matches!(conflict, Err(PrefixConflict)));
+        assert_eq!(attempts, 4);
+
+        for error in [
+            OutcomeUnconfirmed(std::io::Error::other("unknown")),
+            ConversationChanged,
+            InvalidSource,
+        ] {
+            let mut once = Some(error);
+            let result = retry_actor_reply_prefix_conflict::<(), _>(|| {
+                std::future::ready(Err(once.take().expect("unsafe reply retry")))
+            })
+            .await;
+            assert!(result.is_err());
+        }
     }
 
     #[tokio::test]

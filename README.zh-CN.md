@@ -124,6 +124,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。
 
 多台机器共用一个资源池时，可以[分别限定每台机器允许的权限模式](./docs/config-reference.md#permission-limits-for-remote-workers)。Bamboo 会先筛选符合要求的机器，再按执行槽位的占用比例分配任务。
+把角色绑定到[指定集群](./docs/config-reference.md#restrict-a-pool-to-a-cluster)后，可以在线调整哪些已授权的 Worker 能接收新任务。
 
 ### 让任务持续推进
 
