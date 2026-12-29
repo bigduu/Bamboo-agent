@@ -166,16 +166,18 @@ async fn send_anthropic_attempt(
     let mut response = match sent {
         Err(_) => {
             budget.record_live_candidate(None);
-            return budget.failure(
-                budget.observation(
-                    attempt_started,
-                    "send_headers",
-                    "initial response headers timed out",
+            return budget
+                .failure(
+                    budget.observation(
+                        attempt_started,
+                        "send_headers",
+                        "initial response headers timed out",
+                        None,
+                    ),
                     None,
-                ),
-                None,
-                None,
-            );
+                    None,
+                )
+                .with_headers_timeout(budget.attempt_timeout);
         }
         Ok(Err(error)) => {
             let (retry, kind) = match &error {
