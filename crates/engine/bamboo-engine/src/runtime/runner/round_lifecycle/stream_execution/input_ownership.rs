@@ -6,7 +6,9 @@ use super::{
 };
 use crate::runtime::runner::session_setup::capabilities;
 
-const BRANCHES: &str = "Respect user limits and assignments. For independent multi-hop checks, if authorized within budget, start one SubAgent chat on one whole branch now and Read only your own in parallel. Reuse a suitable member. Keep quick checks local.";
+// Separate entry points may still fit into the same local Read batches.
+// Only the model can compare the branches before looking at their contents.
+const READ_ALLOCATION: &str = "Follow user limits and assignments. Otherwise batch parallel Reads locally. Use authorized SubAgent chat within budget if an independent branch needs expertise or saves more time or context than handoff costs. Reuse suitable members.";
 
 pub(super) fn advisory(
     session: &Session,
@@ -81,13 +83,17 @@ pub(super) fn advisory(
         }
     }
 
-    let split = separate_entries(&input.content);
-    if !initial && !split {
+    let multiple_inputs = separate_entries(&input.content);
+    if !initial && !multiple_inputs {
         return None;
     }
     // Reuse the same live capability and wire checks on every refit.
     let generic = capabilities::input_ownership_advisory(session, config, eligible, wire, mode)?;
-    Some(if split { BRANCHES.into() } else { generic })
+    Some(if multiple_inputs {
+        READ_ALLOCATION.into()
+    } else {
+        generic
+    })
 }
 
 // Separate lines with a single file reference each are candidate entry

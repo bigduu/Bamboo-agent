@@ -558,7 +558,7 @@ pub(crate) fn completion_key(
 /// The Host accepted this chat. This does not establish delivery or grant
 /// access to the target. Never pass assignment text back into guidance.
 pub(crate) fn accepted_chat(messages: &[bamboo_domain::Message], index: usize) -> Option<String> {
-    match review_receipt(messages, index)? {
+    match super::terminal_wait::handoff_receipt(messages, index)? {
         ReviewReceipt::Dispatch(message, actor, _) if !message.trim().is_empty() => Some(actor),
         _ => None,
     }

@@ -55,8 +55,28 @@ fn fixture(
 #[tokio::test]
 async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
     let _lock = isolate_prompt_safe_env_cache().await;
-    for (reported, marker) in [(false, "[Input ownership]"), (true, "[Member findings]")] {
+    for (reported, prior, marker) in [
+        (false, false, "[Input ownership]"),
+        (true, false, "[Member findings]"),
+        (false, true, "[Input ownership]"),
+        (true, true, "[Member findings]"),
+    ] {
         let (mut root, config, tools) = fixture(reported);
+        if prior {
+            let actor = serde_json::from_str::<serde_json::Value>(&root.messages[2].content)
+                .unwrap()["actor_id"]
+                .clone();
+            root.messages[1].tool_calls.as_mut().unwrap()[0]
+                .function
+                .arguments = json!({
+                "intent":"chat", "target":"prior/0123456789abcdef", "message":"private-assignment"
+            })
+            .to_string();
+            root.messages[2].content = json!({
+                "actor_id":actor, "observed_status":"queued", "delivery_message_id":"private-id"
+            })
+            .to_string();
+        }
         let prepared = browser_history_prepared(&root);
         let llm = mock_llm(vec![LLMChunk::Done]);
         let provider: Arc<dyn LLMProvider> = llm.clone();
@@ -96,6 +116,7 @@ async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
             .find(|row| row.content.contains(marker))
             .unwrap();
         assert!(!note.content.contains("private-"));
+        assert!(!note.content.contains("prior/"));
         assert!(note.content.contains("required checks"));
     }
 }

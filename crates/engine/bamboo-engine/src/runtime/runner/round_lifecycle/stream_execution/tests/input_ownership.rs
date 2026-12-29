@@ -6,7 +6,7 @@ use crate::runtime::managers::lifecycle::{
 use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessageEnvelope};
 
 const MARKER: &str = "let each owner read their inputs first";
-const BRANCH: &str = "For independent multi-hop checks";
+const BRANCH: &str = "batch parallel Reads locally";
 const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
 struct Checkpoint(RootActorRuntimeWrite);
@@ -220,9 +220,16 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             assert!(note.content.contains("If authorized"));
             assert!(note.content.contains("discovery and verification"));
         } else {
-            assert!(note.content.contains("SubAgent"));
-            assert!(note.content.contains("authorized"));
-            assert!(note.content.contains("quick"));
+            for condition in [
+                "Follow user limits and assignments. Otherwise batch",
+                "authorized SubAgent chat within budget",
+                "independent branch needs expertise",
+                "saves more time or context than handoff costs",
+                "Reuse suitable members",
+            ] {
+                assert!(note.content.contains(condition), "{condition}");
+            }
+            assert!(!note.content.contains("start one SubAgent chat"));
             assert!(!note.content.contains("/vault/"));
             assert!(!wire.iter().any(|row| row.content.contains(MARKER)));
         }
@@ -248,13 +255,23 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
 }
 
 #[tokio::test]
-async fn separate_entries_trigger_one_current_turn_decision_without_using_prior_text() {
+async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input() {
     let _env = isolate_prompt_safe_env_cache().await;
     for generation in [1, 2, 6] {
         assert!(request("initial", 4096, generation, ENTRIES, BRANCH).await);
         assert!(!request("initial", 0, generation, ENTRIES, BRANCH).await);
     }
     assert!(request("reuse", 4096, 2, ENTRIES, BRANCH).await);
+    // The same cost comparison defers to the user's explicit scope. Input
+    // words alone neither grant permission nor select a member.
+    for direction in [
+        "Read these locally. Do not delegate.",
+        "Have an explorer independently review the second package.",
+    ] {
+        let text = format!("{direction}\n{ENTRIES}");
+        assert!(request("initial", 4096, 2, &text, BRANCH).await);
+        assert!(!request("no_capacity", 4096, 2, &text, BRANCH).await);
+    }
     for case in [
         "pending",
         "late_delivery",
