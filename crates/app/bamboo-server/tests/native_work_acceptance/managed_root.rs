@@ -3617,3 +3617,100 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     assert!(returned["review"].is_null());
     state.shutdown().await;
 }
+
+#[actix_web::test]
+async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
+    let directory = managed_work_home();
+    let root = directory.path().canonicalize().unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let state = Box::pin(host(
+        &root,
+        Arc::new(LocalProvider {
+            requests,
+            calls: AtomicUsize::new(0),
+            max_requests: 0,
+        }),
+    ))
+    .await;
+    let workspace = execution_workspace(&root);
+    let project = state
+        .project_store
+        .create_with_project_path("Allocation", None, workspace.repo.clone(), Vec::new())
+        .unwrap();
+    let supervisor = state
+        .storage
+        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let (service, authority) = state
+        .tickets
+        .authority(Principal::Supervisor {
+            session_id: supervisor.id.clone(),
+        })
+        .await
+        .unwrap();
+    let allocate = |label| {
+        let (work, _) = prepare_start(
+            &service,
+            &authority,
+            &authority,
+            label,
+            workspace.clone(),
+            vec![],
+        );
+        let revision = service.published().unwrap().1.tickets[&work].record_revision;
+        json!({"action":"allocate_worktree","project_id":project.id,"work_id":work,"repo":workspace.repo,"expected_record_revision":revision})
+    };
+    let first = allocate("first");
+    let invoke =
+        |args, success| project_tool(&state, &supervisor, "work_project_manager", args, success);
+    let error = invoke(first.clone(), false).await;
+    assert!(error.to_string().contains("root"), "{error}");
+    let dest = root.join("allocations");
+    std::fs::create_dir(&dest).unwrap();
+    state
+        .config
+        .write()
+        .await
+        .worktrees
+        .project_roots
+        .insert(project.id.to_string(), dest.to_string_lossy().into_owned());
+    let mut stale = first.clone();
+    stale["expected_record_revision"] = json!(123456);
+    invoke(stale, false).await;
+    let mut foreign = first.clone();
+    foreign["repo"] = json!(workspace.worktree);
+    invoke(foreign, false).await;
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    let selected = invoke(first.clone(), true).await;
+    let replay = invoke(first.clone(), true).await;
+    assert_eq!(selected, replay);
+    let second = invoke(allocate("second"), true).await;
+    assert_ne!(
+        selected["workspace"]["worktree"],
+        second["workspace"]["worktree"]
+    );
+    assert_ne!(
+        selected["workspace"]["branch"],
+        second["workspace"]["branch"]
+    );
+    let path = Path::new(selected["workspace"]["worktree"].as_str().unwrap());
+    assert_eq!(path.parent(), Some(dest.as_path()));
+    assert_eq!(
+        native_work::git(path, &["rev-parse", "HEAD"]),
+        workspace.base_commit
+    );
+    assert_eq!(
+        selected["workspace"]["branch"],
+        native_work::git(path, &["branch", "--show-current"])
+    );
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+    std::fs::write(path.join("fixture.txt"), "preserve").unwrap();
+    invoke(first, false).await;
+    assert_eq!(
+        std::fs::read_to_string(path.join("fixture.txt")).unwrap(),
+        "preserve"
+    );
+    assert!(received.try_recv().is_err());
+}
