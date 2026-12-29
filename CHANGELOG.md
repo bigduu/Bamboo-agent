@@ -46,6 +46,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Release optional retrieval evidence when it would keep the window at the
+  compression trigger after archival (#5205).
+
 - A targeted Agent Team wait can return a worker’s completed report after
   a direct clarification when the original dispatch and answer still match (#5155).
 
