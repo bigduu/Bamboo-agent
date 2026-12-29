@@ -28,7 +28,7 @@ use crate::runtime::config::{
     PromptMemoryFlags, RunDeadline,
 };
 use crate::runtime::hooks::HookRunner;
-use crate::runtime::model_roster::ModelRoster;
+use crate::runtime::model_roster::{ModelRoster, RoleModel};
 use crate::runtime::runner::run_agent_loop_with_config;
 use bamboo_domain::{RuntimeSessionPersistence, SessionInboxPort};
 
@@ -547,12 +547,9 @@ impl ExecuteRequestBuilder {
             &mut roster.background,
             &mut roster.summarization,
         ] {
-            if role
-                .as_ref()
-                .is_some_and(|r| r.name.is_none() && r.provider_override.is_none())
-            {
-                *role = None;
-            }
+            *role = role
+                .take()
+                .and_then(|r| RoleModel::from_parts(r.name, r.provider_override));
         }
         self.request.model_roster = roster;
         self
