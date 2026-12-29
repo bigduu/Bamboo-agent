@@ -531,7 +531,7 @@ pub fn review_delivery(session: &Session) -> Option<ReviewDelivery> {
 
 // The coordinator carries the full seal on plain completions and its digest
 // on typed outcomes. Use a single identity so replays cannot fill two steps.
-pub(super) fn completion_key(
+pub(crate) fn completion_key(
     meta: &serde_json::Value,
     actor: &str,
     parent: &str,
@@ -553,6 +553,15 @@ pub(super) fn completion_key(
         return None;
     }
     source_digest(&source)
+}
+
+/// The Host accepted this chat. This does not establish delivery or grant
+/// access to the target. Never pass assignment text back into guidance.
+pub(crate) fn accepted_chat(messages: &[bamboo_domain::Message], index: usize) -> Option<String> {
+    match review_receipt(messages, index)? {
+        ReviewReceipt::Dispatch(message, actor, _) if !message.trim().is_empty() => Some(actor),
+        _ => None,
+    }
 }
 
 pub(super) fn source_digest(source: &ChildCompletionSource) -> Option<String> {
