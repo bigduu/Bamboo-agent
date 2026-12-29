@@ -697,7 +697,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5253 updates two placement literals in the default ticket_runtime_files
 // capacity test. The ticket-runtime-fixtures case, all four feature contexts
 // and the 22 additive cases retain their existing owners.
-const FEATURE_SOURCE_SHA256 = "069c028c37ffc9b96fe2fc3cb00f24f372c9ab3948aa3f5c193cadf9393a6ed1";
+// #5275 covers scheduled parent cluster constraints and durable member
+// removal under default config tests. Four contexts and 22 additive cases remain.
+const FEATURE_SOURCE_SHA256 = "38148497542f01d6944a70a06d36895e8f1aaba7479676c40b22b216b3742d7b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

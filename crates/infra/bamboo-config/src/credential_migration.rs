@@ -10214,9 +10214,16 @@ fn prepare_cluster_fabric_config_document(
                     Some(value),
                     "id",
                     "cluster node",
+                    &["state"],
                 )?
             } else if key == "clusters" {
-                merge_cluster_named_array(current_value.as_ref(), Some(value), "name", "cluster")?
+                merge_cluster_named_array(
+                    current_value.as_ref(),
+                    Some(value),
+                    "name",
+                    "cluster",
+                    &["description", "node_ids"],
+                )?
             } else {
                 Some(value.clone())
             };
@@ -10244,6 +10251,7 @@ fn merge_cluster_named_array(
     candidate: Option<&Value>,
     identity_key: &str,
     label: &str,
+    omissible_fields: &[&str],
 ) -> ConfigStoreResult<Option<Value>> {
     let Some(candidate) = candidate else {
         return Ok(None);
@@ -10279,6 +10287,12 @@ fn merge_cluster_named_array(
             .and_then(Value::as_str)
             .ok_or_else(|| ConfigStoreError::Validation(format!("{label} identity is invalid")))?;
         let mut merged_object = prior.remove(identity).unwrap_or_default();
+        // Each candidate is a full typed replacement. Serde omits empty
+        // membership and other cleared fields. Retaining those old values
+        // would silently undo a revocation on the next Host startup.
+        for field in omissible_fields {
+            merged_object.remove(*field);
+        }
         merged_object.extend(object.clone());
         merged.push(Value::Object(merged_object));
     }
@@ -21514,6 +21528,84 @@ mod tests {
         assert_eq!(fresh_revision, revision);
         assert!(fresh.cluster_fabric.node("failed-node").is_none());
         assert!(fresh.cluster_fabric.cluster("failed-cluster").is_none());
+    }
+
+    #[test]
+    fn clearing_last_cluster_member_survives_reopen_and_fences_stale_edits() {
+        let _key = crate::encryption::set_test_encryption_key([0xb6; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        crate::migrate_config_facade_layout(dir.path()).unwrap();
+        let (mut config, revision) = active_facade_config_and_cluster_revision(dir.path());
+        config
+            .cluster_fabric
+            .nodes
+            .push(cluster_test_node("member", crate::SshAuth::SystemSshConfig));
+        config.cluster_fabric.clusters.push(crate::Cluster {
+            name: "macs".into(),
+            node_ids: vec!["member".into()],
+            ..Default::default()
+        });
+        let initial = persist_cluster_fabric_credential_transaction_at_revision(
+            dir.path(),
+            &mut config,
+            &BTreeMap::from([(
+                "member".to_string(),
+                crate::ClusterNodeCredentialIntents::clear_all(),
+            )]),
+            revision,
+        )
+        .unwrap();
+        let mut stale = config.clone();
+        config.cluster_fabric.clusters[0].node_ids.clear();
+        let write = |config: &mut crate::Config, rev| {
+            persist_cluster_fabric_credential_transaction_at_revision(
+                dir.path(),
+                config,
+                &BTreeMap::new(),
+                rev,
+            )
+        };
+        let updated = write(&mut config, initial).unwrap();
+        assert_eq!(updated, initial + 1);
+        assert!(matches!(
+            write(&mut stale, initial),
+            Err(ConfigStoreError::Conflict { actual, .. }) if actual == updated
+        ));
+        let (mut fresh, revision) = active_facade_config_and_cluster_revision(dir.path());
+        assert_eq!(revision, updated);
+        assert!(fresh
+            .cluster_fabric
+            .cluster("macs")
+            .unwrap()
+            .node_ids
+            .is_empty());
+        assert_eq!(write(&mut fresh, updated).unwrap(), updated);
+    }
+
+    #[test]
+    fn cluster_replacements_clear_omitted_fields_but_preserve_unknown_fields() {
+        let mut config = crate::Config::default();
+        config
+            .cluster_fabric
+            .nodes
+            .push(cluster_test_node("member", crate::SshAuth::SystemSshConfig));
+        config.cluster_fabric.clusters.push(crate::Cluster {
+            name: "macs".into(),
+            ..Default::default()
+        });
+        let prior = serde_json::json!({"cluster_fabric": {
+            "clusters": [{"name":"macs","description":"old","node_ids":["member"],"future":42}],
+            "nodes": [{"id":"member","state":{},"extension":true}]
+        }});
+        let bytes =
+            prepare_cluster_fabric_config_document(&serde_json::to_vec(&prior).unwrap(), &config)
+                .unwrap();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        let group = &saved["cluster_fabric"]["clusters"][0];
+        assert_eq!(group, &serde_json::json!({"name":"macs","future":42}));
+        let node = &saved["cluster_fabric"]["nodes"][0];
+        assert!(node.get("state").is_none());
+        assert_eq!(node["extension"], true);
     }
 
     #[test]
