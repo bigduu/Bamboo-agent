@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 const ASSIGNED: &str = "[Input ownership] Leave the last batch's accepted chat assignments to their owners, including linked inputs. Advance separate work. Revisit assigned inputs for gaps, conflicts, changes or required checks.";
 const DELIVERED: &str = "[Member findings] Match the unverified report to this turn's assignment. Combine supported findings with your own work now if sufficient. Reopen only specific gaps, conflicts, changed inputs or required checks.";
+const AFTER_LOCAL_READ: &str = "[Member findings] Match this unverified report to the current assignment. Merge supported findings. Recheck only gaps, conflicts, changes or required checks. Follow exact authorized paths from the user request or your own Read results. Never guess paths.";
 
 // The Host can resume from a Child outcome without a new Human activation.
 // Bind the exact sequence of inbox rows starting at the latest human input,
@@ -90,6 +91,7 @@ pub(super) fn advice(
     let mut pending: &[bamboo_domain::ToolCall] = &[];
     let mut batch = false;
     let mut chat = false;
+    let mut local_read = false;
     for (i, row) in rows.iter().enumerate() {
         match row.role {
             Role::Assistant if pending.is_empty() => {
@@ -117,7 +119,9 @@ pub(super) fn advice(
                         continue;
                     }
                 }
-                batch &= success && call.function.name == "Read";
+                let read = success && call.function.name == "Read";
+                local_read |= read;
+                batch &= read;
             }
             Role::User if team_outcome(row) && pending.is_empty() => {
                 let (actor, complete) = admitted_child_report(session, row)?;
@@ -135,7 +139,14 @@ pub(super) fn advice(
         }
     }
     if team_outcome(last) {
-        Some(DELIVERED.into())
+        // Root may know just the entry point of a delegated chain. The
+        // member's Read count cannot supply filenames or widen access.
+        let advice = if local_read {
+            AFTER_LOCAL_READ
+        } else {
+            DELIVERED
+        };
+        Some(advice.into())
     } else {
         (pending.is_empty() && batch && chat).then(|| ASSIGNED.into())
     }
