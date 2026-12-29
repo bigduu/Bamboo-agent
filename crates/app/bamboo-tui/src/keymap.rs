@@ -11,51 +11,64 @@ const DEFAULT_LEADER_TIMEOUT_MS: u64 = 1_000;
 const MIN_LEADER_TIMEOUT_MS: u64 = 200;
 const MAX_LEADER_TIMEOUT_MS: u64 = 5_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ActionContext {
-    Global,
-    Navigation,
-    Help,
-    Notifications,
-    ServeOffer,
-    QuestionOptions,
-    QuestionCustom,
-    QuestionNumber,
-    QuestionInspect,
-    SessionDeleteConfirm,
-    ScheduleDeleteConfirm,
-    Chat,
-    ConversationBlock,
-    Sessions,
-    Mcp,
-    Schedules,
-    ScheduleForm,
-    ScheduleRename,
-    ScheduleInterval,
-    SchedulePrompt,
-    ScheduleRuns,
-    ScheduleSessions,
-    FenceCopyPicker,
-    Skills,
-    Config,
-    ConfigEditor,
-    Permissions,
-    PermissionEditor,
-    PermissionRuleConfirm,
-    PermissionDeleteConfirm,
-    PermissionModeConfirm,
-    SubagentTree,
-    TaskPlan,
-    SessionPickerBrowse,
-    SessionPickerRename,
-    SessionPickerPinning,
-    ModelPicker,
-    CommandPalette,
-    TerminalSettings,
+macro_rules! contexts {
+    ($($id:ident => $label:literal,)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub(crate) enum ActionContext { $($id),+ }
+
+        impl ActionContext {
+            pub(crate) fn label(self) -> &'static str {
+                match self { $(Self::$id => $label),+ }
+            }
+        }
+    };
+}
+
+contexts! {
+    Global => "Global",
+    Navigation => "Tabs",
+    Help => "Help",
+    Notifications => "Notifications",
+    ServeOffer => "Server prompt",
+    QuestionOptions => "Question options",
+    QuestionCustom => "Question answer",
+    QuestionNumber => "Question number",
+    QuestionInspect => "Question inspector",
+    SessionDeleteConfirm => "Session delete",
+    ScheduleDeleteConfirm => "Schedule delete",
+    Chat => "Chat",
+    ConversationBlock => "Conversation block",
+    Sessions => "Sessions",
+    Mcp => "MCP",
+    Schedules => "Schedules",
+    ScheduleForm => "Schedule form",
+    ScheduleRename => "Schedule rename",
+    ScheduleInterval => "Schedule interval",
+    SchedulePrompt => "Schedule prompt",
+    ScheduleRuns => "Schedule runs",
+    ScheduleSessions => "Schedule Sessions",
+    FenceCopyPicker => "Code fence picker",
+    Skills => "Skills",
+    Config => "Config",
+    ConfigEditor => "Config editor",
+    Permissions => "Permission policy",
+    PermissionEditor => "Permission editor",
+    PermissionRuleConfirm => "Global permission rule confirmation",
+    PermissionDeleteConfirm => "Permission delete",
+    PermissionModeConfirm => "Permission mode",
+    SubagentTree => "Sub-agent tree",
+    TaskPlan => "Task and plan progress",
+    SessionPickerBrowse => "Session picker",
+    SessionPickerRename => "Session rename",
+    SessionPickerPinning => "Session pin",
+    ModelPicker => "Model picker",
+    CommandPalette => "Command palette",
+    TerminalSettings => "Terminal settings",
 }
 
 impl ActionContext {
+    // Help starts with chat, independently of the serialized context order.
     pub(crate) const ALL: [Self; 39] = [
         Self::Chat,
         Self::ConversationBlock,
@@ -97,185 +110,6 @@ impl ActionContext {
         Self::CommandPalette,
         Self::TerminalSettings,
     ];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Global => "Global",
-            Self::Navigation => "Tabs",
-            Self::Help => "Help",
-            Self::Notifications => "Notifications",
-            Self::ServeOffer => "Server prompt",
-            Self::QuestionOptions => "Question options",
-            Self::QuestionCustom => "Question answer",
-            Self::QuestionNumber => "Question number",
-            Self::QuestionInspect => "Question inspector",
-            Self::SessionDeleteConfirm => "Session delete",
-            Self::ScheduleDeleteConfirm => "Schedule delete",
-            Self::Chat => "Chat",
-            Self::ConversationBlock => "Conversation block",
-            Self::Sessions => "Sessions",
-            Self::Mcp => "MCP",
-            Self::Schedules => "Schedules",
-            Self::ScheduleForm => "Schedule form",
-            Self::ScheduleRename => "Schedule rename",
-            Self::ScheduleInterval => "Schedule interval",
-            Self::SchedulePrompt => "Schedule prompt",
-            Self::ScheduleRuns => "Schedule runs",
-            Self::ScheduleSessions => "Schedule Sessions",
-            Self::FenceCopyPicker => "Code fence picker",
-            Self::Skills => "Skills",
-            Self::Config => "Config",
-            Self::ConfigEditor => "Config editor",
-            Self::Permissions => "Permission policy",
-            Self::PermissionEditor => "Permission editor",
-            Self::PermissionRuleConfirm => "Global permission rule confirmation",
-            Self::PermissionDeleteConfirm => "Permission delete",
-            Self::PermissionModeConfirm => "Permission mode",
-            Self::SubagentTree => "Sub-agent tree",
-            Self::TaskPlan => "Task and plan progress",
-            Self::SessionPickerBrowse => "Session picker",
-            Self::SessionPickerRename => "Session rename",
-            Self::SessionPickerPinning => "Session pin",
-            Self::ModelPicker => "Model picker",
-            Self::CommandPalette => "Command palette",
-            Self::TerminalSettings => "Terminal settings",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ActionId {
-    QuitOrStop,
-    ShowHelp,
-    ShowNotifications,
-    OpenCommandPalette,
-    NewSession,
-    ReopenPendingQuestion,
-    OpenModelPicker,
-    OpenSessionPicker,
-    OpenParentSession,
-    OpenSubagentTree,
-    OpenTaskPlan,
-    StopRun,
-    ToggleDetails,
-    OpenConfigTab,
-    OpenTerminalSettings,
-    OpenChatTab,
-    OpenSessionsTab,
-    OpenMcpTab,
-    OpenSkillsTab,
-    OpenSchedulesTab,
-    NextTab,
-    PreviousTab,
-    #[serde(rename = "switch-tab-1")]
-    SwitchTab1,
-    #[serde(rename = "switch-tab-2")]
-    SwitchTab2,
-    #[serde(rename = "switch-tab-3")]
-    SwitchTab3,
-    #[serde(rename = "switch-tab-4")]
-    SwitchTab4,
-    #[serde(rename = "switch-tab-5")]
-    SwitchTab5,
-    #[serde(rename = "switch-tab-6")]
-    SwitchTab6,
-    NavigateUp,
-    NavigateDown,
-    PageUp,
-    PageDown,
-    PanLeft,
-    PanRight,
-    JumpFirst,
-    JumpLast,
-    Activate,
-    Cancel,
-    Backspace,
-    Refresh,
-    ClearInput,
-    PreviousReasoningEffort,
-    NextReasoningEffort,
-    Confirm,
-    Reject,
-    OpenSlashPalette,
-    SendMessage,
-    PasteClipboard,
-    InsertNewline,
-    ScrollTranscriptUp,
-    ScrollTranscriptDown,
-    ScrollTranscriptTop,
-    ScrollTranscriptBottom,
-    FocusConversationBlocks,
-    ExitConversationBlocks,
-    PreviousConversationBlock,
-    NextConversationBlock,
-    ScrollBlockUp,
-    ScrollBlockDown,
-    ScrollBlockPageUp,
-    ScrollBlockPageDown,
-    PreviousDiffHunk,
-    NextDiffHunk,
-    ToggleDiffWrap,
-    CopyValue,
-    InspectValue,
-    ToggleInspectorPane,
-    CustomAnswer,
-    NumberAnswer,
-    #[serde(rename = "quick-answer-1")]
-    QuickAnswer1,
-    #[serde(rename = "quick-answer-2")]
-    QuickAnswer2,
-    #[serde(rename = "quick-answer-3")]
-    QuickAnswer3,
-    #[serde(rename = "quick-answer-4")]
-    QuickAnswer4,
-    #[serde(rename = "quick-answer-5")]
-    QuickAnswer5,
-    #[serde(rename = "quick-answer-6")]
-    QuickAnswer6,
-    #[serde(rename = "quick-answer-7")]
-    QuickAnswer7,
-    #[serde(rename = "quick-answer-8")]
-    QuickAnswer8,
-    #[serde(rename = "quick-answer-9")]
-    QuickAnswer9,
-    DeleteSelection,
-    InspectSelectedSessionLoop,
-    NextPage,
-    PreviousPage,
-    ShowTools,
-    NewSchedule,
-    RenameSchedule,
-    EditScheduleInterval,
-    EditScheduleDailyTime,
-    EditScheduleWeeklyTime,
-    EditScheduleMonthlyTime,
-    EditScheduleOnceTime,
-    EditScheduleCronExpression,
-    EditSchedulePrompt,
-    SaveSchedulePrompt,
-    OpenScheduleSessions,
-    RunSchedule,
-    ToggleScheduleEnabled,
-    CancelScheduledRun,
-    NextField,
-    PreviousField,
-    NextTrigger,
-    PreviousTrigger,
-    EditConfig,
-    SaveConfig,
-    OpenPermissionPolicy,
-    TogglePermissionBypass,
-    NewPermissionRule,
-    EditPermissionRule,
-    DiagnosePermission,
-    SavePermissionForm,
-    RenameSession,
-    ToggleSessionPin,
-    LoadMore,
-    ExpandTreeNode,
-    CollapseTreeNode,
-    OpenPendingRequest,
 }
 
 #[derive(Clone, Copy)]
@@ -345,20 +179,33 @@ macro_rules! spec {
     };
 }
 
-// Menu order differs from the serialized enum order. Generate the index
-// from the same rows as the menu. Duplicate or missing actions fail to compile.
+// Rows follow the serialized enum order. Menu order differs at three pairs.
 macro_rules! actions {
-    ($($id:ident($($fields:tt)*);)+) => {
-        pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
+    ($($(#[$attr:meta])* $id:ident($($fields:tt)*);)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub(crate) enum ActionId { $($(#[$attr])* $id),+ }
+
+        static ACTION_SPECS: &[ActionSpec] = &[
             $(spec!($id, $($fields)*)),+
         ];
 
         impl ActionId {
             pub(crate) fn spec(self) -> &'static ActionSpec {
-                enum Slot { $($id),+ }
-                let slot = match self { $(Self::$id => Slot::$id),+ };
-                &ACTION_SPECS[slot as usize]
+                &ACTION_SPECS[self as usize]
             }
+        }
+
+        fn menu_specs() -> impl Iterator<Item = &'static ActionSpec> {
+            use ActionId::*;
+            const ORDER: &[ActionId] = &{
+                let mut order = [$($id),+];
+                order.swap(PanLeft as usize, JumpFirst as usize);
+                order.swap(PanRight as usize, JumpLast as usize);
+                order.swap(NextTrigger as usize, PreviousTrigger as usize);
+                order
+            };
+            ORDER.iter().copied().map(ActionId::spec)
         }
     };
 }
@@ -409,16 +256,22 @@ actions! {
         false, [(Global, "Tab")]);
     PreviousTab("Previous tab", "Switch to the previous top-level tab",
         false, [(Global, "Shift+Tab")]);
+    #[serde(rename = "switch-tab-1")]
     SwitchTab1("Open Chat tab", "Switch directly to Chat outside text entry",
         false, [(Navigation, "1")]);
+    #[serde(rename = "switch-tab-2")]
     SwitchTab2("Open Sessions tab", "Switch directly to Sessions outside text entry",
         false, [(Navigation, "2")]);
+    #[serde(rename = "switch-tab-3")]
     SwitchTab3("Open MCP tab", "Switch directly to MCP outside text entry",
         false, [(Navigation, "3")]);
+    #[serde(rename = "switch-tab-4")]
     SwitchTab4("Open Schedules tab", "Switch directly to Schedules outside text entry",
         false, [(Navigation, "4")]);
+    #[serde(rename = "switch-tab-5")]
     SwitchTab5("Open Skills tab", "Switch directly to Skills outside text entry",
         false, [(Navigation, "5")]);
+    #[serde(rename = "switch-tab-6")]
     SwitchTab6("Open Config tab", "Switch directly to Config outside text entry",
         false, [(Navigation, "6")]);
     NavigateUp("Move up", "Move selection or scroll one row upward",
@@ -448,6 +301,10 @@ actions! {
             (Config, "PageDown"), (ScheduleRuns, "PageDown"), (ScheduleSessions, "PageDown"),
             (FenceCopyPicker, "PageDown"), (SubagentTree, "PageDown"), (TaskPlan, "PageDown"),
             (ModelPicker, "PageDown"), (CommandPalette, "PageDown")]);
+    PanLeft("Pan left", "View earlier columns of the code fence source",
+        false, [(FenceCopyPicker, "Left")]);
+    PanRight("Pan right", "View later columns of the code fence source",
+        false, [(FenceCopyPicker, "Right")]);
     JumpFirst("Jump to first", "Move to the first item or row",
         false, [(Help, "Home"), (Notifications, "Home"), (QuestionOptions, "Home"),
             (QuestionInspect, "Home"), (PermissionRuleConfirm, "Home"),
@@ -458,10 +315,6 @@ actions! {
             (QuestionInspect, "End"), (PermissionRuleConfirm, "End"), (ConversationBlock, "End"),
             (SubagentTree, "End; Shift+G"), (TaskPlan, "End; Shift+G"), (ModelPicker, "End"),
             (CommandPalette, "End")]);
-    PanLeft("Pan left", "View earlier columns of the code fence source",
-        false, [(FenceCopyPicker, "Left")]);
-    PanRight("Pan right", "View later columns of the code fence source",
-        false, [(FenceCopyPicker, "Right")]);
     Activate("Activate", "Use, submit, open, or toggle the selected item",
         false, [(QuestionOptions, "Enter"), (QuestionCustom, "Enter"), (QuestionNumber, "Enter"),
             (ConversationBlock, "Enter"), (Notifications, "Enter"), (Sessions, "Enter"),
@@ -561,22 +414,31 @@ actions! {
         false, [(QuestionOptions, "c")]);
     NumberAnswer("Option by number", "Enter a multi-digit option number",
         false, [(QuestionOptions, "g")]);
+    #[serde(rename = "quick-answer-1")]
     QuickAnswer1("Answer option 1", "Submit question option 1",
         false, [(QuestionOptions, "1")]);
+    #[serde(rename = "quick-answer-2")]
     QuickAnswer2("Answer option 2", "Submit question option 2",
         false, [(QuestionOptions, "2")]);
+    #[serde(rename = "quick-answer-3")]
     QuickAnswer3("Answer option 3", "Submit question option 3",
         false, [(QuestionOptions, "3")]);
+    #[serde(rename = "quick-answer-4")]
     QuickAnswer4("Answer option 4", "Submit question option 4",
         false, [(QuestionOptions, "4")]);
+    #[serde(rename = "quick-answer-5")]
     QuickAnswer5("Answer option 5", "Submit question option 5",
         false, [(QuestionOptions, "5")]);
+    #[serde(rename = "quick-answer-6")]
     QuickAnswer6("Answer option 6", "Submit question option 6",
         false, [(QuestionOptions, "6")]);
+    #[serde(rename = "quick-answer-7")]
     QuickAnswer7("Answer option 7", "Submit question option 7",
         false, [(QuestionOptions, "7")]);
+    #[serde(rename = "quick-answer-8")]
     QuickAnswer8("Answer option 8", "Submit question option 8",
         false, [(QuestionOptions, "8")]);
+    #[serde(rename = "quick-answer-9")]
     QuickAnswer9("Answer option 9", "Submit question option 9",
         false, [(QuestionOptions, "9")]);
     DeleteSelection("Delete selection", "Open a destructive confirmation for the selected item",
@@ -631,11 +493,11 @@ actions! {
         false, [(ScheduleForm, "Tab; Down")]);
     PreviousField("Previous field", "Move focus to the previous form field",
         false, [(ScheduleForm, "Shift+Tab; Up")]);
+    NextTrigger("Next trigger", "Choose the next schedule trigger while the Trigger field has focus",
+        false, [(ScheduleForm, "Right")]);
     PreviousTrigger("Previous trigger",
         "Choose the previous schedule trigger while the Trigger field has focus",
         false, [(ScheduleForm, "Left")]);
-    NextTrigger("Next trigger", "Choose the next schedule trigger while the Trigger field has focus",
-        false, [(ScheduleForm, "Right")]);
     EditConfig("Edit config", "Open the raw JSON configuration editor",
         false, [(Config, "e")]);
     SaveConfig("Save config", "Validate and save the configuration editor buffer",
@@ -688,10 +550,7 @@ impl ActionId {
     }
 
     pub(crate) fn palette_actions() -> impl Iterator<Item = ActionId> {
-        ACTION_SPECS
-            .iter()
-            .filter(|spec| spec.palette)
-            .map(|spec| spec.id)
+        menu_specs().filter(|spec| spec.palette).map(|spec| spec.id)
     }
 
     pub(crate) fn availability(self) -> ActionAvailability {
@@ -1005,7 +864,7 @@ impl Keymap {
         }
 
         let mut bindings = Vec::new();
-        for spec in ACTION_SPECS {
+        for spec in menu_specs() {
             for default in spec.defaults {
                 for sequence in split_binding_list(default.keys)? {
                     bindings.push(Binding {
@@ -1421,7 +1280,7 @@ impl Keymap {
             description: "Global · Leader prefix for conflict-safe alternatives".to_string(),
         }];
         for context in ActionContext::ALL {
-            for spec in ACTION_SPECS {
+            for spec in menu_specs() {
                 let keys = self.hint(context, spec.id);
                 if keys == "unbound" {
                     continue;
@@ -1574,12 +1433,10 @@ mod tests {
 
     #[test]
     fn every_action_has_exactly_one_registry_spec() {
-        let unique = ACTION_SPECS
-            .iter()
-            .map(|spec| spec.id)
-            .collect::<HashSet<_>>();
+        let unique = menu_specs().map(|spec| spec.id).collect::<HashSet<_>>();
         assert_eq!(unique.len(), ACTION_SPECS.len());
         for action in unique {
+            assert_eq!(action.spec().id, action);
             assert!(!action.label().is_empty());
             assert!(!action.description().is_empty());
         }
