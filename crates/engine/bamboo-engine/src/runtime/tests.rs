@@ -133,6 +133,35 @@ fn execute_request_builder_defaults_run_budget_to_none() {
 }
 
 #[test]
+fn execute_request_builder_keeps_role_overrides_independent() {
+    use super::model_roster::{ModelRoster, RoleModel};
+    use super::ExecuteRequestBuilder;
+
+    let (tx, _) = mpsc::channel(1);
+    let provider: Arc<dyn LLMProvider> = Arc::new(NeverCalledTranscriptProvider);
+    let roster = ModelRoster {
+        fast: RoleModel::from_parts(None, Some(provider.clone())),
+        background: RoleModel::from_parts(Some("background".into()), None),
+        summarization: Some(RoleModel::default()),
+        ..Default::default()
+    };
+    let request = ExecuteRequestBuilder::new("test", tx, CancellationToken::new())
+        .model("replaced")
+        .model_roster(roster)
+        .fast_model("fast")
+        .background_model_provider(provider.clone())
+        .build();
+    let models = request.model_roster;
+    assert!(models.model.is_none());
+    assert!(models.summarization.is_none());
+    for (role, name) in [(models.fast, "fast"), (models.background, "background")] {
+        let role = role.unwrap();
+        assert_eq!(role.name.as_deref(), Some(name));
+        assert!(Arc::ptr_eq(&role.provider_override.unwrap(), &provider));
+    }
+}
+
+#[test]
 fn completed_tool_trace_observation_gate_requires_normal_durable_completion() {
     let successful: crate::runtime::runner::Result<()> = Ok(());
     let mut session = Session::new("reuse-observation-gate", "test-model");
