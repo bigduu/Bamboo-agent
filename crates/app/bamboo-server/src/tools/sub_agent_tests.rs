@@ -369,21 +369,7 @@ async fn ask_parent_requires_host_bound_child_and_returns_agentic_clarification(
 }
 
 fn subagent_test_ctx(session_id: &str, tool_call_id: &str) -> ToolCtx {
-    ToolExecutionContext {
-        executing_supervisor: None,
-        session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
-    }
-    .to_tool_ctx()
+    ctx_for(session_id, tool_call_id).to_tool_ctx()
 }
 
 struct NoopProvider;
@@ -2877,7 +2863,7 @@ async fn unassigned_child_rejects_stale_bound_workspace_without_persistence() {
             "workspace": stale_path,
             "auto_run": false
         }),
-        ctx_for(&harness.parent_session_id, "stale-workspace").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "stale-workspace"),
     )
     .await
     .expect_err("server adapter must always use authoritative workspace validation");
@@ -3098,7 +3084,7 @@ async fn parent_wait_slots_drain_after_concurrent_registrations() {
 // Decoupled create + explicit SubAgent.wait
 // -----------------------------------------------------------------------
 
-fn ctx_for<'a>(session_id: &'a str, tool_call_id: &'static str) -> ToolExecutionContext<'a> {
+fn ctx_for<'a>(session_id: &'a str, tool_call_id: &'a str) -> ToolExecutionContext<'a> {
     ToolExecutionContext {
         executing_supervisor: None,
         session_id: Some(session_id),
@@ -3128,7 +3114,7 @@ async fn create_without_subagent_type_defaults_to_worker_label() {
             "workspace": harness.workspace_path.to_string_lossy()
             // subagent_type intentionally omitted
         }),
-        ctx_for(&harness.parent_session_id, "tc_no_label").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_no_label"),
     )
     .await
     .expect("create must succeed without subagent_type");
@@ -3148,7 +3134,7 @@ async fn create_refused_at_max_spawn_depth() {
     let err = invoke_completed(
         &harness.tool,
             json!({"action":"create","title":"X","responsibility":"Y","prompt":"Z","workspace":harness.workspace_path.to_string_lossy()}),
-            ctx_for(&parent.id, "tc_depth_cap").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "tc_depth_cap"),
         )
         .await
         .expect_err("create at the depth cap must be refused");
@@ -3168,7 +3154,7 @@ async fn create_allowed_just_below_max_spawn_depth() {
     let result = invoke_completed(
         &harness.tool,
             json!({"action":"create","title":"X","responsibility":"Y","prompt":"Z","workspace":harness.workspace_path.to_string_lossy()}),
-            ctx_for(&parent.id, "tc_depth_ok").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "tc_depth_ok"),
         )
         .await;
     assert!(
@@ -3283,7 +3269,7 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
         let error = invoke_completed(
             &h.tool,
             args,
-            ctx_for(&parent.id, "depth-zero").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "depth-zero"),
         )
         .await
         .unwrap_err();
@@ -3339,7 +3325,7 @@ async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_e
         let error = invoke_completed(
             &h.tool,
             json!({"message": "Inspect the assigned scope"}),
-            ctx_for(&parent.id, "unusable-workspace").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "unusable-workspace"),
         )
         .await
         .unwrap_err();
@@ -3411,7 +3397,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
         let error = invoke_completed(
             &h.tool,
             args,
-            ctx_for(&child.id, "depth-lowered").to_tool_ctx(),
+            subagent_test_ctx(&child.id, "depth-lowered"),
         )
         .await
         .unwrap_err();
@@ -3449,7 +3435,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
     let second = invoke_completed(
         &h.tool,
         json!({"intent":"chat","message":"Inspect the assigned scope"}),
-        ctx_for(&child.id, "depth-raised").to_tool_ctx(),
+        subagent_test_ctx(&child.id, "depth-raised"),
     )
     .await
     .unwrap();
@@ -3569,7 +3555,7 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "wait": true
         }),
-        ctx_for(&harness.parent_session_id, "tc_create_wait").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_create_wait"),
     )
     .await
     .expect("create should succeed");
@@ -3610,7 +3596,7 @@ async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it(
     let ToolOutcome::Completed(start) = bamboo_tools::tools::ExecCommandTool::new()
         .invoke(
             json!({"cmd":"cat","interactive":true,"yield_time_ms":250}),
-            ctx_for(owner, "exec-start").to_tool_ctx(),
+            subagent_test_ctx(owner, "exec-start"),
         )
         .await
         .unwrap()
@@ -3623,19 +3609,15 @@ async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it(
         json!({"intent":"wait","target":handle}),
         json!({"action":"wait","child_session_ids":["other-child",handle]}),
     ] {
-        let error = invoke_completed(
-            &harness.tool,
-            args,
-            ctx_for(owner, "child-wait").to_tool_ctx(),
-        )
-        .await
-        .unwrap_err();
+        let error = invoke_completed(&harness.tool, args, subagent_test_ctx(owner, "child-wait"))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("write_stdin"), "{error}");
     }
     let ToolOutcome::Completed(pulled) = bamboo_tools::tools::WriteStdinTool::new()
         .invoke(
             json!({"session_id":handle,"chars":"still here","eof":true,"yield_time_ms":5000}),
-            ctx_for(owner, "exec-finish").to_tool_ctx(),
+            subagent_test_ctx(owner, "exec-finish"),
         )
         .await
         .unwrap()
@@ -3665,7 +3647,7 @@ async fn wait_action_with_explicit_children_suspends_and_registers() {
             "child_session_ids": ["k1", "k2", "k3"],
             "wait_for": "any"
         }),
-        ctx_for(&harness.parent_session_id, "tc_wait").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_wait"),
     )
     .await
     .expect("wait should succeed");
@@ -3743,7 +3725,7 @@ async fn wait_action_is_noop_when_no_active_children() {
     let result = invoke_completed(
         &harness.tool,
         json!({ "action": "wait" }),
-        ctx_for(&harness.parent_session_id, "tc_wait_noop").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_wait_noop"),
     )
     .await
     .expect("wait should succeed");
@@ -3823,21 +3805,7 @@ async fn create_publishes_started_before_fast_completion_and_caches_latest() {
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_1",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_1"),
     )
     .await
     .expect("SubAgent should enqueue a child session");
@@ -3935,21 +3903,7 @@ async fn create_uses_async_subagent_model_resolver() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_async_resolver",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_async_resolver"),
     )
     .await
     .expect("SubAgent should create a child using async model resolver");
@@ -4409,20 +4363,7 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
 async fn resident_create_reuses_same_child_session() {
     let harness = build_test_harness().await;
     let workspace = tempfile::tempdir().expect("workspace");
-    let ctx = |tcid: &'static str| ToolExecutionContext {
-        executing_supervisor: None,
-        session_id: Some(harness.parent_session_id.as_str()),
-        root_session_id: None,
-        tool_call_id: tcid,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
-    };
+    let ctx = |tcid: &'static str| ctx_for(&harness.parent_session_id, tcid);
     let create = |name_task: &'static str, prompt: &'static str| {
         json!({
             "action": "create",
@@ -4937,6 +4878,30 @@ async fn resident_create_reset_and_accumulate_share_complete_background_aware_fr
         .contains("forked-parent-background"));
 }
 
+async fn index_resident(harness: &TestHarness, resident_id: &str) -> Session {
+    let resident = harness
+        .storage
+        .load_session(resident_id)
+        .await
+        .expect("load resident")
+        .expect("resident");
+    harness
+        .adapter
+        .session_store
+        .save_session(&resident)
+        .await
+        .expect("index resident");
+    resident
+}
+
+fn workspace_binding(workspace: &tempfile::TempDir) -> bamboo_domain::WorkspaceBinding {
+    bamboo_domain::WorkspaceBinding {
+        path: workspace.path().to_string_lossy().into_owned(),
+        label: None,
+        git_common_dir: None,
+    }
+}
+
 #[tokio::test]
 async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident() {
     let harness = build_test_harness().await;
@@ -4944,27 +4909,11 @@ async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident
     let workspace_b = tempfile::tempdir().expect("workspace B");
     let project_a = harness
         .project_store
-        .create_with_bindings(
-            "Project A",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_a.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project A", None, vec![workspace_binding(&workspace_a)])
         .expect("Project A");
     let project_b = harness
         .project_store
-        .create_with_bindings(
-            "Project B",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_b.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project B", None, vec![workspace_binding(&workspace_b)])
         .expect("Project B");
     let mut parent = harness
         .storage
@@ -4979,23 +4928,8 @@ async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident
         .save_session(&parent)
         .await
         .expect("save parent");
-    let ctx = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let ctx =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let create_args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5021,18 +4955,7 @@ async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident
         .as_str()
         .expect("resident id")
         .to_string();
-    let resident_before = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .expect("load resident")
-        .expect("resident");
-    harness
-        .adapter
-        .session_store
-        .save_session(&resident_before)
-        .await
-        .expect("index resident");
+    let resident_before = index_resident(&harness, &resident_id).await;
     let runtime_before = bamboo_agent_core::workspace_state::get_workspace(&resident_id);
 
     let error = invoke_completed(
@@ -5088,27 +5011,11 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     let workspace_b = tempfile::tempdir().expect("workspace B");
     let project_a = harness
         .project_store
-        .create_with_bindings(
-            "Project A",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_a.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project A", None, vec![workspace_binding(&workspace_a)])
         .expect("Project A");
     let project_b = harness
         .project_store
-        .create_with_bindings(
-            "Project B",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_b.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project B", None, vec![workspace_binding(&workspace_b)])
         .expect("Project B");
     let mut parent = harness
         .storage
@@ -5120,23 +5027,8 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     parent.set_workspace_path_meta(workspace_a.path().to_string_lossy().into_owned());
     parent.workspace = Some(workspace_a.path().to_string_lossy().into_owned());
     harness.storage.save_session(&parent).await.unwrap();
-    let context = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5159,18 +5051,7 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     .expect("create Project A resident");
     let created: serde_json::Value = serde_json::from_str(&created.result).unwrap();
     let resident_id = created["child_session_id"].as_str().unwrap().to_string();
-    let before = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
-    harness
-        .adapter
-        .session_store
-        .save_session(&before)
-        .await
-        .expect("index resident");
+    let before = index_resident(&harness, &resident_id).await;
     let runtime_before = bamboo_agent_core::workspace_state::peek_workspace(&resident_id);
 
     parent.set_project_id_meta(project_b.id.to_string());
@@ -5215,16 +5096,8 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
             "Shared Project",
             None,
             vec![
-                bamboo_domain::WorkspaceBinding {
-                    path: workspace_a.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
-                bamboo_domain::WorkspaceBinding {
-                    path: workspace_b.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                workspace_binding(&workspace_a),
+                workspace_binding(&workspace_b),
             ],
         )
         .expect("Project");
@@ -5238,23 +5111,8 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
     parent.set_workspace_path_meta(workspace_a.path().to_string_lossy().into_owned());
     parent.workspace = Some(workspace_a.path().to_string_lossy().into_owned());
     harness.storage.save_session(&parent).await.unwrap();
-    let context = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5277,18 +5135,7 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
     .expect("create resident");
     let created: serde_json::Value = serde_json::from_str(&created.result).unwrap();
     let resident_id = created["child_session_id"].as_str().unwrap().to_string();
-    let initial = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
-    harness
-        .adapter
-        .session_store
-        .save_session(&initial)
-        .await
-        .expect("index resident");
+    index_resident(&harness, &resident_id).await;
 
     let reused = invoke_completed(
         &harness.tool,
@@ -5346,23 +5193,8 @@ async fn resident_reuse_publication_uses_the_validating_instance_workspace_root(
     let workspace_a = canonical_instance_root.join("workspace-a");
     std::fs::create_dir_all(&workspace_a).expect("workspace A");
     let workspace_b = tempfile::tempdir().expect("foreign workspace B");
-    let context = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5385,18 +5217,7 @@ async fn resident_reuse_publication_uses_the_validating_instance_workspace_root(
     .expect("create instance-confined resident");
     let created: serde_json::Value = serde_json::from_str(&created.result).unwrap();
     let resident_id = created["child_session_id"].as_str().unwrap().to_string();
-    let initial = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
-    harness
-        .adapter
-        .session_store
-        .save_session(&initial)
-        .await
-        .expect("index resident");
+    index_resident(&harness, &resident_id).await;
 
     let reused = invoke_completed(
         &harness.tool,
@@ -5447,21 +5268,7 @@ async fn backward_compat_legacy_subagent_call_without_action_defaults_to_create(
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_legacy",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_legacy"),
     )
     .await
     .expect("legacy SubAgent call without action should default to create");
@@ -5553,21 +5360,7 @@ async fn send_message_appends_follow_up_without_replacing_history() {
             "message": raw_message,
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_send_message",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_send_message"),
     )
     .await
     .expect("send_message should succeed");
@@ -5894,21 +5687,7 @@ async fn send_message_queues_on_running_child_without_interrupt() {
             "child_session_id": harness.child_session_id,
             "message": raw_message
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_running",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_running"),
     )
     .await
     .expect("send_message should queue message on running child");
@@ -5978,21 +5757,7 @@ async fn send_message_can_interrupt_running_child() {
             "auto_run": false,
             "interrupt_running": true
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_interrupt_running",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_interrupt_running"),
     )
     .await
     .expect("send_message should interrupt running child");
@@ -6767,21 +6532,7 @@ async fn send_message_can_queue_child_immediately() {
             "child_session_id": harness.child_session_id,
             "message": "retry with a narrower scope"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_queue",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_queue"),
     )
     .await
     .expect("send_message should queue the child");
@@ -6832,23 +6583,7 @@ async fn send_message_same_tool_call_retries_activation_without_duplicate_delive
         "child_session_id": harness.child_session_id,
         "message": "retry the exact durable follow-up"
     });
-    let context = || {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_activation_retry",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context = || subagent_test_ctx(&harness.parent_session_id, "tool_call_activation_retry");
 
     let first = invoke_completed(&harness.tool, args.clone(), context())
         .await
@@ -7494,21 +7229,7 @@ async fn enqueue_child_run_starts_the_notification_relay_for_the_child() {
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_relay",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_relay"),
     )
     .await
     .expect("create should enqueue the child and start its relay");
@@ -7730,21 +7451,7 @@ async fn cancel_stops_running_child() {
             "action": "cancel",
             "child_session_id": harness.child_session_id
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_cancel",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_cancel"),
     )
     .await
     .expect("cancel should succeed");
@@ -8238,21 +7945,7 @@ async fn get_returns_runner_diagnostics() {
             "action": "get",
             "child_session_id": harness.child_session_id
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_get_diagnostics",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_get_diagnostics"),
     )
     .await
     .expect("get should succeed");
@@ -8394,21 +8087,7 @@ async fn assert_child_overview_stop_guidance(lease_expired: bool) {
 }
 
 fn child_inspection_ctx(parent_session_id: &str) -> ToolCtx {
-    ToolExecutionContext {
-        executing_supervisor: None,
-        session_id: Some(parent_session_id),
-        root_session_id: None,
-        tool_call_id: "tool_call_inspect_child",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
-    }
-    .to_tool_ctx()
+    subagent_test_ctx(parent_session_id, "tool_call_inspect_child")
 }
 
 async fn inspect_child(
@@ -8633,21 +8312,7 @@ async fn create_returns_duration_hint() {
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_create_hint",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_create_hint"),
     )
     .await
     .expect("create should succeed");
@@ -8689,21 +8354,7 @@ async fn create_persists_explicit_reasoning_effort_to_child_session() {
             "auto_run": false,
             "reasoning_effort": "high"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_create_with_effort",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_create_with_effort"),
     )
     .await
     .expect("create should succeed");
@@ -8748,21 +8399,10 @@ async fn create_without_reasoning_effort_leaves_child_at_provider_default() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_create_default_effort",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "tool_call_create_default_effort",
+        ),
     )
     .await
     .expect("create should succeed");
@@ -8812,21 +8452,7 @@ async fn update_can_change_reasoning_effort_on_existing_child() {
             "child_session_id": harness.child_session_id,
             "reasoning_effort": "max"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_update_effort",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_update_effort"),
     )
     .await
     .expect("update should succeed");
@@ -8854,21 +8480,7 @@ async fn delete_removes_child() {
             "action": "delete",
             "child_session_id": harness.child_session_id
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_delete",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_delete"),
     )
     .await
     .expect("delete should succeed");
@@ -8898,21 +8510,7 @@ async fn create_requires_workspace() {
             "prompt": "Do something",
             "subagent_type": "general-purpose"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_no_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_no_workspace"),
     )
     .await
     .unwrap_err();
@@ -8964,21 +8562,10 @@ async fn assigned_child_without_parent_workspace_uses_project_path() {
             "prompt": "Inspect the Project.",
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_project_default_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "tool_call_project_default_workspace",
+        ),
     )
     .await
     .expect("assigned child should use Project path");
@@ -9040,21 +8627,10 @@ async fn assigned_child_without_parent_workspace_uses_project_path() {
             "prompt": "Inspect the moved Project.",
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_moved_project_default_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "tool_call_moved_project_default_workspace",
+        ),
     )
     .await
     .expect("child should follow Project path CAS");
@@ -9086,21 +8662,7 @@ async fn create_sets_child_workspace() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_workspace"),
     )
     .await
     .expect("create should succeed with workspace");

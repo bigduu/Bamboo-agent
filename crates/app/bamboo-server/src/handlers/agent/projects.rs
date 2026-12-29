@@ -443,6 +443,11 @@ fn parse_id(raw: &str) -> ResponseResult<ProjectId> {
         .map_err(|_| crate::error::json_error(StatusCode::BAD_REQUEST, "invalid Project id").into())
 }
 
+fn parse_project_edit(raw_id: &str, request: &HttpRequest) -> ResponseResult<(ProjectId, u64)> {
+    // An invalid id takes precedence over a missing or invalid revision.
+    Ok((parse_id(raw_id)?, parse_if_match(request)?))
+}
+
 fn project_error(error: ProjectStoreError) -> HttpResponse {
     if let ProjectStoreError::NotArchived(project_id) = &error {
         return HttpResponse::Conflict().json(serde_json::json!({
@@ -545,6 +550,54 @@ fn with_etag(project: ProjectManifest, status: StatusCode) -> HttpResponse {
         .json(project.into_public_view())
 }
 
+enum ProjectChange {
+    Created,
+    Updated,
+    Archived,
+}
+
+impl ProjectChange {
+    /// A failed write must publish nothing. Use the *committed* manifest for both
+    /// the account event and the ETag, even if another writer updates it meanwhile.
+    fn response(
+        self,
+        state: &AppState,
+        result: std::result::Result<ProjectManifest, ProjectStoreError>,
+    ) -> HttpResponse {
+        let project = match result {
+            Ok(project) => project,
+            Err(error) => return project_error(error),
+        };
+        let project_id = project.id.to_string();
+        let revision = project.revision;
+        let (event, status) = match self {
+            Self::Created => (
+                AgentEvent::ProjectCreated {
+                    project_id,
+                    revision,
+                },
+                StatusCode::CREATED,
+            ),
+            Self::Updated => (
+                AgentEvent::ProjectUpdated {
+                    project_id,
+                    revision,
+                },
+                StatusCode::OK,
+            ),
+            Self::Archived => (
+                AgentEvent::ProjectArchived {
+                    project_id,
+                    revision,
+                },
+                StatusCode::OK,
+            ),
+        };
+        state.account_sink.record(None, &event);
+        with_etag(project, status)
+    }
+}
+
 fn project_read_response() -> HttpResponseBuilder {
     let mut response = HttpResponse::Ok();
     response
@@ -637,23 +690,13 @@ pub async fn create_project(
             Err(error) => return Ok(project_path_validation_error(error)),
         };
     }
-    let project = match state.project_store.create_with_project_path(
+    let result = state.project_store.create_with_project_path(
         request.name.clone(),
         request.description.clone(),
         project_path,
         bindings,
-    ) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectCreated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
     );
-    Ok(with_etag(project, StatusCode::CREATED))
+    Ok(ProjectChange::Created.response(&state, result))
 }
 
 pub async fn get_project(
@@ -712,12 +755,8 @@ pub async fn patch_project(
     http_request: HttpRequest,
     request: web::Json<PatchProjectRequest>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
     for sidebar in request
@@ -847,18 +886,7 @@ pub async fn patch_project(
     } else {
         state.project_store.update(&id, expected, mutate)
     };
-    let project = match result {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn bind_workspace(
@@ -867,12 +895,8 @@ pub async fn bind_workspace(
     http_request: HttpRequest,
     request: web::Json<WorkspaceMutationRequest>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
     let workspace = match crate::project_context::validate_project_path_candidate_with_resolver(
@@ -884,7 +908,7 @@ pub async fn bind_workspace(
         Ok(path) => bamboo_config::paths::path_to_display_string(&path),
         Err(error) => return Ok(project_path_validation_error(error)),
     };
-    let project = match state.project_store.bind_workspace(
+    let result = state.project_store.bind_workspace(
         &id,
         expected,
         WorkspaceBinding {
@@ -892,18 +916,8 @@ pub async fn bind_workspace(
             label: request.label.clone(),
             git_common_dir: request.git_common_dir.clone(),
         },
-    ) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
     );
-    Ok(with_etag(project, StatusCode::OK))
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn unbind_workspace(
@@ -912,29 +926,14 @@ pub async fn unbind_workspace(
     http_request: HttpRequest,
     request: web::Json<WorkspaceMutationRequest>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
-        Err(response) => return Ok(*response),
-    };
-    let project = match state
+    let result = state
         .project_store
-        .unbind_workspace(&id, expected, &request.path)
-    {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+        .unbind_workspace(&id, expected, &request.path);
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn project_resources(
@@ -956,26 +955,12 @@ pub async fn archive_project(
     path: web::Path<String>,
     http_request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
-        Err(response) => return Ok(*response),
-    };
-    let project = match state.project_store.archive(&id, expected) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectArchived {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+    let result = state.project_store.archive(&id, expected);
+    Ok(ProjectChange::Archived.response(&state, result))
 }
 
 pub async fn unarchive_project(
@@ -983,26 +968,12 @@ pub async fn unarchive_project(
     path: web::Path<String>,
     http_request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
-        Err(response) => return Ok(*response),
-    };
-    let project = match state.project_store.unarchive(&id, expected) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+    let result = state.project_store.unarchive(&id, expected);
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn legacy_dry_run(

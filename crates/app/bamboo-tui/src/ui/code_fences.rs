@@ -4,11 +4,11 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
+use super::catalog::visible_window;
 use crate::app::{App, FenceCopyEntry, FenceSourcePreview};
 use crate::keymap::{ActionContext, ActionId};
 use crate::text::{clip_cells, code_source_line, display_width, slice_cells};
 use crate::theme::colors;
-use crate::ui::sessions::visible_window;
 
 pub(super) fn render(frame: &mut Frame, app: &App) {
     let Some(picker) = &app.fence_copy_picker else {

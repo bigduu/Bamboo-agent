@@ -1,5 +1,23 @@
 use serde_json::Value;
 
+/// Resolve a workflow value pointer against its schema. Numeric segments
+/// select the item schema, even when a property has the same numeric name.
+pub fn schema_at_pointer<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
+    if pointer.is_empty() {
+        return Some(schema);
+    }
+    let mut current = schema;
+    for token in pointer.strip_prefix('/')?.split('/') {
+        let token = token.replace("~1", "/").replace("~0", "~");
+        current = if token.parse::<usize>().is_ok() {
+            current.get("items")?
+        } else {
+            current.get("properties")?.get(&token)?
+        };
+    }
+    Some(current)
+}
+
 pub fn validate_schema(schema: &Value, value: &Value) -> Result<(), String> {
     validate_schema_shape(schema, "$")?;
     validate_at(schema, value, "$")
@@ -167,5 +185,26 @@ fn matches_type(kind: &str, value: &Value) -> bool {
         "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
         "string" => value.is_string(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schema_at_pointer;
+    use serde_json::json;
+
+    #[test]
+    fn workflow_pointer_uses_schema_items_and_decodes_escaped_keys_once() {
+        let schema = json!({
+            "properties": { "0": {}, "a/b": { "items": { "properties": { "~1": {"type": "string"} } } } }
+        });
+        assert_eq!(schema_at_pointer(&schema, ""), Some(&schema));
+        for missing in ["a", "/0", "/missing", "/a~1b/key"] {
+            assert_eq!(schema_at_pointer(&schema, missing), None);
+        }
+        assert_eq!(
+            schema_at_pointer(&schema, "/a~1b/0/~01"),
+            Some(&json!({"type":"string"}))
+        );
     }
 }

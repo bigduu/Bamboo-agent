@@ -8,7 +8,7 @@ use bamboo_storage::SessionIndexEntry;
 use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::handlers::agent::{
-    local_chat,
+    local_chat, running_session_ids,
     sessions::{session_not_found, PROJECT_CATEGORY_LIST_FEATURE},
 };
 
@@ -16,7 +16,7 @@ use super::super::super::types::{
     GetSessionResponse, ListSessionsQuery, ListSessionsResponse, SessionActiveWorkflow,
     SessionSummary,
 };
-use super::running::{is_session_running, running_session_ids};
+use super::running::is_session_running;
 
 fn reconcile_local_status(
     state: &AppState,

@@ -9,6 +9,7 @@ use bamboo_domain::{ProjectId, Session, SessionKind};
 use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
 };
+use bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace;
 use bamboo_orchestration::session_capabilities::ManagerScope;
 use bamboo_projects::{ProjectStore, ProjectStoreError};
 
@@ -87,6 +88,20 @@ fn workspace_conflict_response(
         "owner_project_id": owner_project_id,
         "session_project_id": session_project_id,
     }))
+}
+
+impl ProjectWorkspaceValidationError {
+    pub(crate) fn into_resource_error(self) -> crate::error::AppError {
+        use crate::error::AppError;
+        match self {
+            Self::Invalid { .. }
+            | Self::Conflict { .. }
+            | Self::Store(ProjectStoreError::AmbiguousWorkspace(_)) => {
+                AppError::BadRequest(self.to_string())
+            }
+            Self::Store(error) => AppError::InternalError(anyhow::anyhow!(error)),
+        }
+    }
 }
 
 pub(crate) fn project_workspace_error_response(
@@ -266,6 +281,42 @@ pub(crate) fn render_project_context_error(
     }
 }
 
+/// Commands and the Workflow catalog expose the same diagnostic for a bad
+/// Project identity. Clone and publish requests intentionally redact it.
+pub(crate) fn resource_project_id(
+    session: &Session,
+) -> Result<Option<ProjectId>, crate::error::AppError> {
+    use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
+    match ProjectContextResolver::session_project_identity(session) {
+        SessionProjectIdentity::Assigned(id) => Ok(Some(id)),
+        SessionProjectIdentity::Unassigned => Ok(None),
+        SessionProjectIdentity::Invalid { raw, message } => {
+            Err(crate::error::AppError::BadRequest(format!(
+                "Session carries an invalid Project identity '{raw}': {message}"
+            )))
+        }
+    }
+}
+
+pub(crate) fn inherits_project_workspace(session: &Session) -> bool {
+    use bamboo_engine::project_context::{WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY};
+    session
+        .metadata
+        .get(WORKSPACE_SOURCE_METADATA_KEY)
+        .map(String::as_str)
+        == Some(WorkspaceSource::ProjectDefault.as_str())
+}
+
+/// A saved Project default is a snapshot. Only a session override takes
+/// precedence over the Project's current path.
+pub(crate) fn session_workspace_override(session: &Session) -> Option<String> {
+    if inherits_project_workspace(session) {
+        None
+    } else {
+        session.workspace_path_meta()
+    }
+}
+
 /// Resolve confinement before checking ownership, without mutating the global
 /// workspace registry or session metadata. HTTP creation paths must call this
 /// before any workspace/session side effect.
@@ -296,6 +347,38 @@ pub fn validate_workspace_assignment_with_resolver(
         |workspace| workspace_resolver.preview_workspace_path(workspace),
         false,
     )
+}
+
+/// Mark an explicit or default path registered only for its exact owner.
+/// Recheck at launch, after resolving the path against this Host's root.
+pub(crate) fn execution_workspace<'a>(
+    store: &ProjectStore,
+    project_id: Option<&ProjectId>,
+    path: Option<&'a std::path::Path>,
+    source: bamboo_engine::project_context::WorkspaceSource,
+) -> Result<Option<ResolvedExecutionWorkspace<'a>>, ProjectStoreError> {
+    use bamboo_engine::project_context::WorkspaceBindingStatus;
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let registered = if let Some(project_id) = project_id {
+        let display = bamboo_config::paths::path_to_display_string(path);
+        store
+            .workspace_owner_for_project(&display, Some(project_id))?
+            .is_some_and(|owner| owner.id == *project_id)
+    } else {
+        false
+    };
+    let binding_status = if registered {
+        WorkspaceBindingStatus::Registered
+    } else {
+        WorkspaceBindingStatus::Unregistered
+    };
+    Ok(Some(ResolvedExecutionWorkspace {
+        path,
+        source,
+        binding_status,
+    }))
 }
 
 /// Validate an explicit session Workspace switch.
@@ -888,6 +971,33 @@ impl ProjectContextSource for ProjectStoreContextSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[actix_web::test]
+    async fn workspace_ambiguity_keeps_candidates_while_io_goes_back_to_the_caller() {
+        let candidates = vec![ProjectId::new(), ProjectId::new()];
+        let error = ProjectStoreError::AmbiguousWorkspace(bamboo_domain::WorkspaceAmbiguity {
+            workspace: "/shared".into(),
+            session_project_id: None,
+            candidate_project_ids: candidates.clone(),
+        });
+        let response =
+            project_workspace_error_response(ProjectWorkspaceValidationError::Store(error))
+                .unwrap();
+        assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
+        let bytes = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "project_workspace_conflict");
+        assert_eq!(body["session_project_id"], "unassigned");
+        assert_eq!(body["candidate_project_ids"], serde_json::json!(candidates));
+
+        let error = ProjectStoreError::Io(std::io::Error::other("store offline"));
+        assert!(matches!(
+            project_workspace_error_response(ProjectWorkspaceValidationError::Store(error)),
+            Err(ProjectStoreError::Io(_))
+        ));
+    }
 
     async fn registered_manager() -> (
         tempfile::TempDir,

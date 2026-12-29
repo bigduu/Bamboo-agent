@@ -529,14 +529,10 @@ impl SessionStoreV2 {
         &self,
         directory: &Path,
         incoming: &Session,
-        prepared: bool,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
-        if prepared {
-            self.write_default_root_tool_proof(directory, incoming, ProofState::Committed, guards)
-                .await?;
-        }
-        Ok(())
+        self.write_default_root_tool_proof(directory, incoming, ProofState::Committed, guards)
+            .await
     }
 
     /// Upgrade pre-proof V2 Roots once, before serving requests. A missing

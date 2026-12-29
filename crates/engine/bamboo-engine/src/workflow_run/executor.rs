@@ -12,6 +12,7 @@ use bamboo_agent_core::tools::{
     FunctionCall, ToolCall, ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor,
     ToolOutcome, ToolResult,
 };
+use bamboo_domain::workflow::schema::schema_at_pointer;
 use bamboo_domain::{
     validate_schema, CompiledWorkflow, FailurePolicy, StartWorkflowRun, ValueRef,
     WorkflowBudgetUsage, WorkflowBudgets, WorkflowCompileError, WorkflowDefinitionBundle,
@@ -3396,22 +3397,6 @@ fn validate_nested_input_contract(
     } else {
         Err("nested workflow input schema is not compatible with its pinned target".to_string())
     }
-}
-
-fn schema_at_pointer<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
-    if pointer.is_empty() {
-        return Some(schema);
-    }
-    let mut current = schema;
-    for token in pointer.strip_prefix('/')?.split('/') {
-        let token = token.replace("~1", "/").replace("~0", "~");
-        current = if token.parse::<usize>().is_ok() {
-            current.get("items")?
-        } else {
-            current.get("properties")?.get(&token)?
-        };
-    }
-    Some(current)
 }
 
 fn schema_compatible(source: &Value, target: &Value) -> bool {

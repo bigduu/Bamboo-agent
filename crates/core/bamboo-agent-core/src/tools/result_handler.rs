@@ -121,16 +121,12 @@ fn strip_trailing_commas_in_place(value: &mut String) {
     }
 }
 
-fn preview_for_log(value: &str, max_chars: usize) -> String {
-    let mut iter = value.chars();
-    let mut preview = String::new();
-    for _ in 0..max_chars {
-        match iter.next() {
-            Some(ch) => preview.push(ch),
-            None => break,
-        }
-    }
-    if iter.next().is_some() {
+/// Format already-approved log text. Callers must decide whether to redact
+/// the value before passing it here. Truncation counts Unicode scalar values.
+pub fn format_log_preview(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let mut preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
         preview.push_str("...");
     }
     preview.replace('\n', "\\n").replace('\r', "\\r")
@@ -231,7 +227,7 @@ fn parse_tool_args_with_repair(
                         let warning = format!(
                             "Invalid JSON arguments recovered via auto-repair: original_error={}, repaired_preview=\"{}\"",
                             primary_error,
-                            preview_for_log(&repaired_json, 180)
+                            format_log_preview(&repaired_json, 180)
                         );
                         return (parsed, Some(warning));
                     }
@@ -864,6 +860,14 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn log_preview_truncates_unicode_before_escaping_line_breaks() {
+        assert_eq!(format_log_preview("", 0), "");
+        assert_eq!(format_log_preview("a", 0), "...");
+        assert_eq!(format_log_preview("文🙂", 2), "文🙂");
+        assert_eq!(format_log_preview("文🙂\n\rZ", 4), "文🙂\\n\\r...");
+    }
 
     #[test]
     fn browser_file_input_start_event_hides_bytes_without_changing_authoritative_args() {

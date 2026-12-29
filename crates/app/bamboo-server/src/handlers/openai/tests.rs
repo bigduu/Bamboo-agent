@@ -456,3 +456,80 @@ fn responses_input_attaches_function_call_to_preceding_assistant_message() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].id, "c1");
 }
+
+#[actix_web::test]
+async fn chat_and_responses_keep_distinct_defaults_and_options_in_both_modes() {
+    use actix_web::{test, HttpMessage};
+    use bamboo_llm::{LLMProvider, ProviderRegistry};
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let (_home, state, providers) = crate::model_routing_test_support::state().await;
+    let chat = &providers["chat-b"];
+    let responses = &providers["startup-a"];
+    state.provider_registry.replace_with(ProviderRegistry::new(
+        HashMap::from([("openai".into(), chat.clone() as Arc<dyn LLMProvider>)]),
+        "openai".into(),
+    ));
+    let state = web::Data::new(state);
+    let app = test::init_service(App::new().app_data(state.clone()).configure(super::config)).await;
+
+    for stream in [false, true] {
+        for (path, body, expected, limit) in [
+            (
+                "/chat/completions",
+                json!({
+                    "model":" chat-model ", "messages":[{"role":"user","content":"hello"}],
+                    "max_tokens":41, "parallel_tool_calls":false, "stream":stream
+                }),
+                chat,
+                41,
+            ),
+            (
+                "/responses",
+                json!({
+                    "model":"startup-model", "input":"hello", "instructions":"  Keep this  ",
+                    "max_output_tokens":53, "parallel_tool_calls":false, "stream":stream
+                }),
+                responses,
+                53,
+            ),
+        ] {
+            let req = test::TestRequest::post()
+                .uri(path)
+                .set_json(body)
+                .to_request();
+            req.extensions_mut()
+                .insert(crate::codex_run_tokens::CodexRunAuthContext {
+                    session_id: "run-session".into(),
+                });
+            let reply = test::call_service(&app, req).await;
+            assert_eq!(reply.status(), StatusCode::OK, "{path} stream={stream}");
+            let bytes = test::read_body(reply).await;
+            assert!(std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("Synthetic routing completion"));
+
+            let (max, options) = expected.last_request.lock().unwrap().take().unwrap();
+            assert_eq!(max, Some(limit));
+            assert_eq!(options.parallel_tool_calls, Some(false));
+            assert_eq!(options.request_purpose.as_deref(), Some("openai_compat"));
+            if path == "/responses" {
+                assert_eq!(options.session_id.as_deref(), Some("run-session"));
+                assert_eq!(
+                    options.responses.unwrap().instructions.as_deref(),
+                    Some("Keep this")
+                );
+            } else {
+                assert!(options.session_id.is_none() && options.responses.is_none());
+            }
+        }
+    }
+    assert_eq!(*chat.models.lock().unwrap(), ["chat-model", "chat-model"]);
+    assert_eq!(
+        *responses.models.lock().unwrap(),
+        ["startup-model", "startup-model"]
+    );
+    state.shutdown().await;
+}

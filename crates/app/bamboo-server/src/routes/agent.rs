@@ -266,62 +266,54 @@ fn tickets_scope() -> impl HttpServiceFactory {
 }
 
 fn browser_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/browser/sessions/{session_id}",
-        web::put().to(agent::browser::open),
-    )
-    .route(
-        "/browser/sessions/{session_id}",
-        web::get().to(agent::browser::state),
-    )
-    .route(
-        "/browser/sessions/{session_id}",
-        web::delete().to(agent::browser::close),
-    )
-    .route(
-        "/browser/sessions/{session_id}/tabs",
-        web::post().to(agent::browser::tab_create),
-    )
-    .route(
-        "/browser/sessions/{session_id}/tabs/activate",
-        web::post().to(agent::browser::tab_activate),
-    )
-    .route(
-        "/browser/sessions/{session_id}/tabs/close",
-        web::post().to(agent::browser::tab_close),
-    )
-    .route(
-        "/browser/sessions/{session_id}/navigate",
-        web::post().to(agent::browser::navigate),
-    )
-    .route(
-        "/browser/sessions/{session_id}/history",
-        web::post().to(agent::browser::history),
-    )
-    .route(
-        "/browser/sessions/{session_id}/viewport",
-        web::post().to(agent::browser::viewport),
-    )
-    .route(
-        "/browser/sessions/{session_id}/input",
-        web::post().to(agent::browser::input),
-    )
-    .route(
-        "/browser/sessions/{session_id}/dialog",
-        web::post().to(agent::browser::dialog_respond),
-    )
-    .route(
-        "/browser/sessions/{session_id}/dom",
-        web::get().to(agent::browser::dom),
-    )
-    .route(
-        "/browser/sessions/{session_id}/frame",
-        web::get().to(agent::browser::frame),
-    )
-    .route(
-        "/browser/sessions/{session_id}/screenshot",
-        web::get().to(agent::browser::screenshot),
-    );
+    const BROWSER_SESSION: &str = "/browser/sessions/{session_id}";
+    cfg.route(BROWSER_SESSION, web::put().to(agent::browser::open))
+        .route(BROWSER_SESSION, web::get().to(agent::browser::state))
+        .route(BROWSER_SESSION, web::delete().to(agent::browser::close))
+        .route(
+            "/browser/sessions/{session_id}/tabs",
+            web::post().to(agent::browser::tab_create),
+        )
+        .route(
+            "/browser/sessions/{session_id}/tabs/activate",
+            web::post().to(agent::browser::tab_activate),
+        )
+        .route(
+            "/browser/sessions/{session_id}/tabs/close",
+            web::post().to(agent::browser::tab_close),
+        )
+        .route(
+            "/browser/sessions/{session_id}/navigate",
+            web::post().to(agent::browser::navigate),
+        )
+        .route(
+            "/browser/sessions/{session_id}/history",
+            web::post().to(agent::browser::history),
+        )
+        .route(
+            "/browser/sessions/{session_id}/viewport",
+            web::post().to(agent::browser::viewport),
+        )
+        .route(
+            "/browser/sessions/{session_id}/input",
+            web::post().to(agent::browser::input),
+        )
+        .route(
+            "/browser/sessions/{session_id}/dialog",
+            web::post().to(agent::browser::dialog_respond),
+        )
+        .route(
+            "/browser/sessions/{session_id}/dom",
+            web::get().to(agent::browser::dom),
+        )
+        .route(
+            "/browser/sessions/{session_id}/frame",
+            web::get().to(agent::browser::frame),
+        )
+        .route(
+            "/browser/sessions/{session_id}/screenshot",
+            web::get().to(agent::browser::screenshot),
+        );
 }
 
 fn chat_routes(cfg: &mut web::ServiceConfig) {
@@ -355,6 +347,7 @@ fn chat_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn session_index_routes(cfg: &mut web::ServiceConfig) {
+    const GUIDANCE: &str = "/sessions/{session_id}/guidance";
     cfg.route(
         "/runs/active",
         web::get().to(agent::sessions::running_sessions_snapshot),
@@ -371,14 +364,8 @@ fn session_index_routes(cfg: &mut web::ServiceConfig) {
         "/actors/{root_id}/snapshot",
         web::get().to(agent::actor_snapshot::handler),
     )
-    .route(
-        "/sessions/{session_id}/guidance",
-        web::get().to(agent::guidance::list),
-    )
-    .route(
-        "/sessions/{session_id}/guidance",
-        web::post().to(agent::guidance::send),
-    )
+    .route(GUIDANCE, web::get().to(agent::guidance::list))
+    .route(GUIDANCE, web::post().to(agent::guidance::send))
     .route(
         "/sessions/{session_id}/guidance/{message_id}",
         web::delete().to(agent::guidance::cancel),
@@ -414,6 +401,9 @@ fn session_index_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn project_routes(cfg: &mut web::ServiceConfig) {
+    const WORKTREES: &str = "/projects/{project_id}/worktrees";
+    const PROJECT: &str = "/projects/{project_id}";
+    const WORKSPACES: &str = "/projects/{project_id}/workspaces";
     cfg.route(
         "/projects/migrations/legacy/dry-run",
         web::post().to(agent::projects::legacy_dry_run),
@@ -430,14 +420,8 @@ fn project_routes(cfg: &mut web::ServiceConfig) {
         "/worktrees/validate-root",
         web::post().to(agent::worktrees::validate_root),
     )
-    .route(
-        "/projects/{project_id}/worktrees",
-        web::get().to(agent::worktrees::list),
-    )
-    .route(
-        "/projects/{project_id}/worktrees",
-        web::post().to(agent::worktrees::create),
-    )
+    .route(WORKTREES, web::get().to(agent::worktrees::list))
+    .route(WORKTREES, web::post().to(agent::worktrees::create))
     .route(
         "/projects/{project_id}/worktrees/merge-state",
         web::get().to(agent::worktrees::merge_state),
@@ -465,25 +449,16 @@ fn project_routes(cfg: &mut web::ServiceConfig) {
         "/projects/{project_id}/scan",
         web::post().to(crate::app_state::ticket_application::project_scan::control),
     )
-    .route(
-        "/projects/{project_id}",
-        web::get().to(agent::projects::get_project),
-    )
+    .route(PROJECT, web::get().to(agent::projects::get_project))
     .route(
         "/projects/{project_id}/session-categories",
         web::get().to(agent::projects::project_session_categories),
     )
     .service(agent::projects::category_suggestion::resource())
+    .route(PROJECT, web::patch().to(agent::projects::patch_project))
+    .route(WORKSPACES, web::post().to(agent::projects::bind_workspace))
     .route(
-        "/projects/{project_id}",
-        web::patch().to(agent::projects::patch_project),
-    )
-    .route(
-        "/projects/{project_id}/workspaces",
-        web::post().to(agent::projects::bind_workspace),
-    )
-    .route(
-        "/projects/{project_id}/workspaces",
+        WORKSPACES,
         web::delete().to(agent::projects::unbind_workspace),
     )
     .route(
@@ -501,14 +476,13 @@ fn project_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn session_management_routes(cfg: &mut web::ServiceConfig) {
+    const SESSION: &str = "/sessions/{session_id}";
+    const COMPACT: &str = "/sessions/{session_id}/compact";
     cfg.route(
         "/sessions/cleanup",
         web::post().to(agent::sessions::cleanup_sessions),
     )
-    .route(
-        "/sessions/{session_id}",
-        web::get().to(agent::sessions::get_session),
-    )
+    .route(SESSION, web::get().to(agent::sessions::get_session))
     .route(
         "/sessions/{session_id}/root-mode-operations/{operation_id}",
         web::post().to(agent::sessions::select_root_mode),
@@ -562,10 +536,7 @@ fn session_management_routes(cfg: &mut web::ServiceConfig) {
         "/sessions/{session_id}/discoverable-tools",
         web::delete().to(agent::sessions::deactivate_discoverable_tools),
     )
-    .route(
-        "/sessions/{session_id}",
-        web::patch().to(agent::sessions::patch_session),
-    )
+    .route(SESSION, web::patch().to(agent::sessions::patch_session))
     .route(
         "/sessions/{session_id}/regenerate-title",
         web::post().to(agent::sessions::regenerate_session_title),
@@ -574,12 +545,9 @@ fn session_management_routes(cfg: &mut web::ServiceConfig) {
         "/sessions/{session_id}/clear",
         web::post().to(agent::sessions::clear_session),
     )
+    .route(COMPACT, web::post().to(agent::sessions::compact_session))
     .route(
-        "/sessions/{session_id}/compact",
-        web::post().to(agent::sessions::compact_session),
-    )
-    .route(
-        "/sessions/{session_id}/compact",
+        COMPACT,
         web::get().to(agent::sessions::get_session_compaction),
     )
     .route(
@@ -617,6 +585,7 @@ fn session_management_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn message_routes(cfg: &mut web::ServiceConfig) {
+    const MESSAGE: &str = "/sessions/{session_id}/messages/{message_id}";
     cfg.service(
         web::resource("/sessions/{session_id}/messages/{message_id}/corrections")
             .route(web::get().to(agent::chat::corrections::list))
@@ -657,14 +626,8 @@ fn message_routes(cfg: &mut web::ServiceConfig) {
         "/sessions/{session_id}/restore",
         web::post().to(agent::messages::restore_session_state),
     )
-    .route(
-        "/sessions/{session_id}/messages/{message_id}",
-        web::patch().to(agent::messages::patch_message),
-    )
-    .route(
-        "/sessions/{session_id}/messages/{message_id}",
-        web::delete().to(agent::messages::delete_message),
-    )
+    .route(MESSAGE, web::patch().to(agent::messages::patch_message))
+    .route(MESSAGE, web::delete().to(agent::messages::delete_message))
     .route(
         "/sessions/{session_id}/attachments/{attachment_id}",
         web::get().to(agent::sessions::get_attachment),
@@ -672,6 +635,7 @@ fn message_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn schedule_routes(cfg: &mut web::ServiceConfig) {
+    const SCHEDULE: &str = "/schedules/{schedule_id}";
     cfg.route(
         "/schedules",
         web::get().to(agent::schedules::list_schedules),
@@ -684,10 +648,7 @@ fn schedule_routes(cfg: &mut web::ServiceConfig) {
         "/schedules/preview",
         web::post().to(agent::schedules::preview_schedule),
     )
-    .route(
-        "/schedules/{schedule_id}",
-        web::patch().to(agent::schedules::patch_schedule),
-    )
+    .route(SCHEDULE, web::patch().to(agent::schedules::patch_schedule))
     .route(
         "/schedules/{schedule_id}/name",
         web::patch().to(agent::schedules::rename_schedule),
@@ -721,7 +682,7 @@ fn schedule_routes(cfg: &mut web::ServiceConfig) {
         web::patch().to(agent::schedules::set_schedule_prompt),
     )
     .route(
-        "/schedules/{schedule_id}",
+        SCHEDULE,
         web::delete().to(agent::schedules::delete_schedule),
     )
     .route(

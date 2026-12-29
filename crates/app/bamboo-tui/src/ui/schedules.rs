@@ -1,3 +1,4 @@
+use super::catalog;
 use std::borrow::Cow;
 
 use chrono::Utc;
@@ -9,9 +10,8 @@ use ratatui::Frame;
 
 use crate::app::{App, ScheduleRunCancelState, ScheduleRunsContent};
 use crate::keymap::{ActionContext, ActionId};
-use crate::text::{clip_cells, display_width};
+use crate::text::{clip_cells, display_width, truncate_cells};
 use crate::theme::colors;
-use crate::ui::sessions::{truncate_cells, visible_window};
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     if app.schedules.loading && app.schedules.schedules.is_empty() {
@@ -56,38 +56,16 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        Line::from(vec![
-            Span::styled(
-                " Schedules",
-                Style::default()
-                    .fg(colors::brand())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!(
-                    "[{}] New",
-                    app.key_hint(ActionContext::Schedules, ActionId::NewSchedule)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Delete",
-                    app.key_hint(ActionContext::Schedules, ActionId::DeleteSelection)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Run now",
-                    app.key_hint(ActionContext::Schedules, ActionId::RunSchedule)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-        ])
+        catalog::action_header(
+            app,
+            ActionContext::Schedules,
+            " Schedules",
+            &[
+                (ActionId::NewSchedule, "New"),
+                (ActionId::DeleteSelection, "Delete"),
+                (ActionId::RunSchedule, "Run now"),
+            ],
+        )
     };
     if !app.schedules.schedules.is_empty() {
         let key = app
@@ -182,40 +160,21 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     };
 
     // Schedule list
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        truncate_cells(
+    let list = catalog::list(
+        list_area,
+        catalog::columns(
+            list_area,
             if compact {
                 "  Name · status · schedule"
             } else {
                 "  Name  Schedule  Status  Last run"
             },
-            usize::from(list_area.width),
         ),
-        Style::default().fg(colors::subtle()),
-    )));
-
-    let capacity = usize::from(list_area.height.saturating_sub(1));
-    let visible = visible_window(app.schedules.schedules.len(), selected, capacity);
-    for (i, schedule) in app
-        .schedules
-        .schedules
-        .iter()
-        .enumerate()
-        .take(visible.end)
-        .skip(visible.start)
-    {
-        lines.push(schedule_row_line(schedule, i == selected, list_area.width));
-    }
-
-    if app.schedules.schedules.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No schedules configured.",
-            Style::default().fg(colors::inactive()),
-        )));
-    }
-
-    let list = Paragraph::new(lines);
+        &app.schedules.schedules,
+        selected,
+        Some("  No schedules configured."),
+        schedule_row_line,
+    );
     f.render_widget(list, list_area);
     let detail_x = body.x.saturating_add(2);
     if let Some(toggle) = toggle {
@@ -401,7 +360,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
                 lines.len() + footer.len() + usize::from(cancel_feedback.is_some()),
             );
             let selected = pane.selected.min(runs.len() - 1);
-            let visible = visible_window(runs.len(), selected, capacity);
+            let visible = catalog::visible_window(runs.len(), selected, capacity);
             pane.rows_per_page.set(visible.len().max(1));
             for index in visible {
                 let run = &runs[index];

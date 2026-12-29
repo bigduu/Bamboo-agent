@@ -1,8 +1,7 @@
 use super::cluster_runtime::EmbeddedBroker;
 use super::init::{
-    build_connect_manager, build_provider_handles_with_injected,
-    build_schedule_manager_with_shutdown, build_spawn_scheduler, init_mcp_manager,
-    init_metrics_service, init_schedule_store, init_skill_manager,
+    build_connect_manager, build_provider_handles_with_injected, build_spawn_scheduler,
+    init_mcp_manager, init_metrics_service, init_schedule_store, init_skill_manager,
     init_storage_with_root_child_budget, load_permission_checker, spawn_session_map_cleanup_task,
 };
 use super::tools::{build_base_tools, build_root_tools};
@@ -1099,14 +1098,7 @@ impl AppState {
             bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
             super::planned_update::ManagedUpdateRuntime {
-                boot_refusal: super::planned_update::unsupported_host_routes(
-                    &config_snapshot,
-                    false,
-                ),
-                immediate_boot_refusal: super::planned_update::unsupported_host_routes(
-                    &config_snapshot,
-                    true,
-                ),
+                routes: super::planned_update::HostRoutes::capture(&config_snapshot),
                 memory: memory_maintenance_admission.clone(),
                 lifecycle_hooks,
             }
@@ -1275,27 +1267,38 @@ impl AppState {
             )))
             .await;
 
-        let schedule_manager = build_schedule_manager_with_shutdown(
-            schedule_store.clone(),
+        let schedule_runtime = crate::schedule_app::manager::ScheduleRuntime::new(
             non_http_agent.clone(),
-            tools_with_task.clone(),
-            permission_checker.permission_config(),
-            sessions.clone(),
-            agent_runners.clone(),
-            session_event_senders.clone(),
-            persistence.clone(),
             config.clone(),
             provider_registry.clone(),
-            Some(data_dir.clone()),
-            Some(account_sink.inbox()),
-            Some(account_sink.clone()),
-            notification_relay_deps.clone(),
-            project_store.clone(),
-            workspace_resolver.clone(),
-            workflow_runs.clone(),
-            Some(child_completion_coordinator.clone()),
-            mcp_proxy_shutdown.clone(),
         );
+        let schedule_manager = Arc::new(super::ScheduleManager::new_with_shutdown(
+            crate::schedule_app::ScheduleContext {
+                schedule_store: schedule_store.clone(),
+                workflow_runs: Some(workflow_runs.clone()),
+                agent: schedule_runtime.agent,
+                tools: tools_with_task.clone(),
+                permission_config: permission_checker.permission_config(),
+                sessions_cache: sessions.clone(),
+                agent_runners: agent_runners.clone(),
+                session_event_senders: session_event_senders.clone(),
+                account_feed_inbox: Some(account_sink.inbox()),
+                root_account_sink: Some(account_sink.clone()),
+                persistence: persistence.clone(),
+                app_data_dir: Some(data_dir.clone()),
+                trigger_engine: crate::schedule_app::default_trigger_engine(),
+                project_store: project_store.clone(),
+                workspace_resolver: workspace_resolver.clone(),
+                notification_relay: notification_relay_deps.clone(),
+                resolve_run_config: schedule_runtime.resolve_run_config,
+            },
+            mcp_proxy_shutdown.clone(),
+            Some((
+                child_completion_coordinator.clone(),
+                config.clone(),
+                provider_registry.clone(),
+            )),
+        ));
 
         let ledger_store = account_sink.ledger_store(data_dir.clone());
         let dream = bamboo_engine::auto_dream::AutoDreamContext {

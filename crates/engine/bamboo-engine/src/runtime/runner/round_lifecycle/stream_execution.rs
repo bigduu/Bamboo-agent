@@ -3219,16 +3219,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             request_input_limit =
                 request_input_limit.min(u64::from(prepared_context.token_usage.budget_limit));
         }
-        let retry_exceeds_run_budget = frame
-            .output_limit_recovery
-            .filter(|policy| policy.retry.is_some() || resuming)
-            .and_then(|policy| Some((policy.remaining_run_tokens?, policy.previous_prompt_tokens)))
-            .is_some_and(|(remaining, previous_input)| {
-                u64::from(final_usage.input_tokens)
-                    .max(previous_input)
-                    .saturating_add(output_limit.map_or(u64::MAX, u64::from))
-                    > remaining
-            });
+        let retry_exceeds_run_budget = output_plan.retry_exceeds_run_budget(
+            frame.output_limit_recovery,
+            resuming,
+            final_usage.input_tokens,
+        );
         let cannot_fit = u64::from(final_usage.input_tokens) > request_input_limit
             || window_limit == Some(0)
             || output_limit == Some(0);
@@ -4337,7 +4332,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         partial.input_tokens,
                         partial.output_tokens,
                         u64::from(final_usage.input_tokens),
-                        super::token_estimation::estimate_completion_tokens(&partial.content, &[]),
+                        crate::runtime::token_estimation::estimate_completion_tokens(
+                            &partial.content,
+                            &[],
+                        ),
                     );
                     timeout.record_interrupted_attempt_tokens(
                         usage.prompt_tokens,
@@ -4690,7 +4688,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let prompt_tokens = if response_rejected || recovery.is_some() {
         u64::from(final_usage.input_tokens)
     } else {
-        super::token_estimation::estimate_prompt_tokens(&prepared_context.messages)
+        crate::runtime::token_estimation::estimate_prompt_tokens(&prepared_context.messages)
     };
 
     Ok((

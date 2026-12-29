@@ -141,32 +141,6 @@ fn parse_requested_task_id(
     }
 }
 
-fn normalize_criterion(value: &str) -> Option<String> {
-    let normalized = value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_lowercase();
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
-    }
-}
-
-fn parse_criterion_ref(value: &str) -> Option<usize> {
-    let trimmed = value.trim().to_ascii_lowercase();
-    let as_c_ref = trimmed
-        .strip_prefix("criterion_")
-        .or_else(|| trimmed.strip_prefix("criterion-"))
-        .or_else(|| trimmed.strip_prefix('c'));
-    if let Some(raw_index) = as_c_ref {
-        return raw_index.parse::<usize>().ok().filter(|index| *index > 0);
-    }
-    None
-}
-
 fn criterion_ids(required: &[String]) -> Vec<String> {
     (1..=required.len())
         .map(|index| format!("c{index}"))
@@ -196,33 +170,11 @@ impl CompletionGap {
 }
 
 fn completion_gap(required: &[String], submitted: &[String]) -> Option<CompletionGap> {
-    let mut required_lookup = HashMap::new();
-    for (index, criterion) in required.iter().enumerate() {
-        if let Some(normalized) = normalize_criterion(criterion) {
-            required_lookup.insert(normalized, index + 1);
-        }
-    }
-
-    let mut met = HashSet::new();
-    let mut unmatched = Vec::new();
-    for (position, value) in submitted.iter().enumerate() {
-        let index = parse_criterion_ref(value).or_else(|| {
-            normalize_criterion(value).and_then(|text| required_lookup.get(&text).copied())
-        });
-        if let Some(index) = index.filter(|index| *index <= required.len()) {
-            met.insert(index);
-        } else {
-            unmatched.push(position);
-        }
-    }
-
-    let missing: Vec<_> = (1..=required.len())
-        .filter(|index| !met.contains(index))
-        .collect();
-    (!missing.is_empty()).then(|| CompletionGap {
+    let coverage = bamboo_domain::task::completion_coverage(required, submitted);
+    (!coverage.missing.is_empty()).then(|| CompletionGap {
         expected: required.to_vec(),
-        missing,
-        unmatched,
+        missing: coverage.missing,
+        unmatched: coverage.unmatched,
     })
 }
 

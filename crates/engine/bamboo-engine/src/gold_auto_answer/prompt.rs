@@ -68,7 +68,7 @@ pub(crate) fn build_gold_auto_answer_messages(
     messages
 }
 
-fn format_recent_messages(session: &Session, limit: usize) -> String {
+pub(crate) fn format_recent_messages(session: &Session, limit: usize) -> String {
     let start = session.messages.len().saturating_sub(limit);
     let mut lines = Vec::new();
 

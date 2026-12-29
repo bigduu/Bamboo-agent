@@ -1,4 +1,4 @@
-use super::system_sections::strip_existing_prompt_block;
+use crate::runtime::context::strip_wrapped_sections;
 
 const GOAL_START_MARKER: &str = "<!-- BAMBOO_GOAL_START -->";
 const GOAL_END_MARKER: &str = "<!-- BAMBOO_GOAL_END -->";
@@ -21,7 +21,7 @@ pub(crate) fn render_goal_section(goal: &str) -> String {
 /// sessions may still carry a marker-wrapped goal in the System message;
 /// `normalize_base_prompt` strips it so it never re-leaks into the `base` block.
 pub(crate) fn strip_existing_goal(prompt: &str) -> String {
-    strip_existing_prompt_block(prompt, GOAL_START_MARKER, GOAL_END_MARKER)
+    strip_wrapped_sections(prompt, GOAL_START_MARKER, GOAL_END_MARKER)
 }
 
 #[cfg(test)]

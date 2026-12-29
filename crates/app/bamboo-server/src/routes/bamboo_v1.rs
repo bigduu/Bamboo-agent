@@ -44,6 +44,8 @@ pub(super) fn shared_v1_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn workflow_routes(cfg: &mut web::ServiceConfig) {
+    const WORKFLOW_RUNS: &str = "/sessions/{session_id}/workflow-runs";
+    const WORKFLOW: &str = "/bamboo/workflows/{name}";
     cfg.route(
         "/bamboo/workflow-definitions/validate",
         web::post().to(settings::validate_workflow_definition),
@@ -80,14 +82,8 @@ fn workflow_routes(cfg: &mut web::ServiceConfig) {
         "/sessions/{session_id}/workflow-proposals/{run_id}",
         web::get().to(settings::get_workflow_proposal),
     )
-    .route(
-        "/sessions/{session_id}/workflow-runs",
-        web::post().to(workflow_runs::start),
-    )
-    .route(
-        "/sessions/{session_id}/workflow-runs",
-        web::get().to(workflow_runs::list),
-    )
+    .route(WORKFLOW_RUNS, web::post().to(workflow_runs::start))
+    .route(WORKFLOW_RUNS, web::get().to(workflow_runs::list))
     .route(
         "/sessions/{session_id}/workflow-runs/{run_id}",
         web::get().to(workflow_runs::get),
@@ -109,15 +105,9 @@ fn workflow_routes(cfg: &mut web::ServiceConfig) {
         web::post().to(workflow_runs::continue_completed_prefix),
     )
     .route("/bamboo/workflows", web::get().to(settings::list_workflows))
-    .route(
-        "/bamboo/workflows/{name}",
-        web::get().to(settings::get_workflow),
-    )
+    .route(WORKFLOW, web::get().to(settings::get_workflow))
     .route("/bamboo/workflows", web::post().to(settings::save_workflow))
-    .route(
-        "/bamboo/workflows/{name}",
-        web::delete().to(settings::delete_workflow),
-    );
+    .route(WORKFLOW, web::delete().to(settings::delete_workflow));
 }
 
 fn setup_and_config_routes(cfg: &mut web::ServiceConfig) {
@@ -232,90 +222,60 @@ fn magpie_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn config_section_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/bamboo/config/sections/providers",
-        web::get().to(settings::get_provider_section),
-    )
-    .route(
-        "/bamboo/config/sections/providers",
-        web::put().to(settings::put_provider_section),
-    )
-    .route(
-        "/bamboo/config/sections/mcp",
-        web::get().to(settings::get_mcp_section),
-    )
-    .route(
-        "/bamboo/config/sections/mcp",
-        web::put().to(settings::put_mcp_section),
-    )
-    .route(
-        "/bamboo/config/sections/{section}",
-        web::get().to(settings::get_typed_section),
-    )
-    .route(
-        "/bamboo/config/sections/{section}",
-        web::put().to(settings::put_typed_section),
-    )
-    .route(
-        "/bamboo/config/sections/{section}",
-        web::patch().to(settings::patch_typed_section),
-    )
-    .route(
-        "/bamboo/config/sections/{section}/reset",
-        web::post().to(settings::reset_typed_section),
-    )
-    .route(
-        "/bamboo/config/credentials",
-        web::get().to(settings::list_credentials),
-    )
-    .route(
-        "/bamboo/config/credentials/{credential_ref}",
-        web::get().to(settings::get_credential_status),
-    )
-    .route(
-        "/bamboo/config/credentials/{credential_ref}",
-        web::put().to(settings::replace_credential),
-    )
-    .route(
-        "/bamboo/config/credentials/{credential_ref}/clear",
-        web::post().to(settings::clear_credential),
-    )
-    .route(
-        "/bamboo/config/notifications",
-        web::get().to(settings::get_notification_config),
-    )
-    .route(
-        "/bamboo/config/notifications",
-        web::put().to(settings::put_notification_config),
-    )
-    .route(
-        "/bamboo/config/connect",
-        web::get().to(settings::get_connect_config),
-    )
-    .route(
-        "/bamboo/config/connect",
-        web::put().to(settings::put_connect_config),
-    )
-    .route(
-        "/bamboo/proxy-auth",
-        web::post().to(settings::set_proxy_auth),
-    )
-    .route(
-        "/bamboo/proxy-auth/status",
-        web::get().to(settings::get_proxy_auth_status),
-    )
-    .route(
-        "/bamboo/keyword-masking",
-        web::get().to(settings::get_keyword_masking_config),
-    )
-    .route(
-        "/bamboo/keyword-masking",
-        web::post().to(settings::update_keyword_masking_config),
-    )
-    .route(
-        "/bamboo/keyword-masking/validate",
-        web::post().to(settings::validate_keyword_entries),
-    );
+    const PROVIDERS: &str = "/bamboo/config/sections/providers";
+    const MCP: &str = "/bamboo/config/sections/mcp";
+    const SECTION: &str = "/bamboo/config/sections/{section}";
+    const CREDENTIAL: &str = "/bamboo/config/credentials/{credential_ref}";
+    const CONNECT: &str = "/bamboo/config/connect";
+    const MASKING: &str = "/bamboo/keyword-masking";
+    cfg.route(PROVIDERS, web::get().to(settings::get_provider_section))
+        .route(PROVIDERS, web::put().to(settings::put_provider_section))
+        .route(MCP, web::get().to(settings::get_mcp_section))
+        .route(MCP, web::put().to(settings::put_mcp_section))
+        .route(SECTION, web::get().to(settings::get_typed_section))
+        .route(SECTION, web::put().to(settings::put_typed_section))
+        .route(SECTION, web::patch().to(settings::patch_typed_section))
+        .route(
+            "/bamboo/config/sections/{section}/reset",
+            web::post().to(settings::reset_typed_section),
+        )
+        .route(
+            "/bamboo/config/credentials",
+            web::get().to(settings::list_credentials),
+        )
+        .route(CREDENTIAL, web::get().to(settings::get_credential_status))
+        .route(CREDENTIAL, web::put().to(settings::replace_credential))
+        .route(
+            "/bamboo/config/credentials/{credential_ref}/clear",
+            web::post().to(settings::clear_credential),
+        )
+        .route(
+            "/bamboo/config/notifications",
+            web::get().to(settings::get_notification_config),
+        )
+        .route(
+            "/bamboo/config/notifications",
+            web::put().to(settings::put_notification_config),
+        )
+        .route(CONNECT, web::get().to(settings::get_connect_config))
+        .route(CONNECT, web::put().to(settings::put_connect_config))
+        .route(
+            "/bamboo/proxy-auth",
+            web::post().to(settings::set_proxy_auth),
+        )
+        .route(
+            "/bamboo/proxy-auth/status",
+            web::get().to(settings::get_proxy_auth_status),
+        )
+        .route(MASKING, web::get().to(settings::get_keyword_masking_config))
+        .route(
+            MASKING,
+            web::post().to(settings::update_keyword_masking_config),
+        )
+        .route(
+            "/bamboo/keyword-masking/validate",
+            web::post().to(settings::validate_keyword_entries),
+        );
 }
 
 fn skill_routes(cfg: &mut web::ServiceConfig) {
@@ -327,6 +287,8 @@ fn skill_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn provider_routes(cfg: &mut web::ServiceConfig) {
+    const INSTANCES: &str = "/bamboo/settings/provider-instances";
+    const INSTANCE: &str = "/bamboo/settings/provider-instances/{instance_id}";
     cfg.route(
         "/bamboo/provider-catalog",
         web::get().to(settings::get_provider_catalog),
@@ -335,24 +297,18 @@ fn provider_routes(cfg: &mut web::ServiceConfig) {
         "/bamboo/provider-catalog/fetch-models",
         web::post().to(settings::fetch_catalog_models),
     )
+    .route(INSTANCES, web::get().to(settings::list_provider_instances))
     .route(
-        "/bamboo/settings/provider-instances",
-        web::get().to(settings::list_provider_instances),
-    )
-    .route(
-        "/bamboo/settings/provider-instances",
+        INSTANCES,
         web::post().to(settings::create_provider_instance_route),
     )
     .route(
         "/bamboo/settings/provider-instances/operations/{operation_id}",
         web::get().to(settings::get_provider_create_operation),
     )
+    .route(INSTANCE, web::put().to(settings::update_provider_instance))
     .route(
-        "/bamboo/settings/provider-instances/{instance_id}",
-        web::put().to(settings::update_provider_instance),
-    )
-    .route(
-        "/bamboo/settings/provider-instances/{instance_id}",
+        INSTANCE,
         web::delete().to(settings::delete_provider_instance),
     )
     .route(
@@ -366,30 +322,18 @@ fn provider_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn cluster_routes(cfg: &mut web::ServiceConfig) {
+    const NODES: &str = "/bamboo/settings/nodes";
+    const NODE: &str = "/bamboo/settings/nodes/{id}";
+    const CLUSTER: &str = "/bamboo/settings/clusters/{name}";
     cfg.route(
         "/bamboo/settings/placement-decision",
         web::get().to(settings::pool_decision),
     )
-    .route(
-        "/bamboo/settings/nodes",
-        web::get().to(settings::list_nodes),
-    )
-    .route(
-        "/bamboo/settings/nodes",
-        web::post().to(settings::create_node),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}",
-        web::get().to(settings::get_node),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}",
-        web::put().to(settings::update_node),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}",
-        web::delete().to(settings::delete_node),
-    )
+    .route(NODES, web::get().to(settings::list_nodes))
+    .route(NODES, web::post().to(settings::create_node))
+    .route(NODE, web::get().to(settings::get_node))
+    .route(NODE, web::put().to(settings::update_node))
+    .route(NODE, web::delete().to(settings::delete_node))
     .route(
         "/bamboo/settings/nodes/{id}/test",
         web::post().to(settings::node_test),
@@ -414,37 +358,30 @@ fn cluster_routes(cfg: &mut web::ServiceConfig) {
         "/bamboo/settings/clusters",
         web::post().to(settings::create_cluster),
     )
-    .route(
-        "/bamboo/settings/clusters/{name}",
-        web::put().to(settings::update_cluster),
-    )
-    .route(
-        "/bamboo/settings/clusters/{name}",
-        web::delete().to(settings::delete_cluster),
-    );
+    .route(CLUSTER, web::put().to(settings::update_cluster))
+    .route(CLUSTER, web::delete().to(settings::delete_cluster));
 }
 
 fn permission_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/bamboo/permission/ask-rules",
-        web::get().to(settings::get_permission_ask_rules),
-    )
-    .route(
-        "/bamboo/permission/ask-rules",
-        web::put().to(settings::update_permission_ask_rules),
-    )
-    .route(
-        "/bamboo/permission/default-session-mode",
-        web::get().to(settings::get_default_session_permission_mode),
-    )
-    .route(
-        "/bamboo/permission/default-session-mode",
-        web::put().to(settings::update_default_session_permission_mode),
-    )
-    .route(
-        "/bamboo/permission/supervisor-handoff",
-        web::put().to(settings::update_supervisor_approval_handoff),
-    );
+    const ASK_RULES: &str = "/bamboo/permission/ask-rules";
+    const RULE: &str = "/bamboo/permission/rules/{rule_id}";
+    cfg.route(ASK_RULES, web::get().to(settings::get_permission_ask_rules))
+        .route(
+            ASK_RULES,
+            web::put().to(settings::update_permission_ask_rules),
+        )
+        .route(
+            "/bamboo/permission/default-session-mode",
+            web::get().to(settings::get_default_session_permission_mode),
+        )
+        .route(
+            "/bamboo/permission/default-session-mode",
+            web::put().to(settings::update_default_session_permission_mode),
+        )
+        .route(
+            "/bamboo/permission/supervisor-handoff",
+            web::put().to(settings::update_supervisor_approval_handoff),
+        );
 
     for path in ["/bamboo/permission/policy", "/bamboo/permission/rules"] {
         cfg.route(path, web::get().to(settings::get_permission_policy));
@@ -453,14 +390,8 @@ fn permission_routes(cfg: &mut web::ServiceConfig) {
         "/bamboo/permission/rules",
         web::post().to(settings::create_permission_rule),
     )
-    .route(
-        "/bamboo/permission/rules/{rule_id}",
-        web::put().to(settings::update_permission_rule),
-    )
-    .route(
-        "/bamboo/permission/rules/{rule_id}",
-        web::delete().to(settings::delete_permission_rule),
-    )
+    .route(RULE, web::put().to(settings::update_permission_rule))
+    .route(RULE, web::delete().to(settings::delete_permission_rule))
     .route(
         "/bamboo/permission/diagnose",
         web::post().to(settings::diagnose_permission),

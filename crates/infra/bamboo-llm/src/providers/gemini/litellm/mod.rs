@@ -3,8 +3,8 @@ mod wire;
 
 use super::super::common::tool_schema::canonicalize_json_value;
 use super::{reasoning_control_for_model, GeminiReasoningControl};
-use crate::protocol::gemini::{normalize_function_response, parse_data_url_base64};
-use crate::protocol::ProtocolError;
+use crate::protocol::gemini::normalize_function_response;
+use crate::protocol::{parse_data_url_base64, ProtocolError};
 use crate::provider::{LLMError, Result};
 use bamboo_domain::{Message, MessagePart, ReasoningEffort, Role, ToolSchema};
 use base64::{engine::general_purpose::STANDARD, Engine};

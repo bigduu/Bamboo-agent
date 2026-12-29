@@ -298,6 +298,18 @@ struct ProviderCredentialStatusView {
     updated_at: Option<String>,
 }
 
+// Built-in provider structs have different protocol fields. Share the ordered
+// list here so read, scrub, retain, edit and validate always visit the same slots.
+// Bodhi has no environment binding field.
+macro_rules! for_each_builtin {
+    ($visit:ident) => {
+        $visit!(openai, api_key_from_env);
+        $visit!(anthropic, api_key_from_env);
+        $visit!(gemini, api_key_from_env);
+        $visit!(bodhi);
+    };
+}
+
 /// Read-only, secret-free provider section projection. Credential values,
 /// ciphertext, UI masks, request override headers, and forward-compatible
 /// unknown fields are intentionally excluded; callers use the credential
@@ -335,52 +347,24 @@ pub async fn get_provider_settings_section(
     let mut builtin_status = Map::new();
 
     macro_rules! builtin_status {
-        ($name:literal, $field:ident, $from_env:expr) => {
+        (@bound $provider:ident) => { false };
+        (@bound $provider:ident, $flag:ident) => { $provider.$flag };
+        ($field:ident $(, $flag:ident)?) => {
             if let Some(provider) = config.providers().$field.as_ref() {
-                let environment_bound = $from_env;
-                let runtime_configured =
-                    !provider.api_key.trim().is_empty() || provider.api_key_encrypted.is_some();
-                builtin_status.insert(
-                    $name.to_string(),
-                    serde_json::to_value(provider_credential_status(
-                        &app_state,
-                        provider.credential_ref.as_ref(),
-                        environment_bound,
-                        environment_bound && !provider.api_key.trim().is_empty(),
-                        runtime_configured,
-                    )?)?,
-                );
+                let bound = builtin_status!(@bound provider $(, $flag)?);
+                let has_key = !provider.api_key.trim().is_empty();
+                let status = provider_credential_status(
+                    &app_state,
+                    provider.credential_ref.as_ref(),
+                    bound,
+                    bound && has_key,
+                    has_key || provider.api_key_encrypted.is_some(),
+                )?;
+                builtin_status.insert(stringify!($field).to_string(), serde_json::to_value(status)?);
             }
         };
     }
-    builtin_status!(
-        "openai",
-        openai,
-        config
-            .providers()
-            .openai
-            .as_ref()
-            .is_some_and(|p| p.api_key_from_env)
-    );
-    builtin_status!(
-        "anthropic",
-        anthropic,
-        config
-            .providers()
-            .anthropic
-            .as_ref()
-            .is_some_and(|p| p.api_key_from_env)
-    );
-    builtin_status!(
-        "gemini",
-        gemini,
-        config
-            .providers()
-            .gemini
-            .as_ref()
-            .is_some_and(|p| p.api_key_from_env)
-    );
-    builtin_status!("bodhi", bodhi, false);
+    for_each_builtin!(builtin_status);
 
     let mut instance_status = Map::new();
     for (id, instance) in &config.provider_instances {
@@ -436,7 +420,7 @@ pub async fn put_provider_settings_section(
         for action in changes.values() {
             action.validate("provider credential")?;
         }
-        changes.retain(|_, action| !matches!(action, CredentialAction::Keep));
+        changes.retain(|_, action| !action.is_keep());
     }
     app_state
         .put_provider_settings(expected_revision, move |current, candidate| {
@@ -852,7 +836,7 @@ fn sanitized_provider_metadata(providers: &ProviderConfigs) -> Result<Value, App
     let mut providers = providers.clone();
     providers.extra.clear();
     macro_rules! sanitize {
-        ($field:ident) => {
+        ($field:ident $(, $flag:ident)?) => {
             if let Some(provider) = providers.$field.as_mut() {
                 provider.api_key.clear();
                 provider.api_key_encrypted = None;
@@ -862,16 +846,7 @@ fn sanitized_provider_metadata(providers: &ProviderConfigs) -> Result<Value, App
             }
         };
     }
-    sanitize!(openai);
-    sanitize!(anthropic);
-    sanitize!(gemini);
-    if let Some(provider) = providers.bodhi.as_mut() {
-        provider.api_key.clear();
-        provider.api_key_encrypted = None;
-        provider.credential_ref = None;
-        provider.base_url = safe_url_diagnostic(provider.base_url.as_deref());
-        provider.extra.clear();
-    }
+    for_each_builtin!(sanitize);
     let mut value = serde_json::to_value(providers)?;
     scrub_unsafe_request_override_literals(&mut value);
     Ok(value)
@@ -1032,8 +1007,8 @@ fn retain_provider_settings_server_owned_fields(
         .providers_mut()
         .instance_create_receipts
         .clone_from(&current.providers().instance_create_receipts);
-    macro_rules! retain_env_provider {
-        ($field:ident) => {
+    macro_rules! retain_provider {
+        ($field:ident $(, $flag:ident)?) => {
             if let (Some(current), Some(candidate)) = (
                 current.providers().$field.as_ref(),
                 candidate.providers_mut().$field.as_mut(),
@@ -1041,23 +1016,12 @@ fn retain_provider_settings_server_owned_fields(
                 candidate.api_key = current.api_key.clone();
                 candidate.api_key_encrypted = current.api_key_encrypted.clone();
                 candidate.credential_ref = current.credential_ref.clone();
-                candidate.api_key_from_env = current.api_key_from_env;
+                $(candidate.$flag = current.$flag;)?
                 candidate.extra = secret_free_provider_extra(&current.extra);
             }
         };
     }
-    retain_env_provider!(openai);
-    retain_env_provider!(anthropic);
-    retain_env_provider!(gemini);
-    if let (Some(current), Some(candidate)) = (
-        current.providers().bodhi.as_ref(),
-        candidate.providers_mut().bodhi.as_mut(),
-    ) {
-        candidate.api_key = current.api_key.clone();
-        candidate.api_key_encrypted = current.api_key_encrypted.clone();
-        candidate.credential_ref = current.credential_ref.clone();
-        candidate.extra = secret_free_provider_extra(&current.extra);
-    }
+    for_each_builtin!(retain_provider);
     for (id, instance) in &mut candidate.provider_instances {
         if let Some(current) = current.provider_instances.get(id) {
             instance.api_key = current.api_key.clone();
@@ -1104,73 +1068,70 @@ fn secret_free_provider_extra(extra: &BTreeMap<String, Value>) -> BTreeMap<Strin
     }
 }
 
+enum CredentialTarget<'a> {
+    Builtin(&'a str),
+    Instance(&'a str),
+}
+
+impl CredentialTarget<'_> {
+    // Preserve the endpoint's distinct error messages and the idempotent
+    // clear of a removed provider. Only an explicit edit drops the env pin.
+    fn apply<T>(
+        self,
+        provider: Option<&mut T>,
+        action: &CredentialAction,
+        assign: impl FnOnce(&mut T, &str),
+    ) -> Result<(), ConfigSectionMutationError> {
+        let Some(provider) = provider else {
+            if matches!(action, CredentialAction::Clear) {
+                return Ok(());
+            }
+            let target = match self {
+                Self::Builtin(name) => format!("provider '{name}'"),
+                Self::Instance(id) => format!("provider instance '{id}'"),
+            };
+            return Err(ConfigSectionMutationError::Invalid(format!(
+                "credential replacement targets missing {target}"
+            )));
+        };
+        match action {
+            CredentialAction::Keep => {}
+            CredentialAction::Clear => assign(provider, ""),
+            CredentialAction::Replace { value } if !value.trim().is_empty() => {
+                assign(provider, value)
+            }
+            CredentialAction::Replace { .. } => {
+                let target = match self {
+                    Self::Builtin(name) => format!("'{name}'"),
+                    Self::Instance(id) => format!("provider instance '{id}'"),
+                };
+                return Err(ConfigSectionMutationError::Invalid(format!(
+                    "replacement credential for {target} must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn apply_provider_credential_changes(
     candidate: &mut bamboo_config::Config,
     changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
-    macro_rules! apply_env_provider {
-        ($name:literal, $field:ident) => {
-            if let Some(change) = changes.get($name) {
-                match candidate.providers_mut().$field.as_mut() {
-                    Some(provider) => match change {
-                        CredentialAction::Keep => {}
-                        CredentialAction::Replace { value } if !value.trim().is_empty() => {
-                            provider.api_key = value.clone();
-                            provider.api_key_encrypted = None;
-                            provider.api_key_from_env = false;
-                        }
-                        CredentialAction::Replace { .. } => {
-                            return Err(ConfigSectionMutationError::Invalid(format!(
-                                "replacement credential for '{}' must not be empty",
-                                $name
-                            )));
-                        }
-                        CredentialAction::Clear => {
-                            provider.api_key.clear();
-                            provider.api_key_encrypted = None;
-                            provider.api_key_from_env = false;
-                        }
-                    },
-                    None if matches!(change, CredentialAction::Clear) => {}
-                    None => {
-                        return Err(ConfigSectionMutationError::Invalid(format!(
-                            "credential replacement targets missing provider '{}'",
-                            $name
-                        )));
+    macro_rules! apply {
+        ($field:ident $(, $flag:ident)?) => {
+            if let Some(change) = changes.get(stringify!($field)) {
+                CredentialTarget::Builtin(stringify!($field)).apply(
+                    candidate.providers_mut().$field.as_mut(), change, |provider, value| {
+                        value.clone_into(&mut provider.api_key);
+                        provider.api_key_encrypted = None;
+                        $(provider.$flag = false;)?
                     }
-                }
+                )?;
             }
         };
     }
-    apply_env_provider!("openai", openai);
-    apply_env_provider!("anthropic", anthropic);
-    apply_env_provider!("gemini", gemini);
-    if let Some(change) = changes.get("bodhi") {
-        match candidate.providers_mut().bodhi.as_mut() {
-            Some(provider) => match change {
-                CredentialAction::Keep => {}
-                CredentialAction::Replace { value } if !value.trim().is_empty() => {
-                    provider.api_key = value.clone();
-                    provider.api_key_encrypted = None;
-                }
-                CredentialAction::Replace { .. } => {
-                    return Err(ConfigSectionMutationError::Invalid(
-                        "replacement credential for 'bodhi' must not be empty".to_string(),
-                    ));
-                }
-                CredentialAction::Clear => {
-                    provider.api_key.clear();
-                    provider.api_key_encrypted = None;
-                }
-            },
-            None if matches!(change, CredentialAction::Clear) => {}
-            None => {
-                return Err(ConfigSectionMutationError::Invalid(
-                    "credential replacement targets missing provider 'bodhi'".to_string(),
-                ));
-            }
-        }
-    }
+    for_each_builtin!(apply);
     if let Some(name) = changes
         .keys()
         .find(|name| !matches!(name.as_str(), "openai" | "anthropic" | "gemini" | "bodhi"))
@@ -1187,36 +1148,17 @@ fn apply_provider_instance_credential_changes(
     changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
     for (id, change) in changes {
-        match candidate.provider_instances.get_mut(id) {
-            Some(instance) => match change {
-                CredentialAction::Keep => {}
-                CredentialAction::Replace { value } if !value.trim().is_empty() => {
-                    instance.api_key = value.clone();
-                    instance.api_key_encrypted = None;
-                    instance
-                        .extra
-                        .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
-                }
-                CredentialAction::Replace { .. } => {
-                    return Err(ConfigSectionMutationError::Invalid(format!(
-                        "replacement credential for provider instance '{id}' must not be empty"
-                    )));
-                }
-                CredentialAction::Clear => {
-                    instance.api_key.clear();
-                    instance.api_key_encrypted = None;
-                    instance
-                        .extra
-                        .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
-                }
+        CredentialTarget::Instance(id).apply(
+            candidate.provider_instances.get_mut(id),
+            change,
+            |instance, value| {
+                value.clone_into(&mut instance.api_key);
+                instance.api_key_encrypted = None;
+                instance
+                    .extra
+                    .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
             },
-            None if matches!(change, CredentialAction::Clear) => {}
-            None => {
-                return Err(ConfigSectionMutationError::Invalid(format!(
-                    "credential replacement targets missing provider instance '{id}'"
-                )));
-            }
-        }
+        )?;
     }
     Ok(())
 }
@@ -1433,7 +1375,7 @@ fn validate_provider_shape(candidate: &ProviderConfigs) -> Result<(), String> {
         return Err("unknown provider fields are not accepted by the typed endpoint".to_string());
     }
     macro_rules! validate {
-        ($field:ident) => {
+        ($field:ident $(, $flag:ident)?) => {
             if let Some(provider) = &candidate.$field {
                 if !provider.extra.is_empty() {
                     return Err(
@@ -1447,19 +1389,7 @@ fn validate_provider_shape(candidate: &ProviderConfigs) -> Result<(), String> {
             }
         };
     }
-    validate!(openai);
-    validate!(anthropic);
-    validate!(gemini);
-    if let Some(provider) = &candidate.bodhi {
-        if !provider.extra.is_empty() {
-            return Err(
-                "unknown provider fields are not accepted by the typed endpoint".to_string(),
-            );
-        }
-        if let Some(url) = provider.base_url.as_deref() {
-            validate_public_url(url)?;
-        }
-    }
+    for_each_builtin!(validate);
     Ok(())
 }
 
@@ -2043,6 +1973,50 @@ mod tests {
             denied_tools: vec!["delete".to_string()],
             task_tools: Vec::new(),
         }
+    }
+
+    #[actix_web::test]
+    async fn builtin_edits_keep_provider_order_and_preserve_untrimmed_replacements() {
+        let mut config = bamboo_config::Config::default();
+        *config.providers_mut() = serde_json::from_value(json!({
+            "openai": {"api_key_encrypted":"old"},
+            "bodhi": {"api_key_encrypted":"old"}
+        }))
+        .unwrap();
+        config
+            .providers_mut()
+            .openai
+            .as_mut()
+            .unwrap()
+            .api_key_from_env = true;
+        let replace = || CredentialAction::Replace {
+            value: " synthetic ".into(),
+        };
+        let edits = BTreeMap::from([
+            ("gemini".into(), CredentialAction::Clear),
+            ("openai".into(), replace()),
+            ("bodhi".into(), replace()),
+        ]);
+        apply_provider_credential_changes(&mut config, &edits).unwrap();
+        let openai = config.providers().openai.as_ref().unwrap();
+        let bodhi = config.providers().bodhi.as_ref().unwrap();
+        assert_eq!(openai.api_key, " synthetic ");
+        assert_eq!(bodhi.api_key, openai.api_key);
+        assert!(!openai.api_key_from_env);
+        assert!(openai.api_key_encrypted.is_none() && bodhi.api_key_encrypted.is_none());
+
+        let bad = BTreeMap::from([
+            ("anthropic".into(), replace()),
+            ("unknown".into(), replace()),
+            (
+                "openai".into(),
+                CredentialAction::Replace { value: " ".into() },
+            ),
+        ]);
+        assert!(matches!(
+            apply_provider_credential_changes(&mut config, &bad),
+            Err(ConfigSectionMutationError::Invalid(message)) if message == "replacement credential for 'openai' must not be empty"
+        ));
     }
 
     #[actix_web::test]

@@ -13,43 +13,18 @@ use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
 
 type TestCompressorFn = fn(&str, &str, i64) -> Option<(String, String)>;
 
-/// Minimum result length (chars) before compression kicks in.
-const MIN_COMPRESS_LEN: usize = 1500;
+#[cfg(test)]
+use super::bash::MIN_COMPRESS_LEN;
+use super::bash::{self, BashOutput};
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    let _ = tier;
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
+pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+    bash::compress(raw_result, bash::unchanged, compress_json)
+}
 
-    // Parse the Bash JSON envelope: { command, stdout, stderr, exit_code, … }
-    let parsed: serde_json::Value = match serde_json::from_str(raw_result) {
-        Ok(v) => v,
-        Err(_) => {
-            return CompressionResult {
-                compressed: raw_result.to_string(),
-                was_compressed: false,
-            }
-        }
-    };
-
-    let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-    let stderr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-    let exit_code = parsed
-        .get("exit_code")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(-1);
-
-    let clean_stdout = filters::strip_ansi(stdout);
-    let clean_stderr = filters::strip_ansi(stderr);
-
-    // Try each test framework's format in order.
-    // Each returns Some((new_stdout, new_stderr)) if it detected its format.
+fn compress_json(output: BashOutput<'_>) -> CompressionResult {
+    let exit_code = output.exit_code();
     let handlers: &[TestCompressorFn] = &[
         try_compress_cargo_test,
         try_compress_pytest,
@@ -58,28 +33,33 @@ pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionRe
         try_compress_surefire,
     ];
 
-    for handler in handlers {
-        if let Some(compressed) = handler(&clean_stdout, &clean_stderr, exit_code) {
-            return rebuild_bash_json(&parsed, &compressed.0, &compressed.1, exit_code);
+    let streams = handlers
+        .iter()
+        .find_map(|handler| handler(&output.stdout, &output.stderr, exit_code));
+    let streams = match streams {
+        Some(pair) => pair,
+        None => {
+            let (stdout, stdout_capped) =
+                filters::cap_lines(&output.stdout, filters::DEFAULT_MAX_LINES);
+            let (stderr, stderr_capped) = filters::cap_lines(&output.stderr, 50);
+            if !stdout_capped
+                && !stderr_capped
+                && stdout.len() == output.original("stdout").len()
+                && stderr.len() == output.original("stderr").len()
+            {
+                return bash::unchanged(output.raw);
+            }
+            (stdout, stderr)
         }
-    }
-
-    // Fallback: ANSI strip + line cap (for unrecognized test runners)
-    let (capped_stdout, stdout_capped) =
-        filters::cap_lines(&clean_stdout, filters::DEFAULT_MAX_LINES);
-    let (capped_stderr, stderr_capped) = filters::cap_lines(&clean_stderr, 50);
-
-    if !stdout_capped && !stderr_capped {
-        // Only ANSI stripping happened – check if that actually saved anything
-        if capped_stdout.len() == stdout.len() && capped_stderr.len() == stderr.len() {
-            return CompressionResult {
-                compressed: raw_result.to_string(),
-                was_compressed: false,
-            };
-        }
-    }
-
-    rebuild_bash_json(&parsed, &capped_stdout, &capped_stderr, exit_code)
+    };
+    output.replace_with(streams, |new_stdout, new_stderr| {
+        format!(
+            r#"{{"command":"(compressed)","stdout":"{}","stderr":"{}","exit_code":{},"timed_out":false}}"#,
+            new_stdout.replace('\"', "\\\""),
+            new_stderr.replace('\"', "\\\""),
+            exit_code
+        )
+    })
 }
 
 // ── Cargo Test Parser ──────────────────────────────────────────────────────
@@ -732,44 +712,6 @@ fn compress_stderr_warnings(stderr: &str) -> String {
     }
 
     result
-}
-
-// ── JSON Rebuild ───────────────────────────────────────────────────────────
-
-/// Rebuild the Bash JSON envelope with compressed stdout/stderr.
-fn rebuild_bash_json(
-    original: &serde_json::Value,
-    new_stdout: &str,
-    new_stderr: &str,
-    exit_code: i64,
-) -> CompressionResult {
-    let mut obj = original.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(new_stdout.to_string()),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(new_stderr.to_string()),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| {
-        // Fallback: simple format
-        format!(
-            r#"{{"command":"(compressed)","stdout":"{}","stderr":"{}","exit_code":{},"timed_out":false}}"#,
-            new_stdout.replace('\"', "\\\""),
-            new_stderr.replace('\"', "\\\""),
-            exit_code
-        )
-    });
-
-    let _ = exit_code; // used in fallback above
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────

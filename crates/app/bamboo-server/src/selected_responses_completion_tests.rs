@@ -226,7 +226,9 @@ async fn selected_responses_tcp_lifecycle_and_exact_replay() {
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = Arc::new(ResponsesProvider::default());
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     let id = "responses-completion-live";
     let key = "responses-exact-stream";
     seed(&state, id).await;
@@ -317,7 +319,9 @@ async fn selected_responses_tcp_cancel_and_provider_failure_end_without_completi
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = Arc::new(ResponsesProvider::default());
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     let host = SocketHost::start(&state, &provider);
     for (id, prompt, status, code) in [
         (
@@ -372,7 +376,9 @@ async fn selected_responses_reports_only_measured_usage_and_rejects_caller_input
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = Arc::new(ResponsesProvider::default());
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     let host = SocketHost::start(&state, &provider);
     for (id, prompt) in [
         ("responses-no-usage", UNKNOWN),
@@ -430,7 +436,9 @@ async fn selected_responses_preserves_the_scoped_caller_boundary() {
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = Arc::new(ResponsesProvider::default());
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     let id = "responses-completion-access";
     seed(&state, id).await;
     let input = chat(&state, id, MEASURED).await;
@@ -467,7 +475,9 @@ async fn selected_responses_official_sdk_over_http() {
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = Arc::new(ResponsesProvider::default());
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     let host = SocketHost::start(&state, &provider);
     let mut cases = serde_json::Map::new();
     for (name, prompt) in [

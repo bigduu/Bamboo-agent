@@ -1665,7 +1665,7 @@ impl Agent {
 ///
 /// Delegates to [`AgentRuntimeBuilder`] internally.
 pub struct AgentBuilder {
-    inner: AgentRuntimeBuilder,
+    pub(super) inner: AgentRuntimeBuilder,
 }
 
 impl AgentBuilder {
@@ -1673,106 +1673,6 @@ impl AgentBuilder {
         Self {
             inner: AgentRuntimeBuilder::new(),
         }
-    }
-
-    pub fn storage(mut self, v: Arc<dyn bamboo_agent_core::storage::Storage>) -> Self {
-        self.inner = self.inner.storage(v);
-        self
-    }
-
-    pub fn persistence(mut self, v: Arc<dyn RuntimeSessionPersistence>) -> Self {
-        self.inner = self.inner.persistence(v);
-        self
-    }
-
-    pub fn session_inbox(mut self, v: Arc<dyn bamboo_domain::SessionInboxPort>) -> Self {
-        self.inner = self.inner.session_inbox(v);
-        self
-    }
-
-    pub fn activation_router(
-        mut self,
-        v: Arc<crate::session_activation::SessionActivationRouter>,
-    ) -> Self {
-        self.inner = self.inner.activation_router(v);
-        self
-    }
-
-    pub fn session_messenger(mut self, v: Arc<crate::SessionMessenger>) -> Self {
-        self.inner = self.inner.session_messenger(v);
-        self
-    }
-
-    pub fn attachment_reader(
-        mut self,
-        v: Arc<dyn bamboo_agent_core::storage::AttachmentReader>,
-    ) -> Self {
-        self.inner = self.inner.attachment_reader(v);
-        self
-    }
-
-    pub fn skill_manager(mut self, v: Arc<bamboo_skills::SkillManager>) -> Self {
-        self.inner = self.inner.skill_manager(v);
-        self
-    }
-
-    pub fn project_context_resolver(
-        mut self,
-        v: Arc<crate::project_context::ProjectContextResolver>,
-    ) -> Self {
-        self.inner = self.inner.project_context_resolver(v);
-        self
-    }
-
-    pub fn metrics_collector(mut self, v: bamboo_metrics::MetricsCollector) -> Self {
-        self.inner = self.inner.metrics_collector(v);
-        self
-    }
-
-    pub fn config(mut self, v: Arc<tokio::sync::RwLock<bamboo_llm::Config>>) -> Self {
-        self.inner = self.inner.config(v);
-        self
-    }
-
-    /// Resolve model limits from a host-owned last-known-good section on each
-    /// round instead of reopening the instance's configuration file.
-    pub fn model_limits_section(
-        mut self,
-        section: Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>,
-    ) -> Self {
-        self.inner = self.inner.model_limits_section(section);
-        self
-    }
-
-    pub fn permission_config(mut self, v: Arc<bamboo_tools::permission::PermissionConfig>) -> Self {
-        self.inner = self.inner.permission_config(v);
-        self
-    }
-
-    pub fn permission_mode(mut self, v: bamboo_domain::PermissionMode) -> Self {
-        self.inner = self.inner.permission_mode(v);
-        self
-    }
-
-    pub fn provider(mut self, v: Arc<dyn bamboo_llm::LLMProvider>) -> Self {
-        self.inner = self.inner.provider(v);
-        self
-    }
-
-    pub fn memory_store(mut self, v: bamboo_memory::memory_store::MemoryStore) -> Self {
-        self.inner = self.inner.memory_store(v);
-        self
-    }
-
-    pub fn default_tools(mut self, v: Arc<dyn bamboo_agent_core::tools::ToolExecutor>) -> Self {
-        self.inner = self.inner.default_tools(v);
-        self
-    }
-
-    /// Install an immutable lifecycle-hook registry for this agent runtime.
-    pub fn hook_runner(mut self, v: Arc<crate::runtime::HookRunner>) -> Self {
-        self.inner = self.inner.hook_runner(v);
-        self
     }
 
     pub fn build(self) -> Result<Agent, &'static str> {

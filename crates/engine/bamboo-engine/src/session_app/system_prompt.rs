@@ -5,35 +5,20 @@
 //! external memory, task list) for observability and diagnostics.
 
 use crate::runner::read_prompt_snapshot;
+use crate::runtime::context::instruction::{
+    INSTRUCTION_CONTEXT_END_MARKER, INSTRUCTION_CONTEXT_START_MARKER,
+};
+use crate::runtime::context::{
+    strip_wrapped_sections, ENV_CONTEXT_END_MARKER, ENV_CONTEXT_START_MARKER,
+    EXTERNAL_MEMORY_END_MARKER, EXTERNAL_MEMORY_START_MARKER, PROJECT_CONTEXT_END_MARKER,
+    PROJECT_CONTEXT_START_MARKER, SKILL_CONTEXT_END_MARKER, SKILL_CONTEXT_START_MARKER,
+    TASK_LIST_END_MARKER, TASK_LIST_START_MARKER, TOOL_GUIDE_END_MARKER, TOOL_GUIDE_START_MARKER,
+    WORKSPACE_CONTEXT_END_MARKER, WORKSPACE_CONTEXT_START_MARKER,
+};
 use bamboo_agent_core::{parse_prompt_external_memory_sections, Session};
-use bamboo_domain::types::PromptSnapshot;
-
-// ---------------------------------------------------------------------------
-// Markers
-// ---------------------------------------------------------------------------
-
-const SKILL_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_START -->";
-const SKILL_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_END -->";
-const TOOL_GUIDE_START_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_START -->";
-const TOOL_GUIDE_END_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_END -->";
-const EXTERNAL_MEMORY_START_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_START -->";
-const EXTERNAL_MEMORY_END_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_END -->";
-const TASK_LIST_START_MARKER: &str = "<!-- BAMBOO_TASK_LIST_START -->";
-const TASK_LIST_END_MARKER: &str = "<!-- BAMBOO_TASK_LIST_END -->";
-use bamboo_domain::{LEGACY_TODO_LIST_END_MARKER, LEGACY_TODO_LIST_START_MARKER};
-
-const WORKSPACE_CONTEXT_START_MARKER: &str = crate::context::WORKSPACE_CONTEXT_START_MARKER;
-const WORKSPACE_CONTEXT_END_MARKER: &str = crate::context::WORKSPACE_CONTEXT_END_MARKER;
-const PROJECT_CONTEXT_START_MARKER: &str = crate::context::PROJECT_CONTEXT_START_MARKER;
-const PROJECT_CONTEXT_END_MARKER: &str = crate::context::PROJECT_CONTEXT_END_MARKER;
-
-const INSTRUCTION_CONTEXT_START_MARKER: &str =
-    crate::context::instruction::INSTRUCTION_CONTEXT_START_MARKER;
-const INSTRUCTION_CONTEXT_END_MARKER: &str =
-    crate::context::instruction::INSTRUCTION_CONTEXT_END_MARKER;
-
-const ENV_CONTEXT_START_MARKER: &str = crate::context::ENV_CONTEXT_START_MARKER;
-const ENV_CONTEXT_END_MARKER: &str = crate::context::ENV_CONTEXT_END_MARKER;
+use bamboo_domain::{
+    types::PromptSnapshot, LEGACY_TODO_LIST_END_MARKER, LEGACY_TODO_LIST_START_MARKER,
+};
 
 // ---------------------------------------------------------------------------
 // Public builder
@@ -187,29 +172,6 @@ fn extract_wrapped_section(prompt: &str, start_marker: &str, end_marker: &str) -
     } else {
         Some(section.to_string())
     }
-}
-
-fn strip_wrapped_sections(prompt: &str, start_marker: &str, end_marker: &str) -> String {
-    let mut current = prompt.to_string();
-
-    while let Some(start_idx) = current.find(start_marker) {
-        let search_from = start_idx + start_marker.len();
-        let Some(end_rel_idx) = current[search_from..].find(end_marker) else {
-            break;
-        };
-        let end_idx = search_from + end_rel_idx + end_marker.len();
-
-        let before = current[..start_idx].trim_end();
-        let after = current[end_idx..].trim_start();
-        current = match (before.is_empty(), after.is_empty()) {
-            (true, true) => String::new(),
-            (true, false) => after.to_string(),
-            (false, true) => before.to_string(),
-            (false, false) => format!("{before}\n\n{after}"),
-        };
-    }
-
-    current
 }
 
 fn strip_generated_sections(prompt: &str) -> String {

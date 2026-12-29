@@ -32,6 +32,42 @@ pub use load_skill::LoadSkillTool;
 pub use output_budget::skill_response_byte_budget;
 pub use read_resource::ReadSkillResourceTool;
 
+/// Forward only synchronous metadata. Each Skill wrapper retains its own
+/// caller checks, tool visibility and exact-owner routing.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! forward_skill_tool_metadata {
+    ($inner:ident) => {
+        fn tool_guidance(&self) -> Option<String> {
+            self.$inner.tool_guidance()
+        }
+        fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+            self.$inner.tool_guidance_for(exposed)
+        }
+        fn tool_mutability(&self, name: &str) -> ::bamboo_agent_core::ToolMutability {
+            self.$inner.tool_mutability(name)
+        }
+        fn call_mutability(
+            &self,
+            call: &::bamboo_agent_core::tools::ToolCall,
+        ) -> ::bamboo_agent_core::ToolMutability {
+            self.$inner.call_mutability(call)
+        }
+        fn tool_concurrency_safe(&self, name: &str) -> bool {
+            self.$inner.tool_concurrency_safe(name)
+        }
+        fn call_concurrency_safe(&self, call: &::bamboo_agent_core::tools::ToolCall) -> bool {
+            self.$inner.call_concurrency_safe(call)
+        }
+        fn call_parallel_classification(
+            &self,
+            call: &::bamboo_agent_core::tools::ToolCall,
+        ) -> (::bamboo_agent_core::ToolMutability, bool) {
+            self.$inner.call_parallel_classification(call)
+        }
+    };
+}
+
 /// Trusted, ephemeral invocation intent tied to one accepted host input.
 #[derive(Clone, serde::Serialize)]
 pub struct SkillCatalogInvocation {

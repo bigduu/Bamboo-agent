@@ -1,11 +1,14 @@
 //! Server services bound to the actual same-process ordinary Child execution.
-use super::skill_runtime::{ceiling, mode, permission_mode, workspace_identity};
+use super::skill_runtime::{
+    ceiling, is_legacy_skill_tool, is_scoped_skill_tool, mode, permission_mode, scoped_tool_owner,
+    workspace_identity,
+};
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
     observed_tool_output_cap, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor,
     ToolOutcome, ToolResult, ToolSchema,
 };
-use bamboo_agent_core::{AgentError, Session, ToolMutability};
+use bamboo_agent_core::{AgentError, Session};
 use bamboo_domain::{SessionMessageKind, SessionMessageSource, SessionPermissionMode};
 use bamboo_engine::config::SkillExecutionHost;
 use bamboo_engine::external_agents::local_task::{
@@ -443,6 +446,12 @@ struct ChildExecutor {
     tools: Arc<dyn ToolExecutor>,
 }
 impl ChildExecutor {
+    fn resolve_call(&self, call: &ToolCall) -> Option<String> {
+        bamboo_domain::resolve_tool_reference_name(&call.function.name, |name| {
+            self.owns_exact_tool(name)
+        })
+    }
+
     fn check_call(
         &self,
         call: &ToolCall,
@@ -451,19 +460,31 @@ impl ChildExecutor {
     ) -> Result<(), ToolError> {
         if ctx.session_id != Some(self.run.authority.session_id())
             || ctx.tool_call_id != call.id
-            || bamboo_domain::resolve_tool_reference_name(&call.function.name, |n| {
-                self.owns_exact_tool(n)
-            })
-            .as_deref()
-                != Some(name)
+            || self.resolve_call(call).as_deref() != Some(name)
         {
             return Err(deny("local Child exact call identity changed"));
         }
         Ok(())
     }
-    fn legacy(name: &str) -> bool {
-        matches!(name, "load_skill" | "read_skill_resource")
+
+    // The outer ceiling supplies overlays such as SubAgent. Only the scoped
+    // readers require a Child owner and Source caller before delegation.
+    async fn check_skill_permission_caller(
+        &self,
+        call: &ToolCall,
+        name: &str,
+        ctx: &ToolExecutionContext<'_>,
+    ) -> Result<(), ToolError> {
+        if is_legacy_skill_tool(name) {
+            return Err(ToolError::NotFound(name.into()));
+        }
+        if is_scoped_skill_tool(name) {
+            self.check_call(call, name, ctx)?;
+            self.run.check_owner().await?;
+        }
+        Ok(())
     }
+
     async fn dispatch(
         &self,
         call: &ToolCall,
@@ -471,10 +492,10 @@ impl ChildExecutor {
         ctx: ToolExecutionContext<'_>,
     ) -> Result<ToolOutcome, ToolError> {
         self.check_call(call, name, &ctx)?;
-        if Self::legacy(name) {
+        if is_legacy_skill_tool(name) {
             return Err(deny("finite Child uses the scoped Reader"));
         }
-        if !matches!(name, "skills_list" | "skills_read") {
+        if !is_scoped_skill_tool(name) {
             return self
                 .tools
                 .execute_exact_with_context_outcome(call, name, ctx)
@@ -514,10 +535,9 @@ impl ToolExecutor for ChildExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> Result<ToolOutcome, ToolError> {
-        let name = bamboo_domain::resolve_tool_reference_name(&call.function.name, |name| {
-            self.owns_exact_tool(name)
-        })
-        .ok_or_else(|| ToolError::NotFound(call.function.name.clone()))?;
+        let name = self
+            .resolve_call(call)
+            .ok_or_else(|| ToolError::NotFound(call.function.name.clone()))?;
         self.dispatch(call, &name, ctx).await
     }
     async fn execute_exact_with_context_outcome(
@@ -533,10 +553,9 @@ impl ToolExecutor for ChildExecutor {
         call: &ToolCall,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
-        let name = bamboo_domain::resolve_tool_reference_name(&call.function.name, |name| {
-            self.owns_exact_tool(name)
-        })
-        .ok_or_else(|| ToolError::NotFound(call.function.name.clone()))?;
+        let name = self
+            .resolve_call(call)
+            .ok_or_else(|| ToolError::NotFound(call.function.name.clone()))?;
         self.check_permissions_for_exact(call, &name, ctx).await
     }
     async fn check_permissions_for_exact(
@@ -545,20 +564,7 @@ impl ToolExecutor for ChildExecutor {
         name: &str,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
-        if Self::legacy(name) {
-            return Err(ToolError::NotFound(name.into()));
-        }
-        // The outer local ceiling supplies canonical overlays such as SubAgent.
-        // Keep their existing base permission handoff; only Skills use this
-        // adapter's registered owner and Source caller checks.
-        if !matches!(name, "skills_list" | "skills_read") {
-            return self
-                .tools
-                .check_permissions_for_exact(call, name, ctx)
-                .await;
-        }
-        self.check_call(call, name, ctx)?;
-        self.run.check_owner().await?;
+        self.check_skill_permission_caller(call, name, ctx).await?;
         self.tools
             .check_permissions_for_exact(call, name, ctx)
             .await
@@ -570,20 +576,7 @@ impl ToolExecutor for ChildExecutor {
         args: &serde_json::Value,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
-        if Self::legacy(name) {
-            return Err(ToolError::NotFound(name.into()));
-        }
-        // The outer local ceiling supplies canonical overlays such as SubAgent.
-        // Keep their existing base permission handoff; only Skills use this
-        // adapter's registered owner and Source caller checks.
-        if !matches!(name, "skills_list" | "skills_read") {
-            return self
-                .tools
-                .check_permissions_for_resolved(call, name, args, ctx)
-                .await;
-        }
-        self.check_call(call, name, ctx)?;
-        self.run.check_owner().await?;
+        self.check_skill_permission_caller(call, name, ctx).await?;
         self.tools
             .check_permissions_for_resolved(call, name, args, ctx)
             .await
@@ -592,42 +585,16 @@ impl ToolExecutor for ChildExecutor {
         self.tools
             .list_tools()
             .into_iter()
-            .filter(|s| !Self::legacy(&s.function.name))
+            .filter(|s| !is_legacy_skill_tool(&s.function.name))
             .collect()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
-        !Self::legacy(name) && self.tools.owns_exact_tool(name)
+        !is_legacy_skill_tool(name) && self.tools.owns_exact_tool(name)
     }
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
-        if !self.owns_exact_tool(name) {
-            None
-        } else if matches!(name, "skills_list" | "skills_read") {
-            Some(self)
-        } else {
-            self.tools.exact_tool_owner(name)
-        }
+        scoped_tool_owner(self, self.tools.as_ref(), name)
     }
-    fn tool_guidance(&self) -> Option<String> {
-        self.tools.tool_guidance()
-    }
-    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
-        self.tools.tool_guidance_for(exposed)
-    }
-    fn tool_mutability(&self, name: &str) -> ToolMutability {
-        self.tools.tool_mutability(name)
-    }
-    fn call_mutability(&self, call: &ToolCall) -> ToolMutability {
-        self.tools.call_mutability(call)
-    }
-    fn tool_concurrency_safe(&self, name: &str) -> bool {
-        self.tools.tool_concurrency_safe(name)
-    }
-    fn call_concurrency_safe(&self, call: &ToolCall) -> bool {
-        self.tools.call_concurrency_safe(call)
-    }
-    fn call_parallel_classification(&self, call: &ToolCall) -> (ToolMutability, bool) {
-        self.tools.call_parallel_classification(call)
-    }
+    bamboo_server_tools::forward_skill_tool_metadata!(tools);
 }
 
 #[cfg(test)]

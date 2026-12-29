@@ -11,16 +11,11 @@ use bamboo_agent_core::tools::ToolExecutor;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session};
 use bamboo_domain::reasoning::ReasoningEffort;
 use bamboo_engine::config::GoldConfig;
-use bamboo_engine::execution::{
-    create_event_forwarder_with_root_actor, get_or_create_event_sender, reserve_session_execution,
-    spawn_session_execution, AgentRunner, AgentStatus, SessionCompletionHook, SessionExecutionArgs,
-    SessionExecutionReserveOutcome,
-};
+use bamboo_engine::execution::{AgentRunner, AgentStatus, SessionCompletionHook};
 use bamboo_engine::{AuxiliaryModelConfig, ModelRoster};
 use bamboo_storage::LockedSessionStore;
 
 use crate::app_state::update_admission::{DispatchHold, UntrackedUpdateAdmission};
-use crate::permission_audit::record_bamboo_runtime_permission_metadata;
 
 use super::store::{ClaimedScheduleRun, ScheduleStore};
 use super::trigger_engine::{DynTriggerEngine, TriggerEngine};
@@ -179,6 +174,9 @@ impl QueuedScheduleRun {
         Self { job, workflow_work }
     }
 }
+
+#[path = "launch.rs"]
+mod launch;
 
 #[path = "native_execution.rs"]
 mod native_execution;
@@ -1025,100 +1023,6 @@ async fn run_schedule_job(
     .await
 }
 
-/// An unassigned chat without an explicit or configured default Workspace
-/// acquires its own fallback only when the runner enters the first turn.
-/// Re-derive it from the exact bound id and check current Project ownership.
-/// Never adopt an arbitrary Workspace from the prior transcript.
-fn verified_chat_fallback(ctx: &ScheduleContext, prior: &Session) -> Option<String> {
-    let saved = prior.workspace_path_meta()?;
-    let fallback = ctx.workspace_resolver.preview_session_fallback(&prior.id)?;
-    let expected = fallback.canonicalize().ok()?;
-    // The first prompt may record the preview before its directory exists
-    // (e.g. /var on macOS). Later prompts record its canonical display path.
-    if bamboo_config::paths::path_to_display_string(&fallback) != saved
-        && bamboo_config::paths::path_to_display_string(&expected) != saved
-    {
-        return None;
-    }
-    let validated = crate::project_context::validate_workspace_assignment_with_resolver(
-        &ctx.project_store,
-        None,
-        Some(&saved),
-        &ctx.workspace_resolver,
-    )
-    .ok()??;
-    (validated == expected).then_some(saved)
-}
-
-async fn reserve_chat_execution(
-    ctx: &ScheduleContext,
-    session_id: &str,
-) -> Option<bamboo_engine::execution::SessionExecutionReservation> {
-    let sender = get_or_create_event_sender(&ctx.session_event_senders, session_id).await;
-    match reserve_session_execution(
-        &ctx.agent,
-        &ctx.agent_runners,
-        &ctx.session_event_senders,
-        session_id,
-        &sender,
-    )
-    .await
-    {
-        SessionExecutionReserveOutcome::Reserved(reservation) => Some(reservation),
-        SessionExecutionReserveOutcome::AlreadyRunning { .. } => None,
-    }
-}
-
-/// Hooks run outside the storage lock. Commit their staged turn only if the
-/// exact durable snapshot is still current, publishing under the same lock.
-async fn save_continued_chat(
-    ctx: &ScheduleContext,
-    owner: Option<bamboo_domain::RootActorRuntimeWrite>,
-    expected: &Session,
-    candidate: Session,
-) -> Result<Session, String> {
-    let cache = ctx.sessions_cache.clone();
-    let publish: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |saved| {
-        cache.insert(
-            saved.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-        );
-    });
-    let bound = owner
-        .map(|owner| {
-            ctx.persistence
-                .bind_root_actor_writer(owner, publish.clone())
-        })
-        .transpose()
-        .map_err(|error| format!("bind scheduled conversation writer: {error}"))?;
-    // The standard Host uses the bound startup CAS. Embeddings without a
-    // Root actor retain the same serialized snapshot check and publication.
-    bound
-        .as_ref()
-        .unwrap_or(&ctx.persistence)
-        .mutate_runtime_session_and_publish(
-            &expected.id,
-            || None,
-            |current| {
-                if serde_json::to_value(&*current).map_err(|e| e.to_string())?
-                    != serde_json::to_value(expected).map_err(|e| e.to_string())?
-                {
-                    return Err("scheduled conversation changed during preparation".to_string());
-                }
-                *current = candidate;
-                Ok(())
-            },
-            |saved| {
-                if bound.is_none() {
-                    publish(saved);
-                }
-            },
-        )
-        .await
-        .map_err(|e| format!("failed to append schedule turn: {e}"))??
-        .ok_or_else(|| "scheduled conversation deleted during preparation".to_string())
-}
-
 async fn run_schedule_job_with_owners(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
@@ -1135,606 +1039,31 @@ async fn run_schedule_job_with_owners(
     }
     #[cfg(test)]
     progress.at("session_preparation_pending");
-    validate_schedule_project_at_fire(&ctx.project_store, &job.run_config)?;
-    if job.run_config.workflow_target.is_some() {
-        let schedule = ctx
-            .schedule_store
-            .get_schedule(&job.schedule_id)
-            .await
-            .ok_or_else(|| "Workflow schedule is unavailable at execution time".to_string())?;
-        validate_workflow_schedule_target(&schedule.trigger, &job.run_config)?;
-    }
-    let mut resolved = (ctx.resolve_run_config)(&job);
-    if let Some(error) = resolved.model_error.as_ref() {
-        return Err(format!("Configured schedule model is unavailable: {error}"));
-    }
-    let explicit_workspace = job
-        .run_config
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|workspace| !workspace.is_empty());
-    let requested_workspace = explicit_workspace.or_else(|| {
-        job.run_config
-            .project_id
-            .is_none()
-            .then_some(resolved.workspace_path.as_deref())
-            .flatten()
-    });
-    let final_workspace = crate::project_context::validate_workspace_assignment_with_resolver(
-        &ctx.project_store,
-        job.run_config.project_id.as_ref(),
-        requested_workspace,
-        &ctx.workspace_resolver,
+    let Some(launch) = launch::prepare(
+        &ctx,
+        &job,
+        native_execution,
+        #[cfg(test)]
+        &progress,
     )
-    .map_err(|error| format!("validate schedule workspace at execution time: {error}"))?;
-    resolved.workspace_path = final_workspace
-        .as_deref()
-        .map(bamboo_config::paths::path_to_display_string);
-    let binding_status = match (
-        job.run_config.project_id.as_ref(),
-        final_workspace.as_deref(),
-    ) {
-        (Some(project_id), Some(workspace)) => {
-            let workspace = bamboo_config::paths::path_to_display_string(workspace);
-            if ctx
-                .project_store
-                .workspace_owner_for_project(&workspace, Some(project_id))
-                .map_err(|error| format!("resolve schedule workspace owner: {error}"))?
-                .is_some_and(|owner| owner.id == *project_id)
-            {
-                bamboo_engine::project_context::WorkspaceBindingStatus::Registered
-            } else {
-                bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered
-            }
-        }
-        _ => bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered,
-    };
-    let workspace_source = schedule_workspace_source(&job.run_config);
-    // Primary model is required for a schedule run; the roster stores it as
-    // `Option<String>`, so recover the owned String once for the checks/logging
-    // below (an absent primary is treated as the old empty-string skip).
-    let resolved_model = resolved.model_roster.model.clone().unwrap_or_default();
-
-    // If the adapter resolved an empty model, skip the run.
-    if resolved_model.trim().is_empty() {
-        if job.run_config.workflow_target.is_some() {
-            return Err("scheduled Workflow session model is unavailable".to_string());
-        }
-        tracing::warn!(
-            "[schedule:{}] skipping run: resolved model is empty",
-            job.schedule_id
-        );
+    .await?
+    else {
         return Ok(ScheduleRunLifecycleResult::Terminal(
             ScheduleRunStatus::Skipped,
         ));
-    }
-
-    let requested_model = job
-        .run_config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string());
-    let requested_reasoning_effort = job.run_config.reasoning_effort;
-
-    let model_ref = if resolved.model_provider.is_some() && !resolved.model_is_injected {
-        let provider = resolved
-            .model_roster
-            .provider_name
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| "Configured schedule provider is unavailable".to_string())?;
-        Some(bamboo_domain::ProviderModelRef::new(
-            provider,
-            &resolved_model,
-        ))
-    } else {
-        None
     };
-    let workspace = final_workspace.as_deref().map(|path| {
-        bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
-            path,
-            source: workspace_source,
-            binding_status,
-        }
-    });
-    use super::store::ChatTarget;
-    let target = ctx
-        .schedule_store
-        .chat_target(&job.schedule_id, &job.run_config)
-        .await;
-    let shared = matches!(target, ChatTarget::Shared(_));
-    let skipped = ScheduleRunLifecycleResult::Terminal(ScheduleRunStatus::Skipped);
-    let previous = match target {
-        ChatTarget::Busy => return Ok(skipped),
-        ChatTarget::Shared(Some(binding)) => ctx
-            .persistence
-            .inspect_runtime_session_for_response(&binding.session_id, || None)
-            .await
-            .map_err(|error| format!("load scheduled conversation: {error}"))?
-            .filter(|prior| {
-                let expected_workspace = resolved
-                    .workspace_path
-                    .clone()
-                    .or_else(|| verified_chat_fallback(&ctx, prior));
-                super::session_factory::can_continue(
-                    &binding,
-                    prior,
-                    &job,
-                    expected_workspace.as_deref(),
-                    &resolved_model,
-                    model_ref.as_ref(),
-                    resolved.reasoning_effort,
-                )
-            }),
-        _ => None,
-    };
-    // On continuation, reserve before appending anything. A UI execution,
-    // pending approval or suspended background command owns its own turn.
-    let (mut session, reserved) = if let Some(prior) = previous.as_ref() {
-        if prior.has_runtime_wait() || prior.last_run_status().as_deref() == Some("running") {
-            return Ok(skipped);
-        }
-        let Some(reservation) = reserve_chat_execution(&ctx, &prior.id).await else {
-            return Ok(skipped);
-        };
-        let session = super::session_factory::prepare_schedule_turn(
-            prior.clone(),
-            &job,
-            &resolved.system_prompt,
-            &resolved.base_system_prompt,
-            workspace,
-            resolved.reasoning_effort,
-            &ctx.workspace_resolver,
-        );
-        (session, Some(reservation))
-    } else {
-        let mut session = super::session_factory::create_schedule_session(
-            &job,
-            &resolved_model,
-            &resolved.system_prompt,
-            &resolved.base_system_prompt,
-            workspace,
-            resolved.reasoning_effort,
-            &ctx.workspace_resolver,
-        );
-        if shared {
-            session.title.clone_from(&job.schedule_name);
-        }
-        if let Some(target) = model_ref.as_ref() {
-            bamboo_engine::session_app::provider_model::persist_model_ref(&mut session, target);
-        }
-        (session, None)
-    };
-    let session_id = session.id.clone();
-    if let Some(config) = ctx.permission_config.as_ref() {
-        config.set_session_workspace(session_id.clone(), session.workspace.clone());
-        record_bamboo_runtime_permission_metadata(&mut session, config.as_ref())
-            .map_err(|error| error.to_string())?;
-    }
-
-    let mut prompt_hook_block = None;
-    let mut task_message_id = None;
-    if let Some(user_index) = session
-        .messages
-        .iter()
-        .rposition(|message| matches!(message.role, Role::User))
-    {
-        let raw_prompt = session.messages[user_index].content.clone();
-        match crate::lifecycle_hooks::apply_user_prompt_submit_hooks(
-            &resolved.lifecycle_hooks,
-            ctx.app_data_dir.clone(),
-            &mut session,
-            &raw_prompt,
-            None,
-        )
-        .await
-        {
-            Ok(prompt) => {
-                session.messages[user_index].content = prompt;
-                task_message_id = Some(session.messages[user_index].id.clone());
-            }
-            Err(reason) => {
-                session.messages.remove(user_index);
-                session.set_last_run_status("error");
-                session.set_last_run_error(reason.clone());
-                prompt_hook_block = Some(reason);
-            }
-        }
-    }
-
-    let native_execution = native_execution.filter(|_| {
-        job.run_config.workflow_target.is_none()
-            && ctx
-                .agent
-                .persistence()
-                .root_actor_execution_required(&session)
-            && job.run_config.auto_execute
-            && resolved.model_provider.is_some()
-            && session
-                .messages
-                .last()
-                .is_some_and(|message| message.role == Role::User)
-    });
-    if let Some(native) = native_execution {
-        native
-            .capture_policy(&mut session, &job.schedule_name, &resolved)
-            .map_err(|error| error.to_string())?;
-    }
-
-    // Persist session and index entry.
-    #[cfg(test)]
-    progress.at("session_save_pending");
-    let reserved = if let Some(expected) = previous.as_ref() {
-        // A previously activated Root rejects unfenced transcript mutations
-        // even after its last run finished. Bind the next writer before append.
-        let mut reservation = reserved.expect("continuation reserved before preparation");
-        if let Err(error) = reservation.bind_root_actor(&ctx.agent, expected).await {
-            reservation.abandon().await;
-            return Err(format!("Root schedule execution binding failed: {error}"));
-        }
-        session =
-            match save_continued_chat(&ctx, reservation.root_actor_writer(), expected, session)
-                .await
-            {
-                Ok(saved) => saved,
-                Err(error) => {
-                    reservation.abandon().await;
-                    return Err(error);
-                }
-            };
-        Some(reservation)
-    } else {
-        ctx.persistence
-            .save_runtime_authoritative_flags(&mut session)
-            .await
-            .map_err(|e| format!("failed to save scheduled session: {e}"))?;
-        None
-    };
-    // Preserve the exact profile that was exposed by the initial save. A later
-    // PATCH must win over this run's selected provider before execution starts.
-    let scheduled_startup_expected = session.clone();
-    #[cfg(test)]
-    progress.at("session_bind_pending");
-    let binding = if job.run_config.workflow_target.is_some() {
-        ctx.schedule_store
-            .bind_workflow_occurrence_session(&job.schedule_id, &job.run_id, &session_id)
-            .await
-    } else {
-        ctx.schedule_store
-            .bind_chat_run_session(
-                &job,
-                &session,
-                native_execution.is_some(),
-                shared,
-                task_message_id,
-            )
-            .await
-    };
-    let session_bound = match binding {
-        Ok(()) => true,
-        Err(_) if job.run_config.workflow_target.is_some() => {
-            return Err(
-                "scheduled Workflow session correlation could not be persisted".to_string(),
-            );
-        }
-        Err(error) if native_execution.is_some() || shared => {
-            if let Some(reservation) = reserved {
-                reservation.abandon().await;
-            }
-            return Err(format!("Schedule Session correlation failed: {error}"));
-        }
-        Err(error) => {
-            tracing::warn!(
-                "failed to bind session {} to schedule run {} / {}: {}",
-                session_id,
-                job.schedule_id,
-                job.run_id,
-                error
-            );
-            false
-        }
-    };
-    if previous.is_none() {
-        ctx.sessions_cache.insert(
-            session_id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-        );
-    }
-    #[cfg(test)]
-    progress.at("session_bound");
-    #[cfg(test)]
-    startup_test_hooks::pause(&job.run_id, &session_id).await;
-
-    if let Some(reason) = prompt_hook_block {
-        if let Some(reservation) = reserved {
-            reservation.abandon().await;
-        }
-        return Err(format!(
-            "UserPromptSubmit hook blocked scheduled run: {reason}"
-        ));
-    }
-
     if job.run_config.workflow_target.is_some() {
         return dispatch_scheduled_workflow(
             ctx,
             job,
-            session_id,
+            launch.session_id,
             workflow_work,
             #[cfg(test)]
             progress,
         )
         .await;
     }
-
-    // If no task message (or not configured to execute), we're done.
-    let should_execute = job.run_config.auto_execute
-        && session
-            .messages
-            .last()
-            .map(|m| matches!(m.role, Role::User))
-            .unwrap_or(false);
-
-    tracing::info!(
-        "[schedule:{}] prepared session {} (auto_execute={}, model={}, model_source={}, reasoning_effort={}, reasoning_source={})",
-        job.schedule_id,
-        session_id,
-        job.run_config.auto_execute,
-        resolved_model,
-        if requested_model.is_some() {
-            "schedule.run_config.model"
-        } else {
-            "resolved"
-        },
-        resolved.reasoning_effort.map(|value| value.as_str()).unwrap_or("none"),
-        if requested_reasoning_effort.is_some() {
-            "schedule.run_config.reasoning_effort"
-        } else {
-            "resolved"
-        }
-    );
-    if !should_execute {
-        if let Some(reservation) = reserved {
-            reservation.abandon().await;
-        }
-        return Ok(ScheduleRunLifecycleResult::Terminal(
-            ScheduleRunStatus::Success,
-        ));
-    }
-
-    // Model is required by the provider trait; if resolution failed we'd have returned earlier.
-    if resolved_model.trim().is_empty() {
-        let msg = "resolved model is empty".to_string();
-        session.add_message(Message::assistant(format!("❌ {msg}"), None));
-        let _ = ctx.persistence.merge_save_runtime(&mut session).await;
-        return Err(msg);
-    }
-
-    let session_tx = get_or_create_event_sender(&ctx.session_event_senders, &session_id).await;
-
-    // Reserve the shared runner and router before publishing any relay or
-    // execution-specific state.
-    let mut execution_reservation = match reserved {
-        Some(reservation) => reservation,
-        None => match reserve_chat_execution(&ctx, &session_id).await {
-            Some(reservation) => reservation,
-            None => return Ok(skipped),
-        },
-    };
-    if ctx
-        .agent
-        .persistence()
-        .root_actor_execution_required(&session)
-        && ctx.root_account_sink.is_none()
-    {
-        execution_reservation.abandon().await;
-        return Err("Root schedule execution requires its Host account sink".into());
-    }
-    if previous.is_none() {
-        if let Err(error) = execution_reservation
-            .bind_root_actor(&ctx.agent, &session)
-            .await
-        {
-            execution_reservation.abandon().await;
-            return Err(format!("Root schedule execution binding failed: {error}"));
-        }
-    }
-    // Configured Schedule runs must atomically recheck the exact model pair
-    // after claiming their Root. Legacy unconfigured injected agents have no
-    // configured binding and retain their existing compatibility path.
-    if resolved.model_provider.is_some() && !resolved.model_is_injected {
-        let saved = match execution_reservation.execution_persistence() {
-            Some(persistence) => {
-                persistence
-                    .save_bound_startup_session(&mut session, &scheduled_startup_expected)
-                    .await
-            }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "configured Schedule startup requires a bound Root writer",
-            )),
-        };
-        if let Err(error) = saved {
-            execution_reservation.abandon().await;
-            return Err(format!(
-                "Scheduled startup profile was not committed: {error}"
-            ));
-        }
-    }
-    let root_publication = execution_reservation.root_actor_writer().map(|owner| {
-        bamboo_engine::events::RootActorEventPublication::new(
-            ctx.persistence.storage().clone(),
-            ctx.root_account_sink
-                .clone()
-                .expect("required Root sink checked before binding"),
-            owner,
-        )
-    });
-
-    // Always-on relay (the critical gap this closes): a scheduled/headless
-    // run has no SSE/WS client subscribed at start — often ever — so nothing
-    // used to spawn a notification relay for it, and approval/clarification/
-    // context/completion events for scheduled sessions never classified into
-    // notifications. Idempotent (`try_begin_relay`), so this harmlessly races
-    // a client that later opens the session's live stream.
-    crate::app_state::session_events::ensure_notification_relay(
-        &ctx.notification_relay,
-        &session_id,
-        session_tx.clone(),
-    );
-
-    let (mpsc_tx, _forwarder_handle, history_commit_barrier) =
-        create_event_forwarder_with_root_actor(
-            session_id.clone(),
-            execution_reservation.run_id().to_string(),
-            session_tx.clone(),
-            ctx.agent_runners.clone(),
-            ctx.account_feed_inbox.clone(),
-            root_publication,
-        );
-
-    // Run the agent loop in the background via the single canonical execution
-    // path (`spawn_session_execution`), the same one the HTTP execute handler
-    // and the child-completion coordinator use. Schedule-specific finalization
-    // (marking the run terminal, and writing a visible failure marker) is
-    // carried by the `on_complete` hook after the execution result is known
-    // and before the session is persisted, so the marker is saved.
-    // Unmodified custom contexts retain their roster snapshot. The standard
-    // builder's Agent factory replaces this with a live resolver for this run.
-    let aux_fast_model = resolved.model_roster.fast_model();
-    let aux_fast_provider = resolved.model_roster.fast_model_provider();
-    let aux_background_model = resolved.model_roster.background_model();
-    let aux_background_provider = resolved.model_roster.background_model_provider();
-    let aux_summarization_model = resolved.model_roster.summarization_model();
-    let aux_summarization_provider = resolved.model_roster.summarization_model_provider();
-    let auxiliary_model_resolver = Arc::new(move || AuxiliaryModelConfig {
-        fast_model_name: aux_fast_model.clone(),
-        fast_model_provider: aux_fast_provider.clone(),
-        background_model_name: aux_background_model.clone(),
-        background_model_provider: aux_background_provider.clone(),
-        summarization_model_name: aux_summarization_model.clone(),
-        summarization_model_provider: aux_summarization_provider.clone(),
-        ..Default::default()
-    });
-
-    let schedule_store = ctx.schedule_store.clone();
-    let schedule_id_for_state = job.schedule_id.clone();
-    let run_id_for_state = job.run_id.clone();
-    let log_session_id = session_id.clone();
-    let schedule_name_for_notify = job.schedule_name.clone();
-    let terminal_marker = job.run_config.terminal_marker.clone();
-    let execution_run_id = execution_reservation.run_id().to_owned();
-    let notification_relay_for_hook = ctx.notification_relay.clone();
-    let ordinary_run = if session_bound {
-        OrdinaryRunRegistration::new(
-            ordinary_run_owners,
-            &job,
-            &session_id,
-            execution_reservation.run_id(),
-        )
-    } else {
-        None
-    };
-
-    let (on_complete, bash_resume_hook): (SessionCompletionHook, _) = if let Some(native) =
-        native_execution
-    {
-        let Some(registration) = ordinary_run else {
-            execution_reservation.abandon().await;
-            return Err("native Schedule has no exact occurrence owner".into());
-        };
-        let hook = match native.hook() {
-            Ok(hook) => hook,
-            Err(error) => {
-                execution_reservation.abandon().await;
-                return Err(error.to_string());
-            }
-        };
-        let (before, after) = native.completion_hooks(registration, hook.clone(), None);
-        if let Err(error) = execution_reservation.set_history_committed_hook(after) {
-            execution_reservation.abandon().await;
-            return Err(error.to_string());
-        }
-        (before, Some(hook as Arc<dyn bamboo_engine::BashResumeHook>))
-    } else {
-        let completion: SessionCompletionHook = Box::new(move |outcome, session| {
-            Box::pin(async move {
-                let _ordinary_run = ordinary_run;
-                let status = stage_ordinary_schedule_outcome(session, &outcome);
-                let matched = status == ScheduleRunStatus::Success
-                    && matches_terminal_marker(
-                        session,
-                        &execution_run_id,
-                        terminal_marker.as_deref(),
-                    );
-                let stopped = schedule_store
-                    .finish_chat_occurrence(&schedule_id_for_state, &run_id_for_state, status, matched)
-                    .await.unwrap_or_else(|error| {
-                        tracing::warn!(
-                            schedule_id = %schedule_id_for_state, run_id = %run_id_for_state,
-                            session_id = %log_session_id, %error, "failed to publish schedule outcome"
-                        );
-                        false
-                    });
-                notify_ordinary_schedule_outcome(
-                    &notification_relay_for_hook,
-                    &schedule_name_for_notify,
-                    &session.id,
-                    status,
-                    final_assistant_excerpt(&session.messages),
-                    stopped,
-                )
-                .await;
-            })
-        });
-        (completion, None)
-    };
-
-    let agent = match resolved.model_gold_resolver.clone() {
-        Some(policy) => Arc::new(ctx.agent.with_composed_gold_target_resolver(policy)),
-        None => ctx.agent.clone(),
-    };
-    spawn_session_execution(SessionExecutionArgs {
-        agent,
-        session_id,
-        session,
-        execution_reservation,
-        tools_override: Some(ctx.tools.clone()),
-        provider_override: resolved.model_provider.clone(),
-        model_roster: resolved.model_roster.clone(),
-        reasoning_effort: resolved.reasoning_effort,
-        reasoning_effort_source: "schedule".to_string(),
-        auxiliary_model_resolver: Some(auxiliary_model_resolver),
-        // Scheduled runs use the per-run disabled snapshot (#136 lives on the
-        // interactive agent path; a scheduled task is a discrete run).
-        disabled_filter_resolver: None,
-        disabled_tools: None,
-        disabled_skill_ids: None,
-        selected_skill_ids: None,
-        selected_skill_mode: None,
-        mpsc_tx,
-        history_commit_barrier,
-        image_fallback: None,
-        gold_config: resolved.gold_config.clone(),
-        // Guardian review is not wired into the schedule path for now.
-        guardian_config: None,
-        guardian_spawner: None,
-        bash_resume_hook,
-        bash_completion_sink: None,
-        app_data_dir: ctx.app_data_dir.clone(),
-        // Scheduled runs have no per-request override channel; the
-        // config-level default (issue #221) still applies.
-        run_budget: None,
-        runners: ctx.agent_runners.clone(),
-        sessions_cache: ctx.sessions_cache.clone(),
-        on_complete: Some(on_complete),
-        // Scheduled runs are root sessions — no parent to wake.
-        child_completion_handler: None,
-    });
-
-    Ok(ScheduleRunLifecycleResult::BackgroundExecutionInProgress)
+    launch.run(ctx, job, ordinary_run_owners).await
 }
 
 pub(crate) fn validate_workflow_schedule_target(
@@ -1952,14 +1281,14 @@ async fn dispatch_scheduled_workflow(
     Ok(ScheduleRunLifecycleResult::BackgroundExecutionInProgress)
 }
 
+fn schedule_override(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 fn schedule_workspace_source(
     run_config: &ScheduleRunConfig,
 ) -> bamboo_engine::project_context::WorkspaceSource {
-    if run_config
-        .workspace_path
-        .as_deref()
-        .is_some_and(|workspace| !workspace.trim().is_empty())
-    {
+    if schedule_override(run_config.workspace_path.as_deref()).is_some() {
         bamboo_engine::project_context::WorkspaceSource::Explicit
     } else if run_config.project_id.is_some() {
         bamboo_engine::project_context::WorkspaceSource::ProjectDefault
@@ -1996,38 +1325,42 @@ pub fn build_schedule_context(
     config: std::sync::Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
     provider_registry: Arc<bamboo_llm::ProviderRegistry>,
 ) -> ScheduleContext {
-    // Each execution supplies its own roster key to this shared immutable
-    // resolver. The Agent clone is scoped to Schedule; the caller's Agent and
-    // the public ScheduleContext/ResolvedRunConfig layout remain unchanged.
-    let injected_agent = base.agent.clone();
-    let schedule_agent = Arc::new(base.agent.with_auxiliary_model_resolver_factory(
-        schedule_auxiliary_model_resolver_factory(config.clone(), provider_registry.clone()),
-    ));
+    let runtime = ScheduleRuntime::new(base.agent, config, provider_registry);
     ScheduleContext {
-        schedule_store: base.schedule_store,
-        workflow_runs: base.workflow_runs,
-        agent: schedule_agent,
-        tools: base.tools,
-        permission_config: base.permission_config,
-        sessions_cache: base.sessions_cache,
-        agent_runners: base.agent_runners,
-        session_event_senders: base.session_event_senders,
-        account_feed_inbox: base.account_feed_inbox,
-        root_account_sink: base.root_account_sink,
-        app_data_dir: base.app_data_dir,
-        trigger_engine: base.trigger_engine,
-        project_store: base.project_store,
-        workspace_resolver: base.workspace_resolver,
-        persistence: base.persistence,
-        notification_relay: base.notification_relay,
-        resolve_run_config: std::sync::Arc::new(move |job: &ScheduleRunJob| {
+        agent: runtime.agent,
+        resolve_run_config: runtime.resolve_run_config,
+        ..base
+    }
+}
+
+/// Bind both resolvers together. Only the schedule Agent gets the roster
+/// resolver, while run defaults still consult the original injected Agent.
+pub(crate) struct ScheduleRuntime {
+    pub(crate) agent: Arc<bamboo_engine::Agent>,
+    pub(crate) resolve_run_config: Arc<dyn Fn(&ScheduleRunJob) -> ResolvedRunConfig + Send + Sync>,
+}
+
+impl ScheduleRuntime {
+    pub(crate) fn new(
+        injected_agent: Arc<bamboo_engine::Agent>,
+        config: Arc<RwLock<bamboo_llm::Config>>,
+        provider_registry: Arc<bamboo_llm::ProviderRegistry>,
+    ) -> Self {
+        let agent = Arc::new(injected_agent.with_auxiliary_model_resolver_factory(
+            schedule_auxiliary_model_resolver_factory(config.clone(), provider_registry.clone()),
+        ));
+        let resolve_run_config = Arc::new(move |job: &ScheduleRunJob| {
             resolve_run_config_from_config(
                 job,
                 &config,
                 &provider_registry,
                 Some(injected_agent.as_ref()),
             )
-        }),
+        });
+        Self {
+            agent,
+            resolve_run_config,
+        }
     }
 }
 
@@ -2079,13 +1412,81 @@ fn unconfigured_injected_schedule_provider(
     agent.fixed_legacy_injected_provider(&provider)
 }
 
+/// A schedule override replaces the model on the default account. Otherwise
+/// keep the complete fast (or chat) pair, including its reasoning default.
+fn schedule_target(
+    config: &bamboo_llm::Config,
+    requested: Option<&str>,
+    effort: Option<ReasoningEffort>,
+) -> Option<bamboo_domain::ProviderModelRef> {
+    use bamboo_domain::ProviderModelRef;
+    let mut target = match (requested, &config.defaults) {
+        (Some(model), _) => ProviderModelRef::new(config.effective_default_provider(), model),
+        (None, Some(defaults)) => defaults.fast.as_ref().unwrap_or(&defaults.chat).clone(),
+        (None, None) => ProviderModelRef::new(
+            config.effective_default_provider(),
+            bamboo_engine::model_config_helper::get_schedule_model_from_config(config).ok()?,
+        ),
+    };
+    target.reasoning_effort = effort.or(target.reasoning_effort);
+    Some(target)
+}
+
+/// A missing account on a configured Host must never fall back to injection.
+/// Keep the admitted provider and its managed origin together.
+enum ScheduleProvider {
+    Configured(bamboo_engine::model_config_helper::ResolvedPrimaryModel),
+    Injected(Arc<dyn bamboo_llm::LLMProvider>),
+    Rejected(String),
+    Unbound,
+}
+
+fn select_provider(
+    run: &ScheduleRunConfig,
+    config: &bamboo_llm::Config,
+    registry: &Arc<bamboo_llm::ProviderRegistry>,
+    requested: &bamboo_domain::ProviderModelRef,
+    injected_agent: Option<&bamboo_engine::Agent>,
+) -> ScheduleProvider {
+    let error = match bamboo_engine::model_config_helper::try_resolve_primary_model(
+        config, registry, requested,
+    ) {
+        Ok(selected) => return ScheduleProvider::Configured(selected),
+        Err(error) => error,
+    };
+    let providers = config.providers();
+    let model_only = schedule_override(run.model.as_deref()).is_some()
+        && !config.features.provider_model_ref
+        && config.defaults.is_none()
+        && config.default_provider_instance.is_none()
+        && config.provider_instances.is_empty()
+        && config.provider == bamboo_llm::Config::default().provider
+        && providers.openai.is_none()
+        && providers.anthropic.is_none()
+        && providers.gemini.is_none()
+        && providers.bodhi.is_none()
+        && providers.extra.is_empty();
+    if !model_only {
+        return ScheduleProvider::Rejected(error.to_string());
+    }
+    if !run.auto_execute {
+        // The legacy model-only path may create an inert session without a call.
+        return ScheduleProvider::Unbound;
+    }
+    match unconfigured_injected_schedule_provider(config, registry, requested, injected_agent) {
+        Ok(Some(provider)) => ScheduleProvider::Injected(provider),
+        Ok(None) => ScheduleProvider::Rejected(error.to_string()),
+        Err(reason) => ScheduleProvider::Rejected(reason.to_string()),
+    }
+}
+
 fn resolve_run_config_from_config(
     job: &ScheduleRunJob,
-    config: &std::sync::Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
-    provider_registry: &Arc<bamboo_llm::ProviderRegistry>,
+    config: &Arc<RwLock<bamboo_llm::Config>>,
+    registry: &Arc<bamboo_llm::ProviderRegistry>,
     injected_agent: Option<&bamboo_engine::Agent>,
 ) -> ResolvedRunConfig {
-    let (config_snapshot, snapshot_error) = match config.try_read() {
+    let (mut snapshot, snapshot_error) = match config.try_read() {
         Ok(snapshot) => (snapshot.clone(), None),
         Err(_) => (
             bamboo_llm::Config::default(),
@@ -2093,184 +1494,80 @@ fn resolve_run_config_from_config(
         ),
     };
 
-    let requested_model = job
-        .run_config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string());
-
-    let has_requested_model = requested_model.is_some();
-    let mut target = requested_model
-        .map(|model| {
-            bamboo_domain::ProviderModelRef::new(
-                config_snapshot.effective_default_provider(),
-                model,
-            )
-        })
-        .or_else(|| {
-            if let Some(defaults) = config_snapshot.defaults.as_ref() {
-                Some(defaults.fast.as_ref().unwrap_or(&defaults.chat).clone())
-            } else {
-                bamboo_engine::model_config_helper::get_schedule_model_from_config(&config_snapshot)
-                    .ok()
-                    .map(|model| {
-                        bamboo_domain::ProviderModelRef::new(
-                            config_snapshot.effective_default_provider(),
-                            model,
-                        )
-                    })
-            }
-        })
+    let run = &job.run_config;
+    let requested_model = schedule_override(run.model.as_deref());
+    let mut target = schedule_target(&snapshot, requested_model, run.reasoning_effort)
         .filter(|_| snapshot_error.is_none());
-    if let (Some(target), Some(effort)) = (target.as_mut(), job.run_config.reasoning_effort) {
-        target.reasoning_effort = Some(effort);
-    }
-    let (model_provider, model_origin, model_error, model_is_injected) = if job
-        .run_config
-        .workflow_target
-        .is_some()
-    {
-        // Tool-only workflows do not need an admitted model/provider pair.
-        (None, None, snapshot_error, false)
-    } else {
-        match target.as_ref() {
-            Some(requested) => match bamboo_engine::model_config_helper::try_resolve_primary_model(
-                &config_snapshot,
-                provider_registry,
-                requested,
-            ) {
-                Ok(selected) => {
-                    target = Some(selected.target);
-                    (
-                        Some(selected.provider),
-                        selected.managed_origin,
-                        snapshot_error,
-                        false,
-                    )
-                }
-                Err(error) => {
-                    // Preserve the explicit Host injection only for an entirely
-                    // unconfigured legacy model-only schedule. Never use it to
-                    // replace a missing or rejected configured account.
-                    let providers = config_snapshot.providers();
-                    let legacy_injected = has_requested_model
-                        && !config_snapshot.features.provider_model_ref
-                        && config_snapshot.defaults.is_none()
-                        && config_snapshot.default_provider_instance.is_none()
-                        && config_snapshot.provider_instances.is_empty()
-                        && config_snapshot.provider == bamboo_llm::Config::default().provider
-                        && providers.openai.is_none()
-                        && providers.anthropic.is_none()
-                        && providers.gemini.is_none()
-                        && providers.bodhi.is_none()
-                        && providers.extra.is_empty();
-                    if legacy_injected && !job.run_config.auto_execute {
-                        // A model-only legacy schedule can create an inert
-                        // session before any provider has been configured.
-                        // No model call or provider binding is claimed here.
-                        (None, None, snapshot_error, false)
-                    } else if legacy_injected {
-                        match unconfigured_injected_schedule_provider(
-                            &config_snapshot,
-                            provider_registry,
-                            requested,
-                            injected_agent,
-                        ) {
-                            Ok(Some(provider)) => (Some(provider), None, None, true),
-                            Ok(None) => (None, None, Some(error.to_string()), false),
-                            Err(snapshot_error) => {
-                                (None, None, Some(snapshot_error.to_string()), false)
-                            }
-                        }
-                    } else {
-                        (None, None, Some(error.to_string()), false)
-                    }
-                }
-            },
-            None => (None, None, snapshot_error, false),
+    let route = match target.as_ref() {
+        Some(requested) if run.workflow_target.is_none() => {
+            select_provider(run, &snapshot, registry, requested, injected_agent)
         }
+        // Tool-only workflows do not require provider admission.
+        _ => ScheduleProvider::Unbound,
     };
-    let model = target.as_ref().map(|target| target.model.clone());
-    let provider_name = Some(
-        target
-            .as_ref()
-            .map(|target| target.provider.clone())
-            .unwrap_or_else(|| config_snapshot.effective_default_provider().to_string()),
+    let (model_provider, model_origin, model_error, model_is_injected) = match route {
+        ScheduleProvider::Configured(selected) => {
+            target = Some(selected.target);
+            (
+                Some(selected.provider),
+                selected.managed_origin,
+                None,
+                false,
+            )
+        }
+        ScheduleProvider::Injected(provider) => (Some(provider), None, None, true),
+        ScheduleProvider::Rejected(reason) => (None, None, Some(reason), false),
+        ScheduleProvider::Unbound => (None, None, snapshot_error, false),
+    };
+    // Use the resolved account key even if the global default has changed.
+    let (model, provider_name, default_effort) = match target {
+        Some(target) => (Some(target.model), target.provider, target.reasoning_effort),
+        None => (None, snapshot.effective_default_provider().to_owned(), None),
+    };
+    let model_gold_resolver = crate::app_state::host_gold_origin::managed_selection_resolver(
+        config.clone(),
+        &provider_name,
+        model_provider.as_ref(),
+        model_origin.as_ref(),
     );
-    let model_gold_resolver = provider_name.as_deref().and_then(|name| {
-        crate::app_state::host_gold_origin::managed_selection_resolver(
-            config.clone(),
-            name,
-            model_provider.as_ref(),
-            model_origin.as_ref(),
-        )
-    });
-    let provider_type = provider_name.as_deref().and_then(|name| {
-        bamboo_engine::model_config_helper::resolve_provider_type(
-            &config_snapshot,
-            name,
-            provider_registry,
-        )
-    });
-
-    let capability_provider_name = provider_name
-        .as_deref()
-        .unwrap_or(config_snapshot.effective_default_provider());
-    // Auxiliary models are global (config-derived), never session-bound.
-    let areas = bamboo_engine::model_areas::resolve_global_area_models(
-        &config_snapshot,
-        capability_provider_name,
-        provider_registry,
+    let provider_type = bamboo_engine::model_config_helper::resolve_provider_type(
+        &snapshot,
+        &provider_name,
+        registry,
     );
-
-    let requested_reasoning_effort = job.run_config.reasoning_effort;
-    let reasoning_effort = requested_reasoning_effort.or_else(|| match target.as_ref() {
-        Some(target) => target
-            .reasoning_effort
-            .or_else(|| config_snapshot.reasoning_effort_for_key(&target.provider)),
-        None => config_snapshot.get_reasoning_effort(),
+    // Auxiliary models are global, never session-bound.
+    let areas =
+        bamboo_engine::model_areas::resolve_global_area_models(&snapshot, &provider_name, registry);
+    let reasoning_effort = run.reasoning_effort.or(default_effort).or_else(|| {
+        if model.is_some() {
+            snapshot.reasoning_effort_for_key(&provider_name)
+        } else {
+            snapshot.get_reasoning_effort()
+        }
     });
 
     let global_default_prompt =
         bamboo_engine::prompt_defaults::read_global_default_system_prompt_template();
-    let base_system_prompt = job
-        .run_config
-        .system_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(global_default_prompt.as_str());
+    let base_system_prompt = schedule_override(run.system_prompt.as_deref())
+        .map(str::to_owned)
+        .unwrap_or(global_default_prompt);
 
-    let workspace_path = job
-        .run_config
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
+    let workspace_path = schedule_override(run.workspace_path.as_deref())
+        .map(str::to_owned)
         .or_else(|| {
-            config_snapshot
+            snapshot
                 .get_default_work_area_path()
                 .map(|path| bamboo_config::paths::path_to_display_string(&path))
         });
 
-    let enhance_prompt = job
-        .run_config
-        .enhance_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-
+    let enhance_prompt = schedule_override(run.enhance_prompt.as_deref());
     let system_prompt = bamboo_engine::context::assemble_system_prompt(
-        base_system_prompt,
+        &base_system_prompt,
         enhance_prompt,
         workspace_path.as_deref(),
     );
 
-    let model_roster =
-        bamboo_engine::ModelRoster::from_areas(model, provider_name, provider_type, areas);
+    let model_roster = ModelRoster::from_areas(model, Some(provider_name), provider_type, areas);
 
     ResolvedRunConfig {
         model_roster,
@@ -2279,14 +1576,11 @@ fn resolve_run_config_from_config(
         model_is_injected,
         model_error,
         reasoning_effort,
-        gold_config: bamboo_engine::model_config_helper::resolve_gold_config(
-            &config_snapshot,
-            None,
-        ),
+        gold_config: bamboo_engine::model_config_helper::resolve_gold_config(&snapshot, None),
         system_prompt,
-        base_system_prompt: base_system_prompt.to_string(),
+        base_system_prompt,
         workspace_path,
-        lifecycle_hooks: config_snapshot.lifecycle_hooks.clone(),
+        lifecycle_hooks: std::mem::take(&mut snapshot.lifecycle_hooks),
     }
 }
 

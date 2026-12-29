@@ -6,7 +6,7 @@ mod stream;
 
 pub use stream::{parse_gemini_sse_event, GeminiStreamState};
 
-use super::{Inference, ProviderCore};
+use super::{Inference, ModelCatalog, ModelListFormat, ProviderCore};
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -22,7 +22,6 @@ use crate::provider::{
     LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderVisibleToolFootprint,
     ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind, Result,
 };
-use crate::providers::common::model_fetcher;
 use crate::providers::common::request_overrides;
 use crate::types::LLMChunk;
 use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
@@ -172,6 +171,15 @@ impl GeminiProvider {
         self
     }
 
+    fn catalog(&self) -> Result<ModelCatalog<'_>> {
+        Ok(ModelCatalog {
+            core: &self.core,
+            name: "Gemini",
+            headers: self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?,
+            url: self.list_models_url(),
+        })
+    }
+
     fn build_headers(
         &self,
         endpoint: &str,
@@ -192,13 +200,8 @@ impl GeminiProvider {
         );
         // `x-goog-api-key` is intentionally overridable: `request_overrides`
         // (applied next) may replace it for per-endpoint/operator auth overrides.
-        request_overrides::apply_overrides_to_session_headers(
-            &mut headers,
-            self.core.request_overrides.as_ref(),
-            endpoint,
-            model,
-            session_id,
-        );
+        self.core
+            .apply_header_overrides(&mut headers, endpoint, model, session_id);
         Ok(headers)
     }
 
@@ -220,7 +223,7 @@ impl GeminiProvider {
     /// header (see [`GeminiProvider::build_headers`]), so the API key never
     /// appears in this URL.
     fn list_models_url(&self) -> String {
-        format!("{}/models", self.core.base_url.trim_end_matches('/'))
+        self.core.models_url()
     }
 }
 
@@ -372,30 +375,11 @@ impl LLMProvider for GeminiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = self.list_models_url();
-        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Gemini").await
+        self.catalog()?.ids().await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = self.list_models_url();
-        let models = self
-            .core
-            .model_info_cache
-            .get(
-                &self.core.client,
-                &url,
-                headers,
-                "Gemini",
-                model_fetcher::ModelListFormat::Gemini,
-            )
-            .await?;
-        Ok(request_overrides::bind_catalog_limits(
-            models,
-            self.core.request_overrides.as_ref(),
-            |_| &[request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT],
-        ))
+        self.catalog()?.info(ModelListFormat::Gemini).await
     }
 }
 

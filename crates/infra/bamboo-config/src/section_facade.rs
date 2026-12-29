@@ -136,27 +136,6 @@ mod observed_credential_hydration_tests {
     }
 }
 
-/// Stable logical identity for every section in the accepted #597 ADR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SectionId {
-    Core,
-    Providers,
-    Mcp,
-    ToolsSkills,
-    Memory,
-    Subagents,
-    Notifications,
-    Connect,
-    ClusterFabric,
-    Env,
-    AccessControl,
-    Hooks,
-    ModelPolicy,
-    ModelLimits,
-    Credentials,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionDescriptor {
     pub id: SectionId,
@@ -165,98 +144,122 @@ pub struct SectionDescriptor {
     pub sensitive: bool,
 }
 
-pub const SECTION_DESCRIPTORS: [SectionDescriptor; 15] = [
-    SectionDescriptor {
-        id: SectionId::Core,
-        name: "core",
-        file_name: "core.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Providers,
-        name: "providers",
-        file_name: "providers.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Mcp,
-        name: "mcp",
-        file_name: "mcp.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ToolsSkills,
-        name: "tools-skills",
-        file_name: "tools-skills.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Memory,
-        name: "memory",
-        file_name: "memory.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Subagents,
-        name: "subagents",
-        file_name: "subagents.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Notifications,
-        name: "notifications",
-        file_name: "notifications.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Connect,
-        name: "connect",
-        file_name: "connect.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ClusterFabric,
-        name: "cluster-fabric",
-        file_name: "cluster-fabric.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Env,
-        name: "env",
-        file_name: "env.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::AccessControl,
-        name: "access-control",
-        file_name: "access-control.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Hooks,
-        name: "hooks",
-        file_name: "hooks.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ModelPolicy,
-        name: "model-policy",
-        file_name: "model-policy.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ModelLimits,
-        name: "model-limits",
-        file_name: "model_limits.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Credentials,
-        name: "credentials",
-        file_name: "credentials.json",
-        sensitive: true,
-    },
-];
+// Keep the serialized identity and its file metadata in declaration order.
+macro_rules! sections {
+    ($($id:ident => $field:ident: $ty:ident, $validator:ident, ($name:literal, $file:literal)),+ $(,)?) => {
+        /// Stable logical identity for every section in the accepted #597 ADR.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum SectionId {
+            $(
+                #[serde(rename = $name)]
+                $id,
+            )+
+            #[serde(rename = "credentials")]
+            Credentials,
+        }
+
+        pub const SECTION_DESCRIPTORS: [SectionDescriptor; 15] = [
+            $(SectionDescriptor {
+                id: SectionId::$id,
+                name: $name,
+                file_name: $file,
+                sensitive: false,
+            },)+
+            SectionDescriptor {
+                id: SectionId::Credentials,
+                name: "credentials",
+                file_name: "credentials.json",
+                sensitive: true,
+            },
+        ];
+
+        // Keep the field and concrete type paired for every operation. Credentials
+        // have their own store, so each caller must specify its behavior explicitly.
+        macro_rules! dispatch_section {
+            ($section:expr, $op:ident, $credentials:expr) => {
+                match $section {
+                    $(SectionId::$id => $op!($field, $ty),)+
+                    SectionId::Credentials => $credentials,
+                }
+            };
+        }
+
+        fn validate_typed_section(name: &str, data: &Value) -> ConfigStoreResult<()> {
+            match name {
+                $($file => {
+                    let value: $ty = serde_json::from_value(data.clone())?;
+                    $validator(&value).map_err(crate::ConfigStoreError::Validation)
+                },)+
+                _ => Err(crate::ConfigStoreError::Validation(
+                    "migration section target is invalid".to_string(),
+                )),
+            }
+        }
+
+        /// Complete typed projection used by the migration planner and tests.
+        #[derive(Debug, Clone)]
+        pub struct SectionProjection {
+            $(pub $field: $ty,)+
+        }
+
+        /// Process-local registry of typed immutable section snapshots.
+        pub struct SectionRegistry {
+            $(pub $field: Arc<LiveSection<$ty>>,)+
+            pub credentials: Arc<CredentialSection>,
+        }
+
+        impl SectionRegistry {
+            fn open_configured(data_dir: &Path, migration_lock_held: bool) -> ConfigStoreResult<Self> {
+                Ok(Self {
+                    $($field: Arc::new(LiveSection::open_with_raw_validator(
+                        $name,
+                        AtomicJsonStore::<$ty>::new(
+                            data_dir.join($file),
+                            SECTION_SCHEMA_VERSION,
+                        ).editable(),
+                        $ty::default(),
+                        $validator,
+                        match SectionId::$id {
+                            SectionId::Mcp => validate_ordinary_mcp_section_raw,
+                            _ => validate_ordinary_section_raw,
+                        },
+                    )?),)+
+                    credentials: Arc::new(CredentialSection::open(data_dir, migration_lock_held)),
+                })
+            }
+
+            pub fn health(&self) -> ConfigStoreResult<Vec<SectionHealth>> {
+                Ok(vec![
+                    $(live_health(SectionId::$id, &self.$field),)+
+                    self.credentials.health(),
+                ])
+            }
+
+            pub fn projection(&self) -> SectionProjection {
+                SectionProjection {
+                    $($field: self.$field.snapshot().data.as_ref().clone(),)+
+                }
+            }
+        }
+    };
+}
+
+sections! {
+    Core => core: CoreSection, validate_core, ("core", "core.json"),
+    Providers => providers: ProvidersSection, validate_providers, ("providers", "providers.json"),
+    Mcp => mcp: McpSection, validate_mcp, ("mcp", "mcp.json"),
+    ToolsSkills => tools_skills: ToolsSkillsSection, validate_tools_skills, ("tools-skills", "tools-skills.json"),
+    Memory => memory: MemorySection, validate_memory, ("memory", "memory.json"),
+    Subagents => subagents: SubagentsSection, validate_subagents, ("subagents", "subagents.json"),
+    Notifications => notifications: NotificationsSection, validate_notifications, ("notifications", "notifications.json"),
+    Connect => connect: ConnectSection, validate_connect, ("connect", "connect.json"),
+    ClusterFabric => cluster_fabric: ClusterFabricSection, validate_cluster_fabric, ("cluster-fabric", "cluster-fabric.json"),
+    Env => env: EnvSection, validate_env, ("env", "env.json"),
+    AccessControl => access_control: AccessControlSection, validate_access_control, ("access-control", "access-control.json"),
+    Hooks => hooks: HooksSection, validate_hooks, ("hooks", "hooks.json"),
+    ModelPolicy => model_policy: ModelPolicySection, validate_model_policy, ("model-policy", "model-policy.json"),
+    ModelLimits => model_limits: ModelLimitsSection, validate_model_limits, ("model-limits", "model_limits.json"),
+}
 
 impl SectionId {
     /// Every public section has a plain file. A domain transaction may still
@@ -485,25 +488,6 @@ pub struct ModelPolicySection {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ModelLimitsSection(pub Vec<Value>);
-
-/// Complete typed projection used by the migration planner and tests.
-#[derive(Debug, Clone)]
-pub struct SectionProjection {
-    pub core: CoreSection,
-    pub providers: ProvidersSection,
-    pub mcp: McpSection,
-    pub tools_skills: ToolsSkillsSection,
-    pub memory: MemorySection,
-    pub subagents: SubagentsSection,
-    pub notifications: NotificationsSection,
-    pub connect: ConnectSection,
-    pub cluster_fabric: ClusterFabricSection,
-    pub env: EnvSection,
-    pub access_control: AccessControlSection,
-    pub hooks: HooksSection,
-    pub model_policy: ModelPolicySection,
-    pub model_limits: ModelLimitsSection,
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedSectionFile {
@@ -3005,40 +2989,7 @@ pub(crate) fn validate_section_envelope(
 pub(crate) fn validate_section_data(name: &str, data: &Value) -> ConfigStoreResult<()> {
     validate_ordinary_section_json_for_file(name, data)?;
 
-    macro_rules! validate_typed {
-        ($ty:ty, $validate:expr) => {{
-            let value: $ty = serde_json::from_value(data.clone())?;
-            $validate(&value).map_err(crate::ConfigStoreError::Validation)?;
-        }};
-    }
-    match name {
-        "core.json" => validate_typed!(CoreSection, validate_core),
-        "providers.json" => validate_typed!(ProvidersSection, validate_providers),
-        "mcp.json" => validate_typed!(McpSection, validate_mcp),
-        "tools-skills.json" => validate_typed!(ToolsSkillsSection, validate_tools_skills),
-        "memory.json" => validate_typed!(MemorySection, validate_memory),
-        "subagents.json" => validate_typed!(SubagentsSection, validate_subagents),
-        "notifications.json" => {
-            validate_typed!(NotificationsSection, validate_notifications)
-        }
-        "connect.json" => validate_typed!(ConnectSection, validate_connect),
-        "cluster-fabric.json" => {
-            validate_typed!(ClusterFabricSection, validate_cluster_fabric)
-        }
-        "env.json" => validate_typed!(EnvSection, validate_env),
-        "access-control.json" => {
-            validate_typed!(AccessControlSection, validate_access_control)
-        }
-        "hooks.json" => validate_typed!(HooksSection, validate_hooks),
-        "model-policy.json" => validate_typed!(ModelPolicySection, validate_model_policy),
-        "model_limits.json" => validate_typed!(ModelLimitsSection, validate_model_limits),
-        _ => {
-            return Err(crate::ConfigStoreError::Validation(
-                "migration section target is invalid".to_string(),
-            ))
-        }
-    }
-    Ok(())
+    validate_typed_section(name, data)
 }
 
 fn read_optional_bytes(path: &Path) -> ConfigStoreResult<Vec<u8>> {
@@ -3540,23 +3491,12 @@ fn preflight_legacy_root_sections(
         .filter(|descriptor| descriptor.id != SectionId::Credentials)
     {
         let id = descriptor.id;
-        let typed_baseline = match id {
-            SectionId::Core => serde_json::to_value(&projection.core)?,
-            SectionId::Providers => serde_json::to_value(&projection.providers)?,
-            SectionId::Mcp => serde_json::to_value(&projection.mcp)?,
-            SectionId::ToolsSkills => serde_json::to_value(&projection.tools_skills)?,
-            SectionId::Memory => serde_json::to_value(&projection.memory)?,
-            SectionId::Subagents => serde_json::to_value(&projection.subagents)?,
-            SectionId::Notifications => serde_json::to_value(&projection.notifications)?,
-            SectionId::Connect => serde_json::to_value(&projection.connect)?,
-            SectionId::ClusterFabric => serde_json::to_value(&projection.cluster_fabric)?,
-            SectionId::Env => serde_json::to_value(&projection.env)?,
-            SectionId::AccessControl => serde_json::to_value(&projection.access_control)?,
-            SectionId::Hooks => serde_json::to_value(&projection.hooks)?,
-            SectionId::ModelPolicy => serde_json::to_value(&projection.model_policy)?,
-            SectionId::ModelLimits => serde_json::to_value(&projection.model_limits)?,
-            SectionId::Credentials => continue,
-        };
+        macro_rules! baseline {
+            ($field:ident, $ty:ty) => {
+                serde_json::to_value(&projection.$field)?
+            };
+        }
+        let typed_baseline = dispatch_section!(id, baseline, continue);
         let mut data = match sections.remove(&id) {
             Some(mut legacy) => {
                 if id == SectionId::Providers && instance_native_providers {
@@ -5217,106 +5157,16 @@ fn error_category(error: &crate::ConfigStoreError) -> String {
     .to_string()
 }
 
-/// Process-local registry of typed immutable section snapshots.
-pub struct SectionRegistry {
-    pub core: Arc<LiveSection<CoreSection>>,
-    pub providers: Arc<LiveSection<ProvidersSection>>,
-    pub mcp: Arc<LiveSection<McpSection>>,
-    pub tools_skills: Arc<LiveSection<ToolsSkillsSection>>,
-    pub memory: Arc<LiveSection<MemorySection>>,
-    pub subagents: Arc<LiveSection<SubagentsSection>>,
-    pub notifications: Arc<LiveSection<NotificationsSection>>,
-    pub connect: Arc<LiveSection<ConnectSection>>,
-    pub cluster_fabric: Arc<LiveSection<ClusterFabricSection>>,
-    pub env: Arc<LiveSection<EnvSection>>,
-    pub access_control: Arc<LiveSection<AccessControlSection>>,
-    pub hooks: Arc<LiveSection<HooksSection>>,
-    pub model_policy: Arc<LiveSection<ModelPolicySection>>,
-    pub model_limits: Arc<LiveSection<ModelLimitsSection>>,
-    pub credentials: Arc<CredentialSection>,
-}
-
 impl SectionRegistry {
     #[cfg(test)]
     pub(crate) fn open(data_dir: impl AsRef<Path>) -> ConfigStoreResult<Self> {
         Self::open_configured(data_dir.as_ref(), false)
     }
 
-    fn open_configured(data_dir: &Path, migration_lock_held: bool) -> ConfigStoreResult<Self> {
-        macro_rules! open {
-            ($id:ident, $ty:ty, $validate:expr) => {{
-                let descriptor = SectionId::$id.descriptor();
-                let store = AtomicJsonStore::<$ty>::new(
-                    data_dir.join(descriptor.file_name),
-                    SECTION_SCHEMA_VERSION,
-                );
-                let store = store.editable();
-                Arc::new(LiveSection::open_with_raw_validator(
-                    descriptor.name,
-                    store,
-                    <$ty>::default(),
-                    $validate,
-                    validate_ordinary_section_raw,
-                )?)
-            }};
-        }
-        Ok(Self {
-            core: open!(Core, CoreSection, validate_core),
-            providers: open!(Providers, ProvidersSection, validate_providers),
-            mcp: {
-                let descriptor = SectionId::Mcp.descriptor();
-                Arc::new(LiveSection::open_with_raw_validator(
-                    descriptor.name,
-                    AtomicJsonStore::<McpSection>::new(
-                        data_dir.join(descriptor.file_name),
-                        SECTION_SCHEMA_VERSION,
-                    )
-                    .editable(),
-                    McpSection::default(),
-                    validate_mcp,
-                    validate_ordinary_mcp_section_raw,
-                )?)
-            },
-            tools_skills: open!(ToolsSkills, ToolsSkillsSection, validate_tools_skills),
-            memory: open!(Memory, MemorySection, validate_memory),
-            subagents: open!(Subagents, SubagentsSection, validate_subagents),
-            notifications: open!(Notifications, NotificationsSection, validate_notifications),
-            connect: open!(Connect, ConnectSection, validate_connect),
-            cluster_fabric: open!(ClusterFabric, ClusterFabricSection, validate_cluster_fabric),
-            env: open!(Env, EnvSection, validate_env),
-            access_control: open!(AccessControl, AccessControlSection, validate_access_control),
-            hooks: open!(Hooks, HooksSection, validate_hooks),
-            model_policy: open!(ModelPolicy, ModelPolicySection, validate_model_policy),
-            model_limits: open!(ModelLimits, ModelLimitsSection, validate_model_limits),
-            credentials: Arc::new(CredentialSection::open(data_dir, migration_lock_held)),
-        })
-    }
-
-    pub fn health(&self) -> ConfigStoreResult<Vec<SectionHealth>> {
-        let mut health = vec![
-            live_health(SectionId::Core, &self.core),
-            live_health(SectionId::Providers, &self.providers),
-            live_health(SectionId::Mcp, &self.mcp),
-            live_health(SectionId::ToolsSkills, &self.tools_skills),
-            live_health(SectionId::Memory, &self.memory),
-            live_health(SectionId::Subagents, &self.subagents),
-            live_health(SectionId::Notifications, &self.notifications),
-            live_health(SectionId::Connect, &self.connect),
-            live_health(SectionId::ClusterFabric, &self.cluster_fabric),
-            live_health(SectionId::Env, &self.env),
-            live_health(SectionId::AccessControl, &self.access_control),
-            live_health(SectionId::Hooks, &self.hooks),
-            live_health(SectionId::ModelPolicy, &self.model_policy),
-            live_health(SectionId::ModelLimits, &self.model_limits),
-        ];
-        health.push(self.credentials.health());
-        Ok(health)
-    }
-
     /// Return the public, secret-free envelope for one typed authority.
     pub fn envelope_value(&self, id: SectionId) -> ConfigStoreResult<SectionEnvelope<Value>> {
         macro_rules! envelope {
-            ($field:ident) => {{
+            ($field:ident, $ty:ty) => {{
                 let snapshot = self.$field.snapshot();
                 SectionEnvelope {
                     data: serde_json::to_value(snapshot.data.as_ref())?,
@@ -5329,34 +5179,7 @@ impl SectionRegistry {
                 }
             }};
         }
-        Ok(match id {
-            SectionId::Core => envelope!(core),
-            SectionId::Providers => envelope!(providers),
-            SectionId::Mcp => envelope!(mcp),
-            SectionId::ToolsSkills => envelope!(tools_skills),
-            SectionId::Memory => envelope!(memory),
-            SectionId::Subagents => envelope!(subagents),
-            SectionId::Notifications => envelope!(notifications),
-            SectionId::Connect => envelope!(connect),
-            SectionId::ClusterFabric => envelope!(cluster_fabric),
-            SectionId::Env => envelope!(env),
-            SectionId::AccessControl => envelope!(access_control),
-            SectionId::Hooks => envelope!(hooks),
-            SectionId::ModelPolicy => envelope!(model_policy),
-            SectionId::ModelLimits => envelope!(model_limits),
-            SectionId::Credentials => {
-                let snapshot = self.credentials.snapshot();
-                SectionEnvelope {
-                    data: serde_json::to_value(snapshot.data.as_ref())?,
-                    revision: snapshot.revision,
-                    loaded_at: snapshot.loaded_at,
-                    source_path: snapshot.source_path.clone(),
-                    source_kind: snapshot.source_kind,
-                    status: snapshot.status,
-                    last_error: snapshot.last_error.clone(),
-                }
-            }
-        })
+        Ok(dispatch_section!(id, envelope, envelope!(credentials, _)))
     }
 
     /// Commit one ordinary section from its public JSON representation.
@@ -5394,6 +5217,11 @@ impl SectionRegistry {
                 );
             }
         }
+        if matches!(id, SectionId::Providers | SectionId::Mcp) {
+            return Err(crate::ConfigStoreError::Validation(
+                "provider and MCP sections require runtime-staged endpoints".to_string(),
+            ));
+        }
         macro_rules! commit {
             ($field:ident, $ty:ty) => {{
                 let typed: $ty = serde_json::from_value(candidate)?;
@@ -5413,26 +5241,13 @@ impl SectionRegistry {
                 ))
             }};
         }
-        match id {
-            SectionId::Core => commit!(core, CoreSection),
-            SectionId::ToolsSkills => commit!(tools_skills, ToolsSkillsSection),
-            SectionId::Memory => commit!(memory, MemorySection),
-            SectionId::Subagents => commit!(subagents, SubagentsSection),
-            SectionId::Notifications => commit!(notifications, NotificationsSection),
-            SectionId::Connect => commit!(connect, ConnectSection),
-            SectionId::ClusterFabric => commit!(cluster_fabric, ClusterFabricSection),
-            SectionId::Env => commit!(env, EnvSection),
-            SectionId::AccessControl => commit!(access_control, AccessControlSection),
-            SectionId::Hooks => commit!(hooks, HooksSection),
-            SectionId::ModelPolicy => commit!(model_policy, ModelPolicySection),
-            SectionId::ModelLimits => commit!(model_limits, ModelLimitsSection),
-            SectionId::Providers | SectionId::Mcp => Err(crate::ConfigStoreError::Validation(
-                "provider and MCP sections require runtime-staged endpoints".to_string(),
-            )),
-            SectionId::Credentials => Err(crate::ConfigStoreError::Validation(
+        dispatch_section!(
+            id,
+            commit,
+            Err(crate::ConfigStoreError::Validation(
                 "credentials require the status/replace/clear API".to_string(),
-            )),
-        }
+            ))
+        )
     }
 
     /// Reload one watched section into its immutable LKG snapshot. Runtime
@@ -5440,47 +5255,31 @@ impl SectionRegistry {
     /// publishes typed data/health and returns the corresponding public event.
     pub fn reload(&self, id: SectionId) -> ConfigSectionEvent {
         macro_rules! reload {
-            ($field:ident) => {
+            ($field:ident, $ty:ty) => {
                 self.$field.reload()
             };
         }
-        match id {
-            SectionId::Core => reload!(core),
-            SectionId::Providers => reload!(providers),
-            SectionId::Mcp => reload!(mcp),
-            SectionId::ToolsSkills => reload!(tools_skills),
-            SectionId::Memory => reload!(memory),
-            SectionId::Subagents => reload!(subagents),
-            SectionId::Notifications => reload!(notifications),
-            SectionId::Connect => reload!(connect),
-            SectionId::ClusterFabric => reload!(cluster_fabric),
-            SectionId::Env => reload!(env),
-            SectionId::AccessControl => reload!(access_control),
-            SectionId::Hooks => reload!(hooks),
-            SectionId::ModelPolicy => reload!(model_policy),
-            SectionId::ModelLimits => reload!(model_limits),
-            SectionId::Credentials => {
-                let before = self.credentials.health();
-                let loaded = self.credentials.reload();
-                let after = self.credentials.health();
-                if loaded.is_err() || after.status != SectionStatus::Healthy {
-                    ConfigSectionEvent::Invalid {
-                        section: id.descriptor().name.to_string(),
-                        revision: after.revision,
-                    }
-                } else if before.status != SectionStatus::Healthy {
-                    ConfigSectionEvent::Recovered {
-                        section: id.descriptor().name.to_string(),
-                        revision: after.revision,
-                    }
-                } else {
-                    ConfigSectionEvent::Changed {
-                        section: id.descriptor().name.to_string(),
-                        revision: after.revision,
-                    }
+        dispatch_section!(id, reload, {
+            let before = self.credentials.health();
+            let loaded = self.credentials.reload();
+            let after = self.credentials.health();
+            if loaded.is_err() || after.status != SectionStatus::Healthy {
+                ConfigSectionEvent::Invalid {
+                    section: id.descriptor().name.to_string(),
+                    revision: after.revision,
+                }
+            } else if before.status != SectionStatus::Healthy {
+                ConfigSectionEvent::Recovered {
+                    section: id.descriptor().name.to_string(),
+                    revision: after.revision,
+                }
+            } else {
+                ConfigSectionEvent::Changed {
+                    section: id.descriptor().name.to_string(),
+                    revision: after.revision,
                 }
             }
-        }
+        })
     }
 
     /// Reload a watcher notification and suppress exact self-write echoes.
@@ -5497,46 +5296,17 @@ impl SectionRegistry {
         &self,
         id: SectionId,
     ) -> (u64, SectionStatus, SectionSourceKind, Option<String>, Value) {
-        macro_rules! observe {
-            ($field:ident) => {{
-                let snapshot = self.$field.snapshot();
-                (
-                    snapshot.revision,
-                    snapshot.status,
-                    snapshot.source_kind,
-                    snapshot.last_error.clone(),
-                    serde_json::to_value(snapshot.data.as_ref())
-                        .expect("live section data remains serializable"),
-                )
-            }};
-        }
-        match id {
-            SectionId::Core => observe!(core),
-            SectionId::Providers => observe!(providers),
-            SectionId::Mcp => observe!(mcp),
-            SectionId::ToolsSkills => observe!(tools_skills),
-            SectionId::Memory => observe!(memory),
-            SectionId::Subagents => observe!(subagents),
-            SectionId::Notifications => observe!(notifications),
-            SectionId::Connect => observe!(connect),
-            SectionId::ClusterFabric => observe!(cluster_fabric),
-            SectionId::Env => observe!(env),
-            SectionId::AccessControl => observe!(access_control),
-            SectionId::Hooks => observe!(hooks),
-            SectionId::ModelPolicy => observe!(model_policy),
-            SectionId::ModelLimits => observe!(model_limits),
-            SectionId::Credentials => {
-                let snapshot = self.credentials.snapshot();
-                (
-                    snapshot.revision,
-                    snapshot.status,
-                    snapshot.source_kind,
-                    snapshot.last_error.clone(),
-                    serde_json::to_value(snapshot.data.as_ref())
-                        .expect("credential statuses remain serializable"),
-                )
-            }
-        }
+        let snapshot = self.envelope_value(id).expect(match id {
+            SectionId::Credentials => "credential statuses remain serializable",
+            _ => "live section data remains serializable",
+        });
+        (
+            snapshot.revision,
+            snapshot.status,
+            snapshot.source_kind,
+            snapshot.last_error,
+            snapshot.data,
+        )
     }
 
     /// Attach a runtime-hook failure to a successfully parsed durable section
@@ -5547,42 +5317,16 @@ impl SectionRegistry {
         message: impl Into<String>,
     ) -> Option<ConfigSectionEvent> {
         let message = message.into();
-        match id {
-            SectionId::Core => Some(self.core.mark_runtime_degraded(message)),
-            SectionId::Providers => Some(self.providers.mark_runtime_degraded(message)),
-            SectionId::Mcp => Some(self.mcp.mark_runtime_degraded(message)),
-            SectionId::ToolsSkills => Some(self.tools_skills.mark_runtime_degraded(message)),
-            SectionId::Memory => Some(self.memory.mark_runtime_degraded(message)),
-            SectionId::Subagents => Some(self.subagents.mark_runtime_degraded(message)),
-            SectionId::Notifications => Some(self.notifications.mark_runtime_degraded(message)),
-            SectionId::Connect => Some(self.connect.mark_runtime_degraded(message)),
-            SectionId::ClusterFabric => Some(self.cluster_fabric.mark_runtime_degraded(message)),
-            SectionId::Env => Some(self.env.mark_runtime_degraded(message)),
-            SectionId::AccessControl => Some(self.access_control.mark_runtime_degraded(message)),
-            SectionId::Hooks => Some(self.hooks.mark_runtime_degraded(message)),
-            SectionId::ModelPolicy => Some(self.model_policy.mark_runtime_degraded(message)),
-            SectionId::ModelLimits => Some(self.model_limits.mark_runtime_degraded(message)),
-            SectionId::Credentials => Some(self.credentials.mark_runtime_degraded(message)),
+        macro_rules! degrade {
+            ($field:ident, $ty:ty) => {
+                self.$field.mark_runtime_degraded(message)
+            };
         }
-    }
-
-    pub fn projection(&self) -> SectionProjection {
-        SectionProjection {
-            core: self.core.snapshot().data.as_ref().clone(),
-            providers: self.providers.snapshot().data.as_ref().clone(),
-            mcp: self.mcp.snapshot().data.as_ref().clone(),
-            tools_skills: self.tools_skills.snapshot().data.as_ref().clone(),
-            memory: self.memory.snapshot().data.as_ref().clone(),
-            subagents: self.subagents.snapshot().data.as_ref().clone(),
-            notifications: self.notifications.snapshot().data.as_ref().clone(),
-            connect: self.connect.snapshot().data.as_ref().clone(),
-            cluster_fabric: self.cluster_fabric.snapshot().data.as_ref().clone(),
-            env: self.env.snapshot().data.as_ref().clone(),
-            access_control: self.access_control.snapshot().data.as_ref().clone(),
-            hooks: self.hooks.snapshot().data.as_ref().clone(),
-            model_policy: self.model_policy.snapshot().data.as_ref().clone(),
-            model_limits: self.model_limits.snapshot().data.as_ref().clone(),
-        }
+        Some(dispatch_section!(
+            id,
+            degrade,
+            self.credentials.mark_runtime_degraded(message)
+        ))
     }
 }
 
@@ -6091,33 +5835,21 @@ impl ConfigFacade {
         let projection =
             SectionProjection::from_config(candidate, self.registry.projection().model_limits)?;
         macro_rules! adopt {
-            ($field:ident, $candidate:expr) => {
+            ($field:ident, $ty:ty) => {
                 self.registry.$field.adopt_committed_from_durable_base(
                     expected_revision,
                     committed_revision,
-                    $candidate,
+                    projection.$field,
                 )
             };
         }
-        match id {
-            SectionId::Core => adopt!(core, projection.core),
-            SectionId::Providers => adopt!(providers, projection.providers),
-            SectionId::Mcp => adopt!(mcp, projection.mcp),
-            SectionId::ToolsSkills => adopt!(tools_skills, projection.tools_skills),
-            SectionId::Memory => adopt!(memory, projection.memory),
-            SectionId::Subagents => adopt!(subagents, projection.subagents),
-            SectionId::Notifications => adopt!(notifications, projection.notifications),
-            SectionId::Connect => adopt!(connect, projection.connect),
-            SectionId::ClusterFabric => adopt!(cluster_fabric, projection.cluster_fabric),
-            SectionId::Env => adopt!(env, projection.env),
-            SectionId::AccessControl => adopt!(access_control, projection.access_control),
-            SectionId::Hooks => adopt!(hooks, projection.hooks),
-            SectionId::ModelPolicy => adopt!(model_policy, projection.model_policy),
-            SectionId::ModelLimits => adopt!(model_limits, projection.model_limits),
-            SectionId::Credentials => Err(crate::ConfigStoreError::Validation(
+        dispatch_section!(
+            id,
+            adopt,
+            Err(crate::ConfigStoreError::Validation(
                 "credential snapshots require opaque credential adoption".to_string(),
-            )),
-        }
+            ))
+        )
     }
 
     /// A semantic no-op can still name a durable owned generation newer than
@@ -15826,6 +15558,20 @@ fn server_metadata_inventory(value: &Value) -> BTreeMap<String, Value> {
     result
 }
 
+// Legacy root migration must never publish into a dedicated authority.
+macro_rules! dispatch_legacy_section {
+    ($id:expr, $op:ident) => {
+        match $id {
+            SectionId::ClusterFabric | SectionId::Credentials => {
+                Err(crate::ConfigStoreError::Validation(
+                    "legacy root targets a dedicated authority".to_string(),
+                ))
+            }
+            section => dispatch_section!(section, $op, unreachable!("credentials rejected above")),
+        }
+    };
+}
+
 fn commit_planned_legacy_root_section(
     registry: &SectionRegistry,
     plan: PlannedLegacyRootSection,
@@ -15844,55 +15590,17 @@ fn commit_planned_legacy_root_section(
                 .map(|(event, _)| event)
         }};
     }
-    match plan.id {
-        SectionId::Core => commit!(core, CoreSection),
-        SectionId::Providers => commit!(providers, ProvidersSection),
-        SectionId::Mcp => commit!(mcp, McpSection),
-        SectionId::ToolsSkills => commit!(tools_skills, ToolsSkillsSection),
-        SectionId::Memory => commit!(memory, MemorySection),
-        SectionId::Subagents => commit!(subagents, SubagentsSection),
-        SectionId::Notifications => commit!(notifications, NotificationsSection),
-        SectionId::Connect => commit!(connect, ConnectSection),
-        SectionId::Env => commit!(env, EnvSection),
-        SectionId::AccessControl => commit!(access_control, AccessControlSection),
-        SectionId::Hooks => commit!(hooks, HooksSection),
-        SectionId::ModelPolicy => commit!(model_policy, ModelPolicySection),
-        SectionId::ModelLimits => commit!(model_limits, ModelLimitsSection),
-        SectionId::ClusterFabric | SectionId::Credentials => {
-            Err(crate::ConfigStoreError::Validation(
-                "legacy root targets a dedicated authority".to_string(),
-            ))
-        }
-    }
+    dispatch_legacy_section!(plan.id, commit)
 }
 
 fn canonicalize_legacy_root_candidate(id: SectionId, value: Value) -> ConfigStoreResult<Value> {
     macro_rules! canonicalize {
-        ($ty:ty) => {{
+        ($field:ident, $ty:ty) => {{
             let typed: $ty = serde_json::from_value(value)?;
             serde_json::to_value(typed).map_err(Into::into)
         }};
     }
-    match id {
-        SectionId::Core => canonicalize!(CoreSection),
-        SectionId::Providers => canonicalize!(ProvidersSection),
-        SectionId::Mcp => canonicalize!(McpSection),
-        SectionId::ToolsSkills => canonicalize!(ToolsSkillsSection),
-        SectionId::Memory => canonicalize!(MemorySection),
-        SectionId::Subagents => canonicalize!(SubagentsSection),
-        SectionId::Notifications => canonicalize!(NotificationsSection),
-        SectionId::Connect => canonicalize!(ConnectSection),
-        SectionId::Env => canonicalize!(EnvSection),
-        SectionId::AccessControl => canonicalize!(AccessControlSection),
-        SectionId::Hooks => canonicalize!(HooksSection),
-        SectionId::ModelPolicy => canonicalize!(ModelPolicySection),
-        SectionId::ModelLimits => canonicalize!(ModelLimitsSection),
-        SectionId::ClusterFabric | SectionId::Credentials => {
-            Err(crate::ConfigStoreError::Validation(
-                "legacy root targets a dedicated authority".to_string(),
-            ))
-        }
-    }
+    dispatch_legacy_section!(id, canonicalize)
 }
 
 fn adopt_recovered_legacy_root_section(
@@ -15931,26 +15639,7 @@ fn adopt_recovered_legacy_root_section(
             )
         }};
     }
-    match id {
-        SectionId::Core => adopt!(core, CoreSection),
-        SectionId::Providers => adopt!(providers, ProvidersSection),
-        SectionId::Mcp => adopt!(mcp, McpSection),
-        SectionId::ToolsSkills => adopt!(tools_skills, ToolsSkillsSection),
-        SectionId::Memory => adopt!(memory, MemorySection),
-        SectionId::Subagents => adopt!(subagents, SubagentsSection),
-        SectionId::Notifications => adopt!(notifications, NotificationsSection),
-        SectionId::Connect => adopt!(connect, ConnectSection),
-        SectionId::Env => adopt!(env, EnvSection),
-        SectionId::AccessControl => adopt!(access_control, AccessControlSection),
-        SectionId::Hooks => adopt!(hooks, HooksSection),
-        SectionId::ModelPolicy => adopt!(model_policy, ModelPolicySection),
-        SectionId::ModelLimits => adopt!(model_limits, ModelLimitsSection),
-        SectionId::ClusterFabric | SectionId::Credentials => {
-            Err(crate::ConfigStoreError::Validation(
-                "legacy root targets a dedicated authority".to_string(),
-            ))
-        }
-    }
+    dispatch_legacy_section!(id, adopt)
 }
 
 fn recover_legacy_root_planned_commits(

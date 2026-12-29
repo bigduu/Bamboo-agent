@@ -160,6 +160,15 @@ impl Storage for PausedRootAdmissionStorage {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_root_admission_rechecks_fence_after_snapshot_materialization() {
+    assert_replaced_owner_rejected(RuntimeRead::Admission).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_root_runtime_rechecks_fence_after_snapshot_materialization() {
+    assert_replaced_owner_rejected(RuntimeRead::Session).await;
+}
+
+async fn assert_replaced_owner_rejected(read: RuntimeRead) {
     for rebirth in [false, true] {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
@@ -179,11 +188,15 @@ async fn bound_root_admission_rechecks_fence_after_snapshot_materialization() {
             .unwrap();
         let reader = binding.persistence.clone();
         let id = root.id.clone();
-        let reading =
-            tokio::spawn(async move { reader.load_runtime_admission_snapshot(&id).await });
+        let reading = tokio::spawn(async move {
+            match read {
+                RuntimeRead::Admission => reader.load_runtime_admission_snapshot(&id).await,
+                RuntimeRead::Session => reader.load_runtime_session(&id).await,
+            }
+        });
         tokio::time::timeout(WAIT, paused.reached.wait())
             .await
-            .expect("actual bound admission reached its materialized snapshot");
+            .expect("actual bound read reached its materialized snapshot");
         store
             .finish_activation(
                 &binding.owner.fence,
@@ -223,7 +236,7 @@ async fn bound_root_admission_rechecks_fence_after_snapshot_materialization() {
         ];
         paused.release.wait().await;
         let result = tokio::time::timeout(WAIT, reading).await.unwrap().unwrap();
-        let error = result.expect_err("superseded Root admission cannot release a snapshot");
+        let error = result.expect_err("superseded Root reader cannot release a snapshot");
         assert!(error
             .get_ref()
             .is_some_and(|cause| cause.is::<SessionAuthorityConflict>()));

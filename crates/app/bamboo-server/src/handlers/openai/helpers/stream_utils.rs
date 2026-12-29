@@ -53,7 +53,7 @@ pub(crate) fn tool_call_stream_chunk(
     }
 }
 
-pub(super) fn convert_chunk_to_openai(
+pub(in crate::handlers) fn convert_chunk_to_openai(
     chunk: bamboo_llm::types::LLMChunk,
     model: &str,
 ) -> Option<ChatCompletionStreamChunk> {

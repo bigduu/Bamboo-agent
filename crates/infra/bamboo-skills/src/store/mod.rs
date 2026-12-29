@@ -653,7 +653,41 @@ struct PinnedSkillActivation {
     skills: HashMap<SkillId, PinnedSkillDefinition>,
 }
 
+impl PinnedSkillDefinition {
+    fn with_root(&self) -> (SkillDefinition, PathBuf, u64, Vec<String>) {
+        let mut resource_paths = self.resources.keys().cloned().collect::<Vec<_>>();
+        resource_paths.sort();
+        (
+            self.definition.as_ref().clone(),
+            self.root.clone(),
+            self.revision,
+            resource_paths,
+        )
+    }
+
+    fn read_resource(&self, skill_id: &str, resource_path: &Path) -> SkillResult<Vec<u8>> {
+        let key = crate::resource_helpers::display_relative_path(resource_path);
+        self.resources
+            .get(&key)
+            .map(|bytes| bytes.as_ref().clone())
+            .ok_or_else(|| SkillError::NotFound(format!("{skill_id}/{key}")))
+    }
+}
+
 impl PinnedSkillActivation {
+    fn allowed_tools(&self, disabled_skill_ids: &BTreeSet<String>) -> Vec<String> {
+        let mut tools = self
+            .skills
+            .iter()
+            .filter(|(skill_id, _)| !disabled_skill_ids.contains(*skill_id))
+            .flat_map(|(_, skill)| skill.definition.tool_refs.iter().cloned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        tools.sort();
+        tools
+    }
+
     fn descriptor(&self) -> SkillActivationDescriptor {
         SkillActivationDescriptor {
             catalog_revision: self.catalog_revision,
@@ -683,20 +717,20 @@ struct PinnedSkillActivations {
 }
 
 impl PinnedSkillActivations {
-    fn insert(
-        &mut self,
-        activation_id: String,
-        activation: PinnedSkillActivation,
-    ) -> SkillResult<()> {
-        if !self.by_id.contains_key(&activation_id)
-            && self.by_id.len() >= MAX_PINNED_SKILL_ACTIVATIONS
-        {
-            return Err(SkillError::Storage(format!(
-                "active workflow snapshot capacity ({MAX_PINNED_SKILL_ACTIVATIONS}) reached"
-            )));
-        }
-        self.by_id.insert(activation_id, activation);
-        Ok(())
+    fn lookup(
+        &self,
+        activation_id: &str,
+        skill_id: &str,
+    ) -> SkillResult<(&PinnedSkillActivation, &PinnedSkillDefinition)> {
+        self.by_id
+            .get(activation_id)
+            .and_then(|activation| {
+                activation
+                    .skills
+                    .get(skill_id)
+                    .map(|skill| (activation, skill))
+            })
+            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))
     }
 
     fn remove(&mut self, activation_id: &str) -> Option<PinnedSkillActivation> {
@@ -3391,6 +3425,34 @@ impl SkillStore {
         Ok((skills, catalog))
     }
 
+    async fn retain_activation(
+        &self,
+        activation_id: &str,
+        definition_bytes: usize,
+        retained_resources: HashMap<usize, usize>,
+        activation: PinnedSkillActivation,
+    ) -> SkillResult<SkillActivationDescriptor> {
+        let descriptor = activation.descriptor();
+        let mut activations = self.pinned_activations.write().await;
+        if !activations.by_id.contains_key(activation_id)
+            && activations.by_id.len() >= MAX_PINNED_SKILL_ACTIVATIONS
+        {
+            return Err(SkillError::Storage(format!(
+                "active workflow snapshot capacity ({MAX_PINNED_SKILL_ACTIVATIONS}) reached"
+            )));
+        }
+        self.retained_budget.replace(
+            activation_id,
+            definition_bytes,
+            retained_resources.into_iter().collect(),
+            self.snapshot_limits.max_retained_bytes,
+        )?;
+        activations
+            .by_id
+            .insert(activation_id.to_string(), activation);
+        Ok(descriptor)
+    }
+
     pub(crate) async fn pin_activation_from_source(
         &self,
         activation_id: &str,
@@ -3406,7 +3468,6 @@ impl SkillStore {
             .map(|entry| (entry.id.as_str(), entry))
             .collect::<HashMap<_, _>>();
         let mut pinned_skills = HashMap::with_capacity(selected_skills.len());
-        let mut skill_revisions = BTreeMap::new();
         let mut definition_bytes = 0usize;
         let mut retained_resources = HashMap::<usize, usize>::new();
         for skill in selected_skills {
@@ -3418,15 +3479,11 @@ impl SkillStore {
                 .get(&skill.id)
                 .cloned()
                 .ok_or_else(|| SkillError::NotFound(skill.id.clone()))?;
-            let revision = catalog_entries
-                .get(skill.id.as_str())
-                .map(|entry| entry.revision)
-                .ok_or_else(|| SkillError::NotFound(skill.id.clone()))?;
             let catalog_entry = (*catalog_entries
                 .get(skill.id.as_str())
                 .ok_or_else(|| SkillError::NotFound(skill.id.clone()))?)
             .clone();
-            skill_revisions.insert(skill.id.clone(), revision);
+            let revision = catalog_entry.revision;
             definition_bytes = definition_bytes.saturating_add(
                 serde_json::to_vec(skill)
                     .map(|serialized| serialized.len())
@@ -3449,34 +3506,18 @@ impl SkillStore {
             );
         }
 
-        let mut activations = self.pinned_activations.write().await;
-        if !activations.by_id.contains_key(activation_id)
-            && activations.by_id.len() >= MAX_PINNED_SKILL_ACTIVATIONS
-        {
-            return Err(SkillError::Storage(format!(
-                "active workflow snapshot capacity ({MAX_PINNED_SKILL_ACTIVATIONS}) reached"
-            )));
-        }
-        self.retained_budget.replace(
+        self.retain_activation(
             activation_id,
             definition_bytes,
-            retained_resources.into_iter().collect(),
-            self.snapshot_limits.max_retained_bytes,
-        )?;
-        activations.insert(
-            activation_id.to_string(),
+            retained_resources,
             PinnedSkillActivation {
                 catalog_revision: catalog.revision,
                 selected_skill_mode: self.effective_mode(mode_override),
                 restored_from_durable_snapshot: false,
                 skills: pinned_skills,
             },
-        )?;
-        Ok(SkillActivationDescriptor {
-            catalog_revision: catalog.revision,
-            skill_revisions,
-            selected_skill_mode: self.effective_mode(mode_override),
-        })
+        )
+        .await
     }
 
     /// Lazily establish an activation for non-runner callers. The agent runtime pins
@@ -3702,7 +3743,6 @@ impl SkillStore {
         let mut definition_bytes = 0usize;
         let mut retained_resources = HashMap::<usize, usize>::new();
         let mut pinned_skills = HashMap::with_capacity(snapshot.skills.len());
-        let mut skill_revisions = BTreeMap::new();
         for (id, entry) in snapshot.skills {
             if id != entry.definition.id {
                 return Err(SkillError::Validation(
@@ -3726,7 +3766,6 @@ impl SkillStore {
                     .entry(Arc::as_ptr(bytes) as usize)
                     .or_insert(bytes.len());
             }
-            skill_revisions.insert(id.clone(), entry.revision);
             pinned_skills.insert(
                 id,
                 PinnedSkillDefinition {
@@ -3741,34 +3780,18 @@ impl SkillStore {
             );
         }
 
-        let mut activations = self.pinned_activations.write().await;
-        if !activations.by_id.contains_key(activation_id)
-            && activations.by_id.len() >= MAX_PINNED_SKILL_ACTIVATIONS
-        {
-            return Err(SkillError::Storage(format!(
-                "active workflow snapshot capacity ({MAX_PINNED_SKILL_ACTIVATIONS}) reached"
-            )));
-        }
-        self.retained_budget.replace(
+        self.retain_activation(
             activation_id,
             definition_bytes,
-            retained_resources.into_iter().collect(),
-            self.snapshot_limits.max_retained_bytes,
-        )?;
-        activations.insert(
-            activation_id.to_string(),
+            retained_resources,
             PinnedSkillActivation {
                 catalog_revision: snapshot.catalog_revision,
-                selected_skill_mode: snapshot.selected_skill_mode.clone(),
+                selected_skill_mode: snapshot.selected_skill_mode,
                 restored_from_durable_snapshot: true,
                 skills: pinned_skills,
             },
-        )?;
-        Ok(SkillActivationDescriptor {
-            catalog_revision: snapshot.catalog_revision,
-            skill_revisions,
-            selected_skill_mode: snapshot.selected_skill_mode,
-        })
+        )
+        .await
     }
 
     pub async fn get_pinned_skill_with_root(
@@ -3777,22 +3800,8 @@ impl SkillStore {
         skill_id: &str,
     ) -> SkillResult<(SkillDefinition, PathBuf, u64, Vec<String>)> {
         let activations = self.pinned_activations.read().await;
-        let activation = activations
-            .by_id
-            .get(activation_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let pinned = activation
-            .skills
-            .get(skill_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let mut resource_paths = pinned.resources.keys().cloned().collect::<Vec<_>>();
-        resource_paths.sort();
-        Ok((
-            pinned.definition.as_ref().clone(),
-            pinned.root.clone(),
-            pinned.revision,
-            resource_paths,
-        ))
+        let (_, pinned) = activations.lookup(activation_id, skill_id)?;
+        Ok(pinned.with_root())
     }
 
     pub async fn get_pinned_skill_with_root_and_descriptor(
@@ -3807,32 +3816,9 @@ impl SkillStore {
         SkillActivationDescriptor,
     )> {
         let activations = self.pinned_activations.read().await;
-        let activation = activations
-            .by_id
-            .get(activation_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let pinned = activation
-            .skills
-            .get(skill_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let mut resource_paths = pinned.resources.keys().cloned().collect::<Vec<_>>();
-        resource_paths.sort();
-        let descriptor = SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        };
-        Ok((
-            pinned.definition.as_ref().clone(),
-            pinned.root.clone(),
-            pinned.revision,
-            resource_paths,
-            descriptor,
-        ))
+        let (activation, pinned) = activations.lookup(activation_id, skill_id)?;
+        let (definition, root, revision, paths) = pinned.with_root();
+        Ok((definition, root, revision, paths, activation.descriptor()))
     }
 
     pub async fn read_pinned_skill_resource(
@@ -3842,20 +3828,8 @@ impl SkillStore {
         resource_path: &Path,
     ) -> SkillResult<Vec<u8>> {
         let activations = self.pinned_activations.read().await;
-        let activation = activations
-            .by_id
-            .get(activation_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let pinned = activation
-            .skills
-            .get(skill_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let key = crate::resource_helpers::display_relative_path(resource_path);
-        pinned
-            .resources
-            .get(&key)
-            .map(|bytes| bytes.as_ref().clone())
-            .ok_or_else(|| SkillError::NotFound(format!("{skill_id}/{key}")))
+        let (_, pinned) = activations.lookup(activation_id, skill_id)?;
+        pinned.read_resource(skill_id, resource_path)
     }
 
     pub async fn read_pinned_skill_resource_with_descriptor(
@@ -3865,30 +3839,11 @@ impl SkillStore {
         resource_path: &Path,
     ) -> SkillResult<(Vec<u8>, SkillActivationDescriptor)> {
         let activations = self.pinned_activations.read().await;
-        let activation = activations
-            .by_id
-            .get(activation_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let pinned = activation
-            .skills
-            .get(skill_id)
-            .ok_or_else(|| SkillError::NotFound(skill_id.to_string()))?;
-        let key = crate::resource_helpers::display_relative_path(resource_path);
-        let bytes = pinned
-            .resources
-            .get(&key)
-            .map(|bytes| bytes.as_ref().clone())
-            .ok_or_else(|| SkillError::NotFound(format!("{skill_id}/{key}")))?;
-        let descriptor = SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        };
-        Ok((bytes, descriptor))
+        let (activation, pinned) = activations.lookup(activation_id, skill_id)?;
+        Ok((
+            pinned.read_resource(skill_id, resource_path)?,
+            activation.descriptor(),
+        ))
     }
 
     pub async fn pinned_allowed_tools(
@@ -3898,17 +3853,7 @@ impl SkillStore {
     ) -> Option<Vec<String>> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        let mut tools = activation
-            .skills
-            .iter()
-            .filter(|(skill_id, _)| !disabled_skill_ids.contains(*skill_id))
-            .map(|(_, skill)| skill)
-            .flat_map(|skill| skill.definition.tool_refs.iter().cloned())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        tools.sort();
-        Some(tools)
+        Some(activation.allowed_tools(disabled_skill_ids))
     }
 
     pub async fn pinned_allowed_tools_with_descriptor(
@@ -3918,25 +3863,10 @@ impl SkillStore {
     ) -> Option<(Vec<String>, SkillActivationDescriptor)> {
         let activations = self.pinned_activations.read().await;
         let activation = activations.by_id.get(activation_id)?;
-        let mut tools = activation
-            .skills
-            .iter()
-            .filter(|(skill_id, _)| !disabled_skill_ids.contains(*skill_id))
-            .flat_map(|(_, skill)| skill.definition.tool_refs.iter().cloned())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        tools.sort();
-        let descriptor = SkillActivationDescriptor {
-            catalog_revision: activation.catalog_revision,
-            skill_revisions: activation
-                .skills
-                .iter()
-                .map(|(id, skill)| (id.clone(), skill.revision))
-                .collect(),
-            selected_skill_mode: activation.selected_skill_mode.clone(),
-        };
-        Some((tools, descriptor))
+        Some((
+            activation.allowed_tools(disabled_skill_ids),
+            activation.descriptor(),
+        ))
     }
 
     pub async fn release_activation(&self, activation_id: &str) {
@@ -8267,11 +8197,11 @@ Use this skill for testing.
                 reader_observed_n.notify_one();
                 writer_published_n1.notified().await;
                 let after = store
-                    .get_pinned_skill_with_root("session-n", "revision-demo")
+                    .get_pinned_skill_with_root_and_descriptor("session-n", "revision-demo")
                     .await
                     .expect("reader retains N after replacement");
                 let resource = store
-                    .read_pinned_skill_resource(
+                    .read_pinned_skill_resource_with_descriptor(
                         "session-n",
                         "revision-demo",
                         Path::new("references/value.txt"),
@@ -8335,7 +8265,8 @@ Use this skill for testing.
         assert_eq!(after.0.prompt, "prompt N");
         assert_eq!(before.2, pinned_revision_n);
         assert_eq!(after.2, pinned_revision_n);
-        assert_eq!(active_resource, b"resource N");
+        assert_eq!(after.4, revision_n);
+        assert_eq!(active_resource, (b"resource N".to_vec(), revision_n));
         assert_eq!(new_activation.0.prompt, "prompt N+1");
         assert!(new_activation.2 > after.2);
         assert_eq!(
@@ -8343,6 +8274,23 @@ Use this skill for testing.
             new_activation.2
         );
         assert_eq!(new_resource, b"resource N+1");
+        let missing = store
+            .read_pinned_skill_resource_with_descriptor(
+                "session-n",
+                "revision-demo",
+                Path::new("missing"),
+            )
+            .await;
+        assert!(
+            matches!(missing, Err(super::SkillError::NotFound(key)) if key == "revision-demo/missing")
+        );
+        store.release_activation("session-n").await;
+        let released = store
+            .get_pinned_skill_with_root_and_descriptor("session-n", "revision-demo")
+            .await;
+        assert!(
+            matches!(released, Err(super::SkillError::NotFound(key)) if key == "revision-demo")
+        );
     }
 
     #[tokio::test]

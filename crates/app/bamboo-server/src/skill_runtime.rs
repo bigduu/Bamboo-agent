@@ -9,7 +9,7 @@ use bamboo_agent_core::tools::{
     observed_tool_output_cap, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor,
     ToolOutcome, ToolResult, ToolSchema,
 };
-use bamboo_agent_core::{AgentError, Session, ToolMutability};
+use bamboo_agent_core::{AgentError, Session};
 use bamboo_domain::{
     SessionMessageBody, SessionMessageEnvelope, SessionMessageKind, SessionMessageSource,
     SessionPermissionMode,
@@ -953,6 +953,30 @@ fn bind_registered_execution(
     Ok((agent, tools))
 }
 
+// Both finite Host adapters hide legacy readers and own exactly the two
+// scoped operations. Everything else keeps its registered execution owner.
+pub(super) fn is_legacy_skill_tool(name: &str) -> bool {
+    matches!(name, "load_skill" | "read_skill_resource")
+}
+
+pub(super) fn is_scoped_skill_tool(name: &str) -> bool {
+    matches!(name, "skills_list" | "skills_read")
+}
+
+pub(super) fn scoped_tool_owner<'a>(
+    adapter: &'a dyn ToolExecutor,
+    tools: &'a dyn ToolExecutor,
+    name: &str,
+) -> Option<&'a dyn ToolExecutor> {
+    if !adapter.owns_exact_tool(name) {
+        None
+    } else if is_scoped_skill_tool(name) {
+        Some(adapter)
+    } else {
+        tools.exact_tool_owner(name)
+    }
+}
+
 struct NativeExecutor {
     run: Arc<NativeRun>,
     tools: Arc<dyn ToolExecutor>,
@@ -964,7 +988,7 @@ impl NativeExecutor {
         name: &str,
         ctx: ToolExecutionContext<'_>,
     ) -> Result<ToolOutcome, ToolError> {
-        if matches!(name, "load_skill" | "read_skill_resource") {
+        if is_legacy_skill_tool(name) {
             return Err(denied("Native finite Skills use the scoped Reader"));
         }
         if name.eq_ignore_ascii_case("Workspace") {
@@ -974,7 +998,7 @@ impl NativeExecutor {
         }
         let source = self.run.source.read().await;
         let binding = self.run.source.binding()?;
-        if !matches!(name, "skills_list" | "skills_read") {
+        if !is_scoped_skill_tool(name) {
             self.run.check_owner().await?;
             self.run.check_ordinary_durable_session().await?;
             let outcome = binding
@@ -1107,47 +1131,19 @@ impl ToolExecutor for NativeExecutor {
             .list_tools()
             .into_iter()
             .filter(|tool| {
-                !matches!(
-                    tool.function.name.as_str(),
-                    "load_skill" | "read_skill_resource"
-                ) && (!self.run.skills_revoked.load(Ordering::Acquire)
-                    || !matches!(tool.function.name.as_str(), "skills_list" | "skills_read"))
+                !is_legacy_skill_tool(&tool.function.name)
+                    && (!self.run.skills_revoked.load(Ordering::Acquire)
+                        || !is_scoped_skill_tool(&tool.function.name))
             })
             .collect()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
-        !matches!(name, "load_skill" | "read_skill_resource") && self.tools.owns_exact_tool(name)
+        !is_legacy_skill_tool(name) && self.tools.owns_exact_tool(name)
     }
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
-        if !self.owns_exact_tool(name) {
-            None
-        } else if matches!(name, "skills_list" | "skills_read") {
-            Some(self)
-        } else {
-            self.tools.exact_tool_owner(name)
-        }
+        scoped_tool_owner(self, self.tools.as_ref(), name)
     }
-    fn tool_guidance(&self) -> Option<String> {
-        self.tools.tool_guidance()
-    }
-    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
-        self.tools.tool_guidance_for(exposed)
-    }
-    fn tool_mutability(&self, name: &str) -> ToolMutability {
-        self.tools.tool_mutability(name)
-    }
-    fn call_mutability(&self, call: &ToolCall) -> ToolMutability {
-        self.tools.call_mutability(call)
-    }
-    fn tool_concurrency_safe(&self, name: &str) -> bool {
-        self.tools.tool_concurrency_safe(name)
-    }
-    fn call_concurrency_safe(&self, call: &ToolCall) -> bool {
-        self.tools.call_concurrency_safe(call)
-    }
-    fn call_parallel_classification(&self, call: &ToolCall) -> (ToolMutability, bool) {
-        self.tools.call_parallel_classification(call)
-    }
+    bamboo_server_tools::forward_skill_tool_metadata!(tools);
 }
 
 #[cfg(test)]

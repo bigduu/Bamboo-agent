@@ -1201,13 +1201,21 @@ impl Session {
     }
 
     pub fn new(id: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::with_title(id, model, "New Session")
+    }
+
+    fn with_title(
+        id: impl Into<String>,
+        model: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
         let now = Utc::now();
         let id = id.into();
         Self {
             id: id.clone(),
             session_version: Some(super::compatibility::CURRENT_SESSION_VERSION),
             observed_runtime_session_version: None,
-            title: "New Session".to_string(),
+            title: title.into(),
             pinned: false,
             title_version: 0,
             title_generated: false,
@@ -1302,54 +1310,13 @@ impl Session {
         model: impl Into<String>,
         title: impl Into<String>,
     ) -> Self {
-        let now = Utc::now();
-        let id = id.into();
         Self {
-            id: id.clone(),
-            session_version: Some(super::compatibility::CURRENT_SESSION_VERSION),
-            observed_runtime_session_version: None,
-            title: title.into(),
-            pinned: false,
-            title_version: 0,
             title_generated: true,
-            metadata_version: 0,
-            root_orchestration_only: false,
-            root_tool_authority_revision: 0,
-            root_mode_transition_epoch: 0,
-            root_mode_operations: Vec::new(),
             kind: SessionKind::Child,
-            authority_identity: SessionAuthorityIdentity::Ordinary,
-            supervisor_management: None,
-            conversation_reset: None,
             parent_session_id: Some(parent_session_id),
-            parent_created_at: None,
             root_session_id,
             spawn_depth,
-            messages: Vec::new(),
-            created_at: now,
-            updated_at: now,
-            task_list: None,
-            pending_question: None,
-            model: model.into(),
-            model_ref: None,
-            reasoning_effort: None,
-            metadata: std::collections::HashMap::new(),
-            token_budget: None,
-            resolved_token_budget: None,
-            project_dream_context: None,
-            lesson_context: None,
-            token_usage: None,
-            conversation_summary: None,
-            prompt_snapshot: None,
-            compression_events: Vec::new(),
-            model_context_state: None,
-            provider_transcript: Default::default(),
-            compression_instructions: None,
-            agent_runtime_state: None,
-            runtime_metadata: None,
-            force_manual_compression: None,
-            root_final_message_candidate: None,
-            workspace: None,
+            ..Self::with_title(id, model, title)
         }
     }
 
@@ -1586,68 +1553,7 @@ impl Session {
         notes: Option<&str>,
         criteria_met: Option<&[String]>,
     ) -> Result<String, String> {
-        fn normalize_criterion(value: &str) -> Option<String> {
-            let normalized = value
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_lowercase();
-            if normalized.is_empty() {
-                None
-            } else {
-                Some(normalized)
-            }
-        }
-
-        fn parse_criterion_ref(value: &str) -> Option<usize> {
-            let trimmed = value.trim().to_ascii_lowercase();
-            let as_c_ref = trimmed
-                .strip_prefix("criterion_")
-                .or_else(|| trimmed.strip_prefix("criterion-"))
-                .or_else(|| trimmed.strip_prefix('c'));
-            if let Some(raw_index) = as_c_ref {
-                return raw_index.parse::<usize>().ok().filter(|index| *index > 0);
-            }
-            None
-        }
-
-        fn missing_completion_criteria(
-            required: &[String],
-            criteria_met: &[String],
-        ) -> Vec<String> {
-            let mut required_lookup: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for (index, criterion) in required.iter().enumerate() {
-                if let Some(normalized) = normalize_criterion(criterion) {
-                    required_lookup.insert(normalized, index + 1);
-                }
-            }
-
-            let mut met_refs: HashSet<usize> = HashSet::new();
-            for criterion in criteria_met {
-                if let Some(index) = parse_criterion_ref(criterion) {
-                    met_refs.insert(index);
-                    continue;
-                }
-                if let Some(normalized) = normalize_criterion(criterion) {
-                    if let Some(index) = required_lookup.get(&normalized).copied() {
-                        met_refs.insert(index);
-                    }
-                }
-            }
-
-            required
-                .iter()
-                .enumerate()
-                .filter_map(|(index, criterion)| {
-                    if met_refs.contains(&(index + 1)) {
-                        return None;
-                    }
-                    Some(criterion.trim().to_string())
-                })
-                .collect()
-        }
+        use super::task::missing_completion_criteria;
 
         if let Some(ref mut task_list) = self.task_list {
             if let Some(item) = task_list.items.iter_mut().find(|i| i.id == item_id) {
@@ -2333,6 +2239,26 @@ mod tests {
         assert_eq!(child.root_session_id, "root-1");
         assert_eq!(child.spawn_depth, 1);
         assert!(child.title_generated);
+    }
+
+    #[test]
+    fn child_lineage_preserves_fresh_session_defaults_at_max_depth() {
+        let mut parent = Session::new_child("parent", "root", "m", "Parent");
+        assert_eq!(parent.parent_session_id.as_deref(), Some("root"));
+        assert_eq!(parent.spawn_depth, 1);
+        assert_eq!(parent.parent_created_at, None);
+        parent.spawn_depth = u32::MAX;
+        parent.conversation_reset = Some(Default::default());
+        parent.pinned = true;
+        let child = Session::new_child_of("child", &parent, "other", "Child");
+        assert_eq!(child.parent_created_at, Some(parent.created_at));
+        assert_eq!(child.spawn_depth, u32::MAX);
+        assert_eq!(child.root_session_id, "root");
+        assert_eq!(child.title, "Child");
+        assert_eq!(child.model, "other");
+        assert_eq!(child.created_at, child.updated_at);
+        assert!(child.conversation_reset.is_none());
+        assert!(!child.pinned);
     }
 
     #[test]

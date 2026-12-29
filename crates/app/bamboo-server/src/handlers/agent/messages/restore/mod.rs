@@ -3,13 +3,9 @@ mod workspace;
 use actix_web::{web, HttpResponse, Result};
 pub use checkpoint::{confirm_checkpoint, preview_checkpoint, ConfirmRequest, PreviewRequest};
 
-use super::shared::{
-    clear_derived_context_state, ensure_session_not_running, load_session_or_404,
-    save_and_cache_session,
-};
+use super::shared::{editable_session, save_and_cache_session};
 use super::types::RestoreSessionRequest;
 use crate::app_state::AppState;
-use crate::handlers::agent::sessions::session_not_found;
 
 mod files;
 mod models;
@@ -43,12 +39,9 @@ pub async fn restore_session_state(
         })));
     }
 
-    if let Some(response) = ensure_session_not_running(&state, &session_id).await {
-        return Ok(response);
-    }
-
-    let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(session_not_found(&session_id));
+    let mut session = match editable_session(&state, &session_id).await? {
+        Ok(session) => session,
+        Err(response) => return Ok(*response),
     };
     if session
         .metadata
@@ -70,14 +63,10 @@ pub async fn restore_session_state(
         })));
     };
 
-    let messages_to_remove = session
-        .messages
-        .len()
-        .saturating_sub(target_index.saturating_add(1));
-    let messages_after_target = session.messages[target_index + 1..].to_vec();
-
+    let tail = &session.messages[target_index + 1..];
+    let messages_to_remove = tail.len();
     let restore_outcome = if restore_files {
-        let plan = build_restore_plan(&messages_after_target);
+        let plan = build_restore_plan(tail);
         apply_restore_plan(plan).await
     } else {
         FileRestoreOutcome::default()
@@ -89,7 +78,7 @@ pub async fn restore_session_state(
     } = restore_outcome;
 
     session.messages.truncate(target_index + 1);
-    clear_derived_context_state(&mut session);
+    session.clear_derived_context_state();
     save_and_cache_session(&state, &session_id, session).await?;
 
     Ok(HttpResponse::Ok().json(serde_json::json!({

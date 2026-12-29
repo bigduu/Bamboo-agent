@@ -62,11 +62,8 @@ pub(super) fn build_forward_filter(
     query: &ForwardMetricsQuery,
 ) -> bamboo_metrics::ForwardMetricsFilter {
     bamboo_metrics::ForwardMetricsFilter {
-        start_date: query.start_date,
-        end_date: query.end_date,
         endpoint: query.endpoint.clone(),
-        model: normalize_model_filter(query.model.as_deref()),
-        limit: normalize_limit(query.limit),
+        ..build_forward_grouped_filter(query)
     }
 }
 

@@ -1,17 +1,8 @@
 use bamboo_agent_core::tools::ToolCall;
-use bamboo_domain::TaskItemStatus;
+use bamboo_domain::{task_status_label, TaskItemStatus};
 use std::collections::HashSet;
 
 use super::TaskItemUpdate;
-
-fn status_to_wire_value(status: &TaskItemStatus) -> &'static str {
-    match status {
-        TaskItemStatus::Pending => "pending",
-        TaskItemStatus::InProgress => "in_progress",
-        TaskItemStatus::Completed => "completed",
-        TaskItemStatus::Blocked => "blocked",
-    }
-}
 
 pub(super) fn summarize_updates(updates: &[TaskItemUpdate]) -> String {
     if updates.is_empty() {
@@ -24,7 +15,7 @@ pub(super) fn summarize_updates(updates: &[TaskItemUpdate]) -> String {
             format!(
                 "{} -> {}",
                 update.item_id,
-                status_to_wire_value(&update.status)
+                task_status_label(&update.status)
             )
         })
         .collect();

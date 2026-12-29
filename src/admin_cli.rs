@@ -56,6 +56,62 @@ pub(crate) fn unreachable(base: &str, e: reqwest::Error) -> anyhow::Error {
     anyhow::anyhow!("could not reach the server at {base} ({e}). Is `bamboo serve` running?")
 }
 
+async fn send_request(
+    base: &str,
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    request
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|error| unreachable(base, error))
+}
+
+// Transcript, status and catalog reads require a JSON body on success.
+// Commands may supply a resource-specific 404 diagnostic.
+pub(crate) async fn read_json(
+    client: &reqwest::Client,
+    base: &str,
+    url: &str,
+    missing: Option<String>,
+) -> anyhow::Result<serde_json::Value> {
+    let resp = send_request(base, client.get(url), REQUEST_TIMEOUT).await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if let Some(message) = missing {
+            anyhow::bail!(message);
+        }
+    }
+    if !resp.status().is_success() {
+        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
+    }
+    Ok(resp.json().await?)
+}
+
+async fn read_session(base: &str, url: &str, id: &str) -> anyhow::Result<serde_json::Value> {
+    read_json(
+        &reqwest::Client::new(),
+        base,
+        url,
+        Some(format!("session '{id}' not found")),
+    )
+    .await
+}
+
+// Writes and schedule reads report the status even if a proxy returns
+// an empty or non-JSON body. The caller owns command-specific messages.
+pub(crate) async fn send_json(
+    base: &str,
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> anyhow::Result<(reqwest::StatusCode, serde_json::Value)> {
+    let resp = send_request(base, request, timeout).await?;
+    Ok((
+        resp.status(),
+        resp.json().await.unwrap_or(serde_json::Value::Null),
+    ))
+}
+
 /// Guard an id used as a URL path segment: real ids (session ids, schedule
 /// ids) are opaque tokens (UUIDs), so reject anything that could traverse or
 /// malform the URL rather than encode it. `kind` names the id in the error,
@@ -77,12 +133,8 @@ pub(crate) fn guard_id_segment(kind: &str, id: &str) -> anyhow::Result<()> {
 pub async fn health(conn: ConnArgs) -> anyhow::Result<()> {
     let base = conn.api_base();
     let url = format!("{base}/health");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
+
+    let resp = send_request(&base, reqwest::Client::new().get(&url), REQUEST_TIMEOUT).await?;
     if resp.status().is_success() {
         println!("{}  {base}", "● healthy".green().bold());
         Ok(())
@@ -144,16 +196,8 @@ pub async fn status(conn: ConnArgs) -> anyhow::Result<()> {
 pub async fn sessions_list(conn: ConnArgs) -> anyhow::Result<()> {
     let base = conn.api_base();
     let url = format!("{base}/sessions");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let v = read_json(&reqwest::Client::new(), &base, &url, None).await?;
     let sessions = v.get("sessions").and_then(|s| s.as_array());
     let sessions = match sessions {
         Some(s) if !s.is_empty() => s,
@@ -200,14 +244,9 @@ pub async fn stop(conn: ConnArgs, session_id: &str) -> anyhow::Result<()> {
     guard_id_segment("session id", session_id)?;
     let base = conn.api_base();
     let url = format!("{base}/stop/{session_id}");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) =
+        send_json(&base, reqwest::Client::new().post(&url), REQUEST_TIMEOUT).await?;
     let message = body
         .get("message")
         .and_then(|m| m.as_str())
@@ -243,19 +282,8 @@ pub async fn history(conn: ConnArgs, session_id: &str) -> anyhow::Result<()> {
     guard_id_segment("session id", session_id)?;
     let base = conn.api_base();
     let url = format!("{base}/history/{session_id}");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if resp.status().as_u16() == 404 {
-        anyhow::bail!("session '{session_id}' not found");
-    }
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let v = read_session(&base, &url, session_id).await?;
     let messages = v.get("messages").and_then(|m| m.as_array());
     let messages = match messages {
         Some(m) if !m.is_empty() => m,
@@ -314,17 +342,12 @@ pub async fn respond(conn: ConnArgs, session_id: &str, answer: &str) -> anyhow::
     guard_id_segment("session id", session_id)?;
     let base = conn.api_base();
     let url = format!("{base}/respond/{session_id}");
-    let resp = reqwest::Client::new()
+
+    // Leave the optional model, provider and effort overrides unset.
+    let request = reqwest::Client::new()
         .post(&url)
-        .timeout(REQUEST_TIMEOUT)
-        // The same shape the frontends send; the server also accepts optional
-        // model/provider/reasoning_effort overrides which the CLI leaves unset.
-        .json(&serde_json::json!({ "response": answer }))
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        .json(&serde_json::json!({ "response": answer }));
+    let (status, body) = send_json(&base, request, REQUEST_TIMEOUT).await?;
     if status.is_success() {
         let auto_resume = body
             .get("auto_resume_status")
@@ -371,19 +394,8 @@ pub async fn respond_pending(conn: ConnArgs, session_id: &str, json: bool) -> an
     guard_id_segment("session id", session_id)?;
     let base = conn.api_base();
     let url = format!("{base}/respond/{session_id}/pending");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if resp.status().as_u16() == 404 {
-        anyhow::bail!("session '{session_id}' not found");
-    }
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let v = read_session(&base, &url, session_id).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -444,19 +456,8 @@ pub async fn session_show(conn: ConnArgs, session_id: &str, json: bool) -> anyho
     guard_id_segment("session id", session_id)?;
     let base = conn.api_base();
     let url = format!("{base}/sessions/{session_id}");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if resp.status().as_u16() == 404 {
-        anyhow::bail!("session '{session_id}' not found");
-    }
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let v = read_session(&base, &url, session_id).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -566,12 +567,8 @@ pub async fn session_delete(conn: ConnArgs, session_id: &str, yes: bool) -> anyh
     }
     let base = conn.api_base();
     let url = format!("{base}/sessions/{session_id}");
-    let resp = reqwest::Client::new()
-        .delete(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
+
+    let resp = send_request(&base, reqwest::Client::new().delete(&url), REQUEST_TIMEOUT).await?;
     let status = resp.status();
     if status.is_success() {
         println!("{} session '{session_id}' deleted", "✓".green());
@@ -803,15 +800,13 @@ pub async fn schedules_create(conn: ConnArgs, args: ScheduleCreateArgs) -> anyho
 
     let base = conn.api_base();
     let url = format!("{base}/schedules");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) = send_json(
+        &base,
+        reqwest::Client::new().post(&url).json(&payload),
+        REQUEST_TIMEOUT,
+    )
+    .await?;
     if !status.is_success() {
         anyhow::bail!(
             "create failed: HTTP {status} {}",
@@ -852,14 +847,9 @@ pub async fn schedules_delete(conn: ConnArgs, schedule_id: &str, yes: bool) -> a
         }
     }
     let url = format!("{base}/schedules/{schedule_id}");
-    let resp = reqwest::Client::new()
-        .delete(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) =
+        send_json(&base, reqwest::Client::new().delete(&url), REQUEST_TIMEOUT).await?;
     if status.as_u16() == 404 {
         anyhow::bail!("schedule '{schedule_id}' not found");
     }
@@ -878,14 +868,9 @@ pub async fn schedules_run(conn: ConnArgs, schedule_id: &str) -> anyhow::Result<
     guard_id_segment("schedule id", schedule_id)?;
     let base = conn.api_base();
     let url = format!("{base}/schedules/{schedule_id}/run");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) =
+        send_json(&base, reqwest::Client::new().post(&url), REQUEST_TIMEOUT).await?;
     if status.as_u16() == 404 {
         anyhow::bail!("schedule '{schedule_id}' not found");
     }
@@ -945,17 +930,9 @@ pub async fn schedules_runs(conn: ConnArgs, schedule_id: &str, json: bool) -> an
     Ok(())
 }
 
-/// GET `url` and parse the JSON body, with the shared unreachable/HTTP-status
-/// error surface.
+/// Schedule reads surface the optional server error body.
 async fn get_json(base: &str, url: &str) -> anyhow::Result<serde_json::Value> {
-    let resp = reqwest::Client::new()
-        .get(url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    let (status, body) = send_json(base, reqwest::Client::new().get(url), REQUEST_TIMEOUT).await?;
     if !status.is_success() {
         anyhow::bail!("GET {url} -> HTTP {status} {}", server_error_message(&body));
     }
@@ -1155,16 +1132,8 @@ const MCP_MUTATE_TIMEOUT: Duration = Duration::from_secs(60);
 pub async fn mcp_status(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
     let base = conn.api_base();
     let url = format!("{base}/mcp/servers");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let v = read_json(&reqwest::Client::new(), &base, &url, None).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -1218,52 +1187,34 @@ pub async fn mcp_status(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
 /// `bamboo mcp connect <id>` — enable + (re)connect a configured server
 /// (`POST /api/v1/mcp/servers/{id}/connect`).
 pub async fn mcp_connect(conn: ConnArgs, server_id: &str) -> anyhow::Result<()> {
-    guard_id_segment("MCP server id", server_id)?;
-    let base = conn.api_base();
-    let url = format!("{base}/mcp/servers/{server_id}/connect");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .timeout(MCP_MUTATE_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    if status.is_success() {
-        println!("{} server '{server_id}' connected", "✓".green());
-        Ok(())
-    } else if status.as_u16() == 404 {
-        anyhow::bail!("MCP server '{server_id}' not found (check `bamboo mcp status`)");
-    } else {
-        anyhow::bail!(
-            "connect failed: HTTP {status} {}",
-            server_error_message(&body)
-        );
-    }
+    mcp_connection(conn, server_id, "connect", "connected").await
 }
 
 /// `bamboo mcp disconnect <id>` — disable + disconnect a server
 /// (`POST /api/v1/mcp/servers/{id}/disconnect`).
 pub async fn mcp_disconnect(conn: ConnArgs, server_id: &str) -> anyhow::Result<()> {
+    mcp_connection(conn, server_id, "disconnect", "disconnected").await
+}
+
+async fn mcp_connection(
+    conn: ConnArgs,
+    server_id: &str,
+    action: &str,
+    past: &str,
+) -> anyhow::Result<()> {
     guard_id_segment("MCP server id", server_id)?;
     let base = conn.api_base();
-    let url = format!("{base}/mcp/servers/{server_id}/disconnect");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .timeout(MCP_MUTATE_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    let url = format!("{base}/mcp/servers/{server_id}/{action}");
+    let (status, body) =
+        send_json(&base, reqwest::Client::new().post(&url), MCP_MUTATE_TIMEOUT).await?;
     if status.is_success() {
-        println!("{} server '{server_id}' disconnected", "✓".green());
+        println!("{} server '{server_id}' {past}", "✓".green());
         Ok(())
     } else if status.as_u16() == 404 {
         anyhow::bail!("MCP server '{server_id}' not found (check `bamboo mcp status`)");
     } else {
         anyhow::bail!(
-            "disconnect failed: HTTP {status} {}",
+            "{action} failed: HTTP {status} {}",
             server_error_message(&body)
         );
     }
@@ -1283,16 +1234,8 @@ pub async fn mcp_refresh(conn: ConnArgs, server_id: Option<&str>) -> anyhow::Res
         None => {
             // Refresh every ENABLED server (a disabled one has nothing to list).
             let url = format!("{base}/mcp/servers");
-            let resp = client
-                .get(&url)
-                .timeout(REQUEST_TIMEOUT)
-                .send()
-                .await
-                .map_err(|e| unreachable(&base, e))?;
-            if !resp.status().is_success() {
-                anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-            }
-            let v: serde_json::Value = resp.json().await?;
+
+            let v = read_json(&client, &base, &url, None).await?;
             let ids: Vec<String> = v
                 .get("servers")
                 .and_then(|s| s.as_array())
@@ -1357,22 +1300,12 @@ pub async fn mcp_tools(conn: ConnArgs, server_id: Option<&str>, json: bool) -> a
         }
         None => format!("{base}/mcp/tools"),
     };
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if resp.status().as_u16() == 404 {
-        anyhow::bail!(
-            "MCP server '{}' not found (check `bamboo mcp status`)",
-            server_id.unwrap_or("?")
-        );
-    }
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let missing = format!(
+        "MCP server '{}' not found (check `bamboo mcp status`)",
+        server_id.unwrap_or("?")
+    );
+    let v = read_json(&reqwest::Client::new(), &base, &url, Some(missing)).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -1412,15 +1345,13 @@ pub async fn mcp_add(conn: ConnArgs, payload_source: &str) -> anyhow::Result<()>
 
     let base = conn.api_base();
     let url = format!("{base}/mcp/servers");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .timeout(MCP_MUTATE_TIMEOUT)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) = send_json(
+        &base,
+        reqwest::Client::new().post(&url).json(&payload),
+        MCP_MUTATE_TIMEOUT,
+    )
+    .await?;
     if status.is_success() {
         let id = body
             .get("server_id")
@@ -1449,14 +1380,13 @@ pub async fn mcp_remove(conn: ConnArgs, server_id: &str, yes: bool) -> anyhow::R
     }
     let base = conn.api_base();
     let url = format!("{base}/mcp/servers/{server_id}");
-    let resp = reqwest::Client::new()
-        .delete(&url)
-        .timeout(MCP_MUTATE_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) = send_json(
+        &base,
+        reqwest::Client::new().delete(&url),
+        MCP_MUTATE_TIMEOUT,
+    )
+    .await?;
     if status.is_success() {
         println!("{} server '{server_id}' removed", "✓".green());
         Ok(())

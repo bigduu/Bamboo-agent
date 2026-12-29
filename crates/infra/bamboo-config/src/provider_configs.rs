@@ -2,29 +2,17 @@
 
 use crate::{
     config_module::{save_sidecar_locked, with_legacy_module_write},
-    AtomicJsonStore, Config, ConfigModule, ProviderConfigs,
+    AtomicJsonStore, Config, ProviderConfigs,
 };
 use anyhow::Result;
-use async_trait::async_trait;
-use std::{any::Any, path::Path};
+use std::path::Path;
 
 pub const FILE_NAME: &str = "providers.json";
 
 #[derive(Debug, Clone, Default)]
 pub struct ProviderConfigsModule(pub ProviderConfigs);
 
-impl std::ops::Deref for ProviderConfigsModule {
-    type Target = ProviderConfigs;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for ProviderConfigsModule {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+crate::config_module::impl_config_module!(ProviderConfigsModule(ProviderConfigs), "providers");
 
 impl ProviderConfigsModule {
     pub(crate) fn load_sync(&mut self, data_dir: &Path) -> Result<bool> {
@@ -40,7 +28,7 @@ impl ProviderConfigsModule {
             config.providers.0 = stored.data;
             config.hydrate_provider_api_keys_from_encrypted()?;
             config.hydrate_provider_credentials_from_store(data_dir)?;
-            self.0 = config.providers.0.clone();
+            *self = config.providers;
             return Ok(true);
         }
         Ok(false)
@@ -200,30 +188,6 @@ fn is_complete_envelope_object(object: &serde_json::Map<String, serde_json::Valu
     object.contains_key("schema_version")
         && object.contains_key("revision")
         && object.contains_key("data")
-}
-
-#[async_trait]
-impl ConfigModule for ProviderConfigsModule {
-    fn name(&self) -> &'static str {
-        "providers"
-    }
-    async fn load(&mut self, data_dir: &Path) -> Result<()> {
-        self.load_sync(data_dir).map(|_| ())
-    }
-    async fn save(&self, data_dir: &Path) -> Result<()> {
-        self.save_sync(data_dir)
-    }
-    fn validate(&self) -> Result<()> {
-        serde_json::to_value(&self.0)
-            .map(|_| ())
-            .map_err(Into::into)
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 #[cfg(test)]

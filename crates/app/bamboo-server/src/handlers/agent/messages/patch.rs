@@ -1,12 +1,8 @@
 use actix_web::{web, HttpResponse, Result};
 
-use super::shared::{
-    clear_derived_context_state, ensure_session_not_running, load_session_or_404,
-    save_and_cache_session,
-};
+use super::shared::{commit_message_change, editable_session, missing_message};
 use super::types::PatchMessageRequest;
 use crate::app_state::AppState;
-use crate::handlers::agent::sessions::session_not_found;
 use bamboo_agent_core::Role;
 
 /// `PATCH /api/v1/sessions/{session_id}/messages/{message_id}`
@@ -26,12 +22,9 @@ pub async fn patch_message(
         })));
     }
 
-    if let Some(response) = ensure_session_not_running(&state, &session_id).await {
-        return Ok(response);
-    }
-
-    let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(session_not_found(&session_id));
+    let mut session = match editable_session(&state, &session_id).await? {
+        Ok(session) => session,
+        Err(response) => return Ok(*response),
     };
 
     let Some(message) = session
@@ -39,18 +32,13 @@ pub async fn patch_message(
         .iter_mut()
         .find(|message| message.id == message_id)
     else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Message not found"),
-            "session_id": session_id,
-            "message_id": message_id,
-        })));
+        return Ok(missing_message(&session_id, &message_id));
     };
 
     let has_tool_calls = message
         .tool_calls
         .as_ref()
-        .map(|calls| !calls.is_empty())
-        .unwrap_or(false);
+        .is_some_and(|calls| !calls.is_empty());
 
     if !matches!(message.role, Role::Assistant) || has_tool_calls {
         return Ok(HttpResponse::BadRequest().json(serde_json::json!({
@@ -62,17 +50,7 @@ pub async fn patch_message(
 
     message.content = content;
 
-    // Editing history invalidates derived context state.
-    clear_derived_context_state(&mut session);
-    let message_count = session.messages.len();
-    save_and_cache_session(&state, &session_id, session).await?;
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "success": true,
-        "session_id": session_id,
-        "message_id": message_id,
-        "message_count": message_count,
-    })))
+    commit_message_change(&state, &session_id, &message_id, session).await
 }
 
 #[cfg(test)]

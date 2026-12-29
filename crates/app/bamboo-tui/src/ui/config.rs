@@ -1,3 +1,4 @@
+use super::catalog;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -9,17 +10,13 @@ use crate::keymap::{ActionContext, ActionId};
 use crate::theme::colors;
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
-    if app.config.loading && app.config.config.is_none() {
-        let loading =
-            Paragraph::new("Loading config...").style(Style::default().fg(colors::inactive()));
-        f.render_widget(loading, area);
-        return;
-    }
-
-    if let Some(err) = &app.config.error {
-        let error =
-            Paragraph::new(format!("Error: {}", err)).style(Style::default().fg(colors::error()));
-        f.render_widget(error, area);
+    if catalog::render_status(
+        f,
+        area,
+        app.config.loading && app.config.config.is_none(),
+        "Loading config...",
+        app.config.error.as_deref(),
+    ) {
         return;
     }
 

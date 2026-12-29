@@ -1,12 +1,8 @@
 use actix_web::{web, HttpResponse, Result};
 
-use super::shared::{
-    clear_derived_context_state, ensure_session_not_running, load_session_or_404,
-    save_and_cache_session,
-};
+use super::shared::{editable_session, save_and_cache_session};
 use super::types::TruncateRequest;
 use crate::app_state::AppState;
-use crate::handlers::agent::sessions::session_not_found;
 use bamboo_engine::session_app::execute::{clear_startup_handoff, mark_startup_handoff};
 use bamboo_engine::session_app::truncation::{
     sanitize_malformed_tool_chains, truncate_after_last_user, truncate_for_unresolved_tool_calls,
@@ -27,12 +23,9 @@ pub async fn truncate_messages(
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
 
-    if let Some(response) = ensure_session_not_running(&state, &session_id).await {
-        return Ok(response);
-    }
-
-    let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(session_not_found(&session_id));
+    let mut session = match editable_session(&state, &session_id).await? {
+        Ok(session) => session,
+        Err(response) => return Ok(*response),
     };
 
     if matches!(&*req, TruncateRequest::ErrorRetry)
@@ -58,7 +51,7 @@ pub async fn truncate_messages(
                 clear_startup_handoff(&mut session);
             }
             if removed > 0 {
-                clear_derived_context_state(&mut session);
+                session.clear_derived_context_state();
             }
             (removed, removed > 0 || cleared_retry_flags)
         }
@@ -158,7 +151,7 @@ fn prepare_error_retry(
                 bamboo_domain::ModelContextResetReason::ExplicitHistoryRewrite,
             );
         } else {
-            clear_derived_context_state(session);
+            session.clear_derived_context_state();
         }
     }
     Ok((removed, should_persist))

@@ -1552,9 +1552,7 @@ mod tests {
 
     #[test]
     fn testbackend_keeps_unsupported_and_wide_mermaid_source_readable() {
-        let unsupported = assistant_transcript(concat!(
-            "```mermaid\nflowchart TD\nA[Start] --> B[Finish]\nA --> C[Other]\n```\n\nAfter the diagram."
-        ));
+        let unsupported = assistant_transcript("```mermaid\nflowchart TD\nA[Start] --> B[Finish]\nA --> C[Other]\n```\n\nAfter the diagram.");
         let wide = assistant_transcript(&format!(
             "```mermaid\nflowchart TD\nA[{}] --> B[Finish]\n```\n\nAfter the diagram.",
             "W".repeat(40)

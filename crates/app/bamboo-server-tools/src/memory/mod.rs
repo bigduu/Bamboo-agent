@@ -20,6 +20,9 @@ use bamboo_tools::tools::session_memory::{
 };
 
 mod args;
+mod discovery;
+mod documents;
+mod maintenance;
 mod parsing;
 mod section;
 mod visibility;
@@ -46,10 +49,24 @@ struct ResolvedMemoryAccess {
 }
 
 impl ResolvedMemoryAccess {
+    async fn inspect_visible(
+        &self,
+        scope: MemoryScope,
+        operation: &'static str,
+    ) -> Result<bamboo_memory::memory_store::MemoryInspectResult, ToolError> {
+        let mut report = self
+            .store
+            .inspect_scope(scope, self.project_key.as_deref())
+            .await
+            .map_err(store_error(operation))?;
+        self.visibility().await?.inspect(&mut report);
+        Ok(report)
+    }
+
     async fn maintenance_source(
         &self,
         id: &str,
-        error_context: &str,
+        operation: &'static str,
     ) -> Result<Option<(MemoryScope, DurableMemoryType)>, ToolError> {
         // Resolve through the same authorized locator order as the mutation.
         // An assigned Project alone does not make a Global source Project-scoped.
@@ -57,17 +74,29 @@ impl ResolvedMemoryAccess {
             .get_memory(id, self.project_key.as_deref())
             .await
             .map(|source| source.map(|doc| (doc.frontmatter.scope, doc.frontmatter.r#type)))
-            .map_err(|error| ToolError::Execution(format!("{error_context}: {error}")))
+            .map_err(store_error(operation))
     }
 }
 
-fn learning_result(action: &str, data: impl serde::Serialize) -> ToolResult {
+fn data_result(action: &str, data: impl serde::Serialize) -> ToolResult {
+    json_result(json!({"action":action,"data":data}))
+}
+
+fn json_result(payload: serde_json::Value) -> ToolResult {
     ToolResult {
         success: true,
-        result: json!({"action":action,"data":data}).to_string(),
+        result: payload.to_string(),
         display_preference: Some("json".into()),
         images: Vec::new(),
     }
+}
+
+fn store_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> ToolError {
+    move |error| ToolError::Execution(format!("Failed to {operation}: {error}"))
+}
+
+fn not_found(id: &str) -> ToolError {
+    ToolError::Execution(format!("memory not found: {id}"))
 }
 
 fn validate_new_durable_type(
@@ -83,9 +112,9 @@ fn validate_new_durable_type(
 }
 
 fn bound_retrieval_metadata(doc: &mut DurableMemoryDocument) -> bool {
-    let original_tags = doc.frontmatter.tags.clone();
-    let original_keywords = doc.frontmatter.retrieval.keywords.clone();
-    let original_entities = doc.frontmatter.retrieval.entities.clone();
+    let original_tags = std::mem::take(&mut doc.frontmatter.tags);
+    let original_keywords = std::mem::take(&mut doc.frontmatter.retrieval.keywords);
+    let original_entities = std::mem::take(&mut doc.frontmatter.retrieval.entities);
 
     doc.frontmatter.tags = normalize_tags(original_tags.iter().map(String::as_str));
     doc.frontmatter.retrieval.keywords = normalize_retrieval_terms(
@@ -445,48 +474,19 @@ impl Tool for MemoryTool {
             ToolError::Execution("memory requires a session_id in tool context".to_string())
         })?;
 
-        if args.get("section_id").is_some() {
-            return Err(ToolError::InvalidArguments(
-                "section_id comes from Bamboo's server-side assignment. Select the scope with scope=section."
-                    .to_string(),
-            ));
-        }
-        if ctx.plan_read_only
-            && !args
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|action| {
-                    matches!(
-                        action,
-                        "session_read"
-                            | "session_append"
-                            | "session_replace"
-                            | "session_clear"
-                            | "session_list_topics"
-                    )
-                })
-        {
-            return Err(ToolError::Execution(
-                "Plan Mode permits only Session note operations through memory".into(),
-            ));
-        }
-        if let Some(action @ ("reflect" | "lessons")) = args["action"].as_str() {
-            let fields: &[&str] = if action == "reflect" {
-                &["action", "scope", "kind", "title", "content", "triggers"]
-            } else {
-                &["action", "scope", "query"]
-            };
-            if args
-                .as_object()
-                .is_some_and(|obj| obj.keys().any(|key| !fields.contains(&key.as_str())))
-            {
-                return Err(ToolError::InvalidArguments("Unexpected learning argument; only the host may provide evidence or identities".into()));
-            }
-        }
-        let parsed: MemoryArgs = serde_json::from_value(args).map_err(|error| {
-            ToolError::InvalidArguments(format!("Invalid memory args: {error}"))
-        })?;
-
+        let parsed = Self::parse_arguments(args, ctx.plan_read_only)?;
+        let note = |action, topic: Option<String>, content: Option<String>, max_chars| async move {
+            execute_session_memory_action(
+                &self.memory_store,
+                session_id,
+                action,
+                topic.as_deref(),
+                content.as_deref(),
+                max_chars,
+                MEMORY_SESSION_ACTION_NAMES,
+            )
+            .await
+        };
         let result = match parsed {
             MemoryArgs::Reflect {
                 scope,
@@ -512,7 +512,7 @@ impl Tool for MemoryTool {
                     .visibility()
                     .await?
                     .require(scope, &data.id, data.status)?;
-                Ok(learning_result("reflect", data))
+                Ok(data_result("reflect", data))
             }
             MemoryArgs::Lessons { scope, query } => {
                 let scope = Self::parse_scope(Some(&scope))?;
@@ -528,795 +528,57 @@ impl Tool for MemoryTool {
                         .filter_once(session, &mut data)
                         .map_err(|err| ToolError::Execution(err.to_string()))?;
                 }
-                Ok(learning_result("lessons", data))
+                Ok(data_result("lessons", data))
             }
             MemoryArgs::SessionRead { topic, options } => {
-                let max_chars = options.and_then(|value| value.max_chars);
-                execute_session_memory_action(
-                    &self.memory_store,
-                    session_id,
+                note(
                     SessionMemoryAction::Read,
-                    topic.as_deref(),
+                    topic,
                     None,
-                    max_chars,
-                    MEMORY_SESSION_ACTION_NAMES,
+                    options.and_then(|o| o.max_chars),
                 )
                 .await
             }
             MemoryArgs::SessionAppend { topic, content } => {
-                execute_session_memory_action(
-                    &self.memory_store,
-                    session_id,
-                    SessionMemoryAction::Append,
-                    topic.as_deref(),
-                    Some(content.as_str()),
-                    None,
-                    MEMORY_SESSION_ACTION_NAMES,
-                )
-                .await
+                note(SessionMemoryAction::Append, topic, Some(content), None).await
             }
             MemoryArgs::SessionReplace { topic, content } => {
-                execute_session_memory_action(
-                    &self.memory_store,
-                    session_id,
-                    SessionMemoryAction::Replace,
-                    topic.as_deref(),
-                    Some(content.as_str()),
-                    None,
-                    MEMORY_SESSION_ACTION_NAMES,
-                )
-                .await
+                note(SessionMemoryAction::Replace, topic, Some(content), None).await
             }
             MemoryArgs::SessionClear { topic } => {
-                execute_session_memory_action(
-                    &self.memory_store,
-                    session_id,
-                    SessionMemoryAction::Clear,
-                    topic.as_deref(),
-                    None,
-                    None,
-                    MEMORY_SESSION_ACTION_NAMES,
-                )
-                .await
+                note(SessionMemoryAction::Clear, topic, None, None).await
             }
             MemoryArgs::SessionListTopics => {
-                execute_session_memory_action(
-                    &self.memory_store,
-                    session_id,
-                    SessionMemoryAction::ListTopics,
-                    None,
-                    None,
-                    None,
-                    MEMORY_SESSION_ACTION_NAMES,
-                )
-                .await
+                note(SessionMemoryAction::ListTopics, None, None, None).await
             }
-            MemoryArgs::Query {
-                scope,
-                query,
-                aliases,
-                filters,
-                project_key,
-                options,
-            } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "query supports durable scopes only; use session_read/session_list_topics for session scope"
-                            .to_string(),
-                    ));
-                }
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
-                    .await?;
-                let query = Self::query_with_aliases(query, aliases)?;
-                let options = MemoryQueryOptions {
-                    limit: options
-                        .as_ref()
-                        .and_then(|value| value.limit)
-                        .map(|value| value.min(MAX_QUERY_LIMIT)),
-                    max_chars: options
-                        .as_ref()
-                        .and_then(|value| value.max_chars)
-                        .map(|value| value.min(MAX_MAX_CHARS)),
-                    cursor: options.as_ref().and_then(|value| value.cursor.clone()),
-                    include_related: options
-                        .as_ref()
-                        .and_then(|value| value.include_related)
-                        .unwrap_or(false),
-                };
-                let (filter_types, filter_statuses, filter_granularity) =
-                    Self::parse_query_filters(filters.as_ref())?;
-                let mut result = memory_access
-                    .store
-                    .query_scope(
-                        scope,
-                        memory_access.project_key.as_deref(),
-                        query.as_deref(),
-                        filter_types.as_ref(),
-                        filter_statuses.as_ref(),
-                        filter_granularity.as_ref(),
-                        &options,
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to query memory: {error}"))
-                    })?;
-                memory_access.visibility().await?.query(&mut result);
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "query",
-                        "success": true,
-                        "data": result,
-                        "summary": bamboo_memory::memory_store::summary_json(result.returned_count, result.matched_count),
-                        "warnings": [],
-                    }).to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::Get {
-                id,
-                project_key,
-                options,
-            } => {
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, None)
-                    .await?;
-                let max_chars = options
-                    .and_then(|value| value.max_chars)
-                    .unwrap_or(MAX_MAX_CHARS)
-                    .min(MAX_MAX_CHARS);
-                let Some(mut doc) = memory_access
-                    .store
-                    .get_memory(id.trim(), memory_access.project_key.as_deref())
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to get memory: {error}"))
-                    })?
-                else {
-                    return Err(ToolError::Execution(format!(
-                        "memory not found: {}",
-                        id.trim()
-                    )));
-                };
-                memory_access.visibility().await?.document(&mut doc)?;
-                let (body, truncated) =
-                    bamboo_memory::memory_store::truncate_chars(&doc.body, max_chars);
-                doc.body = body;
-                let retrieval_metadata_truncated = bound_retrieval_metadata(&mut doc);
-                // Return evidence counts, never the growing session and event receipt lists.
-                let mut frontmatter = json!(doc.frontmatter);
-                if let Some(evidence) = frontmatter
-                    .get_mut("learning")
-                    .and_then(|value| value.as_object_mut())
-                {
-                    evidence.remove("observations");
-                    evidence.remove("outcomes");
-                }
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "get",
-                        "id": doc.frontmatter.id,
-                        "memory": {
-                            "frontmatter": frontmatter,
-                            "body": doc.body,
-                            "path": doc.path,
-                            "body_truncated": truncated,
-                            "retrieval_metadata_truncated": retrieval_metadata_truncated,
-                        }
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::Write {
-                scope,
-                r#type,
-                title,
-                content,
-                tags,
-                keywords,
-                entities,
-                project_key,
-                granularity,
-                options,
-            } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "write supports durable scopes only; use session_replace/session_append for session scope"
-                            .to_string(),
-                    ));
-                }
-                let granularity = Self::parse_granularity(granularity.as_deref())?;
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
-                    .await?;
-                let memory_type = Self::parse_type(&r#type)?;
-                validate_new_durable_type(scope, memory_type)?;
-                let doc = memory_access
-                    .store
-                    .write_memory_with_retrieval(
-                        scope,
-                        memory_access.project_key.as_deref(),
-                        memory_type,
-                        &title,
-                        &content,
-                        &tags,
-                        &MemoryRetrievalInput { keywords, entities },
-                        Some(session_id),
-                        "main-model",
-                        options
-                            .and_then(|value| value.allow_merge_if_similar)
-                            .unwrap_or(false),
-                        granularity,
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to write memory: {error}"))
-                    })?;
-                memory_access.visibility().await?.require(
-                    scope,
-                    &doc.frontmatter.id,
-                    Some(doc.frontmatter.status),
-                )?;
-                let mut result = json!({
-                    "action": "write",
-                    "memory": {
-                        "id": doc.frontmatter.id,
-                        "title": doc.frontmatter.title,
-                        "type": doc.frontmatter.r#type,
-                        "scope": doc.frontmatter.scope,
-                        "status": doc.frontmatter.status,
-                        "project_key": doc.frontmatter.project_key,
-                        "path": doc.path,
-                    }
-                });
-                if let Some(section_id) = doc.frontmatter.section_id {
-                    result["memory"]["section_id"] = json!(section_id);
-                }
-                Ok(ToolResult {
-                    success: true,
-                    result: result.to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::Merge {
-                id,
-                content,
-                tags,
-                keywords,
-                entities,
-                project_key,
-                source_memory_ids,
-                mode,
-                reason,
-            } => {
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, None)
-                    .await?;
-                memory_access.visibility().await?.require_ids(
-                    std::iter::once(id.as_str())
-                        .chain(source_memory_ids.iter().map(String::as_str)),
-                )?;
-                let mode = Self::parse_merge_mode(mode.as_deref())?;
-                if matches!(mode.as_deref(), Some("contradict")) {
-                    let Some(result) = memory_access
-                        .store
-                        .mark_memory_contradicted(
-                            id.trim(),
-                            memory_access.project_key.as_deref(),
-                            &source_memory_ids,
-                            reason.as_deref().or(Some(content.trim())),
-                            Some(session_id),
-                            "main-model",
-                        )
-                        .await
-                        .map_err(|error| {
-                            ToolError::Execution(format!("Failed to contradict memory: {error}"))
-                        })?
-                    else {
-                        return Err(ToolError::Execution(format!(
-                            "memory not found: {}",
-                            id.trim()
-                        )));
-                    };
-                    Ok(ToolResult {
-                        success: true,
-                        result: json!({
-                            "action": "merge",
-                            "mode": "contradict",
-                            "data": result,
-                        })
-                        .to_string(),
-                        display_preference: Some("json".to_string()),
-                        images: Vec::new(),
-                    })
-                } else {
-                    let Some(result) = memory_access
-                        .store
-                        .merge_memory_with_retrieval(
-                            id.trim(),
-                            memory_access.project_key.as_deref(),
-                            &content,
-                            &tags,
-                            &MemoryRetrievalInput { keywords, entities },
-                            Some(session_id),
-                            "main-model",
-                            &source_memory_ids,
-                        )
-                        .await
-                        .map_err(|error| {
-                            ToolError::Execution(format!("Failed to merge memory: {error}"))
-                        })?
-                    else {
-                        return Err(ToolError::Execution(format!(
-                            "memory not found: {}",
-                            id.trim()
-                        )));
-                    };
-                    Ok(ToolResult {
-                        success: true,
-                        result: json!({
-                            "action": "merge",
-                            "mode": mode.unwrap_or_else(|| "merge".to_string()),
-                            "data": result,
-                        })
-                        .to_string(),
-                        display_preference: Some("json".to_string()),
-                        images: Vec::new(),
-                    })
-                }
-            }
-            MemoryArgs::FindDuplicates {
-                scope,
-                title,
-                content,
-                r#type,
-                tags,
-                keywords,
-                entities,
-                project_key,
-                options,
-            } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "find_duplicates supports durable scopes only".to_string(),
-                    ));
-                }
-                let r#type = match r#type.as_deref() {
-                    Some(value) => Some(Self::parse_type(value)?),
-                    None => None,
-                };
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
-                    .await?;
-                let limit = options
-                    .and_then(|value| value.limit)
-                    .unwrap_or(5)
-                    .clamp(1, MAX_QUERY_LIMIT);
-                let mut candidates = memory_access
-                    .store
-                    .find_duplicate_candidates_with_retrieval(
-                        scope,
-                        memory_access.project_key.as_deref(),
-                        r#type,
-                        &title,
-                        content.as_deref().unwrap_or(""),
-                        &tags,
-                        &MemoryRetrievalInput { keywords, entities },
-                        limit,
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to find duplicates: {error}"))
-                    })?;
-                let visibility = memory_access.visibility().await?;
-                candidates.retain(|item| visibility.allows(item.scope, &item.id));
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "find_duplicates",
-                        "candidates": candidates,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::Split {
-                id,
-                project_key,
-                pieces,
-            } => {
-                if pieces.is_empty() {
-                    return Err(ToolError::InvalidArguments(
-                        "split requires at least one piece".to_string(),
-                    ));
-                }
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, None)
-                    .await?;
-                memory_access
-                    .visibility()
-                    .await?
-                    .require_ids(std::iter::once(id.as_str()))?;
-                let mut split_pieces = Vec::with_capacity(pieces.len());
-                let mut retrieval = Vec::with_capacity(pieces.len());
-                for piece in pieces {
-                    let r#type = match piece.r#type.as_deref() {
-                        Some(value) => Some(Self::parse_type(value)?),
-                        None => None,
-                    };
-                    split_pieces.push(bamboo_memory::memory_store::MemorySplitPiece {
-                        title: piece.title,
-                        r#type,
-                        content: piece.content,
-                        tags: piece.tags,
-                    });
-                    retrieval.push(MemoryRetrievalInput {
-                        keywords: piece.keywords,
-                        entities: piece.entities,
-                    });
-                }
-                let id = id.trim();
-                let missing = || ToolError::Execution(format!("memory not found: {id}"));
-                let (scope, source_type) = memory_access
-                    .maintenance_source(id, "Failed to split memory")
-                    .await?
-                    .ok_or_else(missing)?;
-                // Jiandu resolves omitted types from the source. Validate the
-                // whole batch and pass the approved effective types explicitly.
-                for piece in &mut split_pieces {
-                    let memory_type = piece.r#type.unwrap_or(source_type);
-                    validate_new_durable_type(scope, memory_type)?;
-                    piece.r#type = Some(memory_type);
-                }
-                let Some(result) = memory_access
-                    .store
-                    .split_memory_with_retrieval(
-                        id,
-                        memory_access.project_key.as_deref(),
-                        &split_pieces,
-                        &retrieval,
-                        Some(session_id),
-                        "main-model",
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to split memory: {error}"))
-                    })?
-                else {
-                    return Err(missing());
-                };
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "split",
-                        "data": result,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::ScanBlobs {
-                scope,
-                project_key,
-                min_sections,
-                options,
-            } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "scan_blobs supports durable scopes only".to_string(),
-                    ));
-                }
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
-                    .await?;
-                let min_sections = min_sections.unwrap_or(3);
-                let limit = options
-                    .and_then(|value| value.limit)
-                    .unwrap_or(20)
-                    .clamp(1, 200);
-                let mut report = memory_access
-                    .store
-                    .scan_blob_candidates(
-                        scope,
-                        memory_access.project_key.as_deref(),
-                        min_sections,
-                        limit,
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to scan blobs: {error}"))
-                    })?;
-                memory_access.visibility().await?.blobs(&mut report);
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "scan_blobs",
-                        "report": report,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::ScanDuplicates {
-                scope,
-                project_key,
-                min_score,
-                options,
-            } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "scan_duplicates supports durable scopes only".to_string(),
-                    ));
-                }
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
-                    .await?;
-                let min_score = min_score.unwrap_or(0.6);
-                let limit = options
-                    .and_then(|value| value.limit)
-                    .unwrap_or(20)
-                    .clamp(1, 200);
-                let mut report = memory_access
-                    .store
-                    .scan_duplicate_clusters(
-                        scope,
-                        memory_access.project_key.as_deref(),
-                        min_score,
-                        5,
-                        limit,
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to scan duplicates: {error}"))
-                    })?;
-                memory_access.visibility().await?.duplicates(&mut report);
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "scan_duplicates",
-                        "report": report,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::Consolidate {
-                ids,
-                title,
-                content,
-                r#type,
-                tags,
-                keywords,
-                entities,
-                project_key,
-            } => {
-                if ids.len() < 2 {
-                    return Err(ToolError::InvalidArguments(
-                        "consolidate requires at least two source memory ids".to_string(),
-                    ));
-                }
-                let r#type = match r#type.as_deref() {
-                    Some(value) => Some(Self::parse_type(value)?),
-                    None => None,
-                };
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, None)
-                    .await?;
-                memory_access
-                    .visibility()
-                    .await?
-                    .require_ids(ids.iter().map(String::as_str))?;
-                let ids: Vec<String> = ids.iter().map(|id| id.trim().to_string()).collect();
-                let missing =
-                    || ToolError::Execution("one or more source memories not found".to_string());
-                // Jiandu inherits from the first distinct source. The first
-                // requested ID is still first when duplicate IDs are removed.
-                let (scope, source_type) = memory_access
-                    .maintenance_source(&ids[0], "Failed to consolidate memories")
-                    .await?
-                    .ok_or_else(missing)?;
-                let memory_type = r#type.unwrap_or(source_type);
-                validate_new_durable_type(scope, memory_type)?;
-                let merged = bamboo_memory::memory_store::MemorySplitPiece {
-                    title,
-                    r#type: Some(memory_type),
-                    content,
-                    tags,
-                };
-                let Some(result) = memory_access
-                    .store
-                    .consolidate_memories_with_retrieval(
-                        &ids,
-                        memory_access.project_key.as_deref(),
-                        &merged,
-                        &MemoryRetrievalInput { keywords, entities },
-                        Some(session_id),
-                        "main-model",
-                    )
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to consolidate memories: {error}"))
-                    })?
-                else {
-                    return Err(missing());
-                };
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "consolidate",
-                        "data": result,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
-            }
-            MemoryArgs::Purge {
-                id,
-                scope,
-                reason,
-                project_key,
-                filters,
-                mode,
-            } => {
-                let mode = match mode
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    Some(value) => Self::parse_status(value)?,
-                    None => DurableMemoryStatus::Archived,
-                };
-                let id = id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let requested_scope = match id {
-                    Some(_)
-                        if scope
-                            .as_deref()
-                            .is_some_and(|scope| scope.trim().eq_ignore_ascii_case("section")) =>
-                    {
-                        Some(MemoryScope::Section)
-                    }
-                    // Retain the legacy ID lookup when an older scope is also supplied.
-                    Some(_) if scope.is_some() => Some(MemoryScope::Global),
-                    Some(_) => None,
-                    None => {
-                        let scope = Self::parse_scope(scope.as_deref())?;
-                        if scope == MemoryScope::Session {
-                            return Err(ToolError::InvalidArguments(
-                                "purge supports durable scopes only in v1".to_string(),
-                            ));
-                        }
-                        Some(scope)
-                    }
-                };
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, requested_scope)
-                    .await?;
-
-                if let Some(id) = id {
-                    memory_access
-                        .visibility()
-                        .await?
-                        .require_ids(std::iter::once(id))?;
-                    let archived = if requested_scope == Some(MemoryScope::Section) {
-                        memory_access
-                            .store
-                            .archive_section_memory(id, mode, reason.as_deref())
-                            .await
-                    } else {
-                        memory_access
-                            .store
-                            .archive_memory(
-                                id,
-                                memory_access.project_key.as_deref(),
-                                mode,
-                                reason.as_deref(),
-                            )
-                            .await
-                    };
-                    let Some(doc) = archived.map_err(|error| {
-                        ToolError::Execution(format!("Failed to purge memory: {error}"))
-                    })?
-                    else {
-                        return Err(ToolError::Execution(format!("memory not found: {}", id)));
-                    };
-                    Ok(ToolResult {
-                        success: true,
-                        result: json!({
-                            "action": "purge",
-                            "id": doc.frontmatter.id,
-                            "status": doc.frontmatter.status,
-                        })
-                        .to_string(),
-                        display_preference: Some("json".to_string()),
-                        images: Vec::new(),
-                    })
-                } else {
-                    let scope = requested_scope.expect("batch purge scope was parsed");
-                    memory_access.visibility().await?.require_bulk(scope)?;
-                    let (filter_types, filter_statuses, filter_granularity) =
-                        Self::parse_query_filters(filters.as_ref())?;
-                    let result = memory_access
-                        .store
-                        .purge_memories(
-                            scope,
-                            memory_access.project_key.as_deref(),
-                            filter_types.as_ref(),
-                            filter_statuses.as_ref(),
-                            filter_granularity.as_ref(),
-                            mode,
-                            reason.as_deref(),
-                        )
-                        .await
-                        .map_err(|error| {
-                            ToolError::Execution(format!("Failed to purge memory: {error}"))
-                        })?;
-                    Ok(ToolResult {
-                        success: true,
-                        result: json!({
-                            "action": "purge",
-                            "data": result,
-                        })
-                        .to_string(),
-                        display_preference: Some("json".to_string()),
-                        images: Vec::new(),
-                    })
-                }
-            }
+            MemoryArgs::Query(args) => self.query(&ctx, args).await,
+            MemoryArgs::Get(args) => self.get(&ctx, args).await,
+            MemoryArgs::Write(args) => self.write(&ctx, session_id, args).await,
+            MemoryArgs::Merge(args) => self.merge(&ctx, session_id, args).await,
+            MemoryArgs::FindDuplicates(args) => self.find_duplicates(&ctx, args).await,
+            MemoryArgs::Split(args) => self.split(&ctx, session_id, args).await,
+            MemoryArgs::ScanBlobs(args) => self.scan_blobs(&ctx, args).await,
+            MemoryArgs::ScanDuplicates(args) => self.scan_duplicates(&ctx, args).await,
+            MemoryArgs::Consolidate(args) => self.consolidate(&ctx, session_id, args).await,
+            MemoryArgs::Purge(args) => self.purge(&ctx, args).await,
             MemoryArgs::Inspect { scope, project_key } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "inspect supports durable scopes only in v1".to_string(),
-                    ));
-                }
+                let scope = Self::durable_scope(
+                    Some(&scope),
+                    "inspect supports durable scopes only in v1",
+                )?;
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
                     .await?;
-                let mut result = memory_access
-                    .store
-                    .inspect_scope(scope, memory_access.project_key.as_deref())
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to inspect memory: {error}"))
-                    })?;
-                memory_access.visibility().await?.inspect(&mut result);
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "inspect",
-                        "data": result,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
+                let result = memory_access
+                    .inspect_visible(scope, "inspect memory")
+                    .await?;
+                Ok(data_result("inspect", result))
             }
             MemoryArgs::Rebuild { scope, project_key } => {
-                let scope = Self::parse_scope(Some(&scope))?;
-                if scope == MemoryScope::Session {
-                    return Err(ToolError::InvalidArguments(
-                        "rebuild supports durable scopes only in v1".to_string(),
-                    ));
-                }
+                let scope = Self::durable_scope(
+                    Some(&scope),
+                    "rebuild supports durable scopes only in v1",
+                )?;
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
                     .await?;
@@ -1324,29 +586,16 @@ impl Tool for MemoryTool {
                     .store
                     .rebuild_scope(scope, memory_access.project_key.as_deref())
                     .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to rebuild memory artifacts: {error}"))
-                    })?;
-                let mut inspect = memory_access
-                    .store
-                    .inspect_scope(scope, memory_access.project_key.as_deref())
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Failed to inspect rebuilt memory: {error}"))
-                    })?;
-                memory_access.visibility().await?.inspect(&mut inspect);
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
-                        "action": "rebuild",
-                        "scope": scope,
-                        "project_key": memory_access.project_key,
-                        "data": inspect,
-                    })
-                    .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
+                    .map_err(store_error("rebuild memory artifacts"))?;
+                let inspect = memory_access
+                    .inspect_visible(scope, "inspect rebuilt memory")
+                    .await?;
+                Ok(json_result(json!({
+                    "action": "rebuild",
+                    "scope": scope,
+                    "project_key": memory_access.project_key,
+                    "data": inspect,
+                })))
             }
         }?;
         Ok(ToolOutcome::Completed(result))

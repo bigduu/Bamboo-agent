@@ -8863,8 +8863,7 @@ for line in sys.stdin:
         );
     }
 
-    #[tokio::test]
-    async fn stale_process_cluster_noop_catches_up_exact_durable_generation() {
+    async fn stale_cluster_state(node_id: &str, label: &str) -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
         let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
         stop_config_watcher(&mut state);
@@ -8875,8 +8874,8 @@ for line in sys.stdin:
             .cluster_fabric
             .nodes
             .push(bamboo_config::Node {
-                id: "external-node".to_string(),
-                label: "external-r1".to_string(),
+                id: node_id.to_string(),
+                label: label.to_string(),
                 placement: bamboo_config::NodePlacement::Local,
                 trust_level: bamboo_config::TrustLevel::Trusted,
                 deploy: bamboo_config::DeployProfile::default(),
@@ -8888,7 +8887,7 @@ for line in sys.stdin:
                 dir.path(),
                 &mut external_candidate,
                 &BTreeMap::from([(
-                    "external-node".to_string(),
+                    node_id.to_string(),
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 0,
@@ -8896,17 +8895,43 @@ for line in sys.stdin:
             .unwrap(),
             1
         );
-        assert_eq!(
-            state
-                .config_facade
-                .as_ref()
-                .unwrap()
-                .registry()
-                .cluster_fabric
-                .snapshot()
-                .revision,
-            0
-        );
+        (dir, state)
+    }
+
+    fn cluster_revision(state: &AppState) -> u64 {
+        state
+            .config_facade
+            .as_ref()
+            .unwrap()
+            .registry()
+            .cluster_fabric
+            .snapshot()
+            .revision
+    }
+
+    async fn assert_cluster_event(state: &AppState, baseline_seq: u64, revision: u64) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let events = bamboo_engine::events::journal::read_since(
+            state.account_sink.events_dir(),
+            baseline_seq,
+        )
+        .unwrap();
+        let revisions = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                AgentEvent::ConfigChanged { section, revision } if section == "cluster-fabric" => {
+                    Some(*revision)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(revisions, vec![revision]);
+    }
+
+    #[tokio::test]
+    async fn stale_process_cluster_noop_catches_up_exact_durable_generation() {
+        let (_dir, state) = stale_cluster_state("external-node", "external-r1").await;
+        assert_eq!(cluster_revision(&state), 0);
         let baseline_seq = state.account_sink.latest_seq();
 
         let committed = state
@@ -8923,17 +8948,7 @@ for line in sys.stdin:
                 .label,
             "external-r1"
         );
-        assert_eq!(
-            state
-                .config_facade
-                .as_ref()
-                .unwrap()
-                .registry()
-                .cluster_fabric
-                .snapshot()
-                .revision,
-            1
-        );
+        assert_eq!(cluster_revision(&state), 1);
         assert_eq!(
             state
                 .config
@@ -8946,57 +8961,12 @@ for line in sys.stdin:
             "external-r1"
         );
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let events = bamboo_engine::events::journal::read_since(
-            state.account_sink.events_dir(),
-            baseline_seq,
-        )
-        .unwrap();
-        let revisions = events
-            .iter()
-            .filter_map(|event| match &event.event {
-                AgentEvent::ConfigChanged { section, revision } if section == "cluster-fabric" => {
-                    Some(*revision)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(revisions, vec![1]);
+        assert_cluster_event(&state, baseline_seq, 1).await;
     }
 
     #[tokio::test]
     async fn stale_process_cluster_reset_noop_catches_up_exact_durable_generation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        stop_config_watcher(&mut state);
-
-        let external = bamboo_config::ConfigFacade::open(dir.path()).unwrap();
-        let mut external_candidate = external.effective_config();
-        external_candidate
-            .cluster_fabric
-            .nodes
-            .push(bamboo_config::Node {
-                id: "reset-node".to_string(),
-                label: "reset-node".to_string(),
-                placement: bamboo_config::NodePlacement::Local,
-                trust_level: bamboo_config::TrustLevel::Trusted,
-                deploy: bamboo_config::DeployProfile::default(),
-                state: None,
-                enabled: true,
-            });
-        assert_eq!(
-            bamboo_config::persist_cluster_fabric_credential_transaction_at_revision(
-                dir.path(),
-                &mut external_candidate,
-                &BTreeMap::from([(
-                    "reset-node".to_string(),
-                    bamboo_config::ClusterNodeCredentialIntents::clear_all(),
-                )]),
-                0,
-            )
-            .unwrap(),
-            1
-        );
+        let (dir, state) = stale_cluster_state("reset-node", "reset-node").await;
         let reset_facade = bamboo_config::ConfigFacade::open(dir.path()).unwrap();
         let mut reset_candidate = reset_facade.effective_config();
         reset_candidate.cluster_fabric = bamboo_config::ClusterFabricConfig::default();
@@ -9009,17 +8979,7 @@ for line in sys.stdin:
         )
         .unwrap();
         assert_eq!(external_reset.revision, 2);
-        assert_eq!(
-            state
-                .config_facade
-                .as_ref()
-                .unwrap()
-                .registry()
-                .cluster_fabric
-                .snapshot()
-                .revision,
-            0
-        );
+        assert_eq!(cluster_revision(&state), 0);
         let baseline_seq = state.account_sink.latest_seq();
 
         let committed = state
@@ -9031,35 +8991,10 @@ for line in sys.stdin:
         };
         assert_eq!(committed.section.revision, 2);
         assert!(committed.config.cluster_fabric.nodes.is_empty());
-        assert_eq!(
-            state
-                .config_facade
-                .as_ref()
-                .unwrap()
-                .registry()
-                .cluster_fabric
-                .snapshot()
-                .revision,
-            2
-        );
+        assert_eq!(cluster_revision(&state), 2);
         assert!(state.config.read().await.cluster_fabric.nodes.is_empty());
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let events = bamboo_engine::events::journal::read_since(
-            state.account_sink.events_dir(),
-            baseline_seq,
-        )
-        .unwrap();
-        let revisions = events
-            .iter()
-            .filter_map(|event| match &event.event {
-                AgentEvent::ConfigChanged { section, revision } if section == "cluster-fabric" => {
-                    Some(*revision)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(revisions, vec![2]);
+        assert_cluster_event(&state, baseline_seq, 2).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

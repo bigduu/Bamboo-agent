@@ -10,6 +10,7 @@ use bamboo_skills::clone_publication::{
     MAX_CLONE_MARKER_RECORDS, MAX_CLONE_RELATIVE_PATH_BYTES,
 };
 use bamboo_skills::store::builtin::{builtin_clone_bundle_digest, BuiltinSkillFile};
+use bamboo_storage::session_merge::SessionLockGuard;
 #[cfg(unix)]
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir as CapDir, File as CapFile, OpenOptions as CapOpenOptions};
@@ -1448,21 +1449,37 @@ fn open_exact_stage(
     Ok(stage)
 }
 
-pub(super) fn publish_builtin_clone(
-    trusted_root: &Path,
-    workflow_id: &str,
-    source_revision: u64,
-    source_content_digest: &str,
-    files: &BTreeMap<String, BuiltinSkillFile>,
-) -> Result<ClonePublicationReceipt, ClonePublicationError> {
-    publish_builtin_clone_with_fault(
-        trusted_root,
-        workflow_id,
-        source_revision,
-        source_content_digest,
-        files,
-        PublicationFault::None,
-    )
+pub(super) struct WorkflowPublication {
+    pub(super) result: Result<ClonePublicationReceipt, ClonePublicationError>,
+    pub(super) session_guard: Option<SessionLockGuard>,
+}
+
+/// Both publication paths must use the same accepted catalog entry for all
+/// three marker fields. Clone transfers its optional Session lock through the
+/// blocking write and back for verification. Migration holds its own lock.
+pub(super) fn publish_selected_workflow(
+    root: PathBuf,
+    accepted: &bamboo_skills::WorkflowCatalogEntry,
+    files: BTreeMap<String, BuiltinSkillFile>,
+    session_guard: Option<SessionLockGuard>,
+) -> tokio::task::JoinHandle<WorkflowPublication> {
+    let id = accepted.id.clone();
+    let revision = accepted.revision;
+    let digest = accepted.content_digest.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = publish_builtin_clone_with_fault(
+            &root,
+            &id,
+            revision,
+            &digest,
+            &files,
+            PublicationFault::None,
+        );
+        WorkflowPublication {
+            result,
+            session_guard,
+        }
+    })
 }
 
 fn publish_builtin_clone_with_fault(

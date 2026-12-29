@@ -12714,6 +12714,24 @@ mod tests {
         (dir, collector, storage)
     }
 
+    async fn start_pipeline_metrics(
+        session_id: &str,
+    ) -> (
+        tempfile::TempDir,
+        bamboo_metrics::MetricsCollector,
+        Arc<bamboo_metrics::SqliteMetricsStorage>,
+    ) {
+        let (dir, collector, storage) = create_pipeline_metrics().await;
+        crate::runtime::runner::metrics_lifecycle::record_session_started(
+            Some(&collector),
+            session_id,
+            "model",
+            chrono::Utc::now(),
+            1,
+        );
+        (dir, collector, storage)
+    }
+
     struct DelayedTaskMetricsProvider {
         calls: std::sync::atomic::AtomicUsize,
         windows: std::sync::Mutex<Vec<(chrono::DateTime<Utc>, chrono::DateTime<Utc>)>>,
@@ -13027,14 +13045,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_success_clamps_overflow_and_reconciles_runtime_round_and_session() {
         let session_id = "canonical-success";
-        let (_dir, collector, storage) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
+        let (_dir, collector, storage) = start_pipeline_metrics(session_id).await;
 
         let mut session = Session::new(session_id, "model");
         session.add_message(Message::user(
@@ -13087,14 +13098,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_billed_retry_attempts_persist_exactly_once_across_all_consumers() {
         let session_id = "canonical-billed-retry";
-        let (_dir, collector, storage) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
+        let (_dir, collector, storage) = start_pipeline_metrics(session_id).await;
 
         let mut session = Session::new(session_id, "model");
         session.add_message(Message::user("retry after post-LLM handler failure"));
@@ -13166,14 +13170,7 @@ mod tests {
         } else {
             "retry-backoff-billed"
         };
-        let (directory, collector, metrics) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
+        let (directory, collector, metrics) = start_pipeline_metrics(session_id).await;
         let storage: Arc<dyn Storage> = Arc::new(
             bamboo_storage::SessionStoreV2::new(directory.path().join("sessions"))
                 .await
@@ -13304,14 +13301,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_terminal_validation_retains_billed_usage_in_runtime_and_metrics() {
         let session_id = "canonical-terminal";
-        let (_dir, collector, storage) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
+        let (_dir, collector, storage) = start_pipeline_metrics(session_id).await;
 
         let mut session = Session::new(session_id, "model");
         session.add_message(Message::user("returning no answer is terminal"));
@@ -14131,32 +14121,30 @@ mod tests {
         assert_eq!(state.runtime_state.round.total_completion_tokens, 11);
     }
 
-    #[tokio::test]
-    async fn pipeline_post_llm_hook_abort_retains_usage_in_terminal_metrics_and_runtime() {
-        let session_id = "canonical-post-llm-abort";
-        let (_dir, collector, storage) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
+    async fn run_finalize_hook(
+        session_id: &str,
+        prompt: &str,
+        response: &'static str,
+        hook: Arc<dyn AgentHook>,
+        status: MetricsRoundStatus,
+        expected: MetricsTokenUsage,
+    ) -> (AgentError, bamboo_metrics::types::SessionDetail) {
+        let (_dir, collector, storage) = start_pipeline_metrics(session_id).await;
 
         let mut session = Session::new(session_id, "model");
-        session.add_message(Message::user("abort only after the stream completes"));
+        session.add_message(Message::user(prompt));
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let llm: Arc<dyn LLMProvider> = Arc::new(CanonicalUsageProvider {
-            prompt_tokens: 23,
-            completion_tokens: 6,
-            content: Some("completed provider response"),
+            prompt_tokens: expected.prompt_tokens,
+            completion_tokens: expected.completion_tokens,
+            content: Some(response),
         });
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
         let mut state = e2e_loop_state(session_id);
         state.metrics_collector = Some(collector);
         let mut config = canonical_usage_pipeline_config();
         let mut hook_runner = crate::runtime::hooks::HookRunner::new();
-        hook_runner.register(Arc::new(AbortFinalizeHook));
+        hook_runner.register(hook);
         config.hook_runner = Arc::new(hook_runner);
 
         let error = super::run_pipeline(
@@ -14169,106 +14157,74 @@ mod tests {
             &mut state,
         )
         .await
-        .expect_err("finalize hook aborts after the completed stream");
-        assert!(matches!(error, AgentError::Tool(message) if message.contains("hook aborted")));
+        .expect_err("finalization must interrupt the pipeline");
         drop(tx);
         drain(&mut rx).await;
 
+        let detail =
+            wait_for_pipeline_metrics(storage.as_ref(), session_id, status, expected).await;
+        assert_eq!(detail.rounds[0].token_usage, expected);
+        assert_eq!(detail.session.total_token_usage, expected);
+        assert_eq!(
+            state.runtime_state.round.total_prompt_tokens,
+            expected.prompt_tokens
+        );
+        assert_eq!(
+            state.runtime_state.round.total_completion_tokens,
+            expected.completion_tokens
+        );
+        (error, detail)
+    }
+
+    #[tokio::test]
+    async fn pipeline_post_llm_hook_abort_retains_usage_in_terminal_metrics_and_runtime() {
+        let session_id = "canonical-post-llm-abort";
         let expected = MetricsTokenUsage {
             prompt_tokens: 23,
             completion_tokens: 6,
             total_tokens: 29,
         };
-        let detail = wait_for_pipeline_metrics(
-            storage.as_ref(),
+        let (error, _) = run_finalize_hook(
             session_id,
+            "abort only after the stream completes",
+            "completed provider response",
+            Arc::new(AbortFinalizeHook),
             MetricsRoundStatus::Error,
             expected,
         )
         .await;
-        assert_eq!(detail.rounds[0].token_usage, expected);
-        assert_eq!(detail.session.total_token_usage, expected);
-        assert_eq!(state.runtime_state.round.total_prompt_tokens, 23);
-        assert_eq!(state.runtime_state.round.total_completion_tokens, 6);
+        assert!(matches!(error, AgentError::Tool(message) if message.contains("hook aborted")));
     }
 
     #[tokio::test]
     async fn pipeline_hook_suspension_keeps_success_usage_without_error_status() {
         let session_id = "canonical-hook-suspend";
-        let (_dir, collector, storage) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
-
-        let mut session = Session::new(session_id, "model");
-        session.add_message(Message::user("pause before finalizing"));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let llm: Arc<dyn LLMProvider> = Arc::new(CanonicalUsageProvider {
-            prompt_tokens: 19,
-            completion_tokens: 4,
-            content: Some("ready, pending approval"),
-        });
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let mut state = e2e_loop_state(session_id);
-        state.metrics_collector = Some(collector);
-        let mut config = canonical_usage_pipeline_config();
-        let mut hook_runner = crate::runtime::hooks::HookRunner::new();
-        hook_runner.register(Arc::new(IntentionalFinalizeSuspendHook));
-        config.hook_runner = Arc::new(hook_runner);
-
-        let error = super::run_pipeline(
-            &mut session,
-            &tx,
-            llm,
-            tools,
-            &tokio_util::sync::CancellationToken::new(),
-            &mut config,
-            &mut state,
-        )
-        .await
-        .expect_err("hook suspension remains a control-flow signal");
-        assert!(error.is_hook_suspended());
-        drop(tx);
-        drain(&mut rx).await;
-
         let expected = MetricsTokenUsage {
             prompt_tokens: 19,
             completion_tokens: 4,
             total_tokens: 23,
         };
-        let detail = wait_for_pipeline_metrics(
-            storage.as_ref(),
+        let (error, detail) = run_finalize_hook(
             session_id,
+            "pause before finalizing",
+            "ready, pending approval",
+            Arc::new(IntentionalFinalizeSuspendHook),
             MetricsRoundStatus::Success,
             expected,
         )
         .await;
-        assert_eq!(detail.rounds[0].token_usage, expected);
-        assert_eq!(detail.session.total_token_usage, expected);
+        assert!(error.is_hook_suspended());
         assert_eq!(
             detail.session.status,
             MetricsSessionStatus::Running,
             "the outer finalizer, not terminal-error metrics, owns suspension status"
         );
-        assert_eq!(state.runtime_state.round.total_prompt_tokens, 19);
-        assert_eq!(state.runtime_state.round.total_completion_tokens, 4);
     }
 
     #[tokio::test]
     async fn pipeline_failure_before_provider_usage_remains_zero_everywhere() {
         let session_id = "canonical-pre-stream-error";
-        let (_dir, collector, storage) = create_pipeline_metrics().await;
-        crate::runtime::runner::metrics_lifecycle::record_session_started(
-            Some(&collector),
-            session_id,
-            "model",
-            chrono::Utc::now(),
-            1,
-        );
+        let (_dir, collector, storage) = start_pipeline_metrics(session_id).await;
 
         let mut session = Session::new(session_id, "model");
         session.add_message(Message::user("this request fails before streaming"));
@@ -14307,53 +14263,53 @@ mod tests {
         assert_eq!(state.runtime_state.round.total_completion_tokens, 0);
     }
 
+    async fn run_budget_case(
+        session_id: &str,
+        llm: Arc<dyn LLMProvider>,
+        run_budget: bamboo_config::RunBudgetConfig,
+    ) -> (Session, tokio::sync::mpsc::Receiver<AgentEvent>, bool) {
+        let mut session = Session::new(session_id, "model");
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let mut config = AgentLoopConfig {
+            run_budget,
+            ..canonical_usage_pipeline_config()
+        };
+        let mut state = e2e_loop_state(session_id);
+        let sent_complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            llm,
+            Arc::new(AlwaysOkExecutor),
+            &tokio_util::sync::CancellationToken::new(),
+            &mut config,
+            &mut state,
+        )
+        .await
+        .expect("pipeline runs to completion");
+        (session, rx, sent_complete)
+    }
+
     #[tokio::test]
     async fn run_budget_token_limit_stops_run_gracefully() {
-        use crate::runtime::config::PromptMemoryFlags;
-
         // 15 actual tokens/round (10 prompt + 5 completion); limit=20 trips
         // partway through round 2 (round1 total=15 < 20; round2 total=30 >= 20).
-        let mut session = Session::new("session-token-budget", "model");
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let provider = Arc::new(UsageProvider {
             calls: std::sync::atomic::AtomicUsize::new(0),
             prompt_tokens_per_round: 10,
             completion_tokens_per_round: 5,
             subagent_calls: false,
         });
-        let llm: Arc<dyn LLMProvider> = provider.clone();
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let mut config = AgentLoopConfig {
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
-            model_name: Some("model".to_string()),
-            run_budget: bamboo_config::RunBudgetConfig {
+        let (session, mut rx, sent_complete) = run_budget_case(
+            "session-token-budget",
+            provider.clone(),
+            bamboo_config::RunBudgetConfig {
                 max_total_tokens: Some(20),
                 max_tool_calls: None,
                 max_subagents: None,
                 max_rounds: Some(50),
             },
-            ..AgentLoopConfig::default()
-        };
-        let mut state = e2e_loop_state("session-token-budget");
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        let sent_complete = super::run_pipeline(
-            &mut session,
-            &tx,
-            llm,
-            tools,
-            &cancel,
-            &mut config,
-            &mut state,
         )
-        .await
-        .expect("pipeline runs to completion");
+        .await;
 
         assert_eq!(
             session
@@ -14386,7 +14342,6 @@ mod tests {
         // round3-summary), mirroring the max_rounds grace-turn contract.
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
-        drop(tx);
         let mut budget_events = Vec::new();
         while let Some(event) = rx.recv().await {
             if let AgentEvent::BudgetExceeded {
@@ -14412,49 +14367,23 @@ mod tests {
 
     #[tokio::test]
     async fn run_budget_tool_call_limit_stops_run_gracefully() {
-        use crate::runtime::config::PromptMemoryFlags;
-
-        let mut session = Session::new("session-tool-call-budget", "model");
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let provider = Arc::new(UsageProvider {
             calls: std::sync::atomic::AtomicUsize::new(0),
             prompt_tokens_per_round: 0,
             completion_tokens_per_round: 0,
             subagent_calls: false,
         });
-        let llm: Arc<dyn LLMProvider> = provider.clone();
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let mut config = AgentLoopConfig {
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
-            model_name: Some("model".to_string()),
-            run_budget: bamboo_config::RunBudgetConfig {
+        let (session, mut rx, _) = run_budget_case(
+            "session-tool-call-budget",
+            provider.clone(),
+            bamboo_config::RunBudgetConfig {
                 max_total_tokens: None,
                 max_tool_calls: Some(2),
                 max_subagents: None,
                 max_rounds: Some(50),
             },
-            ..AgentLoopConfig::default()
-        };
-        let mut state = e2e_loop_state("session-tool-call-budget");
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        let _ = super::run_pipeline(
-            &mut session,
-            &tx,
-            llm,
-            tools,
-            &cancel,
-            &mut config,
-            &mut state,
         )
-        .await
-        .expect("pipeline runs to completion");
+        .await;
 
         assert_eq!(
             session
@@ -14466,55 +14395,28 @@ mod tests {
         // One tool call per round: round1 total=1 (<2, continue), round2
         // total=2 (>=2, trip+grace), round3 (unconditional stop) = 3 calls.
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
-        drop(tx);
         drain(&mut rx).await;
     }
 
     #[tokio::test]
     async fn run_budget_subagent_limit_counts_only_create_calls() {
-        use crate::runtime::config::PromptMemoryFlags;
-
-        let mut session = Session::new("session-subagent-budget", "model");
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let provider = Arc::new(UsageProvider {
             calls: std::sync::atomic::AtomicUsize::new(0),
             prompt_tokens_per_round: 0,
             completion_tokens_per_round: 0,
             subagent_calls: true,
         });
-        let llm: Arc<dyn LLMProvider> = provider.clone();
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let mut config = AgentLoopConfig {
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
-            model_name: Some("model".to_string()),
-            run_budget: bamboo_config::RunBudgetConfig {
+        let (session, mut rx, _) = run_budget_case(
+            "session-subagent-budget",
+            provider.clone(),
+            bamboo_config::RunBudgetConfig {
                 max_total_tokens: None,
                 max_tool_calls: None,
                 max_subagents: Some(1),
                 max_rounds: Some(50),
             },
-            ..AgentLoopConfig::default()
-        };
-        let mut state = e2e_loop_state("session-subagent-budget");
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        let _ = super::run_pipeline(
-            &mut session,
-            &tx,
-            llm,
-            tools,
-            &cancel,
-            &mut config,
-            &mut state,
         )
-        .await
-        .expect("pipeline runs to completion");
+        .await;
 
         assert_eq!(
             session
@@ -14526,55 +14428,28 @@ mod tests {
         // One SubAgent create call per round: round1 total=1 (>=1, trip+grace
         // immediately), round2 (unconditional stop) = 2 calls.
         assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        drop(tx);
         drain(&mut rx).await;
     }
 
     #[tokio::test]
     async fn run_under_budget_is_unaffected() {
-        use crate::runtime::config::PromptMemoryFlags;
-
         // A generous budget that a short run never approaches must leave
         // completion behavior byte-for-byte identical to the no-budget case
         // (no stamped reason, no injected message, no BudgetExceeded event).
-        let mut session = Session::new("session-under-budget", "model");
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let provider = Arc::new(MaxRoundsProvider {
             main_calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let llm: Arc<dyn LLMProvider> = provider.clone();
-        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
-        let mut config = AgentLoopConfig {
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
-            model_name: Some("model".to_string()),
-            run_budget: bamboo_config::RunBudgetConfig {
+        let (session, mut rx, _) = run_budget_case(
+            "session-under-budget",
+            provider,
+            bamboo_config::RunBudgetConfig {
                 max_total_tokens: Some(1_000_000),
                 max_tool_calls: Some(1_000_000),
                 max_subagents: Some(1_000_000),
                 max_rounds: Some(2),
             },
-            ..AgentLoopConfig::default()
-        };
-        let mut state = e2e_loop_state("session-under-budget");
-        let cancel = tokio_util::sync::CancellationToken::new();
-
-        let _ = super::run_pipeline(
-            &mut session,
-            &tx,
-            llm,
-            tools,
-            &cancel,
-            &mut config,
-            &mut state,
         )
-        .await
-        .expect("pipeline runs to completion");
+        .await;
 
         assert_eq!(
             session
@@ -14587,7 +14462,6 @@ mod tests {
         assert!(!session
             .metadata
             .contains_key("runtime.budget_exceeded_kind"));
-        drop(tx);
         let mut budget_events = 0;
         while let Some(event) = rx.recv().await {
             if matches!(event, AgentEvent::BudgetExceeded { .. }) {

@@ -18,8 +18,7 @@ use crate::browser::{BrowserManager, BrowserUpdateHold};
 use crate::workflow::WorkflowUpdateHold;
 
 pub(super) struct ManagedUpdateRuntime {
-    pub(super) boot_refusal: Option<&'static str>,
-    pub(super) immediate_boot_refusal: Option<&'static str>,
+    pub(super) routes: HostRoutes,
     pub(super) memory: MemoryMaintenanceAdmission,
     pub(super) lifecycle_hooks: UntrackedUpdateAdmission,
 }
@@ -103,18 +102,9 @@ impl AppState {
             .managed_update_runtime
             .as_ref()
             .ok_or_else(|| unsupported("This Host was not started for managed updates"))?;
-        let boot_refusal = if immediate {
-            runtime.immediate_boot_refusal
-        } else {
-            runtime.boot_refusal
-        };
-        if let Some(reason) = boot_refusal {
-            return Err(unsupported(reason));
-        }
+        runtime.routes.check(immediate)?;
         if immediate {
-            if let Some(reason) = unsupported_host_routes(&*self.config.read().await, immediate) {
-                return Err(unsupported(reason));
-            }
+            HostRoutes::capture(&*self.config.read().await).check(immediate)?;
         }
         let boot_reconcile = self.boot_reconcile_services_handle.lock().await;
         if boot_reconcile
@@ -209,9 +199,7 @@ impl HostUpdatePreparation {
             .clone()
             .try_lock_owned()
             .map_err(|_| busy("Waiting for a configuration operation"))?;
-        if let Some(reason) = unsupported_host_routes(&*self.config.read().await, self.immediate) {
-            return Err(unsupported(reason));
-        }
+        HostRoutes::capture(&*self.config.read().await).check(self.immediate)?;
         self.require_supported_host_owners().await?;
 
         if !self.workflow.is_idle() {
@@ -382,31 +370,51 @@ impl HostUpdatePreparation {
     }
 }
 
-pub(super) fn unsupported_host_routes(
-    config: &bamboo_config::Config,
-    immediate: bool,
-) -> Option<&'static str> {
-    if bamboo_engine::external_agents::runtime::requires_legacy_child_runtime(config)
-        || config
-            .subagents()
-            .broker
-            .as_ref()
-            .is_some_and(|broker| !broker.endpoint.trim().is_empty())
-        || config.extra.get("externalAgents").is_some_and(|value| {
-            value
-                .as_object()
-                .is_none_or(|profiles| !profiles.is_empty())
-        })
-    {
-        return Some("Remote or legacy Child execution prevents a planned update");
+// Capture the same routing facts for the boot snapshot and live rechecks.
+pub(super) struct HostRoutes {
+    remote_child: bool,
+    workers: bool,
+    lifecycle_hooks: bool,
+}
+
+impl HostRoutes {
+    pub(super) fn capture(config: &bamboo_config::Config) -> Self {
+        Self {
+            remote_child: bamboo_engine::external_agents::runtime::requires_legacy_child_runtime(
+                config,
+            ) || config
+                .subagents()
+                .broker
+                .as_ref()
+                .is_some_and(|broker| !broker.endpoint.trim().is_empty())
+                || config.extra.get("externalAgents").is_some_and(|value| {
+                    value
+                        .as_object()
+                        .is_none_or(|profiles| !profiles.is_empty())
+                }),
+            workers: !config.connect.platforms.is_empty() || !config.mcp.servers.is_empty(),
+            lifecycle_hooks: config.lifecycle_hooks.enabled,
+        }
     }
-    if !immediate && (!config.connect.platforms.is_empty() || !config.mcp.servers.is_empty()) {
-        return Some("Configured Connect or MCP workers prevent a planned update");
+
+    fn check(&self, immediate: bool) -> io::Result<()> {
+        if self.remote_child {
+            return Err(unsupported(
+                "Remote or legacy Child execution prevents a planned update",
+            ));
+        }
+        if !immediate && self.workers {
+            return Err(unsupported(
+                "Configured Connect or MCP workers prevent a planned update",
+            ));
+        }
+        if self.lifecycle_hooks {
+            return Err(unsupported(
+                "Configured lifecycle hooks prevent a planned update",
+            ));
+        }
+        Ok(())
     }
-    if config.lifecycle_hooks.enabled {
-        return Some("Configured lifecycle hooks prevent a planned update");
-    }
-    None
 }
 
 fn busy(message: &str) -> io::Error {

@@ -7,21 +7,9 @@ use std::{
     },
 };
 
-fn binding() -> ScopeBinding {
-    ScopeBinding {
-        scope_id: "scope-a".into(),
-        supervisor_session_id: "supervisor".into(),
-        binding_revision: 7,
-    }
-}
-fn authority(principal: Principal) -> Authority {
-    Authority::from_verified_host(binding(), principal)
-}
-fn supervisor() -> Authority {
-    authority(Principal::Supervisor {
-        session_id: "supervisor".into(),
-    })
-}
+#[path = "support/work.rs"]
+mod work;
+use work::{authority, binding, command, contract, create, execute, supervisor};
 fn user() -> Authority {
     authority(Principal::User {
         user_id: "human".into(),
@@ -29,58 +17,6 @@ fn user() -> Authority {
 }
 fn runtime() -> Authority {
     authority(Principal::Runtime)
-}
-fn contract(title: &str) -> Contract {
-    Contract {
-        title: title.into(),
-        objective: format!("Deliver {title}"),
-        constraints: vec!["Keep the scope".into()],
-        acceptance: vec!["Explicit evidence".into()],
-        user_acceptance_required: true,
-        allowed_tools: BTreeSet::from(["Task".into()]),
-    }
-}
-fn command(service: &TicketService, id: &str, operations: Vec<Operation>) -> Command {
-    let snapshot = service.published().unwrap().1;
-    Command {
-        operation_id: id.into(),
-        binding: binding(),
-        expected_seq: snapshot.seq,
-        expected_epoch: snapshot.authority_epoch,
-        source: None,
-        operations,
-    }
-}
-fn execute(
-    service: &TicketService,
-    authority: &Authority,
-    id: &str,
-    operations: Vec<Operation>,
-) -> OperationReceipt {
-    service
-        .execute(authority, &command(service, id, operations))
-        .unwrap()
-}
-fn create(service: &TicketService, title: &str, dependencies: BTreeSet<String>) -> String {
-    execute(
-        service,
-        &supervisor(),
-        &format!("create-{title}"),
-        vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(title),
-                depends_on: dependencies,
-            },
-            Operation::Ready {
-                work_id: "work".into(),
-            },
-        ],
-    )
-    .ids["work"]
-        .clone()
 }
 
 #[test]
@@ -3062,3 +2998,6 @@ fn invalid_parent_during_scope_expansion_cannot_hang_the_writer() {
     }
     assert!(service.published().unwrap().1.tickets.is_empty());
 }
+
+#[path = "service_contract/operation_boundaries.rs"]
+mod operation_boundaries;

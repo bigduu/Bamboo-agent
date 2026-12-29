@@ -1,11 +1,7 @@
 use actix_web::{web, HttpResponse, Result};
 
-use super::shared::{
-    clear_derived_context_state, ensure_session_not_running, load_session_or_404,
-    save_and_cache_session,
-};
+use super::shared::{commit_message_change, editable_session, missing_message};
 use crate::app_state::AppState;
-use crate::handlers::agent::sessions::session_not_found;
 
 /// `DELETE /api/v1/sessions/{session_id}/messages/{message_id}`
 pub async fn delete_message(
@@ -14,34 +10,17 @@ pub async fn delete_message(
 ) -> Result<HttpResponse> {
     let (session_id, message_id) = path.into_inner();
 
-    if let Some(response) = ensure_session_not_running(&state, &session_id).await {
-        return Ok(response);
-    }
-
-    let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(session_not_found(&session_id));
+    let mut session = match editable_session(&state, &session_id).await? {
+        Ok(session) => session,
+        Err(response) => return Ok(*response),
     };
 
     let before = session.messages.len();
     session.messages.retain(|message| message.id != message_id);
-    let after = session.messages.len();
 
-    if before == after {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Message not found"),
-            "session_id": session_id,
-            "message_id": message_id,
-        })));
+    if before == session.messages.len() {
+        return Ok(missing_message(&session_id, &message_id));
     }
 
-    // Deleting history invalidates derived context state.
-    clear_derived_context_state(&mut session);
-    save_and_cache_session(&state, &session_id, session).await?;
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "success": true,
-        "session_id": session_id,
-        "message_id": message_id,
-        "message_count": after,
-    })))
+    commit_message_change(&state, &session_id, &message_id, session).await
 }

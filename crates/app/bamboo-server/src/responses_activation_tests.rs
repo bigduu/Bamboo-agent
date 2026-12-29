@@ -4,222 +4,27 @@ use super::*;
 #[path = "selected_responses_completion_tests.rs"]
 mod selected_responses_completion_tests;
 
-const RESPONSES: &str = "/openai/v1/responses";
-fn responses_body() -> Value {
-    json!({"model":"bamboo-agent","input":[]})
-}
-async fn responses_state(home: &Path, provider: Arc<dyn LLMProvider>) -> web::Data<AppState> {
-    let mut config = foreground_model_config(home);
-    config.provider = "anthropic".into();
-    config.providers_mut().anthropic = Some(bamboo_config::AnthropicConfig {
-        model: Some("test-model".into()),
-        ..Default::default()
-    });
-    let mut state = AppState::new_with_provider(home.into(), config, provider.clone())
-        .await
-        .unwrap();
-    state.provider_registry.replace_with(ProviderRegistry::new(
-        std::collections::HashMap::from([("anthropic".into(), provider)]),
-        "anthropic".into(),
-    ));
-    state.provider_router = Arc::new(ProviderModelRouter::new(state.provider_registry.clone()));
-    assert!(state.provider_registry.get("openai").is_none());
-    assert_eq!(state.provider_registry.default_provider_name(), "anthropic");
-    web::Data::new(state)
-}
-
 #[actix_web::test]
 async fn responses_activation_actual_selected_receipt_runs_root_and_reads_only_its_output() {
-    let _proof = HTTP_PROOF.lock().await;
-    let home = tempfile::tempdir().unwrap();
-    let provider = OutputProvider::new(false);
-    let state = responses_state(home.path(), provider.clone()).await;
-    let id = "responses-activation-real";
-    seed(&state, id).await;
-    let sibling = chat(&state, id, "RESPONSES_SIBLING_PENDING").await;
-    let selected = chat(&state, id, "RESPONSES_SELECTED_INPUT").await;
-    provider.release.notify_one();
-    let (status, receipt, headers) = request_headers(
-        &state,
-        RESPONSES,
-        responses_body(),
-        &activation_headers(&selected, "responses-real", id),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::ACCEPTED,
-        "Responses explicit receipt must reach the actual Native activation port: {receipt}"
-    );
-    assert_eq!(receipt["object"], "bamboo.activation");
-    assert_eq!(receipt["input"]["message_id"], selected["message_id"]);
-    assert_eq!(receipt["input"]["ingress_seq"], selected["ingress_seq"]);
-    assert!(
-        receipt.get("output").is_none()
-            && receipt.get("usage").is_none()
-            && receipt.get("choices").is_none()
-    );
-    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
-    let run = receipt["run_id"].as_str().unwrap();
-    assert_eq!(state.agent_runners.read().await[id].run_id, run);
-    assert_eq!(
-        state
-            .session_store
-            .inspect_actor(id)
-            .await
-            .unwrap()
-            .activation
-            .unwrap()
-            .run_id,
-        run
-    );
-    assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    let output = committed_output(
-        &state,
-        id,
-        run,
-        selected["session_created_at"].as_str().unwrap(),
-    )
-    .await;
-    assert_eq!(output["input"]["message_id"], selected["message_id"]);
-    assert!(output.to_string().contains("RESPONSES_SELECTED_INPUT"));
-    assert!(
-        !output.to_string().contains("RESPONSES_SIBLING_PENDING")
-            && !output.to_string().contains("PRIVATE_REASONING_NOT_OUTPUT")
-    );
-    assert!(!state
-        .session_inbox
-        .was_admitted(id, &durable_receipt(&sibling).id)
-        .await
-        .unwrap());
-    assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    assert!(state.provider_registry.get("openai").is_none());
-}
-
-async fn visible_responses(
-    state: &web::Data<AppState>,
-    id: &str,
-    input: &Value,
-    key: &str,
-    text: &str,
-    provider: &OutputProvider,
-) -> (Value, Value) {
-    let (status, receipt, _) = request_headers(
-        state,
-        RESPONSES,
-        responses_body(),
-        &activation_headers(input, key, id),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
-    let run = receipt["run_id"].as_str().unwrap();
-    let published = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        loop {
-            let (status, body) = output(state, id, run, input["session_created_at"].as_str()).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            if body["output"]["messages"]
-                .as_array()
-                .is_some_and(|messages| {
-                    messages
-                        .iter()
-                        .any(|m| m["content"] == format!("visible answer for {text}"))
-                })
-            {
-                break body;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    (receipt, published)
+    ReceiptApi::Responses
+        .assert_selected_output(
+            "responses-activation-real",
+            "responses-real",
+            "RESPONSES_SELECTED_INPUT",
+            "RESPONSES_SIBLING_PENDING",
+        )
+        .await;
 }
 
 #[actix_web::test]
 async fn responses_activation_real_skills_eof_then_action_uses_server_owned_provider() {
-    let _proof = HTTP_PROOF.lock().await;
-    let home = tempfile::tempdir().unwrap();
-    let source = write_skill(home.path(), "native-proof", false);
-    let provider = Arc::new(ReceiptGate {
-        inner: provider(home.path(), 4096, true),
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        first: AtomicBool::new(false),
-    });
-    let state = responses_state(home.path(), provider.clone()).await;
-    let id = "responses-skills";
-    seed(&state, id).await;
-    let sibling = chat(&state, id, "RESPONSES_SKILL_SIBLING").await;
-    let (status,mut input)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
-    assert_eq!(status, StatusCode::CREATED, "{input}");
-    input["session_created_at"] = json!(
-        state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at
-    );
-    let (status, receipt, _) = request_headers(
-        &state,
-        RESPONSES,
-        responses_body(),
-        &activation_headers(&input, "responses-skills", id),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
-    let run = receipt["run_id"].as_str().unwrap();
-    assert_eq!(state.agent_runners.read().await[id].run_id, run);
-    provider.release.notify_one();
-    assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    {
-        let trace = provider.inner.trace.lock().unwrap();
-        assert!(trace.failures.is_empty(), "{:?}", trace.failures);
-        assert!(trace.main_pages > 1 && trace.task_completed && trace.requests.len() > 3);
-        assert_eq!(
-            trace.contents[&("native-proof".into(), "SKILL.md".into())],
-            source
-        );
-        assert_eq!(
-            trace.contents[&("native-proof".into(), "references/proof.txt".into())],
-            "REFERENCE_EOF_native-proof\n"
-        );
-        for messages in &trace.requests {
-            assert!(messages.iter().any(|m| m.id == input["message_id"]));
-            assert!(!messages.iter().any(|m| m.id == sibling["message_id"]));
-        }
-    }
-    let visible = committed_output(
-        &state,
-        id,
-        run,
-        input["session_created_at"].as_str().unwrap(),
-    )
-    .await;
-    assert!(visible
-        .to_string()
-        .contains("Normal task completed after complete Skill EOF"));
-    assert!(!visible.to_string().contains("RESPONSES_SKILL_SIBLING"));
-    assert!(!state
-        .session_inbox
-        .was_admitted(id, &durable_receipt(&sibling).id)
-        .await
-        .unwrap());
-    assert!(state.provider_registry.get("openai").is_none());
+    ReceiptApi::Responses
+        .assert_skill_eof(
+            "responses-skills",
+            "responses-skills",
+            "RESPONSES_SKILL_SIBLING",
+        )
+        .await;
 }
 
 #[actix_web::test]
@@ -228,12 +33,15 @@ async fn responses_activation_four_entry_idempotency_retains_cancel_prefix_after
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     let id = "responses-four-entry";
     seed(&state, id).await;
     let sibling = chat(&state, id, "RESPONSES_CANCEL_SIBLING").await;
     let selected = chat(&state, id, "RESPONSES_CANCEL_PREFIX").await;
-    let (receipt, live) = visible_responses(
+    let (receipt, live) = visible_activation(
+        ReceiptApi::Responses.endpoint(),
         &state,
         id,
         &selected,
@@ -324,96 +132,15 @@ async fn responses_activation_four_entry_idempotency_retains_cancel_prefix_after
 
 #[actix_web::test]
 async fn responses_activation_real_coordinator_409_background_410_and_stale_cancel_isolated() {
-    let _proof = HTTP_PROOF.lock().await;
-    let home = tempfile::tempdir().unwrap();
-    let provider = OutputProvider::new(false);
-    let state = responses_state(home.path(), provider.clone()).await;
-    let id = "responses-coordinator";
-    seed(&state, id).await;
-    let first = chat(&state, id, "RESPONSES_BOOTSTRAP").await;
-    let (receipt, _) = visible_responses(
-        &state,
-        id,
-        &first,
-        "responses-bootstrap",
-        "RESPONSES_BOOTSTRAP",
-        &provider,
-    )
-    .await;
-    let old = receipt["run_id"].as_str().unwrap();
-    provider.release.notify_one();
-    assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    let birth = first["session_created_at"].as_str().unwrap();
-    let retained = committed_output(&state, id, old, birth).await;
-    let automatic = chat(&state, id, "RESPONSES_AUTOMATIC_OWNER").await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
-    assert!(state
-        .session_inbox
-        .was_admitted(id, &durable_receipt(&automatic).id)
-        .await
-        .unwrap());
-    let actual = state.agent_runners.read().await[id].run_id.clone();
-    assert_ne!(actual, old);
-    let (status, rejected, _) = request_headers(
-        &state,
-        RESPONSES,
-        responses_body(),
-        &activation_headers(&automatic, "responses-no-adoption", id),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-    assert_eq!(state.agent_runners.read().await[id].run_id, actual);
-    assert_eq!(
-        output(&state, id, &actual, Some(birth)).await.0,
-        StatusCode::GONE
-    );
-    assert_eq!(
-        output(&state, id, old, Some(birth)).await,
-        (StatusCode::OK, retained)
-    );
-    let (status, replay, _) = request_headers(
-        &state,
-        RESPONSES,
-        responses_body(),
-        &activation_headers(&first, "responses-bootstrap", id),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(replay, receipt);
-    let (status, stale, _) = request_headers(
-        &state,
-        &format!("/api/v1/sessions/{id}/stop"),
-        json!({}),
-        &[("Bamboo-Run-Id", old.into())],
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
-    assert!(!state.agent_runners.read().await[id]
-        .cancel_token
-        .is_cancelled());
-    assert_eq!(
-        request_headers(
-            &state,
-            &format!("/api/v1/sessions/{id}/stop"),
-            json!({}),
-            &[("Bamboo-Run-Id", actual)]
+    ReceiptApi::Responses
+        .assert_coordinator(
+            "responses-coordinator",
+            "responses-bootstrap",
+            "RESPONSES_BOOTSTRAP",
+            "RESPONSES_AUTOMATIC_OWNER",
+            "responses-no-adoption",
         )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    provider.release.notify_one();
-    let status = done(&state, id).await;
-    assert!(
-        matches!(status, AgentStatus::Cancelled | AgentStatus::Completed),
-        "{status:?}"
-    );
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        .await;
 }
 
 #[actix_web::test]
@@ -422,7 +149,9 @@ async fn responses_activation_strict_presence_null_headers_foreign_and_owner_rej
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = OutputProvider::new(false);
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     defer_root_activation(&state).await;
     let id = "responses-validation";
     seed(&state, id).await;
@@ -656,7 +385,9 @@ async fn responses_activation_preserves_ordinary_proxy_session_dto_sse_and_never
         inner: OutputProvider::new(false),
         calls: std::sync::Mutex::new(Vec::new()),
     });
-    let state = responses_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Responses
+        .state(home.path(), provider.clone())
+        .await;
     defer_root_activation(&state).await;
     let id = "responses-proxy-ceiling";
     seed(&state, id).await;

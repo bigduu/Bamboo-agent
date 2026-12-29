@@ -1,3 +1,4 @@
+use super::catalog;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -6,21 +7,17 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::keymap::{ActionContext, ActionId};
+use crate::text::truncate_cells;
 use crate::theme::colors;
-use crate::ui::sessions::{truncate_cells, visible_window};
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
-    if app.mcp.loading && app.mcp.servers.is_empty() {
-        let loading =
-            Paragraph::new("Loading MCP servers...").style(Style::default().fg(colors::inactive()));
-        f.render_widget(loading, area);
-        return;
-    }
-
-    if let Some(err) = &app.mcp.error {
-        let error =
-            Paragraph::new(format!("Error: {}", err)).style(Style::default().fg(colors::error()));
-        f.render_widget(error, area);
+    if catalog::render_status(
+        f,
+        area,
+        app.mcp.loading && app.mcp.servers.is_empty(),
+        "Loading MCP servers...",
+        app.mcp.error.as_deref(),
+    ) {
         return;
     }
 
@@ -45,81 +42,36 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         ))
     } else {
-        Line::from(vec![
-            Span::styled(
-                " MCP Servers",
-                Style::default()
-                    .fg(colors::brand())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!(
-                    "[{}] Refresh",
-                    app.key_hint(ActionContext::Mcp, ActionId::Refresh)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Tools",
-                    app.key_hint(ActionContext::Mcp, ActionId::ShowTools)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Connect/Disc",
-                    app.key_hint(ActionContext::Mcp, ActionId::Activate)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-        ])
+        catalog::action_header(
+            app,
+            ActionContext::Mcp,
+            " MCP Servers",
+            &[
+                (ActionId::Refresh, "Refresh"),
+                (ActionId::ShowTools, "Tools"),
+                (ActionId::Activate, "Connect/Disc"),
+            ],
+        )
     };
     let header = Paragraph::new(header);
     f.render_widget(header, chunks[0]);
 
     // Server list
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        truncate_cells(
+    let list = catalog::list(
+        chunks[1],
+        catalog::columns(
+            chunks[1],
             if compact {
                 "   Name · connection · enabled"
             } else {
                 "   Name  Transport  Connection  Enabled"
             },
-            chunks[1].width as usize,
         ),
-        Style::default().fg(colors::subtle()),
-    )));
-
-    let selected = app
-        .mcp
-        .selected
-        .min(app.mcp.servers.len().saturating_sub(1));
-    let capacity = chunks[1].height.saturating_sub(1) as usize;
-    let visible = visible_window(app.mcp.servers.len(), selected, capacity);
-    for (i, server) in app
-        .mcp
-        .servers
-        .iter()
-        .enumerate()
-        .take(visible.end)
-        .skip(visible.start)
-    {
-        lines.push(server_row_line(server, i == selected, chunks[1].width));
-    }
-
-    if app.mcp.servers.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No MCP servers configured.",
-            Style::default().fg(colors::inactive()),
-        )));
-    }
-
-    let list = Paragraph::new(lines);
+        &app.mcp.servers,
+        app.mcp.selected,
+        Some("  No MCP servers configured."),
+        server_row_line,
+    );
     f.render_widget(list, chunks[1]);
 
     // Tools for selected server

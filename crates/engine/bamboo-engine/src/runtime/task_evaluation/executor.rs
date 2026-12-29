@@ -10,8 +10,8 @@ use bamboo_llm::{LLMProvider, LLMRequestOptions};
 use super::super::task_context::TaskLoopContext;
 use super::message_builder::build_task_evaluation_messages;
 use super::schema::get_task_evaluation_tools;
-use super::token_estimation::estimate_prompt_tokens;
 use super::TaskEvaluationResult;
+use crate::runtime::token_estimation::estimate_prompt_tokens;
 
 mod outcomes;
 

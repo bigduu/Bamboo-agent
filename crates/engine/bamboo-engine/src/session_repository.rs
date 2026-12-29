@@ -78,6 +78,21 @@ pub struct SessionRepository {
 }
 
 impl SessionRepository {
+    /// Only full snapshots replace the cache entry. Control-plane writes below
+    /// merge the fields they own into the existing session instead.
+    fn cache_snapshot(&self, saved: &Session) {
+        self.cache.insert(
+            saved.id.clone(),
+            Arc::new(crate::SessionSnapshot::new(saved.clone())),
+        );
+    }
+
+    fn publish_snapshot(&self, saved: &Session, _operation: &'static str) {
+        #[cfg(test)]
+        self.run_post_durable_hook(_operation, &saved.id);
+        self.cache_snapshot(saved);
+    }
+
     fn publish_runtime_control_plane(&self, saved: &Session) {
         #[cfg(test)]
         self.run_post_durable_hook("save", &saved.id);
@@ -525,25 +540,7 @@ impl SessionRepository {
     /// Load a session from the memory cache, falling back to durable storage
     /// (and back-filling the cache on a storage hit). `None` if absent in both.
     pub async fn load(&self, session_id: &str) -> Option<Session> {
-        if let Some(session) = self.cache.read_owned(session_id) {
-            return Some(session);
-        }
-
-        let _guard = self.persistence.acquire_lock(session_id).await;
-        if let Some(session) = self.cache.read_owned(session_id) {
-            return Some(session);
-        }
-
-        let loaded = self.storage.load_session(session_id).await;
-        #[cfg(test)]
-        self.run_post_durable_hook("load", session_id);
-        match loaded {
-            Ok(Some(session)) => {
-                self.cache.backfill(session_id, &session);
-                Some(session)
-            }
-            _ => None,
-        }
+        self.load_cached(session_id, "load").await.ok().flatten()
     }
 
     pub async fn load_task_list(
@@ -573,22 +570,33 @@ impl SessionRepository {
     /// swallowing them to `None`. Cache hit short-circuits; a storage hit
     /// back-fills the cache.
     pub async fn try_load(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+        self.load_cached(session_id, "try_load").await
+    }
+
+    async fn load_cached(
+        &self,
+        session_id: &str,
+        _operation: &'static str,
+    ) -> std::io::Result<Option<Session>> {
         if let Some(session) = self.cache.read_owned(session_id) {
             return Ok(Some(session));
         }
 
+        // A writer may have populated the cache while we waited. Keep the
+        // second read and any backfill under the same per-session lock.
         let _guard = self.persistence.acquire_lock(session_id).await;
         if let Some(session) = self.cache.read_owned(session_id) {
             return Ok(Some(session));
         }
-
-        let loaded = self.storage.load_session(session_id).await?;
+        let loaded = self.storage.load_session(session_id).await;
         #[cfg(test)]
-        self.run_post_durable_hook("try_load", session_id);
-        if let Some(ref session) = loaded {
+        if loaded.is_ok() || _operation == "load" {
+            self.run_post_durable_hook(_operation, session_id);
+        }
+        if let Ok(Some(session)) = &loaded {
             self.cache.backfill(session_id, session);
         }
-        Ok(loaded)
+        loaded
     }
 
     /// Persist the session (merge-on-write) and refresh the cache, surfacing
@@ -598,18 +606,13 @@ impl SessionRepository {
         self.persistence
             .merge_save_runtime_and_publish(session, |saved, committed| {
                 if committed {
-                    #[cfg(test)]
-                    self.run_post_durable_hook("save_full", &saved.id);
-                    self.cache.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.publish_snapshot(saved, "save_full");
                 }
             })
             .await
     }
 
-    /// Persist a blocked approval replay before starting its successor. A
+    /// Persist a blocked approval replay before starting its successor.
     /// A save error may arrive after the rewritten result was committed. When
     /// the save was attempted, evict the old approval from cache under the
     /// same session lock so the next attempt reloads durable state.
@@ -617,10 +620,7 @@ impl SessionRepository {
         self.persistence
             .merge_save_runtime_and_publish(session, |saved, committed| {
                 if committed {
-                    self.cache.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.cache_snapshot(saved);
                 } else {
                     self.cache.remove(&saved.id);
                 }
@@ -768,12 +768,7 @@ impl SessionRepository {
         let result = self
             .persistence
             .merge_save_runtime_and_publish(session, |saved, _| {
-                #[cfg(test)]
-                self.run_post_durable_hook("save_and_cache", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "save_and_cache");
             })
             .await;
         if let Err(error) = result {
@@ -867,7 +862,59 @@ struct BoundRootTurn<'a> {
     inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
 }
 
+#[derive(Clone, Copy)]
+enum RuntimeRead {
+    Session,
+    Admission,
+}
+
 impl SessionRepository {
+    async fn read_for_runtime(
+        &self,
+        session_id: &str,
+        read: RuntimeRead,
+    ) -> std::io::Result<Option<Session>> {
+        let Some((directory, owner)) = self.root_actor_owner.as_ref() else {
+            // Admission observes durable facts without backfilling a rejected
+            // snapshot. Runtime and tool reads remain cache-first.
+            return match read {
+                RuntimeRead::Session => self.try_load(session_id).await,
+                RuntimeRead::Admission => {
+                    bamboo_domain::RuntimeSessionPersistence::load_runtime_admission_snapshot(
+                        self.persistence.as_ref(),
+                        session_id,
+                    )
+                    .await
+                }
+            };
+        };
+        if session_id != owner.fence.actor_id {
+            return Err(root_actor_binding_error(match read {
+                RuntimeRead::Session => "bound execution cannot load another Root",
+                RuntimeRead::Admission => "bound execution cannot admit another Root",
+            }));
+        }
+
+        let validate = || directory.validate_fence(&owner.fence, chrono::Utc::now());
+        validate().await.map_err(root_actor_binding_error)?;
+        let loaded = match read {
+            RuntimeRead::Session => self.storage.load_session(session_id).await?,
+            RuntimeRead::Admission => {
+                self.storage
+                    .load_execution_admission_snapshot(session_id)
+                    .await?
+            }
+        };
+        let Some(snapshot) = loaded.as_ref() else {
+            return Err(root_actor_binding_error("bound Root no longer exists"));
+        };
+        validate_bound_root_snapshot(owner, snapshot)?;
+        // A takeover or delete/rebirth can occur during either durable read.
+        // Validate against a fresh timestamp before releasing the snapshot.
+        validate().await.map_err(root_actor_binding_error)?;
+        Ok(loaded)
+    }
+
     fn bound_root_turn(
         &self,
         session: &Session,
@@ -1024,12 +1071,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         // caller and durable state remains unchanged.
         self.persistence
             .merge_save_runtime_and_publish(session, |saved, _| {
-                #[cfg(test)]
-                self.run_post_durable_hook("save_runtime_session", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "save_runtime_session");
             })
             .await
     }
@@ -1047,10 +1089,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<()> {
         self.persistence
             .merge_save_bound_startup_and_publish(session, expected, |saved, _| {
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.cache_snapshot(saved);
             })
             .await
     }
@@ -1058,12 +1097,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     async fn save_finalized_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
         self.persistence
             .merge_save_finalized_runtime_and_publish(session, |saved, _| {
-                #[cfg(test)]
-                self.run_post_durable_hook("save_finalized_runtime_session", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "save_finalized_runtime_session");
             })
             .await
     }
@@ -1075,10 +1109,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<()> {
         self.persistence
             .merge_save_inherited_child_wait_and_publish(session, inherited, |saved, _| {
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.cache_snapshot(saved);
             })
             .await
     }
@@ -1089,10 +1120,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
                 #[cfg(test)]
                 self.run_post_durable_hook("seed_runtime_activation", &saved.id);
                 if committed {
-                    self.cache.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.cache_snapshot(saved);
                 }
             })
             .await
@@ -1110,12 +1138,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
                 expected_audit_revision,
                 seed,
                 |saved| {
-                    #[cfg(test)]
-                    self.run_post_durable_hook("permission_posture_activation", &saved.id);
-                    self.cache.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.publish_snapshot(saved, "permission_posture_activation");
                 },
             )
             .await
@@ -1298,10 +1321,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
                 #[cfg(test)]
                 self.run_post_durable_hook("checkpoint", &saved.id);
                 if committed {
-                    self.cache.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.cache_snapshot(saved);
                 }
             })
             .await
@@ -1493,12 +1513,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<RetrievalWindowCheckpointOutcome> {
         self.persistence
             .checkpoint_retrieval_window_and_publish(expected_base, staged, |saved| {
-                #[cfg(test)]
-                self.run_post_durable_hook("checkpoint_retrieval_window", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "checkpoint_retrieval_window");
             })
             .await
     }
@@ -1510,12 +1525,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<RetrievalWindowCheckpointOutcome> {
         self.persistence
             .checkpoint_prompt_rewrite_and_publish(expected_base, staged, |saved| {
-                #[cfg(test)]
-                self.run_post_durable_hook("checkpoint_prompt_rewrite", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "checkpoint_prompt_rewrite");
             })
             .await
     }
@@ -1527,12 +1537,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<RetrievalWindowCheckpointOutcome> {
         self.persistence
             .checkpoint_manual_archive_rejection_and_publish(expected_base, staged, |saved| {
-                #[cfg(test)]
-                self.run_post_durable_hook("checkpoint_manual_archive_rejection", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "checkpoint_manual_archive_rejection");
             })
             .await
     }
@@ -1544,78 +1549,22 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<RetrievalWindowCheckpointOutcome> {
         self.persistence
             .checkpoint_manual_archive_consumption_and_publish(expected_base, staged, |saved| {
-                #[cfg(test)]
-                self.run_post_durable_hook("checkpoint_manual_archive_consumption", &saved.id);
-                self.cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.publish_snapshot(saved, "checkpoint_manual_archive_consumption");
             })
             .await
     }
 
     async fn load_runtime_session(&self, session_id: &str) -> std::io::Result<Option<Session>> {
-        if let Some((directory, owner)) = self.root_actor_owner.as_ref() {
-            if session_id != owner.fence.actor_id {
-                return Err(root_actor_binding_error(
-                    "bound execution cannot load another Root",
-                ));
-            }
-            directory
-                .validate_fence(&owner.fence, chrono::Utc::now())
-                .await
-                .map_err(root_actor_binding_error)?;
-            let loaded = self.storage.load_session(session_id).await?;
-            let Some(snapshot) = loaded.as_ref() else {
-                return Err(root_actor_binding_error("bound Root no longer exists"));
-            };
-            validate_bound_root_snapshot(owner, snapshot)?;
-            directory
-                .validate_fence(&owner.fence, chrono::Utc::now())
-                .await
-                .map_err(root_actor_binding_error)?;
-            return Ok(loaded);
-        }
-        self.try_load(session_id).await
+        self.read_for_runtime(session_id, RuntimeRead::Session)
+            .await
     }
 
     async fn load_runtime_admission_snapshot(
         &self,
         session_id: &str,
     ) -> std::io::Result<Option<Session>> {
-        if let Some((directory, owner)) = self.root_actor_owner.as_ref() {
-            if session_id != owner.fence.actor_id {
-                return Err(root_actor_binding_error(
-                    "bound execution cannot admit another Root",
-                ));
-            }
-            directory
-                .validate_fence(&owner.fence, chrono::Utc::now())
-                .await
-                .map_err(root_actor_binding_error)?;
-            let loaded = self
-                .storage
-                .load_execution_admission_snapshot(session_id)
-                .await?;
-            let Some(snapshot) = loaded.as_ref() else {
-                return Err(root_actor_binding_error("bound Root no longer exists"));
-            };
-            validate_bound_root_snapshot(owner, snapshot)?;
-            // A takeover or delete/rebirth during the full durable read cannot
-            // release even a previously materialized snapshot to this owner.
-            directory
-                .validate_fence(&owner.fence, chrono::Utc::now())
-                .await
-                .map_err(root_actor_binding_error)?;
-            return Ok(loaded);
-        }
-        // Runtime/tool reads remain cache-first. An execution admission must
-        // observe durable facts without publishing a stale or rejected clone.
-        bamboo_domain::RuntimeSessionPersistence::load_runtime_admission_snapshot(
-            self.persistence.as_ref(),
-            session_id,
-        )
-        .await
+        self.read_for_runtime(session_id, RuntimeRead::Admission)
+            .await
     }
 
     async fn clear_legacy_pending_messages(

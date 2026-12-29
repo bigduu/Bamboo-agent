@@ -349,64 +349,38 @@ fn find_markdown_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 /// - `/add-dir` - Add additional working directories.
 /// - `/init` - Initialize project with CLAUDE.md guide.
 /// - `/review` - Request code review.
+/// - `/plan` - Propose a plan without making changes.
 fn create_default_commands() -> Vec<SlashCommand> {
+    fn builtin(name: &str, description: &str, content: Option<&str>) -> SlashCommand {
+        SlashCommand {
+            id: format!("default-{name}"),
+            name: name.to_owned(),
+            full_command: format!("/{name}"),
+            scope: "default".to_string(),
+            namespace: None,
+            file_path: String::new(),
+            content: content.unwrap_or(description).to_owned(),
+            description: Some(description.to_owned()),
+            allowed_tools: vec![],
+            has_bash_commands: false,
+            has_file_references: false,
+            accepts_arguments: false,
+        }
+    }
+
     vec![
-        SlashCommand {
-            id: "default-add-dir".to_string(),
-            name: "add-dir".to_string(),
-            full_command: "/add-dir".to_string(),
-            scope: "default".to_string(),
-            namespace: None,
-            file_path: "".to_string(),
-            content: "Add additional working directories".to_string(),
-            description: Some("Add additional working directories".to_string()),
-            allowed_tools: vec![],
-            has_bash_commands: false,
-            has_file_references: false,
-            accepts_arguments: false,
-        },
-        SlashCommand {
-            id: "default-init".to_string(),
-            name: "init".to_string(),
-            full_command: "/init".to_string(),
-            scope: "default".to_string(),
-            namespace: None,
-            file_path: "".to_string(),
-            content: "Initialize project with CLAUDE.md guide".to_string(),
-            description: Some("Initialize project with CLAUDE.md guide".to_string()),
-            allowed_tools: vec![],
-            has_bash_commands: false,
-            has_file_references: false,
-            accepts_arguments: false,
-        },
-        SlashCommand {
-            id: "default-review".to_string(),
-            name: "review".to_string(),
-            full_command: "/review".to_string(),
-            scope: "default".to_string(),
-            namespace: None,
-            file_path: "".to_string(),
-            content: "Request code review".to_string(),
-            description: Some("Request code review".to_string()),
-            allowed_tools: vec![],
-            has_bash_commands: false,
-            has_file_references: false,
-            accepts_arguments: false,
-        },
-        SlashCommand {
-            id: "default-plan".to_string(),
-            name: "plan".to_string(),
-            full_command: "/plan".to_string(),
-            scope: "default".to_string(),
-            namespace: None,
-            file_path: "".to_string(),
-            content: "Investigate my request without modifying files or external state. Present an evidence-grounded plan with ordered steps, affected components, tests, risks, assumptions, and non-goals. Stop after presenting the plan.".to_string(),
-            description: Some("Investigate and propose a plan before implementation".to_string()),
-            allowed_tools: vec![],
-            has_bash_commands: false,
-            has_file_references: false,
-            accepts_arguments: false,
-        },
+        builtin("add-dir", "Add additional working directories", None),
+        builtin("init", "Initialize project with CLAUDE.md guide", None),
+        builtin("review", "Request code review", None),
+        builtin(
+            "plan",
+            "Investigate and propose a plan before implementation",
+            Some(concat!(
+                "Investigate my request without modifying files or external state. ",
+                "Present an evidence-grounded plan with ordered steps, affected components, ",
+                "tests, risks, assumptions, and non-goals. Stop after presenting the plan."
+            )),
+        ),
     ]
 }
 

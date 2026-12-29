@@ -1,11 +1,11 @@
 use bamboo_agent_core::Session;
-use bamboo_domain::{PlanModeStatus, TaskItem, TaskItemStatus};
+use bamboo_domain::{task_status_label, PlanModeStatus, TaskItem, TaskItemStatus};
 use bamboo_memory::plan_store::{
     PlanCursorArtifact, PlanSection, PlanSectionArtifact, PlanStateArtifact, PlanStore,
 };
 use std::path::Path;
 
-use super::system_sections::strip_existing_prompt_block;
+use crate::runtime::context::strip_wrapped_sections;
 
 const PLAN_RUNTIME_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_PLAN_RUNTIME_CONTEXT_START -->";
 const PLAN_RUNTIME_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_PLAN_RUNTIME_CONTEXT_END -->";
@@ -45,15 +45,6 @@ struct PlanInjection {
     anchor_terms: Vec<String>,
     matched_anchor_terms: Vec<String>,
     matched_section_ids: Vec<String>,
-}
-
-fn task_status_label(status: &TaskItemStatus) -> &'static str {
-    match status {
-        TaskItemStatus::Pending => "pending",
-        TaskItemStatus::InProgress => "in_progress",
-        TaskItemStatus::Completed => "completed",
-        TaskItemStatus::Blocked => "blocked",
-    }
 }
 
 fn plan_status_label(status: PlanModeStatus) -> &'static str {
@@ -721,7 +712,7 @@ Current execution anchor from task list:\n{}\n",
 }
 
 pub(super) fn strip_existing_plan_runtime_context(prompt: &str) -> String {
-    strip_existing_prompt_block(
+    strip_wrapped_sections(
         prompt,
         PLAN_RUNTIME_CONTEXT_START_MARKER,
         PLAN_RUNTIME_CONTEXT_END_MARKER,
