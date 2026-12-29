@@ -6,6 +6,8 @@ use crate::runtime::managers::lifecycle::{
 use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessageEnvelope};
 
 const MARKER: &str = "let each owner read their inputs first";
+const BRANCH: &str = "For independent multi-hop checks";
+const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
 struct Checkpoint(RootActorRuntimeWrite);
 
@@ -16,19 +18,30 @@ impl bamboo_domain::RuntimeSessionPersistence for Checkpoint {
     }
     async fn save_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
         assert!(!serde_json::to_string(session).unwrap().contains(MARKER));
+        assert!(!serde_json::to_string(session).unwrap().contains(BRANCH));
         Ok(())
     }
 }
 
 async fn dispatch(case: &str, reserve: u32) -> bool {
+    request(case, reserve, 1, "Assess the proposal.", MARKER).await
+}
+
+async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: &str) -> bool {
     let mut root = Session::new("ownership", "test-model");
     root.set_root_orchestration_prompt_enabled(case != "off");
     let mut config = test_config("system");
-    let input = SessionMessageEnvelope::user_input(&root.id, "Assess the proposal.");
+    for i in 1..generation {
+        let previous = SessionMessageEnvelope::user_input(&root.id, ENTRIES);
+        root.add_message(previous.to_provider_message().unwrap());
+        root.session_inbox_admission_mut().record(previous.id, i);
+        root.add_message(Message::assistant("Complete", None));
+    }
+    let input = SessionMessageEnvelope::user_input(&root.id, text);
     root.add_message(input.to_provider_message().unwrap());
     if case != "unadmitted" {
         root.session_inbox_admission_mut()
-            .record(input.id.clone(), 1);
+            .record(input.id.clone(), generation);
     }
     let mut tools = vec![
         provider_visible_schema(
@@ -52,7 +65,22 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
         "mismatch" => root.messages[0].content.push('!'),
         "prior" => root.messages.insert(0, Message::user("earlier input")),
         "next" => root.add_message(Message::assistant("advance", None)),
-        "pending" => root.session_inbox_admission_mut().observe(2),
+        "pending" => root.session_inbox_admission_mut().observe(generation + 1),
+        "reuse" => config.prior_team.push(
+            crate::session_app::child_completion_coordinator::team_continuity::TeamMember {
+                target: "prior/1".into(),
+                role: "explorer",
+            },
+        ),
+        "late_delivery" => {
+            let old = SessionMessageEnvelope::user_input(&root.id, "Late");
+            root.session_inbox_admission_mut()
+                .record(old.id, generation - 1);
+        }
+        "unfinished" => {
+            let n = root.messages.len();
+            root.messages[n - 2] = Message::user("Still processing");
+        }
         "superseded" => {
             *root.session_inbox_admission_mut() = Default::default();
             root.session_inbox_admission_mut()
@@ -184,30 +212,75 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
     assert_eq!(root.model_context_state, expected.model_context_state);
     assert_eq!(root.messages, expected.messages);
     let wire = llm.requested_messages.lock().unwrap();
-    let mut notes = wire.iter().filter(|row| row.content.contains(MARKER));
+    let mut notes = wire.iter().filter(|row| row.content.contains(marker));
     if let Some(note) = notes.next() {
         assert!(notes.next().is_none());
-        assert!(note.content.contains("saves time or context"));
-        assert!(note.content.contains("If authorized"));
-        assert!(note.content.contains("discovery and verification"));
+        if marker == MARKER {
+            assert!(note.content.contains("saves time or context"));
+            assert!(note.content.contains("If authorized"));
+            assert!(note.content.contains("discovery and verification"));
+        } else {
+            assert!(note.content.contains("SubAgent"));
+            assert!(note.content.contains("authorized"));
+            assert!(note.content.contains("quick"));
+            assert!(!note.content.contains("/vault/"));
+            assert!(!wire.iter().any(|row| row.content.contains(MARKER)));
+        }
         let original = wire
             .iter()
             .position(|row| row.id == input.id.as_str())
             .unwrap();
         assert!(wire[original + 1..]
             .iter()
-            .any(|row| row.role == Role::User && row.content.contains(MARKER)));
+            .any(|row| row.role == Role::User && row.content.contains(marker)));
         let body = llm.requested_responses_body.lock().unwrap();
         assert_eq!(
             body.as_ref().unwrap()["input"]
                 .to_string()
-                .matches(MARKER)
+                .matches(marker)
                 .count(),
             1
         );
         true
     } else {
         false
+    }
+}
+
+#[tokio::test]
+async fn separate_entries_trigger_one_current_turn_decision_without_using_prior_text() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    for generation in [1, 2, 6] {
+        assert!(request("initial", 4096, generation, ENTRIES, BRANCH).await);
+        assert!(!request("initial", 0, generation, ENTRIES, BRANCH).await);
+    }
+    assert!(request("reuse", 4096, 2, ENTRIES, BRANCH).await);
+    for case in [
+        "pending",
+        "late_delivery",
+        "unfinished",
+        "member",
+        "next",
+        "target_required",
+        "wait_only",
+        "task",
+        "no_read",
+        "off",
+        "ultra",
+        "no_capacity",
+        "unscoped",
+        "unadmitted",
+    ] {
+        assert!(!request(case, 4096, 2, ENTRIES, BRANCH).await, "{case}");
+    }
+    for text in [
+        "Same input again",
+        "/a/file.rs\n/a/file.rs",
+        "/a/file.rs /a/info.toml\n/b/file.rs /b/info.toml",
+        "https://a.org/file.rs\nhttps://b.org/file.rs",
+    ] {
+        assert!(!request("initial", 4096, 2, text, BRANCH).await, "{text}");
+        assert!(!request("initial", 4096, 2, text, MARKER).await, "{text}");
     }
 }
 
