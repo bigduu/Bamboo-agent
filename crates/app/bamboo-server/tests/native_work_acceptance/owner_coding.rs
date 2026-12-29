@@ -209,7 +209,10 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
     let handoff = format!(
         "Verified fixture.txt using grep. Commit {head}. https://forge.invalid/fixture/pull/1"
     );
-    request.reply.send(LLMChunk::Token(handoff)).unwrap();
+    request
+        .reply
+        .send(LLMChunk::Token(handoff.clone()))
+        .unwrap();
     tokio::time::timeout(WAIT, async {
         loop {
             let board = service.published().unwrap().1;
@@ -217,9 +220,13 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
             if card.state == WorkState::Submitted && card.active_assignment.is_none() {
                 assert!(card.accepted_submission.is_none());
                 assert_eq!(board.assignments.len(), 1);
-                assert!(serde_json::to_string(&board.submissions)
-                    .unwrap()
-                    .contains(&head));
+                let submission = &board.submissions[card.current_submission.as_ref().unwrap()];
+                let artifact = &submission.artifacts[0];
+                assert_eq!(artifact.sha256, content_hash(handoff.as_bytes()));
+                assert_eq!(
+                    service.read_artifact(&owner, artifact, 4096).unwrap(),
+                    handoff.as_bytes()
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
