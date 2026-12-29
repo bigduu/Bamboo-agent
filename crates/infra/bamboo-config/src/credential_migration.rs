@@ -17194,16 +17194,16 @@ mod tests {
         assert_eq!(callbacks, 0);
     }
 
-    #[test]
-    fn abort_marker_failure_is_still_a_typed_noncommit_outcome() {
-        let _key = crate::encryption::set_test_encryption_key([0xbe; 32]);
+    fn check_single_marker_abort(node_id: &str, fault: ClusterExactCommitTestFault) {
+        let journal_failed =
+            fault == ClusterExactCommitTestFault::AbortJournalMarkerAndCleanupRecoveryFailure;
         let dir = tempfile::tempdir().unwrap();
         crate::migrate_config_facade_layout(dir.path()).unwrap();
         let providers_path = dir.path().join(PROVIDERS_FILE);
         let providers_before = std::fs::read(&providers_path).unwrap();
         let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
         candidate.cluster_fabric.nodes.push(cluster_test_node(
-            "marker-failure-node",
+            node_id,
             crate::SshAuth::Password {
                 password: String::new(),
                 password_encrypted: None,
@@ -17211,7 +17211,7 @@ mod tests {
         ));
         let abort_secret = Uuid::new_v4().to_string();
         let intents = BTreeMap::from([(
-            "marker-failure-node".to_string(),
+            node_id.to_string(),
             password_intents(crate::ClusterCredentialAction::Replace(
                 abort_secret.clone(),
             )),
@@ -17226,10 +17226,7 @@ mod tests {
                             _: ConfigStoreResult<()>| {
             callbacks += 1;
         };
-        set_cluster_exact_commit_test_fault(
-            dir.path().to_path_buf(),
-            ClusterExactCommitTestFault::AbortMarkerRecoveryFailure,
-        );
+        set_cluster_exact_commit_test_fault(dir.path().to_path_buf(), fault);
 
         let error = persist_cluster_fabric_credential_transaction_inner(
             dir.path(),
@@ -17240,9 +17237,11 @@ mod tests {
             Some(MigrationFault::AfterExactClusterConsumerConflict),
         )
         .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("persistent cluster abort marker failure"));
+        assert!(error.to_string().contains(if journal_failed {
+            "persistent cluster abort cleanup failure"
+        } else {
+            "persistent cluster abort marker failure"
+        }));
         assert_eq!(
             callbacks, 0,
             "an in-memory abort outcome must bypass committed reporting"
@@ -17259,19 +17258,17 @@ mod tests {
         let manifest_path = dir.path().join(MANIFEST_FILE);
         let manifest: MigrationManifest =
             serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(
-            manifest.state,
-            MigrationState::Pending,
-            "the injected marker failure must exercise the typed fallback"
-        );
         let journal_path = dir.path().join(JOURNAL_FILE);
         let journal: MigrationManifest =
             serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-        assert_eq!(
-            journal.state,
-            MigrationState::Aborting,
-            "the immutable journal must retain durable non-commit intent"
-        );
+        // Whichever marker could be persisted must carry the rollback decision.
+        let expected = if journal_failed {
+            (MigrationState::Aborting, MigrationState::Pending)
+        } else {
+            (MigrationState::Pending, MigrationState::Aborting)
+        };
+        assert_eq!(manifest.state, expected.0);
+        assert_eq!(journal.state, expected.1);
         let stage_dir = dir.path().join(&journal.stage_dir);
         let backup_dir = dir
             .path()
@@ -17284,9 +17281,8 @@ mod tests {
             "the conflict must still be present before restart"
         );
 
-        // Simulate a restart after the external conflict has disappeared. The
-        // Pending main manifest alone would now be installable, so recovery
-        // must honor the durable Aborting journal instead.
+        // Keep the injected journal failure active through recovery: the
+        // main marker must work even when the journal still cannot be changed.
         std::fs::write(&providers_path, &providers_before).unwrap();
         assert!(matches!(
             load_live_cluster_transaction_manifest(dir.path(), &manifest).unwrap(),
@@ -17294,11 +17290,16 @@ mod tests {
         ));
         assert!(crate::ensure_provider_mcp_migration_ready(dir.path()).is_err());
 
-        clear_cluster_exact_commit_test_fault(dir.path());
+        if !journal_failed {
+            clear_cluster_exact_commit_test_fault(dir.path());
+        }
         assert!(
             !recover_pending_config_transaction(dir.path()).unwrap(),
             "restart recovery must roll back rather than report a committed candidate"
         );
+        if journal_failed {
+            clear_cluster_exact_commit_test_fault(dir.path());
+        }
         assert!(
             !recover_pending_config_transaction(dir.path()).unwrap(),
             "completed abort recovery must be idempotent"
@@ -17315,13 +17316,13 @@ mod tests {
             std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap(),
             credentials_before
         );
-        let password_ref = crate::cluster_password_credential_ref("marker-failure-node").unwrap();
+        let password_ref = crate::cluster_password_credential_ref(node_id).unwrap();
         assert!(CredentialStore::open(dir.path())
             .resolve(&password_ref)
             .unwrap()
             .is_none());
         let (fresh, _) = active_facade_config_and_cluster_revision(dir.path());
-        assert!(fresh.cluster_fabric.node("marker-failure-node").is_none());
+        assert!(fresh.cluster_fabric.node(node_id).is_none());
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_file() {
@@ -17334,154 +17335,34 @@ mod tests {
             }
         }
         assert_eq!(callbacks, 0);
+    }
+
+    #[test]
+    fn abort_marker_failure_is_still_a_typed_noncommit_outcome() {
+        let _key = crate::encryption::set_test_encryption_key([0xbe; 32]);
+        check_single_marker_abort(
+            "marker-failure-node",
+            ClusterExactCommitTestFault::AbortMarkerRecoveryFailure,
+        );
     }
 
     #[test]
     fn abort_journal_marker_failure_falls_back_to_main_abort_across_restart() {
         let _key = crate::encryption::set_test_encryption_key([0xc5; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        crate::migrate_config_facade_layout(dir.path()).unwrap();
-        let providers_path = dir.path().join(PROVIDERS_FILE);
-        let providers_before = std::fs::read(&providers_path).unwrap();
-        let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
-        candidate.cluster_fabric.nodes.push(cluster_test_node(
+        check_single_marker_abort(
             "journal-marker-failure-node",
-            crate::SshAuth::Password {
-                password: String::new(),
-                password_encrypted: None,
-            },
-        ));
-        let abort_secret = Uuid::new_v4().to_string();
-        let intents = BTreeMap::from([(
-            "journal-marker-failure-node".to_string(),
-            password_intents(crate::ClusterCredentialAction::Replace(
-                abort_secret.clone(),
-            )),
-        )]);
-        let cluster_before = std::fs::read(dir.path().join(CLUSTER_FABRIC_FILE)).unwrap();
-        let credentials_before = std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap();
-        let mut callbacks = 0;
-        let mut callback = |_: u64,
-                            _: bool,
-                            _: &crate::ClusterFabricConfig,
-                            _: ConfigStoreResult<ExactClusterRuntimeSnapshot>,
-                            _: ConfigStoreResult<()>| {
-            callbacks += 1;
-        };
-        set_cluster_exact_commit_test_fault(
-            dir.path().to_path_buf(),
             ClusterExactCommitTestFault::AbortJournalMarkerAndCleanupRecoveryFailure,
         );
-
-        let error = persist_cluster_fabric_credential_transaction_inner(
-            dir.path(),
-            &mut candidate,
-            &intents,
-            revision,
-            Some(&mut callback),
-            Some(MigrationFault::AfterExactClusterConsumerConflict),
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("persistent cluster abort cleanup failure"));
-        assert_eq!(callbacks, 0);
-        assert_eq!(
-            std::fs::read(dir.path().join(CLUSTER_FABRIC_FILE)).unwrap(),
-            cluster_before
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap(),
-            credentials_before
-        );
-
-        let manifest_path = dir.path().join(MANIFEST_FILE);
-        let manifest: MigrationManifest =
-            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(
-            manifest.state,
-            MigrationState::Aborting,
-            "the main manifest must be the redundant durable abort marker"
-        );
-        let journal_path = dir.path().join(JOURNAL_FILE);
-        let journal: MigrationManifest =
-            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-        assert_eq!(
-            journal.state,
-            MigrationState::Pending,
-            "journal marker failure must preserve the original rollback journal"
-        );
-        let stage_dir = dir.path().join(&journal.stage_dir);
-        let backup_dir = dir
-            .path()
-            .join(format!("{BACKUP_PREFIX}{}", journal.transaction_id));
-        assert!(stage_dir.exists());
-        assert!(backup_dir.exists());
-        assert_ne!(std::fs::read(&providers_path).unwrap(), providers_before);
-
-        // The original conflict disappears before restart. Keep the injected
-        // journal failure active: recovery can succeed only if the durable main
-        // Aborting marker skips any attempt to mutate the Pending journal.
-        std::fs::write(&providers_path, &providers_before).unwrap();
-        assert!(matches!(
-            load_live_cluster_transaction_manifest(dir.path(), &manifest).unwrap(),
-            LiveClusterTransaction::Aborting
-        ));
-        assert!(crate::ensure_provider_mcp_migration_ready(dir.path()).is_err());
-        assert!(
-            !recover_pending_config_transaction(dir.path()).unwrap(),
-            "restart recovery must roll back from the main abort marker"
-        );
-        clear_cluster_exact_commit_test_fault(dir.path());
-        assert!(!recover_pending_config_transaction(dir.path()).unwrap());
-
-        assert!(!manifest_path.exists());
-        assert!(!journal_path.exists());
-        assert!(!stage_dir.exists());
-        assert!(!backup_dir.exists());
-        assert_eq!(
-            std::fs::read(dir.path().join(CLUSTER_FABRIC_FILE)).unwrap(),
-            cluster_before
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap(),
-            credentials_before
-        );
-        let password_ref =
-            crate::cluster_password_credential_ref("journal-marker-failure-node").unwrap();
-        assert!(CredentialStore::open(dir.path())
-            .resolve(&password_ref)
-            .unwrap()
-            .is_none());
-        let (fresh, _) = active_facade_config_and_cluster_revision(dir.path());
-        assert!(fresh
-            .cluster_fabric
-            .node("journal-marker-failure-node")
-            .is_none());
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                assert!(
-                    !String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap())
-                        .contains(&abort_secret),
-                    "aborted cluster plaintext remained in {}",
-                    entry.path().display()
-                );
-            }
-        }
-        assert_eq!(callbacks, 0);
     }
 
-    #[test]
-    fn abort_double_marker_failure_recovers_durable_abort_after_restart() {
-        let _key = crate::encryption::set_test_encryption_key([0xc6; 32]);
+    fn check_double_marker_abort(node_id: &str, fault: ClusterExactCommitTestFault) {
         let dir = tempfile::tempdir().unwrap();
         crate::migrate_config_facade_layout(dir.path()).unwrap();
         let providers_path = dir.path().join(PROVIDERS_FILE);
         let providers_before = std::fs::read(&providers_path).unwrap();
         let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
         candidate.cluster_fabric.nodes.push(cluster_test_node(
-            "double-marker-failure-node",
+            node_id,
             crate::SshAuth::Password {
                 password: String::new(),
                 password_encrypted: None,
@@ -17489,7 +17370,7 @@ mod tests {
         ));
         let abort_secret = Uuid::new_v4().to_string();
         let intents = BTreeMap::from([(
-            "double-marker-failure-node".to_string(),
+            node_id.to_string(),
             password_intents(crate::ClusterCredentialAction::Replace(
                 abort_secret.clone(),
             )),
@@ -17504,10 +17385,7 @@ mod tests {
                             _: ConfigStoreResult<()>| {
             callbacks += 1;
         };
-        set_cluster_exact_commit_test_fault(
-            dir.path().to_path_buf(),
-            ClusterExactCommitTestFault::AbortBothMarkersRecoveryFailure,
-        );
+        set_cluster_exact_commit_test_fault(dir.path().to_path_buf(), fault);
 
         let error = persist_cluster_fabric_credential_transaction_inner(
             dir.path(),
@@ -17573,17 +17451,13 @@ mod tests {
             std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap(),
             credentials_before
         );
-        let password_ref =
-            crate::cluster_password_credential_ref("double-marker-failure-node").unwrap();
+        let password_ref = crate::cluster_password_credential_ref(node_id).unwrap();
         assert!(CredentialStore::open(dir.path())
             .resolve(&password_ref)
             .unwrap()
             .is_none());
         let (fresh, _) = active_facade_config_and_cluster_revision(dir.path());
-        assert!(fresh
-            .cluster_fabric
-            .node("double-marker-failure-node")
-            .is_none());
+        assert!(fresh.cluster_fabric.node(node_id).is_none());
         for entry in std::fs::read_dir(dir.path()).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_file() {
@@ -17596,6 +17470,15 @@ mod tests {
             }
         }
         assert_eq!(callbacks, 0);
+    }
+
+    #[test]
+    fn abort_double_marker_failure_recovers_durable_abort_after_restart() {
+        let _key = crate::encryption::set_test_encryption_key([0xc6; 32]);
+        check_double_marker_abort(
+            "double-marker-failure-node",
+            ClusterExactCommitTestFault::AbortBothMarkersRecoveryFailure,
+        );
     }
 
     #[test]
@@ -17739,128 +17622,10 @@ mod tests {
     #[test]
     fn post_manifest_recovery_double_marker_failure_never_publishes_and_restarts_as_abort() {
         let _key = crate::encryption::set_test_encryption_key([0xc8; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        crate::migrate_config_facade_layout(dir.path()).unwrap();
-        let providers_path = dir.path().join(PROVIDERS_FILE);
-        let providers_before = std::fs::read(&providers_path).unwrap();
-        let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
-        candidate.cluster_fabric.nodes.push(cluster_test_node(
+        check_double_marker_abort(
             "post-manifest-abort-node",
-            crate::SshAuth::Password {
-                password: String::new(),
-                password_encrypted: None,
-            },
-        ));
-        let abort_secret = Uuid::new_v4().to_string();
-        let intents = BTreeMap::from([(
-            "post-manifest-abort-node".to_string(),
-            password_intents(crate::ClusterCredentialAction::Replace(
-                abort_secret.clone(),
-            )),
-        )]);
-        let cluster_before = std::fs::read(dir.path().join(CLUSTER_FABRIC_FILE)).unwrap();
-        let credentials_before = std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap();
-        let mut callbacks = 0;
-        let mut callback = |_: u64,
-                            _: bool,
-                            _: &crate::ClusterFabricConfig,
-                            _: ConfigStoreResult<ExactClusterRuntimeSnapshot>,
-                            _: ConfigStoreResult<()>| {
-            callbacks += 1;
-        };
-        set_cluster_exact_commit_test_fault(
-            dir.path().to_path_buf(),
             ClusterExactCommitTestFault::AfterManifestAbortBothMarkersRecoveryFailure,
         );
-
-        let error = persist_cluster_fabric_credential_transaction_inner(
-            dir.path(),
-            &mut candidate,
-            &intents,
-            revision,
-            Some(&mut callback),
-            Some(MigrationFault::AfterExactClusterConsumerConflict),
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("persistent cluster abort marker failure"));
-        assert_eq!(
-            callbacks, 0,
-            "fallback recovery must propagate abort outcome instead of reporting a commit"
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(CLUSTER_FABRIC_FILE)).unwrap(),
-            cluster_before
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap(),
-            credentials_before
-        );
-
-        let manifest_path = dir.path().join(MANIFEST_FILE);
-        let manifest: MigrationManifest =
-            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        let journal_path = dir.path().join(JOURNAL_FILE);
-        let journal: MigrationManifest =
-            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-        let abort_path = dir.path().join(CLUSTER_ABORT_FILE);
-        let abort_record: ClusterAbortRecord =
-            serde_json::from_slice(&std::fs::read(&abort_path).unwrap()).unwrap();
-        assert_eq!(manifest.state, MigrationState::Pending);
-        assert_eq!(journal.state, MigrationState::Pending);
-        validate_matching_cluster_abort_record(&manifest, &abort_record).unwrap();
-        assert_eq!(
-            abort_record.rollback_journal_sha256,
-            cluster_rollback_journal_sha256(&journal).unwrap()
-        );
-        assert!(matches!(
-            load_live_cluster_transaction_manifest(dir.path(), &manifest).unwrap(),
-            LiveClusterTransaction::Aborting
-        ));
-        assert!(crate::ensure_provider_mcp_migration_ready(dir.path()).is_err());
-
-        std::fs::write(&providers_path, &providers_before).unwrap();
-        clear_cluster_exact_commit_test_fault(dir.path());
-        assert!(
-            !recover_pending_config_transaction(dir.path()).unwrap(),
-            "restart must roll back a durably classified post-manifest abort"
-        );
-        assert!(!recover_pending_config_transaction(dir.path()).unwrap());
-        assert!(!manifest_path.exists());
-        assert!(!journal_path.exists());
-        assert!(!abort_path.exists());
-        assert_eq!(
-            std::fs::read(dir.path().join(CLUSTER_FABRIC_FILE)).unwrap(),
-            cluster_before
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(CREDENTIALS_FILE)).unwrap(),
-            credentials_before
-        );
-        let password_ref =
-            crate::cluster_password_credential_ref("post-manifest-abort-node").unwrap();
-        assert!(CredentialStore::open(dir.path())
-            .resolve(&password_ref)
-            .unwrap()
-            .is_none());
-        let (fresh, _) = active_facade_config_and_cluster_revision(dir.path());
-        assert!(fresh
-            .cluster_fabric
-            .node("post-manifest-abort-node")
-            .is_none());
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                assert!(
-                    !String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap())
-                        .contains(&abort_secret),
-                    "aborted cluster plaintext remained in {}",
-                    entry.path().display()
-                );
-            }
-        }
-        assert_eq!(callbacks, 0);
     }
 
     #[test]
@@ -18068,6 +17833,33 @@ mod tests {
         assert_eq!(fresh.cluster_fabric, callback_candidate);
     }
 
+    fn commit_external_cluster_password(path: &Path, node_id: &str, password: &str) {
+        let external_facade = crate::ConfigFacade::open(path).unwrap();
+        let mut external = external_facade.effective_config();
+        external.cluster_fabric.nodes.push(cluster_test_node(
+            node_id,
+            crate::SshAuth::Password {
+                password: String::new(),
+                password_encrypted: None,
+            },
+        ));
+        assert_eq!(
+            persist_cluster_fabric_credential_transaction_at_revision(
+                path,
+                &mut external,
+                &BTreeMap::from([(
+                    node_id.to_string(),
+                    password_intents(crate::ClusterCredentialAction::Replace(
+                        password.to_string(),
+                    )),
+                )]),
+                0,
+            )
+            .unwrap(),
+            1
+        );
+    }
+
     #[test]
     fn adopted_cluster_semantic_noop_catches_up_exact_credential_generation() {
         let _key = crate::encryption::set_test_encryption_key([0x7e; 32]);
@@ -18080,30 +17872,7 @@ mod tests {
         );
         assert_eq!(process_facade.registry().credentials.snapshot().revision, 0);
 
-        let external_facade = crate::ConfigFacade::open(dir.path()).unwrap();
-        let mut external = external_facade.effective_config();
-        external.cluster_fabric.nodes.push(cluster_test_node(
-            "credential-node",
-            crate::SshAuth::Password {
-                password: String::new(),
-                password_encrypted: None,
-            },
-        ));
-        assert_eq!(
-            persist_cluster_fabric_credential_transaction_at_revision(
-                dir.path(),
-                &mut external,
-                &BTreeMap::from([(
-                    "credential-node".to_string(),
-                    password_intents(crate::ClusterCredentialAction::Replace(
-                        "captured-password".to_string(),
-                    )),
-                )]),
-                0,
-            )
-            .unwrap(),
-            1
-        );
+        commit_external_cluster_password(dir.path(), "credential-node", "captured-password");
 
         let fresh = crate::ConfigFacade::open(dir.path()).unwrap();
         let mut retry = fresh.effective_config();
@@ -18155,30 +17924,7 @@ mod tests {
         crate::migrate_config_facade_layout(dir.path()).unwrap();
         let process_facade = crate::ConfigFacade::open(dir.path()).unwrap();
 
-        let external_facade = crate::ConfigFacade::open(dir.path()).unwrap();
-        let mut external = external_facade.effective_config();
-        external.cluster_fabric.nodes.push(cluster_test_node(
-            "reset-credential-node",
-            crate::SshAuth::Password {
-                password: String::new(),
-                password_encrypted: None,
-            },
-        ));
-        assert_eq!(
-            persist_cluster_fabric_credential_transaction_at_revision(
-                dir.path(),
-                &mut external,
-                &BTreeMap::from([(
-                    "reset-credential-node".to_string(),
-                    password_intents(crate::ClusterCredentialAction::Replace(
-                        "reset-password".to_string(),
-                    )),
-                )]),
-                0,
-            )
-            .unwrap(),
-            1
-        );
+        commit_external_cluster_password(dir.path(), "reset-credential-node", "reset-password");
 
         let reset_facade = crate::ConfigFacade::open(dir.path()).unwrap();
         let mut reset = reset_facade.effective_config();
@@ -18222,15 +17968,13 @@ mod tests {
         assert!(commit.runtime.unwrap().cluster_fabric.nodes.is_empty());
     }
 
-    #[test]
-    fn cluster_transaction_rebases_unrelated_pre_manifest_credential_winner() {
-        let _key = crate::encryption::set_test_encryption_key([0xb6; 32]);
+    fn check_cluster_rebase(node_id: &str, fault: MigrationFault) {
         let dir = tempfile::tempdir().unwrap();
         crate::migrate_config_facade_layout(dir.path()).unwrap();
         let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
         candidate.cluster_fabric.nodes.push(crate::Node {
-            id: "pre-manifest-local".to_string(),
-            label: "pre-manifest-local".to_string(),
+            id: node_id.to_string(),
+            label: node_id.to_string(),
             placement: crate::NodePlacement::Local,
             trust_level: crate::TrustLevel::Trusted,
             deploy: crate::DeployProfile::default(),
@@ -18238,7 +17982,7 @@ mod tests {
             enabled: true,
         });
         let intents = BTreeMap::from([(
-            "pre-manifest-local".to_string(),
+            node_id.to_string(),
             crate::ClusterNodeCredentialIntents::clear_all(),
         )]);
 
@@ -18248,7 +17992,7 @@ mod tests {
             &intents,
             revision,
             None,
-            Some(MigrationFault::BeforeExactCommitUnrelatedCredentialRace),
+            Some(fault),
         )
         .unwrap();
         assert_eq!(committed, 1);
@@ -18263,51 +18007,25 @@ mod tests {
         );
         let (fresh, revision) = active_facade_config_and_cluster_revision(dir.path());
         assert_eq!(revision, 1);
-        assert!(fresh.cluster_fabric.node("pre-manifest-local").is_some());
+        assert!(fresh.cluster_fabric.node(node_id).is_some());
+    }
+
+    #[test]
+    fn cluster_transaction_rebases_unrelated_pre_manifest_credential_winner() {
+        let _key = crate::encryption::set_test_encryption_key([0xb6; 32]);
+        check_cluster_rebase(
+            "pre-manifest-local",
+            MigrationFault::BeforeExactCommitUnrelatedCredentialRace,
+        );
     }
 
     #[test]
     fn cluster_transaction_rebases_unrelated_pre_staging_credential_winner() {
         let _key = crate::encryption::set_test_encryption_key([0xb7; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        crate::migrate_config_facade_layout(dir.path()).unwrap();
-        let (mut candidate, revision) = active_facade_config_and_cluster_revision(dir.path());
-        candidate.cluster_fabric.nodes.push(crate::Node {
-            id: "pre-staging-local".to_string(),
-            label: "pre-staging-local".to_string(),
-            placement: crate::NodePlacement::Local,
-            trust_level: crate::TrustLevel::Trusted,
-            deploy: crate::DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
-        let intents = BTreeMap::from([(
-            "pre-staging-local".to_string(),
-            crate::ClusterNodeCredentialIntents::clear_all(),
-        )]);
-
-        let committed = persist_cluster_fabric_credential_transaction_inner(
-            dir.path(),
-            &mut candidate,
-            &intents,
-            revision,
-            None,
-            Some(MigrationFault::BeforeExactStagingUnrelatedCredentialRace),
-        )
-        .unwrap();
-        assert_eq!(committed, 1);
-        let unrelated = credential_ref("provider", "anthropic", "api_key").unwrap();
-        assert_eq!(
-            CredentialStore::open(dir.path())
-                .resolve(&unrelated)
-                .unwrap()
-                .unwrap()
-                .expose(),
-            "concurrent-pre-staging-winner"
+        check_cluster_rebase(
+            "pre-staging-local",
+            MigrationFault::BeforeExactStagingUnrelatedCredentialRace,
         );
-        let (fresh, revision) = active_facade_config_and_cluster_revision(dir.path());
-        assert_eq!(revision, 1);
-        assert!(fresh.cluster_fabric.node("pre-staging-local").is_some());
     }
 
     #[test]
