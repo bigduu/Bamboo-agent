@@ -62,6 +62,8 @@ pub enum MetadataError {
     InvalidCategory(#[from] InvalidSessionCategory),
     #[error("Only Root Sessions have a manual category")]
     CategoryRequiresRoot,
+    #[error("Pin unchanged because active Workflow state is unreadable")]
+    UnreadablePinWorkflow,
     /// The caller's `If-Match` precondition (expected `metadata_version`) did
     /// not match the current persisted version — a concurrent write won.
     #[error("version conflict: expected {expected}, current {current}")]
@@ -81,6 +83,21 @@ fn ensure_if_match(session: &Session, if_match: Option<u64>) -> Result<(), Metad
         }
     }
     Ok(())
+}
+
+/// The HTTP detail reader and pin writer must agree on whether the retained
+/// Workflow is readable. Incompatible executions keep their payload opaque.
+pub fn active_workflow_for_detail(
+    session: &Session,
+) -> Result<Option<bamboo_skills::ActiveWorkflow>, serde_json::Error> {
+    if !session.execution_compatibility().execution_allowed {
+        return Ok(None);
+    }
+    session
+        .metadata
+        .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+        .map(|raw| serde_json::from_str(raw))
+        .transpose()
 }
 
 async fn validate_presentation_metadata(
@@ -300,8 +317,15 @@ impl SessionMetadataService {
 
         let mut session = load_latest(state, session_id).await?;
         ensure_if_match(&session, if_match)?;
+        // Reject before reserving or committing an edit that detail cannot acknowledge.
+        active_workflow_for_detail(&session).map_err(|_| MetadataError::UnreadablePinWorkflow)?;
         if session.pinned == pinned {
-            validate_presentation_metadata(state, &session).await?;
+            state
+                .persistence()
+                .storage()
+                .confirm_unchanged_pin(&session)
+                .await
+                .map_err(|error| MetadataError::Storage(format!("confirm session pin: {error}")))?;
             return Ok(None);
         }
 
