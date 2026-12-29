@@ -214,13 +214,11 @@ fn instance_credential_configured(
 
 fn validate_instance_id(id: &str) -> Result<(), AppError> {
     if id.trim().is_empty() {
-        return Err(AppError::BadRequest(
-            "instance_id must not be empty".to_string(),
-        ));
+        return Err(AppError::bad_request("instance_id must not be empty"));
     }
     if id.len() > 128 {
-        return Err(AppError::BadRequest(
-            "instance_id must be at most 128 characters".to_string(),
+        return Err(AppError::bad_request(
+            "instance_id must be at most 128 characters",
         ));
     }
     Ok(())
@@ -256,8 +254,8 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
             &mut sanitized,
         );
         if sanitized != original {
-            return Err(AppError::BadRequest(
-                "provider request_overrides contain literal credential material".to_string(),
+            return Err(AppError::bad_request(
+                "provider request_overrides contain literal credential material",
             ));
         }
     }
@@ -286,8 +284,8 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
         && instance.credential_ref.is_none()
         && !bamboo_config::provider_instance_api_key_from_env(instance)
     {
-        return Err(AppError::BadRequest(
-            "api_key is required for enabled providers".to_string(),
+        return Err(AppError::bad_request(
+            "api_key is required for enabled providers",
         ));
     }
 
@@ -299,22 +297,20 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
             .collect(),
     );
     if !bamboo_config::provider_metadata_is_secret_free(&extra) {
-        return Err(AppError::BadRequest(
-            "provider instance config contains credential material outside api_key".to_string(),
+        return Err(AppError::bad_request(
+            "provider instance config contains credential material outside api_key",
         ));
     }
 
     Ok(())
 }
 
-fn config_value_as_object(value: Value) -> Result<Map<String, Value>, AppError> {
-    config_manager::assert_json_object(value)
-}
+use config_manager::assert_json_object as config_value_as_object;
 
 fn reject_magpie_management_override(config: &Map<String, Value>) -> Result<(), AppError> {
     if config.contains_key(super::MAGPIE_MANAGEMENT_KEY) {
-        return Err(AppError::BadRequest(
-            "Magpie management is server-owned; use the local Magpie settings contract".to_owned(),
+        return Err(AppError::bad_request(
+            "Magpie management is server-owned; use the local Magpie settings contract",
         ));
     }
     Ok(())
@@ -328,7 +324,7 @@ fn take_key_action(obj: &mut Map<String, Value>, creating: bool) -> Result<bool,
     obj.remove("credential_ref");
     let change = match (obj.remove("credential_change"), obj.remove("api_key")) {
         (Some(change), None) => serde_json::from_value::<CredentialAction>(change)
-            .map_err(|_| AppError::BadRequest("Invalid provider credential_change".into()))?,
+            .map_err(|_| AppError::bad_request("Invalid provider credential_change"))?,
         (None, None) => return Ok(false),
         (None, Some(Value::Null)) => CredentialAction::Clear,
         (None, Some(Value::String(value))) if value.is_empty() => CredentialAction::Clear,
@@ -339,15 +335,15 @@ fn take_key_action(obj: &mut Map<String, Value>, creating: bool) -> Result<bool,
         }
         (None, Some(Value::String(value))) => CredentialAction::Replace { value },
         _ => {
-            return Err(AppError::BadRequest(
-                "Use only credential_change for the API key".into(),
+            return Err(AppError::bad_request(
+                "Use only credential_change for the API key",
             ))
         }
     };
     change.validate("API key")?;
     let key = match change {
         CredentialAction::Keep if creating => {
-            return Err(AppError::BadRequest("No API key to keep".into()))
+            return Err(AppError::bad_request("No API key to keep"))
         }
         CredentialAction::Keep => return Ok(false),
         CredentialAction::Replace { value } => value,
@@ -384,11 +380,8 @@ fn build_instance_from_create(
 }
 
 fn instance_to_patchable_value(instance: &ProviderInstanceConfig) -> Result<Value, AppError> {
-    let mut value = serde_json::to_value(instance).map_err(|e| {
-        AppError::InternalError(anyhow::anyhow!(
-            "Failed to serialize provider instance for patching: {e}"
-        ))
-    })?;
+    let mut value = serde_json::to_value(instance)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize provider instance for patching: {e}"))?;
 
     let Some(obj) = value.as_object_mut() else {
         return Err(AppError::InternalError(anyhow::anyhow!(
@@ -555,8 +548,8 @@ fn merge_instance_update(
             updated.base_url.as_deref(),
         )
     {
-        return Err(AppError::BadRequest(
-            "Changing provider origin requires a new API key".into(),
+        return Err(AppError::bad_request(
+            "Changing provider origin requires a new API key",
         ));
     }
     validate_instance_config(&updated)?;
@@ -695,11 +688,8 @@ pub async fn create_provider_instance(
             // The opaque UUID is included in the fingerprint but is never stored
             // beside it. The persisted receipt contains no request or credential.
             let digest = provider_create_operation_digest(operation_id);
-            let fingerprint = payload_fingerprint(&payload).map_err(|_| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "Could not fingerprint provider create request"
-                ))
-            })?;
+            let fingerprint = payload_fingerprint(&payload)
+                .map_err(|_| anyhow::anyhow!("Could not fingerprint provider create request"))?;
             Ok::<_, AppError>((digest, fingerprint))
         })
         .transpose()?;
@@ -752,9 +742,7 @@ pub async fn create_provider_instance(
             .instance_create_receipts
             .get(&digest)
             .map(|receipt| receipt.instance_id.as_str())
-            .ok_or_else(|| {
-                AppError::InternalError(anyhow::anyhow!("Missing provider create receipt"))
-            })?,
+            .ok_or_else(|| anyhow::anyhow!("Missing provider create receipt"))?,
         None => &new_id,
     };
     let replay = resolved_id != new_id;
@@ -807,9 +795,7 @@ pub async fn probe_provider_model(
         &app_state.provider_registry,
         &target,
     )
-    .map_err(|_| {
-        AppError::BadRequest("Choose an enabled provider and a saved runtime model".into())
-    })?;
+    .map_err(|_| AppError::bad_request("Choose an enabled provider and a saved runtime model"))?;
     let status = bamboo_engine::resolved_defaults::probe_model(
         selected.provider.as_ref(),
         &selected.target.model,
@@ -901,10 +887,10 @@ pub async fn update_provider_instance(
         .provider_instances
         .get(&instance_id_for_response)
         .ok_or_else(|| {
-            AppError::InternalError(anyhow::anyhow!(
+            anyhow::anyhow!(
                 "Updated provider instance '{}' missing from config snapshot",
                 instance_id_for_response
-            ))
+            )
         })?;
 
     Ok(HttpResponse::Ok().json(instance_to_api(
@@ -982,6 +968,7 @@ pub async fn set_default_provider_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test as http_test, App};
 
     const INSTANCES_URL: &str = "/api/v1/bamboo/settings/provider-instances";
@@ -1048,7 +1035,7 @@ mod tests {
     }
 
     async fn provider_delete_state(home: &std::path::Path) -> web::Data<AppState> {
-        let mut state = AppState::new(home.to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(home.to_path_buf()).await;
         state.stop_config_watcher_for_test();
         web::Data::new(state)
     }
@@ -1214,17 +1201,8 @@ mod tests {
         let token = "synthetic-provider-token";
         let id = create_delete_fixture(&state, token).await;
         let persisted = provider_and_credential_bytes(home.path());
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state)
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let list_request = || {
-            http_test::TestRequest::get()
-                .uri(INSTANCES_URL)
-                .to_request()
-        };
+        let app = crate::test_http::app(state, crate::routes::configure_routes).await;
+        let list_request = || crate::test_http::get(INSTANCES_URL);
 
         {
             let _locked = bamboo_config::encryption::set_test_encryption_key_error(
@@ -1252,20 +1230,15 @@ mod tests {
     async fn litellm_experiment_reports_default_off_and_persists_per_instance_opt_in() {
         let home = tempfile::tempdir().unwrap();
         let state = provider_delete_state(home.path()).await;
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state)
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state, crate::routes::configure_routes).await;
         let create_request = |kind: &str, key: &str| {
-            http_test::TestRequest::post()
-                .uri(INSTANCES_URL)
-                .set_json(serde_json::json!({
+            crate::test_http::post_json(
+                INSTANCES_URL,
+                serde_json::json!({
                     "type": kind,
                     "config": { "api_key": key, "base_url": "http://127.0.0.1:1/v1" }
-                }))
-                .to_request()
+                }),
+            )
         };
         let created: Value =
             http_test::call_and_read_body_json(&app, create_request("anthropic", "fixture-key"))
@@ -1282,11 +1255,7 @@ mod tests {
         let other_id = other["id"].as_str().unwrap().to_owned();
         let gemini_id = gemini["id"].as_str().unwrap().to_owned();
 
-        let list_request = || {
-            http_test::TestRequest::get()
-                .uri(INSTANCES_URL)
-                .to_request()
-        };
+        let list_request = || crate::test_http::get(INSTANCES_URL);
         let before: Value = http_test::call_and_read_body_json(&app, list_request()).await;
         let instances = before["instances"].as_array().unwrap();
         let instance = instances.iter().find(|entry| entry["id"] == id).unwrap();
@@ -1295,10 +1264,10 @@ mod tests {
 
         let updated: Value = http_test::call_and_read_body_json(
             &app,
-            http_test::TestRequest::put()
-                .uri(&format!("{INSTANCES_URL}/{id}"))
-                .set_json(serde_json::json!({ "config": { "litellm_wire_types": true } }))
-                .to_request(),
+            crate::test_http::put_json(
+                &format!("{INSTANCES_URL}/{id}"),
+                serde_json::json!({ "config": { "litellm_wire_types": true } }),
+            ),
         )
         .await;
         assert_eq!(updated["experiments"]["litellm_wire_types"], true);
@@ -1325,24 +1294,17 @@ mod tests {
     async fn retired_copilot_routes_and_provider_creation_are_unavailable() {
         let home = tempfile::tempdir().unwrap();
         let state = provider_delete_state(home.path()).await;
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let before = provider_and_credential_bytes(home.path());
         for provider_type in ["copilot", "bodhi"] {
-            let response = http_test::call_service(
-                &app,
-                http_test::TestRequest::post()
-                    .uri(INSTANCES_URL)
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    INSTANCES_URL,
+                    serde_json::json!({
                         "type": provider_type, "config": {"api_key": "fixture-key"}
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         let response = http_test::call_service(
@@ -1372,44 +1334,25 @@ mod tests {
         )
         .unwrap();
         let state = provider_delete_state(home.path()).await;
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-        let edited = http_test::call_service(
-            &app,
-            http_test::TestRequest::put()
-                .uri(&format!("{INSTANCES_URL}/relay"))
-                .set_json(serde_json::json!({
+        let edited = app.put_json(&format!("{INSTANCES_URL}/relay"), serde_json::json!({
                     "enabled": true,
                     "config": {"api_key": "replacement-fixture-key", "base_url": "http://127.0.0.1:1/v1"}
                 }))
-                .to_request(),
-        )
         .await;
         assert_eq!(edited.status(), StatusCode::OK);
-        let relabeled = http_test::call_service(
-            &app,
-            http_test::TestRequest::put()
-                .uri(&format!("{INSTANCES_URL}/relay"))
-                .set_json(serde_json::json!({"label": "Repaired relay"}))
-                .to_request(),
-        )
-        .await;
+        let relabeled = app
+            .put_json(
+                &format!("{INSTANCES_URL}/relay"),
+                serde_json::json!({"label": "Repaired relay"}),
+            )
+            .await;
         assert_eq!(relabeled.status(), StatusCode::OK);
         assert!(state.provider_registry.get("relay").is_some());
         assert!(state.provider_registry.get_default().is_none());
 
-        let list: Value = http_test::call_and_read_body_json(
-            &app,
-            http_test::TestRequest::get()
-                .uri(INSTANCES_URL)
-                .to_request(),
-        )
-        .await;
+        let list: Value = app.get_json(INSTANCES_URL).await;
         assert_eq!(
             list["retired_provider_aliases"],
             serde_json::json!(["openai"])
@@ -1420,14 +1363,12 @@ mod tests {
         assert!(reloaded.has_retired_provider_default());
         assert!(state.provider_registry.get("relay").is_some());
         assert!(state.provider_registry.get_default().is_none());
-        let selected = http_test::call_service(
-            &app,
-            http_test::TestRequest::post()
-                .uri(&format!("{INSTANCES_URL}/default"))
-                .set_json(serde_json::json!({"default_provider_instance_id": "relay"}))
-                .to_request(),
-        )
-        .await;
+        let selected = app
+            .post_json(
+                &format!("{INSTANCES_URL}/default"),
+                serde_json::json!({"default_provider_instance_id": "relay"}),
+            )
+            .await;
         assert_eq!(selected.status(), StatusCode::OK);
         assert_eq!(state.provider_registry.default_provider_name(), "relay");
     }
@@ -1436,12 +1377,7 @@ mod tests {
     async fn delete_provider_instance_rejects_default_model_references() {
         let home = tempfile::tempdir().unwrap();
         let state = provider_delete_state(home.path()).await;
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let target_id = create_delete_fixture(&state, "synthetic-delete-target-key").await;
         let survivor_id = create_delete_fixture(&state, "synthetic-delete-survivor-key").await;
         let defaults = serde_json::json!({
@@ -1460,14 +1396,9 @@ mod tests {
                 "other": {"provider": survivor_id, "model": "other-fixture"},
             }
         });
-        let saved = http_test::call_service(
-            &app,
-            http_test::TestRequest::post()
-                .uri(CONFIG_URL)
-                .set_json(serde_json::json!({"defaults": defaults}))
-                .to_request(),
-        )
-        .await;
+        let saved = app
+            .post_json(CONFIG_URL, serde_json::json!({"defaults": defaults}))
+            .await;
         assert_eq!(saved.status(), StatusCode::OK);
 
         let before = provider_and_credential_bytes(home.path());
@@ -1544,12 +1475,7 @@ mod tests {
         assert_eq!(revision_after, revision + 1);
         assert!(state.config.read().await.defaults.is_none());
 
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let before = provider_and_credential_bytes(home.path());
         let response = http_test::call_service(
             &app,
@@ -1652,12 +1578,7 @@ mod tests {
                     .unwrap()
             })
         };
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for (id, next_default, credential_ref) in [
             (&spare, Some(&first), &refs[0]),
             (&first, Some(&second), &refs[1]),
@@ -1676,13 +1597,7 @@ mod tests {
                 body,
                 serde_json::json!({"success": true, "deleted": id, "default_provider_instance_id": next_default})
             );
-            let listed: Value = http_test::call_and_read_body_json(
-                &app,
-                http_test::TestRequest::get()
-                    .uri(INSTANCES_URL)
-                    .to_request(),
-            )
-            .await;
+            let listed: Value = app.get_json(INSTANCES_URL).await;
             assert_eq!(
                 listed["default_provider_instance_id"].as_str(),
                 next_default.map(String::as_str)
@@ -2126,14 +2041,7 @@ mod tests {
             }),
         ];
         for payload in attempts {
-            let response = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::post()
-                    .uri("/instances")
-                    .set_json(payload)
-                    .to_request(),
-            )
-            .await;
+            let response = app.post_json("/instances", payload).await;
             assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
         }
         drop(app);
@@ -2170,13 +2078,7 @@ mod tests {
                 .route("/instances", web::get().to(list_provider_instances)),
         )
         .await;
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri("/instances")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/instances").await;
         assert!(response.status().is_success());
         let body = String::from_utf8(actix_web::test::read_body(response).await.to_vec())
             .expect("UTF-8 response");
@@ -2267,13 +2169,7 @@ mod tests {
         )
         .await;
 
-        let canonical = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let canonical = app.get("/provider-settings").await;
         assert!(canonical.status().is_success());
         let canonical: Value = actix_web::test::read_body_json(canonical).await;
         for id in ["corrupt", "missing"] {
@@ -2287,13 +2183,7 @@ mod tests {
             );
         }
 
-        let instances = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri("/instances")
-                .to_request(),
-        )
-        .await;
+        let instances = app.get("/instances").await;
         assert!(instances.status().is_success());
         let instances: Value = actix_web::test::read_body_json(instances).await;
         for instance in instances["instances"].as_array().unwrap() {
@@ -2402,9 +2292,7 @@ mod tests {
     #[tokio::test]
     async fn set_default_ignores_live_core_drift_and_commits_only_providers() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let mut state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let mut state = AppState::for_test(temp_dir.path()).await;
         state.stop_config_watcher_for_test();
         let app_state = web::Data::new(state);
 
@@ -2591,9 +2479,7 @@ mod tests {
     #[tokio::test]
     async fn settings_save_preserves_instance_credential_ref_same_session() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let app_state = web::Data::new(state);
 
         let create_resp = create_provider_instance(
@@ -2642,9 +2528,7 @@ mod tests {
     #[tokio::test]
     async fn settings_save_preserves_instance_credential_ref_after_update_same_session() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let app_state = web::Data::new(state);
 
         create_provider_instance(
@@ -2711,9 +2595,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_updates_ignore_live_core_drift_and_preserve_credentials_after_restart() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let mut state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let mut state = AppState::for_test(temp_dir.path()).await;
         state.stop_config_watcher_for_test();
         let app_state = web::Data::new(state);
 
@@ -2857,9 +2739,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_metadata_updates_serialize_without_lost_fields() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let mut state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let mut state = AppState::for_test(temp_dir.path()).await;
         state.stop_config_watcher_for_test();
         let app_state = web::Data::new(state);
         create_provider_instance(
@@ -2933,7 +2813,7 @@ mod tests {
     async fn instance_edit_uses_disk_before_debounce_and_never_echoes_a_key() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x61; 32]);
         let home = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(home.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(home.path()).await;
         state.stop_config_watcher_for_test();
         let state = web::Data::new(state);
         create_provider_instance(
@@ -2991,9 +2871,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_update_rejects_an_unobserved_external_provider_winner() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let mut state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let mut state = AppState::for_test(temp_dir.path()).await;
         state.stop_config_watcher_for_test();
         let app_state = web::Data::new(state);
         create_provider_instance(
@@ -3073,9 +2951,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_provider_key_replace_and_clear_keep_existing_transaction_semantics() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let mut state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let mut state = AppState::for_test(temp_dir.path()).await;
         state.stop_config_watcher_for_test();
         let app_state = web::Data::new(state);
 

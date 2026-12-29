@@ -40,6 +40,12 @@ impl ToolResult {
             images: Vec::new(),
         }
     }
+
+    /// Attach the caller's display hint without changing the result payload.
+    pub fn with_display_preference(mut self, preference: impl Into<String>) -> Self {
+        self.display_preference = Some(preference.into());
+        self
+    }
 }
 
 /// Schema definition for a tool.
@@ -48,6 +54,24 @@ pub struct ToolSchema {
     #[serde(rename = "type")]
     pub schema_type: String,
     pub function: FunctionSchema,
+}
+
+impl ToolSchema {
+    /// Describe a function with its original JSON parameter schema.
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            schema_type: "function".into(),
+            function: FunctionSchema {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        }
+    }
 }
 
 /// Function metadata for tool schema definition.

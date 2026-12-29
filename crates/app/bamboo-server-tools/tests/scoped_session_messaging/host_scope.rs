@@ -251,14 +251,7 @@ async fn send_only_cross_root_works_for_root_child_and_supervisor_without_inspec
                 session_id: caller.id.clone()
             }));
     }
-    assert!(f
-        .store
-        .load_session(&target.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .messages
-        .is_empty());
+    assert!(f.store.expect_session(&target.id).await.messages.is_empty());
 }
 
 #[tokio::test]
@@ -534,7 +527,7 @@ async fn host_trigger_failure_preserves_receipt_and_acked_retry_does_not_reactiv
         .unwrap();
     assert_eq!(retry.delivery, receipt);
     let claim = f.inbox.claim(&target.id, 1).await.unwrap().remove(0);
-    let mut saved = f.store.load_session(&target.id).await.unwrap().unwrap();
+    let mut saved = f.store.expect_session(&target.id).await;
     saved.add_message(claim.envelope.to_provider_message().unwrap());
     saved
         .session_inbox_admission_mut()

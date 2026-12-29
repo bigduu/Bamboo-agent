@@ -7,11 +7,7 @@ impl TicketApplication {
         principal: Principal,
         command: &SprintCommand,
     ) -> Result<SprintReceipt> {
-        if !self.config.read().await.features.ticket_mutation {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket mutation feature is disabled".into(),
-            ));
-        }
+        self.require_ticket_mutation().await?;
         let (service, authority) = self.authority(principal).await?;
         // Preserve exact committed retries even after Project metadata changes.
         // The canonical service still validates subject, request hash and binding.

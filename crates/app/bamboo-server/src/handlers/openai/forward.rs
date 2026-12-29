@@ -40,8 +40,8 @@ pub(super) struct ForwardedRequest {
 pub(super) fn parse_model(model: &str) -> Result<(Option<String>, String), AppError> {
     let model = model.trim();
     if model.is_empty() || model == "default" {
-        return Err(AppError::BadRequest(
-            "model is required (do not use 'default')".to_string(),
+        return Err(AppError::bad_request(
+            "model is required (do not use 'default')",
         ));
     }
     Ok(match model.split_once('/') {

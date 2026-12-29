@@ -1377,8 +1377,8 @@ mod tests {
     };
     use async_trait::async_trait;
     use bamboo_agent_core::tools::{
-        FunctionCall, Tool, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor,
-        ToolOutcome, ToolResult,
+        Tool, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome,
+        ToolResult,
     };
     use bamboo_agent_core::{Message, ToolSchema};
     use bamboo_llm::{Config, LLMProvider, LLMStream};
@@ -1395,18 +1395,8 @@ mod tests {
         tool_call_id: &'a str,
     ) -> ToolExecutionContext<'a> {
         ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some(session_id),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(tool_call_id)
         }
     }
 
@@ -1596,15 +1586,11 @@ mod tests {
             .write_session_topic("sdk-binding", "state", "caller store")
             .await
             .unwrap();
-        let call = ToolCall {
-            id: "sdk-memory".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "memory".into(),
-                arguments: serde_json::json!({"action":"session_read", "topic":"state"})
-                    .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "sdk-memory",
+            "memory",
+            serde_json::json!({"action":"session_read", "topic":"state"}).to_string(),
+        );
         for selection in ["default", "explicit", "custom", "empty"] {
             let builder = AgentBuilder::new()
                 .provider(Arc::new(NeverCalledProvider))
@@ -1782,18 +1768,11 @@ mod tests {
         session.add_message(Message::user("tool discovery"));
         agent.storage().save_session(&session).await.unwrap();
         for action in ["list_targets", "send", "reply"] {
-            let call = ToolCall {
-                id: format!("sdk-peer-{action}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "session_message".into(),
-                    arguments: match action {
+            let call = ToolCall::function(format!("sdk-peer-{action}"), "session_message", match action {
                         "send" => serde_json::json!({"action": action, "target_session_id": "unknown", "operation_id": "blocked-send", "message": "blocked"}),
                         "reply" => serde_json::json!({"action": action, "reply_to": "unknown", "operation_id": "blocked-reply", "message": "blocked"}),
                         _ => serde_json::json!({"action": action}),
-                    }.to_string(),
-                },
-            };
+                    }.to_string());
             let mut ctx = execution_context(&session.id, &call.id);
             ctx.plan_read_only = true;
             ctx.bypass_permissions = true;
@@ -1819,14 +1798,11 @@ mod tests {
             .inner
             .default_tools()
             .owns_exact_tool("session_message"));
-        let call = ToolCall {
-            id: "sdk-missing-peer-plane".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_message".into(),
-                arguments: serde_json::json!({"action": "list_targets"}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "sdk-missing-peer-plane",
+            "session_message",
+            serde_json::json!({"action": "list_targets"}).to_string(),
+        );
         assert!(defaults.inner.default_tools().execute(&call).await.is_err());
 
         for policy in ["no_tools", "empty_tools", "selected", "executor"] {
@@ -2205,12 +2181,10 @@ mod tests {
             &legacy_resource,
             false,
         ));
-        let call = ToolCall { id:"sdk-scoped-send".into(), tool_type:"function".into(), function:FunctionCall {
-            name:"session_message".into(), arguments:serde_json::json!({
+        let call = ToolCall::function("sdk-scoped-send", "session_message", serde_json::json!({
                 "action":"send", "target_session_id":target.id, "operation_id":"sdk-scoped-operation",
                 "message":"bounded SDK input", "delivery_intent":"queue_only",
-            }).to_string(),
-        }};
+            }).to_string());
         let error = with_executing_session_caller(
             Some(Arc::new(SessionCallerReference::from(&source))),
             tools.execute_with_context(&call, execution_context(&source.id, &call.id)),
@@ -2237,10 +2211,8 @@ mod tests {
         assert_eq!(inbox.inspect(&target.id).await.unwrap().generation, 1);
         assert!(agent
             .storage()
-            .load_session(&target.id)
+            .expect_session(&target.id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .is_empty());
     }
@@ -2303,14 +2275,11 @@ mod tests {
             } else {
                 serde_json::json!({"action":action,"session_id":target.id})
             };
-            let call = ToolCall {
-                id: format!("sdk-host-{action}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "session_history".into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                format!("sdk-host-{action}"),
+                "session_history",
+                args.to_string(),
+            );
             let observed = with_executing_session_caller(
                 Some(Arc::new(SessionCallerReference::from(&caller))),
                 tools.execute_with_context(&call, execution_context(&caller.id, &call.id)),
@@ -2400,12 +2369,10 @@ mod tests {
             let mut caller = Session::new("sdk-default-root-caller", "model");
             caller.session_version = None;
             agent.storage().save_session(&caller).await.unwrap();
-            let call = ToolCall { id:"sdk-default-fresh-root".into(), tool_type:"function".into(), function:FunctionCall {
-                name:"spawnSession".into(), arguments:serde_json::json!({
+            let call = ToolCall::function("sdk-default-fresh-root", "spawnSession", serde_json::json!({
                     "operation_id":uuid::Uuid::new_v4(), "expected_state_revision":1,
                     "project_id":"explicit-project", "workspace_path":"/explicit/host-bound", "message":"bounded instruction"
-                }).to_string(),
-            }};
+                }).to_string());
             let error = with_executing_session_caller(
                 Some(Arc::new(SessionCallerReference::from(&caller))),
                 tools.execute_with_context(&call, execution_context(&caller.id, &call.id)),
@@ -2489,18 +2456,15 @@ mod tests {
             config.clone(),
             permission_checker_for_mode(PermissionMode::Plan).unwrap(),
         );
-        let blocked = ToolCall {
-            id: "plan-write".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": blocked_path,
-                    "content": "must not be written"
-                })
-                .to_string(),
-            },
-        };
+        let blocked = ToolCall::function(
+            "plan-write",
+            "Write",
+            serde_json::json!({
+                "file_path": blocked_path,
+                "content": "must not be written"
+            })
+            .to_string(),
+        );
         assert!(plan.execute(&blocked).await.is_err());
         assert!(!blocked_path.exists());
 
@@ -2508,18 +2472,15 @@ mod tests {
             config.clone(),
             permission_checker_for_mode(PermissionMode::AcceptEdits).unwrap(),
         );
-        let allowed = ToolCall {
-            id: "accept-write".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": allowed_path,
-                    "content": "written"
-                })
-                .to_string(),
-            },
-        };
+        let allowed = ToolCall::function(
+            "accept-write",
+            "Write",
+            serde_json::json!({
+                "file_path": allowed_path,
+                "content": "written"
+            })
+            .to_string(),
+        );
         accept_edits
             .execute(&allowed)
             .await
@@ -2530,17 +2491,14 @@ mod tests {
             config.clone(),
             permission_checker_for_mode(PermissionMode::BypassPermissions).unwrap(),
         );
-        let bypass_forced = ToolCall {
-            id: "bypass-forced".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "exec_command".to_string(),
-                arguments: serde_json::json!({
-                    "cmd": format!("eval 'printf bypass > {}'", bypass_path.display())
-                })
-                .to_string(),
-            },
-        };
+        let bypass_forced = ToolCall::function(
+            "bypass-forced",
+            "exec_command",
+            serde_json::json!({
+                "cmd": format!("eval 'printf bypass > {}'", bypass_path.display())
+            })
+            .to_string(),
+        );
         bypass
             .execute_with_context(
                 &bypass_forced,
@@ -2557,17 +2515,14 @@ mod tests {
             config,
             permission_checker_for_mode(PermissionMode::Auto).unwrap(),
         );
-        let forced = ToolCall {
-            id: "auto-forced".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "exec_command".to_string(),
-                arguments: serde_json::json!({
-                    "cmd": format!("eval 'printf auto > {}'", auto_path.display())
-                })
-                .to_string(),
-            },
-        };
+        let forced = ToolCall::function(
+            "auto-forced",
+            "exec_command",
+            serde_json::json!({
+                "cmd": format!("eval 'printf auto > {}'", auto_path.display())
+            })
+            .to_string(),
+        );
         auto.execute_with_context(
             &forced,
             bamboo_agent_core::ToolExecutionContext {
@@ -2589,18 +2544,15 @@ mod tests {
             .build()
             .unwrap();
         let assembled_path = assembled_dir.path().join("assembled-plan-blocked.txt");
-        let call = ToolCall {
-            id: "assembled-plan-write".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": assembled_path,
-                    "content": "must not be written"
-                })
-                .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "assembled-plan-write",
+            "Write",
+            serde_json::json!({
+                "file_path": assembled_path,
+                "content": "must not be written"
+            })
+            .to_string(),
+        );
         assert!(assembled
             .inner
             .default_tools()
@@ -2611,18 +2563,15 @@ mod tests {
     }
 
     fn write_call(id: &str, path: &std::path::Path, content: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": path,
-                    "content": content
-                })
-                .to_string(),
-            },
-        }
+        ToolCall::function(
+            id.to_string(),
+            "Write",
+            serde_json::json!({
+                "file_path": path,
+                "content": content
+            })
+            .to_string(),
+        )
     }
 
     #[tokio::test]
@@ -2798,18 +2747,15 @@ mod tests {
             .build()
             .unwrap();
         let path = tmp.path().join("selected-plan-blocked.txt");
-        let call = ToolCall {
-            id: "selected-plan-write".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": path,
-                    "content": "must not be written"
-                })
-                .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "selected-plan-write",
+            "Write",
+            serde_json::json!({
+                "file_path": path,
+                "content": "must not be written"
+            })
+            .to_string(),
+        );
         assert!(agent.inner.default_tools().execute(&call).await.is_err());
         assert!(!path.exists());
     }
@@ -2855,36 +2801,24 @@ mod tests {
             .unwrap();
 
         let path_a = dir_a.path().join("sdk-a.txt");
-        let call_a = ToolCall {
-            id: "sdk-a-call".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": path_a,
-                    "content": "sdk-a"
-                })
-                .to_string(),
-            },
-        };
+        let call_a = ToolCall::function(
+            "sdk-a-call",
+            "Write",
+            serde_json::json!({
+                "file_path": path_a,
+                "content": "sdk-a"
+            })
+            .to_string(),
+        );
         let result_a = agent_a
             .inner
             .default_tools()
             .execute_with_context(
                 &call_a,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some("sdk-a-session"),
                     root_session_id: Some("sdk-a-root-session"),
-                    tool_call_id: &call_a.id,
-                    event_tx: None,
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call_a.id)
                 },
             )
             .await
@@ -2895,36 +2829,24 @@ mod tests {
         assert!(recorder_b.try_snapshot().unwrap().is_empty());
 
         let path_b = dir_b.path().join("sdk-b.txt");
-        let call_b = ToolCall {
-            id: "sdk-b-call".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": path_b,
-                    "content": "sdk-b"
-                })
-                .to_string(),
-            },
-        };
+        let call_b = ToolCall::function(
+            "sdk-b-call",
+            "Write",
+            serde_json::json!({
+                "file_path": path_b,
+                "content": "sdk-b"
+            })
+            .to_string(),
+        );
         let result_b = agent_b
             .inner
             .default_tools()
             .execute_with_context(
                 &call_b,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some("sdk-b-session"),
                     root_session_id: Some("sdk-b-root-session"),
-                    tool_call_id: &call_b.id,
-                    event_tx: None,
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call_b.id)
                 },
             )
             .await
@@ -3049,22 +2971,18 @@ mod tests {
             .create_with_bindings(
                 "Project A",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace_a.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace_a.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let project_b = store
             .create_with_bindings(
                 "Project B",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace_b.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace_b.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let agent = AgentBuilder::new()
@@ -3093,13 +3011,12 @@ mod tests {
             &session.id,
             workspace_a.canonicalize().unwrap(),
         );
-        let call = |id: &str, path: &std::path::Path| ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Workspace".to_string(),
-                arguments: serde_json::json!({"path": path}).to_string(),
-            },
+        let call = |id: &str, path: &std::path::Path| {
+            ToolCall::function(
+                id.to_string(),
+                "Workspace",
+                serde_json::json!({"path": path}).to_string(),
+            )
         };
         let conflict = agent
             .inner
@@ -3120,13 +3037,7 @@ mod tests {
             Some(workspace_a.canonicalize().unwrap()),
             "rejected SDK call must not mutate runtime workspace"
         );
-        let persisted = agent
-            .inner
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = agent.inner.storage().expect_session(&session.id).await;
         assert_eq!(
             persisted.workspace_path_meta(),
             session.workspace_path_meta()
@@ -3151,13 +3062,7 @@ mod tests {
                 serde_json::from_str(&success.result).expect("workspace JSON");
             assert_eq!(value["binding_status"], expected_binding);
         }
-        let persisted = agent
-            .inner
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = agent.inner.storage().expect_session(&session.id).await;
         let ephemeral_display =
             bamboo_config::paths::path_to_display_string(&ephemeral.canonicalize().unwrap());
         assert_eq!(

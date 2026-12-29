@@ -56,7 +56,7 @@ impl Observation {
 }
 
 fn unavailable() -> Error {
-    Error::ScopeDenied("Selected Project Work is unavailable".into())
+    Error::denied("Selected Project Work is unavailable")
 }
 
 async fn current_board(app: &TicketApplication) -> Result<Option<Snapshot>> {
@@ -65,9 +65,7 @@ async fn current_board(app: &TicketApplication) -> Result<Option<Snapshot>> {
     let board = if app.service.get().is_some() {
         let (service, authority) = app.authority(project_manager::coordinator()).await?;
         if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket recovery required".into(),
-            ));
+            return Err(Error::unavailable("Ticket recovery required"));
         }
         Some(service.supervisor_snapshot(&authority)?.1)
     } else {
@@ -121,7 +119,7 @@ pub(super) async fn observe(
             // A concurrent replacement is stale. A missing Root under
             // an unchanged manifest is a lost grant and needs a report.
             verify()?;
-            return Err(Error::ScopeDenied("Project Manager missing".into()));
+            return Err(Error::denied("Project Manager missing"));
         }
         current
     } else {

@@ -1,7 +1,7 @@
 use super::super::shadow::tests::{exchange, fixture};
 use super::*;
-use actix_web::{test, App};
-use bamboo_domain::{storage::RepairRunner, FunctionCall, Message, Session, ToolCall};
+use actix_web::test;
+use bamboo_domain::{storage::RepairRunner, Message, Session, ToolCall};
 use bamboo_llm::{LLMProvider, OpenAIProvider, ProviderRegistry};
 use bamboo_memory::memory_store::{MemoryScope, MemoryStore};
 use sha2::{Digest, Sha256};
@@ -32,14 +32,11 @@ fn post(body: Value) -> test::TestRequest {
 }
 
 fn run(id: &str, runner: RepairRunner) -> [Message; 2] {
-    let call = ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "exec_command".into(),
-            arguments: json!({"cmd":runner.command()}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        id,
+        "exec_command",
+        json!({"cmd":runner.command()}).to_string(),
+    );
     let mut result = Message::tool_result_with_status(id, "private tool output", true);
     result.metadata = Some(
         json!({"elapsed_ms":2,"is_mutating":true,"auto_approved":false,"tool_name":"exec_command","success":true}),
@@ -96,12 +93,7 @@ async fn go_requires_an_ordered_scoped_receipt_and_explicit_owner_decision() {
     let root = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(root.path().join("data"));
     let (state, mut session) = fixture(root.path(), store.clone()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let case = repair(&mut session, RepairRunner::Go);
     state.storage.save_session(&session).await.unwrap();
     let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
@@ -202,12 +194,7 @@ async fn paged_history_is_owner_only_ordered_and_bound_to_the_current_scope() {
     session.messages.truncate(6);
     newer_json(&mut session);
     state.storage.save_session(&session).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let worker = page("limit=1").insert_header(("Authorization", "Bearer bcx1_worker"));
     assert_eq!(
         test::call_service(&app, worker.to_request()).await.status(),
@@ -299,12 +286,7 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
         Arc::new(OpenAIProvider::new("synthetic").with_base_url(server.uri())),
     )
     .await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let older: Value = test::call_and_read_body_json(&app, page("offset=1").to_request()).await;
     let view = &older["items"][0];
     assert_eq!(view["candidate"]["kind"], "raw_json");
@@ -382,12 +364,7 @@ async fn signed_proposal(runner: RepairRunner, kind: &str) {
         .save_repair_case(&scope, &project, case)
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let latest: Value = test::call_and_read_body_json(&app, get().to_request()).await;
     assert_eq!(latest["candidate"]["kind"], "raw_json");
     let older: Value = test::call_and_read_body_json(&app, page("offset=1").to_request()).await;
@@ -474,12 +451,7 @@ async fn repair_local_only_runners_never_classify_or_accept_cross_runner_receipt
             Arc::new(OpenAIProvider::new("synthetic").with_base_url(server.uri())),
         )
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
         assert_eq!(view["candidate"]["kind"], kind);
         for action in [

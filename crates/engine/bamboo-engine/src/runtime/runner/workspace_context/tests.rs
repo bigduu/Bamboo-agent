@@ -1,6 +1,6 @@
 use super::{apply_workspace_path_to_session, extract_workspace_path_from_tool_result};
 use crate::project_context::WorkspaceBindingStatus;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_agent_core::{Message, Session};
 
 #[test]
@@ -12,20 +12,16 @@ fn file_operations_do_not_supply_session_workspace() {
         "default::Write",
         "default::Edit",
     ] {
-        let tool_call = ToolCall {
-            id: "scratch-file".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: r#"{"file_path":"/tmp/issue.md"}"#.to_string(),
-            },
-        };
-        let result = ToolResult {
-            success: true,
-            result: r#"{"workspace":"/tmp","binding_status":"registered"}"#.to_string(),
-            display_preference: Some("json".to_string()),
-            images: Vec::new(),
-        };
+        let tool_call = ToolCall::function(
+            "scratch-file",
+            name.to_string(),
+            r#"{"file_path":"/tmp/issue.md"}"#,
+        );
+        let result = ToolResult::text(
+            true,
+            r#"{"workspace":"/tmp","binding_status":"registered"}"#,
+        )
+        .with_display_preference("json");
 
         assert!(
             extract_workspace_path_from_tool_result(&tool_call, &result).is_none(),
@@ -36,20 +32,9 @@ fn file_operations_do_not_supply_session_workspace() {
 
 #[test]
 fn extract_workspace_path_from_tool_result_accepts_canonical_workspace_only() {
-    let mut tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "Workspace".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: r#"{"workspace":"/tmp/ws"}"#.to_string(),
-        display_preference: Some("json".to_string()),
-        images: Vec::new(),
-    };
+    let mut tool_call = ToolCall::function("call_1", "Workspace", "{}");
+    let result =
+        ToolResult::text(true, r#"{"workspace":"/tmp/ws"}"#).with_display_preference("json");
 
     assert_eq!(
         extract_workspace_path_from_tool_result(&tool_call, &result),

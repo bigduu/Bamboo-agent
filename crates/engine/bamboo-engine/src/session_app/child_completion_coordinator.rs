@@ -4,6 +4,7 @@
 //! durable parent wait state, and notifies the parent of each terminal outcome.
 //! The configured wait policy independently decides when its wait is released.
 
+use bamboo_domain::is_terminal_child_status;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock, Weak};
 use std::time::Duration;
@@ -331,14 +332,6 @@ async fn prepare_session_inbox_activation(
 
 fn is_error_like(status: &str) -> bool {
     matches!(status, "error" | "timeout" | "cancelled")
-}
-
-/// Terminal child run statuses, as mirrored into the session index.
-fn is_terminal_child_status(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "error" | "timeout" | "cancelled" | "skipped"
-    )
 }
 
 fn child_completion_envelope(
@@ -733,19 +726,6 @@ fn make_child_resume_gold_resolver(
             delegate,
         )
     }))
-}
-
-fn make_resume_auxiliary_model_resolver(
-    config_handle: Arc<RwLock<Config>>,
-    _config_snapshot: Config,
-    provider_registry: Arc<ProviderRegistry>,
-    provider_name_for_aux: String,
-) -> Arc<dyn Fn() -> crate::AuxiliaryModelConfig + Send + Sync> {
-    crate::model_areas::live_auxiliary_model_resolver(
-        config_handle,
-        provider_registry,
-        provider_name_for_aux,
-    )
 }
 
 /// Per-parent async locks that serialize concurrent `on_child_completed`
@@ -1765,27 +1745,18 @@ impl ChildCompletionCoordinator {
             "occurrence": occurrence,
             "run_id": reservation.run_id(),
         });
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::stable(PACED_LOOP_INSTRUCTION, &source),
-            source: SessionMessageSource::Runtime {
-                subsystem: PACED_LOOP_SUBSYSTEM.into(),
-            },
-            target_session_id: session.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(
-                bamboo_domain::SessionRuntimeInstruction {
-                    instruction: PACED_LOOP_INSTRUCTION.into(),
-                    content: Some(SessionMessageContent::text(prompt)),
-                    data: Some(source),
-                    provider_message: None,
-                },
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(PACED_LOOP_INSTRUCTION, &source),
+            PACED_LOOP_SUBSYSTEM.into(),
+            session.id.clone(),
+            bamboo_domain::SessionRuntimeInstruction::with_content(
+                PACED_LOOP_INSTRUCTION.into(),
+                SessionMessageContent::text(prompt),
+                Some(source),
             ),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            Utc::now(),
+            None,
+        );
         let config_snapshot = self.config.read().await.clone();
         let config = self.build_resume_config(&session, &config_snapshot);
         let event_sender = ResumeExecutionPort::get_or_create_event_sender(self, &session.id).await;
@@ -2142,10 +2113,7 @@ impl ChildCompletionCoordinator {
         if let Err(error) = self
             .persistence
             .merge_save_runtime_and_publish(session, |saved, _| {
-                self.sessions.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                self.sessions.publish(saved.clone());
             })
             .await
         {
@@ -2221,11 +2189,7 @@ impl ChildCompletionCoordinator {
                 || typed_source.as_ref() == Some(&source)
         };
         for message in &parent.messages {
-            let Some(marker) = message
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("session_message"))
-            else {
+            let Some(marker) = message.metadata_value("session_message") else {
                 continue;
             };
             let Ok(envelope) = serde_json::from_value::<SessionMessageEnvelope>(marker.clone())
@@ -3555,16 +3519,10 @@ impl ChildCompletionCoordinator {
                                     .runtime_metadata
                                     .as_ref()
                                     .and_then(|metadata| metadata.session_inbox_admission.clone());
-                                sessions.insert(
-                                    snapshot.id.clone(),
-                                    Arc::new(crate::SessionSnapshot::new(snapshot)),
-                                );
+                                sessions.publish(snapshot);
                             }
                         } else {
-                            sessions.insert(
-                                saved.id.clone(),
-                                Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                            );
+                            sessions.publish(saved.clone());
                         }
                     }),
                 )
@@ -4079,9 +4037,8 @@ impl ChildCompletionCoordinator {
             }
         }
 
-        let auxiliary_model_resolver = make_resume_auxiliary_model_resolver(
+        let auxiliary_model_resolver = crate::model_areas::live_auxiliary_model_resolver(
             self.config.clone(),
-            config_snapshot.clone(),
             self.provider_registry.clone(),
             resolved_provider_name.clone(),
         );
@@ -4348,9 +4305,7 @@ impl ChildCompletionCoordinator {
                 let parent_session_id = session
                     .parent_session_id
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(ToOwned::to_owned)
+                    .and_then(bamboo_domain::trim_nonempty_owned)
                     .ok_or_else(|| {
                         bamboo_domain::SessionActivationError::Internal(format!(
                             "child SessionInbox target {target_session_id} has no parent owner"
@@ -4826,11 +4781,7 @@ fn missing_bash_wait_started_at(
     runtime: &AgentRuntimeState,
 ) -> Option<DateTime<Utc>> {
     if session.last_run_status().as_deref() != Some("suspended")
-        || session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            != Some("waiting_for_bash")
+        || session.suspend_reason() != Some("waiting_for_bash")
         || runtime.status != AgentStatusState::Suspended
         || runtime.has_background_wait()
         || runtime.waiting_for_children.is_some()
@@ -5042,10 +4993,7 @@ impl ChildCompletionCoordinator {
                     Ok(())
                 },
                 |saved| {
-                    self.sessions.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.sessions.publish(saved.clone());
                 },
             )
             .await;
@@ -5761,30 +5709,19 @@ fn shell_completion_envelope(
     // output tail, command, or exit code is a distinct correction rather than
     // silently reusing one id with different semantics.
     let identity = data.clone();
-    bamboo_domain::SessionMessageEnvelope {
-        id: bamboo_domain::SessionMessageId::stable(
-            &format!("{identity_kind}_completion"),
-            &identity,
-        ),
-        source: bamboo_domain::SessionMessageSource::Runtime {
-            subsystem: identity_kind.to_string(),
+    bamboo_domain::SessionMessageEnvelope::runtime_instruction(
+        bamboo_domain::SessionMessageId::stable(&format!("{identity_kind}_completion"), &identity),
+        identity_kind.to_string(),
+        info.session_id.clone(),
+        bamboo_domain::SessionRuntimeInstruction {
+            instruction: instruction.to_string(),
+            content: Some(bamboo_domain::SessionMessageContent::text(content)),
+            data: Some(data),
+            provider_message: Some(session_provider_message(&provider_message)),
         },
-        target_session_id: info.session_id.clone(),
-        kind: bamboo_domain::SessionMessageKind::RuntimeInstruction,
-        body: bamboo_domain::SessionMessageBody::RuntimeInstruction(
-            bamboo_domain::SessionRuntimeInstruction {
-                instruction: instruction.to_string(),
-                content: Some(bamboo_domain::SessionMessageContent::text(content)),
-                data: Some(data),
-                provider_message: Some(session_provider_message(&provider_message)),
-            },
-        ),
-        created_at: Utc::now(),
-        thread_id: None,
-        in_reply_to: None,
-        attempt: None,
-        correlation_id: Some(info.bash_id.clone()),
-    }
+        Utc::now(),
+        Some(info.bash_id.clone()),
+    )
 }
 
 /// Enqueue a completed shell's summary as a pending injected message on the
@@ -6075,10 +6012,7 @@ impl ChildCompletionCoordinator {
                     &info.bash_id,
                     owner,
                     |saved| {
-                        self.sessions.insert(
-                            saved.id.clone(),
-                            Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                        );
+                        self.sessions.publish(saved.clone());
                     },
                 )
                 .await
@@ -6108,10 +6042,7 @@ impl ChildCompletionCoordinator {
                     );
                     return;
                 }
-                self.sessions.insert(
-                    resumable.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(resumable)),
-                );
+                self.sessions.publish(resumable);
             }
         }
 
@@ -6396,25 +6327,19 @@ impl UnconfirmedChildStop {
             }),
         );
         let presentation = session_provider_message(&message);
-        Ok(SessionMessageEnvelope {
+        Ok(SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
-            },
-            target_session_id: parent.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+            parent.id.clone(),
+            SessionRuntimeInstruction {
                 instruction: CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
                 content: Some(presentation.content.clone()),
                 data: None,
                 provider_message: Some(presentation),
-            }),
+            },
             created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        })
+            None,
+        ))
     }
 }
 
@@ -6568,22 +6493,12 @@ impl ChildCompletionCoordinator {
                 continue;
             };
             if let Some(wait) = read_runtime_state(&control_plane).waiting_for_conditions {
-                if control_plane
-                    .metadata
-                    .get("runtime.suspend_reason")
-                    .map(String::as_str)
-                    == Some("waiting_for_conditions")
-                {
+                if control_plane.suspend_reason() == Some("waiting_for_conditions") {
                     self.arrange_condition_wait(&control_plane, *wait);
                 }
                 continue;
             }
-            if control_plane
-                .metadata
-                .get("runtime.suspend_reason")
-                .map(String::as_str)
-                != Some("waiting_for_bash")
-            {
+            if control_plane.suspend_reason() != Some("waiting_for_bash") {
                 continue;
             }
             let runtime = read_runtime_state(&control_plane);
@@ -6668,10 +6583,7 @@ impl ChildCompletionCoordinator {
             || parent.has_pending_question()
             || parent.has_runtime_wait()
             || !matches!(
-                parent
-                    .metadata
-                    .get("runtime.suspend_reason")
-                    .map(String::as_str),
+                parent.suspend_reason(),
                 None | Some("" | "waiting_for_children")
             )
             || review_delivery(&parent) != Some(ReviewDelivery::Ready)
@@ -6724,12 +6636,7 @@ impl ChildCompletionCoordinator {
             }
         };
         let runtime_state = read_runtime_state(&session);
-        let suspend_reason = session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let suspend_reason = session.suspend_reason().unwrap_or_default().to_string();
         match (
             suspend_reason.as_str(),
             runtime_state.waiting_for_children.clone(),
@@ -6882,9 +6789,7 @@ impl ChildCompletionCoordinator {
                             return false;
                         };
                         let authority_rejected = error.kind() == std::io::ErrorKind::Unsupported
-                            && error.get_ref().is_some_and(|cause| {
-                                cause.is::<bamboo_domain::SessionAuthorityConflict>()
-                            });
+                            && bamboo_domain::SessionAuthorityConflict::is_cause_of(&error);
                         tracing::warn!(%parent_session_id, %error, authority_rejected,
                             "child-wait watchdog: force-resume could not persist; durable wait retained");
                         return authority_rejected;
@@ -7585,10 +7490,7 @@ impl ChildCompletionCoordinator {
                 messenger.inbox().as_ref(),
                 now,
                 Arc::new(move |saved| {
-                    cache.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    cache.publish(saved.clone());
                 }),
             )
             .await?;
@@ -7757,10 +7659,7 @@ impl ChildCompletionCoordinator {
                 self.persistence
                     .merge_save_runtime_and_publish(&mut session, |saved, committed| {
                         if committed {
-                            self.sessions.insert(
-                                saved.id.clone(),
-                                Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                            );
+                            self.sessions.publish(saved.clone());
                         }
                     })
                     .await?;
@@ -7799,6 +7698,7 @@ tokio::task_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_infrastructure::test_support::{await_within, within_secs};
     include!("child_completion_gold_origin_tests.rs");
     include!("child_read_adoption_tests.rs");
     include!("child_coordinator_reads_tests.rs");
@@ -7884,9 +7784,8 @@ mod tests {
                 .expect("initial managed generation"),
         );
         let live = Arc::new(RwLock::new(baseline.clone()));
-        let resolver = make_resume_auxiliary_model_resolver(
+        let resolver = crate::model_areas::live_auxiliary_model_resolver(
             live.clone(),
-            baseline.clone(),
             registry.clone(),
             "account-a".into(),
         );
@@ -8220,11 +8119,11 @@ mod tests {
             .begin_host_run(&child, "unactivated-host-A")
             .await
             .unwrap();
-        let mut terminal = store.load_session(id).await.unwrap().unwrap();
+        let mut terminal = store.expect_session(id).await;
         terminal.set_last_run_status("cancelled");
         // An actual legacy Host Main commit with the audited typed split.
         store.save_session(&terminal).await.unwrap();
-        let expected = store.load_session(id).await.unwrap().unwrap();
+        let expected = store.expect_session(id).await;
         let repaired = store
             .reconcile_session_runtime(&expected, Utc::now(), None, Arc::new(|_| {}))
             .await
@@ -8264,7 +8163,7 @@ mod tests {
                 policy,
             )
             .await;
-            let parent = store.load_session("repair-parent").await.unwrap().unwrap();
+            let parent = store.expect_session("repair-parent").await;
             let repaired = repaired_unactivated_test_child(&store, &parent, "repair-A").await;
             // A direct legacy-looking callback cannot borrow the repaired fact.
             ChildCompletionHandler::on_child_completed(
@@ -8290,7 +8189,7 @@ mod tests {
                 matches!(&claims[0].envelope.body, SessionMessageBody::ChildOutcome(outcome) if outcome.child_session_id == "sealed-B")
             );
             assert_eq!(launches.load(Ordering::SeqCst), 1);
-            let current = store.load_session(&parent.id).await.unwrap().unwrap();
+            let current = store.expect_session(&parent.id).await;
             assert_eq!(
                 read_runtime_state(&current).waiting_for_children.is_some(),
                 policy == ChildWaitPolicy::All
@@ -8318,7 +8217,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let parent = store.load_session("fault-parent").await.unwrap().unwrap();
+        let parent = store.expect_session("fault-parent").await;
         let child = repaired_unactivated_test_child(&store, &parent, "fault-child").await;
         let dir = store
             .bamboo_home_dir()
@@ -8338,11 +8237,9 @@ mod tests {
         ChildCompletionHandler::on_child_completed(coordinator.as_ref(), callback.clone()).await;
         assert!(inbox.claim(&parent.id, 8).await.unwrap().is_empty());
         assert_eq!(launches.load(Ordering::SeqCst), 0);
-        assert!(
-            read_runtime_state(&store.load_session(&parent.id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_some()
-        );
+        assert!(read_runtime_state(&store.expect_session(&parent.id).await)
+            .waiting_for_children
+            .is_some());
         tokio::fs::remove_dir(&main).await.unwrap();
         tokio::fs::rename(&held, &main).await.unwrap();
         ChildCompletionHandler::on_child_completed(coordinator.as_ref(), callback).await;
@@ -8360,11 +8257,11 @@ mod tests {
         child.add_message(Message::user("queued B input"));
         child.set_last_run_status("pending");
         store.save_session(&child).await.unwrap();
-        child = store.load_session(&child.id).await.unwrap().unwrap();
+        child = store.expect_session(&child.id).await;
         child.cancel_child_launch_generation();
         child.set_last_run_status("cancelled");
         store.save_session(&child).await.unwrap();
-        child = store.load_session(&child.id).await.unwrap().unwrap();
+        child = store.expect_session(&child.id).await;
         assert!(!child.host_run_matches_launch());
         assert!(!repaired_child_requires_source(&child));
         let mut runtime = AgentRuntimeState::new("fresh-wait");
@@ -8388,11 +8285,9 @@ mod tests {
             },
         )
         .await;
-        assert!(
-            read_runtime_state(&store.load_session(&parent.id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_none()
-        );
+        assert!(read_runtime_state(&store.expect_session(&parent.id).await)
+            .waiting_for_children
+            .is_none());
         assert_eq!(inbox.claim(&parent.id, 8).await.unwrap().len(), 1);
         assert_eq!(launches.load(Ordering::SeqCst), 1);
     }
@@ -8401,9 +8296,7 @@ mod tests {
         store: &bamboo_storage::SessionStoreV2,
         id: &str,
     ) -> Option<ChildCompletionSource> {
-        ChildCompletionSource::from_committed_session(
-            &store.load_session(id).await.unwrap().unwrap(),
-        )
+        ChildCompletionSource::from_committed_session(&store.expect_session(id).await)
     }
 
     fn typed_test_report() -> serde_json::Value {
@@ -8607,7 +8500,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session("plan-parent").await.unwrap().unwrap();
+        let mut parent = store.expect_session("plan-parent").await;
         parent.add_message(Message::user("Original selected source"));
         store.save_session(&parent).await.unwrap();
         let child = planner_test_child(&parent, "plan-child");
@@ -8641,7 +8534,7 @@ mod tests {
         assert!(std::fs::read_to_string(path)
             .unwrap()
             .contains("PLANNER_SECTION_ONLY"));
-        let restored = store.load_session(&parent.id).await.unwrap().unwrap();
+        let restored = store.expect_session(&parent.id).await;
         assert_eq!(restored.kind, parent.kind);
         assert_eq!(restored.root_thinking_mode(), parent.root_thinking_mode());
         assert_eq!(
@@ -8665,7 +8558,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session("plan-recovery").await.unwrap().unwrap();
+        let mut parent = store.expect_session("plan-recovery").await;
         parent.add_message(Message::user("Original selected source"));
         store.save_session(&parent).await.unwrap();
         let child = planner_test_child(&parent, "plan-sibling");
@@ -8710,11 +8603,7 @@ mod tests {
                 ChildWaitPolicy::All,
             )
             .await;
-            let mut parent = store
-                .load_session("lost-plan-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let mut parent = store.expect_session("lost-plan-parent").await;
             parent.add_message(Message::user("Original selected source"));
             store.save_session(&parent).await.unwrap();
             if mode == "unactivated-host" {
@@ -8723,11 +8612,9 @@ mod tests {
                 coordinator.reconcile_orphans_at_boot().await;
                 assert!(inbox.claim(&parent.id, 8).await.unwrap().is_empty());
                 assert_eq!(launches.load(Ordering::SeqCst), 0);
-                assert!(read_runtime_state(
-                    &store.load_session(&parent.id).await.unwrap().unwrap()
-                )
-                .waiting_for_children
-                .is_some());
+                assert!(read_runtime_state(&store.expect_session(&parent.id).await)
+                    .waiting_for_children
+                    .is_some());
                 continue;
             }
             let expired_actor = mode == "expired";
@@ -8750,15 +8637,13 @@ mod tests {
             if expired_actor {
                 let now = Utc::now();
                 let activation = store
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: child.id.clone(),
-                        run_id: "lost-worker".into(),
-                        lease_owner: "synthetic-owner".into(),
-                        lease_expires_at: now + chrono::Duration::seconds(2),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        child.id.clone(),
+                        "lost-worker".into(),
+                        "synthetic-owner".into(),
                         now,
-                    })
+                        chrono::Duration::seconds(2),
+                    ))
                     .await
                     .unwrap();
                 store
@@ -8777,14 +8662,14 @@ mod tests {
                 "source-less recovery is not parent delivery permission"
             );
             assert_eq!(launches.load(Ordering::SeqCst), 0);
-            let waiting = store.load_session(&parent.id).await.unwrap().unwrap();
+            let waiting = store.expect_session(&parent.id).await;
             assert!(waiting
                 .agent_runtime_state
                 .as_ref()
                 .unwrap()
                 .waiting_for_children
                 .is_some());
-            let child = store.load_session(&child.id).await.unwrap().unwrap();
+            let child = store.expect_session(&child.id).await;
             assert_eq!(
                 child.last_run_status().as_deref(),
                 Some(if expired_actor { "error" } else { "running" })
@@ -8828,22 +8713,20 @@ mod tests {
             .unwrap();
         let now = Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: "interrupted-host-run".into(),
-                lease_owner: "previous-host".into(),
-                lease_expires_at: now + chrono::Duration::seconds(2),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                "interrupted-host-run".into(),
+                "previous-host".into(),
                 now,
-            })
+                chrono::Duration::seconds(2),
+            ))
             .await
             .unwrap();
         store
             .start_activation(&activation.fence(), now)
             .await
             .unwrap();
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut runtime = AgentRuntimeState::new("parent-pipeline");
         runtime.status = AgentStatusState::Suspended;
         let wait = WaitingForChildrenState::for_children(
@@ -8867,7 +8750,7 @@ mod tests {
         let (store, inbox, coordinator, _, launches) =
             open_completion_inbox_fixture(temp.path(), Default::default()).await;
         coordinator.reconcile_orphans_at_boot().await;
-        let failed = store.load_session(child_id).await.unwrap().unwrap();
+        let failed = store.expect_session(child_id).await;
         assert_eq!(failed.last_run_status().as_deref(), Some("error"));
         assert_eq!(
             failed.agent_runtime_state.as_ref().unwrap().status,
@@ -8883,7 +8766,7 @@ mod tests {
             "the repaired Child left no outcome in the parent Inbox"
         );
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let parent = store.expect_session(parent_id).await;
         assert!(read_runtime_state(&parent).waiting_for_children.is_none());
         drop((store, inbox, coordinator));
 
@@ -8923,8 +8806,8 @@ mod tests {
             .unwrap()
             .contains("UNCOMMITTED_CHILD_TEXT"));
 
-        let child = store.load_session(child_id).await.unwrap().unwrap();
-        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let child = store.expect_session(child_id).await;
+        let parent = store.expect_session(parent_id).await;
         let later_wait = WaitingForChildrenState::for_children(
             vec![child_id.into()],
             ChildWaitPolicy::All,
@@ -9271,11 +9154,7 @@ mod tests {
         ));
         assert_eq!(projection, original);
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         store.save_session(&parent).await.unwrap();
         let inbox = bamboo_storage::FileSessionInbox::new(store, Default::default());
         let first = inbox.deliver(&base).await.unwrap();
@@ -9366,7 +9245,7 @@ mod tests {
                 ChildWaitPolicy::All,
             )
             .await;
-            let mut parent = store.load_session("typed-parent").await.unwrap().unwrap();
+            let mut parent = store.expect_session("typed-parent").await;
             parent.add_message(Message::user("required source"));
             store.save_session(&parent).await.unwrap();
             let mut child =
@@ -9402,7 +9281,7 @@ mod tests {
             );
             assert_eq!(launches.load(Ordering::SeqCst), 0, "{mutation}");
             assert!(
-                read_runtime_state(&store.load_session(&parent.id).await.unwrap().unwrap())
+                read_runtime_state(&store.expect_session(&parent.id).await)
                     .waiting_for_children
                     .is_some(),
                 "{mutation}"
@@ -9432,7 +9311,7 @@ mod tests {
                 let ids = vec!["typed-a".into(), "typed-b".into()];
                 save_waiting_test_parent(&store, "typed-parent", ids.clone(), ChildWaitPolicy::All)
                     .await;
-                let mut parent = store.load_session("typed-parent").await.unwrap().unwrap();
+                let mut parent = store.expect_session("typed-parent").await;
                 parent.add_message(Message::user("required source"));
                 store.save_session(&parent).await.unwrap();
                 let mut completions = Vec::new();
@@ -9512,11 +9391,7 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
-                    let child = store
-                        .load_session(&outcome.child_session_id)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    let child = store.expect_session(&outcome.child_session_id).await;
                     let sample = child_result_sample(&child, Some(&projection));
                     messenger
                         .admit_child_outcome(original_envelope, sample)
@@ -9756,7 +9631,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(id).await;
         let now = Utc::now();
         let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
         for child_id in ["quiet", "working"] {
@@ -9801,7 +9676,7 @@ mod tests {
             .sweep_child_wait_at_for_test(id, wait.clone(), at)
             .await;
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        parent = store.load_session(id).await.unwrap().unwrap();
+        parent = store.expect_session(id).await;
         assert_eq!(read_runtime_state(&parent).waiting_for_children, Some(wait));
         assert!(coordinator
             .agent_runners
@@ -9821,7 +9696,7 @@ mod tests {
             let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
             let id = "last-lane-parent";
             save_waiting_test_parent(&store, id, vec!["last".into()], ChildWaitPolicy::All).await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             let mut runtime = read_runtime_state(&parent);
             let wait = runtime.waiting_for_children.as_mut().unwrap();
             wait.registered_by_tool_call_id = Some("current".into());
@@ -9859,8 +9734,7 @@ mod tests {
             );
             assert_eq!(inbox.claim(id, 8).await.unwrap().len(), expected);
             assert_eq!(
-                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
-                    .waiting_for_children,
+                read_runtime_state(&store.expect_session(id).await).waiting_for_children,
                 Some(wait)
             );
         }
@@ -9871,7 +9745,7 @@ mod tests {
         let (temp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
         let id = "staged-parent";
         save_waiting_test_parent(&store, id, vec!["child".into()], ChildWaitPolicy::All).await;
-        let parent = store.load_session(id).await.unwrap().unwrap();
+        let parent = store.expect_session(id).await;
         let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
         let (child, stop) = unconfirmed_local_child(&parent, "child");
         store.save_session(&child).await.unwrap();
@@ -9935,7 +9809,7 @@ mod tests {
                 ChildWaitPolicy::All,
             )
             .await;
-            let parent = store.load_session(&parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(&parent_id).await;
             let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
             let (mut child, stop) = unconfirmed_local_child(&parent, &child_id);
             let now = stop.observed_at;
@@ -9974,7 +9848,7 @@ mod tests {
                 "{kind}"
             );
             assert_eq!(launches.load(Ordering::SeqCst), 0, "{kind}");
-            let saved = store.load_session(&parent_id).await.unwrap().unwrap();
+            let saved = store.expect_session(&parent_id).await;
             assert_eq!(read_runtime_state(&saved).waiting_for_children, Some(wait));
         }
     }
@@ -9997,7 +9871,7 @@ mod tests {
                 policy,
             )
             .await;
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             let mut timed_out = Session::new_child_of(timed_out_id, &parent, "model", "Child");
             timed_out.add_message(Message::assistant("output before cancellation", None));
             timed_out.set_last_run_status("timeout");
@@ -10013,7 +9887,7 @@ mod tests {
 
             coordinator.on_child_completed(healthy).await;
 
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             assert_eq!(
                 read_runtime_state(&parent).waiting_for_children.is_some(),
                 policy == ChildWaitPolicy::All,
@@ -10033,7 +9907,7 @@ mod tests {
                 .unwrap()
                 .content
                 .contains("Remaining child sessions: 1"));
-            let timed_out = store.load_session(timed_out_id).await.unwrap().unwrap();
+            let timed_out = store.expect_session(timed_out_id).await;
             assert!(ChildCompletionSource::from_committed_session(&timed_out).is_none());
         }
     }
@@ -10059,7 +9933,7 @@ mod tests {
                 ChildWaitPolicy::All,
             )
             .await;
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
             let mut child = Session::new_child_of(child_id, &parent, "model", "Resident Child");
             child.set_host_run_id("previous-host-run");
@@ -10122,7 +9996,7 @@ mod tests {
                 matches!(&claims[0].envelope.body, SessionMessageBody::ChildOutcome(outcome)
                 if outcome.child_session_id == child_id && outcome.status == status && outcome.result.is_none())
             );
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             assert!(read_runtime_state(&parent).waiting_for_children.is_none());
         }
     }
@@ -10179,7 +10053,7 @@ mod tests {
                 ChildWaitPolicy::All,
             )
             .await;
-            let before = read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap());
+            let before = read_runtime_state(&store.expect_session(parent_id).await);
             let fast =
                 save_completion_test_child(&store, parent_id, "invalid-pending-fast", "completed")
                     .await;
@@ -10190,13 +10064,13 @@ mod tests {
                 subsystem: "bash".into(),
             };
             unrelated.kind = SessionMessageKind::RuntimeInstruction;
-            unrelated.body =
-                SessionMessageBody::RuntimeInstruction(bamboo_domain::SessionRuntimeInstruction {
-                    instruction: "bash_completion".into(),
-                    content: Some(bamboo_domain::SessionMessageContent::text("unrelated bash")),
-                    data: None,
-                    provider_message: None,
-                });
+            unrelated.body = SessionMessageBody::RuntimeInstruction(
+                bamboo_domain::SessionRuntimeInstruction::with_content(
+                    "bash_completion".into(),
+                    bamboo_domain::SessionMessageContent::text("unrelated bash"),
+                    None,
+                ),
+            );
             inbox.deliver(&unrelated).await.unwrap();
             let dir = store
                 .bamboo_home_dir()
@@ -10231,7 +10105,7 @@ mod tests {
                 .unwrap();
             assert_eq!(outcomes.len(), 1);
             assert!(fits_child_result_budget(&outcomes[0]));
-            let after = read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap());
+            let after = read_runtime_state(&store.expect_session(parent_id).await);
             assert_eq!(after, before, "All wait and suspension remain armed");
             assert_eq!(reservations.load(Ordering::SeqCst), 1);
             assert_eq!(launches.load(Ordering::SeqCst), 1);
@@ -10264,7 +10138,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_read_wait_persists_first_outcome_then_activates_both_once() {
-        use bamboo_domain::{FunctionCall, ToolCall};
+        use bamboo_domain::ToolCall;
         let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
         let id = "paired-root";
         let ids = ["reader-a", "reader-b"];
@@ -10275,20 +10149,18 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(id).await;
         parent.add_message(Message::user(
             "请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。",
         ));
         let calls = ids
             .iter()
-            .map(|child| ToolCall {
-                id: child.to_string(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: serde_json::json!({"intent":"chat","message":"Read one document"})
-                        .to_string(),
-                },
+            .map(|child| {
+                ToolCall::function(
+                    child.to_string(),
+                    "SubAgent",
+                    serde_json::json!({"intent":"chat","message":"Read one document"}).to_string(),
+                )
             })
             .collect();
         parent.add_message(Message::assistant("", Some(calls)));
@@ -10320,8 +10192,7 @@ mod tests {
         assert_eq!(snapshot.pending, 1);
         assert!(!snapshot.interrupt_pending());
         assert_eq!(
-            read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
-                .waiting_for_children,
+            read_runtime_state(&store.expect_session(id).await).waiting_for_children,
             state.waiting_for_children
         );
         let b = save_completion_test_child(&store, id, ids[1], "completed").await;
@@ -10339,11 +10210,9 @@ mod tests {
             .collect();
         observed.sort();
         assert_eq!(observed, ids);
-        assert!(
-            read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_none()
-        );
+        assert!(read_runtime_state(&store.expect_session(id).await)
+            .waiting_for_children
+            .is_none());
     }
 
     #[tokio::test]
@@ -10357,7 +10226,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut runtime = read_runtime_state(&parent);
         runtime.status = AgentStatusState::Running;
         runtime.suspension = None;
@@ -10368,7 +10237,7 @@ mod tests {
         save_completion_test_child(&store, parent_id, "slow-child", "running").await;
 
         coordinator.on_child_completed(ready.clone()).await;
-        let after = store.load_session(parent_id).await.unwrap().unwrap();
+        let after = store.expect_session(parent_id).await;
         assert_eq!(read_runtime_state(&after), runtime);
         assert_eq!(after.updated_at, parent.updated_at);
         assert_eq!(launches.load(Ordering::SeqCst), 1);
@@ -10383,11 +10252,9 @@ mod tests {
         assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
         let slow = save_completion_test_child(&store, parent_id, "slow-child", "completed").await;
         coordinator.on_child_completed(slow).await;
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_none()
-        );
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_none());
         let claims = inbox.claim(parent_id, 8).await.unwrap();
         assert_eq!(
             claims.len(),
@@ -10454,11 +10321,9 @@ mod tests {
         );
         assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
         assert_eq!(reservations.load(Ordering::SeqCst), 1);
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_some()
-        );
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_some());
     }
 
     #[tokio::test]
@@ -10472,7 +10337,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut runtime = read_runtime_state(&parent);
         runtime.waiting_for_children.as_mut().unwrap().registered_at -=
             chrono::Duration::seconds(61);
@@ -10499,11 +10364,9 @@ mod tests {
         }
         coordinator.sweep_child_wait_for_test(parent_id, wait).await;
         assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_some()
-        );
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_some());
     }
 
     #[tokio::test]
@@ -10521,7 +10384,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut runtime = read_runtime_state(&parent);
         runtime.waiting_for_children.as_mut().unwrap().registered_at -=
             chrono::Duration::minutes(2);
@@ -10577,12 +10440,10 @@ mod tests {
             SessionMessageBody::ChildOutcome(outcome) if outcome.child_session_id == "missing"
             && outcome.status == "error" && outcome.result.is_none()));
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_some()
-        );
-        let saved = store.load_session(child_id).await.unwrap().unwrap();
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_some());
+        let saved = store.expect_session(child_id).await;
         assert_eq!(saved.last_run_status().as_deref(), Some("running"));
         assert!(!ChildCompletionSource::has_source_record(&saved));
     }
@@ -10605,7 +10466,7 @@ mod tests {
                 policy,
             )
             .await;
-            let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(parent_id).await;
             let mut runtime = read_runtime_state(&parent);
             let wait = runtime.waiting_for_children.as_mut().unwrap();
             wait.registered_at -= chrono::Duration::seconds(CHILD_WAIT_REGISTRATION_GRACE_SECS + 1);
@@ -10650,7 +10511,7 @@ mod tests {
                     if outcome.child_session_id == sealed_id && outcome.status == "error"
             ));
             assert_eq!(launches.load(Ordering::SeqCst), 1);
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             assert_eq!(
                 read_runtime_state(&parent).waiting_for_children.is_some(),
                 policy == ChildWaitPolicy::All
@@ -10778,7 +10639,7 @@ mod tests {
         claim: &bamboo_domain::SessionInboxClaim,
     ) {
         let parent_id = &claim.envelope.target_session_id;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         parent.add_message(claim.envelope.to_provider_message().unwrap());
         parent
             .session_inbox_admission_mut()
@@ -10802,7 +10663,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut runtime = read_runtime_state(&parent);
         let wait = runtime.waiting_for_children.as_mut().unwrap();
         wait.registered_at -= chrono::Duration::minutes(2);
@@ -10823,7 +10684,7 @@ mod tests {
         assert_eq!(outcome.child_session_id, first_id);
         assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert_eq!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap()),
+            read_runtime_state(&store.expect_session(parent_id).await),
             runtime
         );
 
@@ -10842,7 +10703,7 @@ mod tests {
 
         // A successor seal must invalidate the recorded ACK even when the
         // child's terminal status and update timestamp did not change.
-        let mut successor = store.load_session(first_id).await.unwrap().unwrap();
+        let mut successor = store.expect_session(first_id).await;
         let old_updated_at = successor.updated_at;
         successor.add_message(Message::assistant("successor result", None));
         successor.updated_at = old_updated_at;
@@ -10868,9 +10729,7 @@ mod tests {
         coordinator.sweep_child_waits(&mut wait_states).await;
         assert_eq!(storage.history_reads.load(Ordering::SeqCst), 0);
 
-        let other_store = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let other_store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         save_completion_test_child(&other_store, parent_id, second_id, "completed").await;
         assert!(
             store
@@ -10887,11 +10746,9 @@ mod tests {
             panic!("child outcome");
         };
         assert_eq!(outcome.child_session_id, second_id);
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_none()
-        );
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_none());
         assert_eq!(
             storage.child_index_reads.load(Ordering::SeqCst),
             0,
@@ -10913,11 +10770,9 @@ mod tests {
         let first = save_completion_test_child(&store, parent_id, "any-first", "completed").await;
         save_completion_test_child(&store, parent_id, "any-late", "running").await;
         coordinator.on_child_completed(first.clone()).await;
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_none()
-        );
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_none());
         let first_claims = inbox.claim(parent_id, 8).await.unwrap();
         assert_eq!(first_claims.len(), 1);
         inbox.ack(parent_id, &first_claims[0]).await.unwrap();
@@ -10932,16 +10787,14 @@ mod tests {
             panic!("child outcome");
         };
         assert_eq!(outcome.child_session_id, "any-late");
-        assert!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children
-                .is_none()
-        );
+        assert!(read_runtime_state(&store.expect_session(parent_id).await)
+            .waiting_for_children
+            .is_none());
     }
 
     #[tokio::test]
     async fn released_child_wait_replays_one_unreported_sibling_after_store_reopen() {
-        use bamboo_agent_core::{FunctionCall, ToolCall};
+        use bamboo_agent_core::ToolCall;
 
         for (policy, first_status, resident_reused) in [
             (ChildWaitPolicy::Any, "completed", false),
@@ -10956,20 +10809,17 @@ mod tests {
             save_waiting_test_parent(&store, parent_id, children.clone(), policy).await;
             save_completion_test_child(&store, parent_id, first_id, "running").await;
             save_completion_test_child(&store, parent_id, late_id, "running").await;
-            let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(parent_id).await;
             parent.add_message(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "short-circuit-wait".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "SubAgent".into(),
-                        arguments: serde_json::json!({
-                            "action": "wait", "wait_for": policy, "child_session_ids": children
-                        })
-                        .to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "short-circuit-wait",
+                    "SubAgent",
+                    serde_json::json!({
+                        "action": "wait", "wait_for": policy, "child_session_ids": children
+                    })
+                    .to_string(),
+                )]),
             ));
             let tool_reply = Message::tool_result(
                 "short-circuit-wait",
@@ -10985,14 +10835,14 @@ mod tests {
             store.save_session(&parent).await.unwrap();
 
             let first = save_completion_test_child(&store, parent_id, first_id, first_status).await;
-            let armed_child = store.load_session(first_id).await.unwrap().unwrap();
+            let armed_child = store.expect_session(first_id).await;
             assert!(!coordinator
                 .replay_terminal_child_outcome(&armed_child)
                 .await
                 .unwrap());
             assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
             coordinator.on_child_completed(first).await;
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             assert!(read_runtime_state(&parent).waiting_for_children.is_none());
             let claims = inbox.claim(parent_id, 8).await.unwrap();
             assert_eq!(claims.len(), 1);
@@ -11013,7 +10863,7 @@ mod tests {
                 open_completion_inbox_fixture(temp.path(), Default::default()).await;
             let observed_storage = Arc::new(CountingCompletionStorage::new(store.clone()));
             Arc::get_mut(&mut restarted).unwrap().storage = observed_storage.clone();
-            let late = store.load_session(late_id).await.unwrap().unwrap();
+            let late = store.expect_session(late_id).await;
             if policy == ChildWaitPolicy::Any {
                 // The tool call was written before dispatch. The earlier
                 // completion can release the wait before its reply is saved.
@@ -11022,7 +10872,7 @@ mod tests {
                     .await
                     .unwrap());
                 assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
-                let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+                let mut parent = store.expect_session(parent_id).await;
                 parent.add_message(tool_reply);
                 store.save_session(&parent).await.unwrap();
             }
@@ -11051,7 +10901,7 @@ mod tests {
                 let claims = inbox.claim(late_id, 8).await.unwrap();
                 assert_eq!(claims.len(), 1);
                 acknowledge_replay_outcome(&store, inbox.as_ref(), &claims[0]).await;
-                let mut reused = store.load_session(late_id).await.unwrap().unwrap();
+                let mut reused = store.expect_session(late_id).await;
                 reused
                     .metadata
                     .insert("lifecycle".into(), "resident".into());
@@ -11065,7 +10915,7 @@ mod tests {
                     &Default::default(),
                 );
                 store.save_session(&reused).await.unwrap();
-                let reused = store.load_session(late_id).await.unwrap().unwrap();
+                let reused = store.expect_session(late_id).await;
                 assert!(ChildCompletionSource::from_committed_session(&reused).is_some());
                 assert!(restarted
                     .replay_terminal_child_outcome(&reused)
@@ -11136,7 +10986,7 @@ mod tests {
             assert_eq!(observed_storage.history_reads.load(Ordering::SeqCst), 0);
             assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
             assert_eq!(launches.load(Ordering::SeqCst), 1);
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             assert!(read_runtime_state(&parent).waiting_for_children.is_none());
 
             let mut successor = late.clone();
@@ -11148,7 +10998,7 @@ mod tests {
                 &Default::default(),
             );
             store.save_session(&successor).await.unwrap();
-            let successor = store.load_session(late_id).await.unwrap().unwrap();
+            let successor = store.expect_session(late_id).await;
             assert!(ChildCompletionSource::from_committed_session(&successor).is_some());
             assert!(restarted
                 .replay_terminal_child_outcome(&successor)
@@ -11175,7 +11025,7 @@ mod tests {
         )
         .unwrap());
         store.save_session(&pending).await.unwrap();
-        let pending = store.load_session(&pending.id).await.unwrap().unwrap();
+        let pending = store.expect_session(&pending.id).await;
         assert!(coordinator
             .replay_terminal_child_outcome(&pending)
             .await
@@ -11183,7 +11033,7 @@ mod tests {
 
         let current_id = "successor-child";
         save_completion_test_child(&store, &parent.id, current_id, "completed").await;
-        let stale = store.load_session(current_id).await.unwrap().unwrap();
+        let stale = store.expect_session(current_id).await;
         let mut successor = stale.clone();
         successor.add_message(Message::assistant("current Child result", None));
         ChildCompletionSource::prepare(&mut successor, "successor-run", &Default::default());
@@ -11192,7 +11042,7 @@ mod tests {
             .replay_terminal_child_outcome(&stale)
             .await
             .unwrap());
-        let untracked = store.load_session(current_id).await.unwrap().unwrap();
+        let untracked = store.expect_session(current_id).await;
         assert!(coordinator
             .replay_terminal_child_outcome(&untracked)
             .await
@@ -11210,7 +11060,7 @@ mod tests {
             child.add_message(Message::assistant("result for the owning workflow", None));
             child.set_last_run_status("completed");
             save_sourced_test_child(&store, &child).await;
-            let child = store.load_session(child_id).await.unwrap().unwrap();
+            let child = store.expect_session(child_id).await;
             assert!(ChildCompletionSource::from_committed_session(&child).is_some());
             assert!(coordinator
                 .replay_terminal_child_outcome(&child)
@@ -11233,7 +11083,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
         let low = save_completion_test_child(&store, parent_id, "batch-low", "completed").await;
         let high = save_completion_test_child(&store, parent_id, "batch-high", "completed").await;
@@ -11265,7 +11115,7 @@ mod tests {
         inbox.ack(parent_id, &claims[0]).await.unwrap();
 
         coordinator.on_child_completed(low).await;
-        let mut rearmed = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut rearmed = store.expect_session(parent_id).await;
         let mut runtime = read_runtime_state(&rearmed);
         assert!(runtime.waiting_for_children.is_none());
         let new_wait = WaitingForChildrenState::for_children(
@@ -11316,7 +11166,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         parent.add_message(Message::user("required original source"));
         store.save_session(&parent).await.unwrap();
         let mut child = typed_test_child(&parent, child_id, &typed_test_report().to_string());
@@ -11355,7 +11205,7 @@ mod tests {
         let completion =
             save_completion_test_child(&store, parent_id, "legacy-ready", "completed").await;
         save_completion_test_child(&store, parent_id, "legacy-slow", "running").await;
-        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let parent = store.expect_session(parent_id).await;
         let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
         let result = "result-legacy-ready";
         let presentation = runtime_resume_message(&completion, 1, Some(result));
@@ -11377,7 +11227,7 @@ mod tests {
         assert_eq!(claims[0].generation, receipt.generation);
         assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert_eq!(
-            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
+            read_runtime_state(&store.expect_session(parent_id).await)
                 .waiting_for_children
                 .as_ref(),
             Some(&wait)
@@ -11401,7 +11251,7 @@ mod tests {
             } else {
                 save_completion_test_child(&store, parent_id, child_id, "completed").await
             };
-            let child = store.load_session(child_id).await.unwrap().unwrap();
+            let child = store.expect_session(child_id).await;
             let result = completion.source.as_ref().unwrap().result(&child, &parent);
             let mut projection = sealed_child_report(&completion, &child, &parent);
             if presentation_kind == "typed_unavailable_digest" {
@@ -11544,8 +11394,8 @@ mod tests {
                 usize::from(!acked || arm == "terminal"),
                 "{arm}, acked={acked}"
             );
-            let wait = read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                .waiting_for_children;
+            let wait =
+                read_runtime_state(&store.expect_session(parent_id).await).waiting_for_children;
             assert_eq!(wait, if arm == "partial" { new_wait } else { None });
             let claims = inbox.claim(parent_id, 8).await.unwrap();
             assert_eq!(claims.len(), usize::from(!acked));
@@ -11604,7 +11454,7 @@ mod tests {
         inbox.ack(parent_id, &claims[0]).await.unwrap();
 
         coordinator.on_child_completed(completion.clone()).await;
-        let saved = store.load_session(parent_id).await.unwrap().unwrap();
+        let saved = store.expect_session(parent_id).await;
         let guardian = read_guardian_state(&saved).unwrap();
         assert!(guardian.phase.is_reviewed());
         assert!(guardian.last_approved());
@@ -11612,12 +11462,7 @@ mod tests {
         let saved_guardian = saved.metadata["guardian.state"].clone();
         coordinator.on_child_completed(completion).await;
         assert_eq!(
-            store
-                .load_session(parent_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .metadata["guardian.state"],
+            store.expect_session(parent_id).await.metadata["guardian.state"],
             saved_guardian
         );
         let backlog = inbox.inspect(parent_id).await.unwrap();
@@ -11664,15 +11509,13 @@ mod tests {
                     completion(&ids[0]),
                 )
                 .await;
-                assert!(
-                    read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                        .waiting_for_children
-                        .is_some()
-                );
+                assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                    .waiting_for_children
+                    .is_some());
                 assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 1);
                 assert_eq!(launches.load(Ordering::SeqCst), 1);
                 for id in &ids[1..] {
-                    let mut child = store.load_session(id).await.unwrap().unwrap();
+                    let mut child = store.expect_session(id).await;
                     child.set_last_run_status("completed");
                     save_sourced_test_child(&store, &child).await;
                 }
@@ -11692,11 +11535,9 @@ mod tests {
             };
             ChildCompletionHandler::on_child_completed(coordinator.as_ref(), completion(&ids[1]))
                 .await;
-            assert!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_none()
-            );
+            assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                .waiting_for_children
+                .is_none());
             assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 4);
             assert_eq!(reservations.load(Ordering::SeqCst), 1);
             assert_eq!(launches.load(Ordering::SeqCst), 1);
@@ -11742,7 +11583,7 @@ mod tests {
             )
             .await;
             if guardian {
-                let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+                let mut parent = store.expect_session(parent_id).await;
                 let mut state = crate::runtime::guardian_state::ensure_guardian_state(&parent);
                 state.record_spawn(child_id);
                 write_guardian_state(&mut parent, state);
@@ -11805,7 +11646,7 @@ mod tests {
             release.send(()).unwrap();
             callback.await.unwrap();
             assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
-            let parent = store.load_session(parent_id).await.unwrap().unwrap();
+            let parent = store.expect_session(parent_id).await;
             assert!(read_runtime_state(&parent).waiting_for_children.is_some());
             assert_eq!(launches.load(Ordering::SeqCst), 0);
             if guardian {
@@ -11848,7 +11689,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut state = crate::runtime::guardian_state::ensure_guardian_state(&parent);
         state.record_spawn(child_id);
         write_guardian_state(&mut parent, state);
@@ -11873,7 +11714,7 @@ mod tests {
                 source: None,
             })
             .await;
-        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let parent = store.expect_session(parent_id).await;
         let state = read_guardian_state(&parent).unwrap();
         assert!(state.phase.is_reviewed());
         assert!(
@@ -11903,11 +11744,11 @@ mod tests {
             child.set_last_run_status("completed");
             save_sourced_test_child(&store, &child).await;
             if !valid {
-                let mut child = store.load_session("replay-child").await.unwrap().unwrap();
+                let mut child = store.expect_session("replay-child").await;
                 child.messages[0].content = "unsealed successor result".into();
                 store.save_session(&child).await.unwrap();
             }
-            let parent = store.load_session("replay-parent").await.unwrap().unwrap();
+            let parent = store.expect_session("replay-parent").await;
             let mut wait = read_runtime_state(&parent).waiting_for_children.unwrap();
             wait.registered_at = Utc::now() - chrono::Duration::seconds(61);
             coordinator
@@ -11916,7 +11757,7 @@ mod tests {
             let claims = inbox.claim("replay-parent", 1).await.unwrap();
             if !valid {
                 assert!(claims.is_empty());
-                let parent = store.load_session("replay-parent").await.unwrap().unwrap();
+                let parent = store.expect_session("replay-parent").await;
                 assert!(read_runtime_state(&parent).waiting_for_children.is_some());
                 continue;
             }
@@ -11976,7 +11817,7 @@ mod tests {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let mut runtime = read_runtime_state(&parent);
         runtime.waiting_for_children.as_mut().unwrap().registered_at =
             Utc::now() - chrono::Duration::minutes(2);
@@ -12032,7 +11873,7 @@ mod tests {
             );
         }
 
-        let persisted = store.load_session(parent_id).await.unwrap().unwrap();
+        let persisted = store.expect_session(parent_id).await;
         assert_eq!(
             read_runtime_state(&persisted).waiting_for_children,
             runtime.waiting_for_children
@@ -12069,7 +11910,7 @@ mod tests {
         };
         assert_eq!(outcome.result.as_deref(), Some("result-replay-retry-child"));
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        let persisted = store.load_session(parent_id).await.unwrap().unwrap();
+        let persisted = store.expect_session(parent_id).await;
         assert!(read_runtime_state(&persisted)
             .waiting_for_children
             .is_none());
@@ -12091,7 +11932,7 @@ mod tests {
             .await;
             let mut child = Session::new_child(child_id, parent_id, "model", "Child");
             if parent_changed {
-                let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+                let mut parent = store.expect_session(parent_id).await;
                 let mut source = Message::user("required parent constraint");
                 source.id = "parent-source".into();
                 parent.add_message(source);
@@ -12132,22 +11973,20 @@ mod tests {
             coordinator.on_child_completed(completion.clone()).await;
             assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 1);
             if parent_changed {
-                let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+                let mut parent = store.expect_session(parent_id).await;
                 parent.messages[0].content = "modified parent source".into();
                 store.save_session(&parent).await.unwrap();
             } else {
-                child = store.load_session(child_id).await.unwrap().unwrap();
+                child = store.expect_session(child_id).await;
                 child.messages[0].content = "modified after admission".into();
                 store.save_session(&child).await.unwrap();
             }
             coordinator.on_child_completed(completion).await;
             assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 1);
             assert_eq!(launches.load(Ordering::SeqCst), 1);
-            assert!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_some()
-            );
+            assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                .waiting_for_children
+                .is_some());
             let mut sibling =
                 Session::new_child("still-running-child", parent_id, "model", "Child");
             sibling.add_message(Message::assistant("sibling result", None));
@@ -12169,11 +12008,9 @@ mod tests {
                 "sibling completion cannot restage mutated A as a neutral outcome"
             );
             assert_eq!(launches.load(Ordering::SeqCst), 1);
-            assert!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_some()
-            );
+            assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                .waiting_for_children
+                .is_some());
             assert_eq!(
                 inbox.inspect(parent_id).await.unwrap().claimed,
                 0,
@@ -12222,11 +12059,9 @@ mod tests {
                 },
             )
             .await;
-            assert!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_none()
-            );
+            assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                .waiting_for_children
+                .is_none());
             let claims = inbox.claim(parent_id, 8).await.unwrap();
             assert_eq!(claims.len(), 2);
             let content = serde_json::to_string(
@@ -12241,10 +12076,8 @@ mod tests {
             assert!(!content.contains("not-terminal"));
             assert_eq!(
                 store
-                    .load_session("running-child")
+                    .expect_session("running-child")
                     .await
-                    .unwrap()
-                    .unwrap()
                     .last_run_status()
                     .as_deref(),
                 Some("running")
@@ -12282,7 +12115,7 @@ mod tests {
             },
         )
         .await;
-        let durable = store.load_session(parent_id).await.unwrap().unwrap();
+        let durable = store.expect_session(parent_id).await;
         assert!(read_runtime_state(&durable).waiting_for_children.is_some());
         assert_eq!(
             read_runtime_state(&durable).status,
@@ -12307,22 +12140,14 @@ mod tests {
             .get_or_create_default_supervisor("model")
             .await
             .unwrap();
-        let mut stale = store
-            .load_session(&original.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stale = store.expect_session(&original.session_id).await;
         store.delete_session(&original.session_id).await.unwrap();
         let recreated = store
             .get_or_create_default_supervisor("replacement")
             .await
             .unwrap();
         assert_ne!(original.incarnation_id, recreated.incarnation_id);
-        let mut current = store
-            .load_session(&recreated.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut current = store.expect_session(&recreated.session_id).await;
         coordinator.save_and_cache(&mut current).await;
         let cached = coordinator
             .sessions
@@ -12336,12 +12161,7 @@ mod tests {
             coordinator.sessions.get(&current.id).unwrap().value()
         ));
         assert_eq!(
-            store
-                .load_session(&current.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .authority_identity,
+            store.expect_session(&current.id).await.authority_identity,
             current.authority_identity
         );
     }
@@ -12654,11 +12474,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_multibyte_child_error_is_durable_and_replayable() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let parent_id = "large-error-parent";
         store
             .save_session(&Session::new(parent_id, "model"))
@@ -12695,11 +12511,7 @@ mod tests {
         drop(inbox);
         drop(store);
 
-        let reopened_store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let reopened_store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let reopened = bamboo_storage::FileSessionInbox::new(
             reopened_store,
             bamboo_domain::SessionInboxLimits::default(),
@@ -12721,7 +12533,7 @@ mod tests {
         let (_temp, store, _, mut coordinator, _, launches) = completion_inbox_fixture().await;
         let id = "watchdog-authority-rejection";
         save_waiting_test_parent(&store, id, Vec::new(), ChildWaitPolicy::All).await;
-        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(id).await;
         let mut runtime = read_runtime_state(&parent);
         let rejections = Arc::new(AtomicUsize::new(0));
         Arc::get_mut(&mut coordinator).unwrap().persistence = Arc::new(LockedSessionStore::new(
@@ -12737,7 +12549,7 @@ mod tests {
         let rejected = coordinator.sweep_one_suspended_session(id, rejected).await;
         assert!(rejected.is_some());
         assert_eq!(rejections.load(Ordering::SeqCst), 1);
-        let persisted = store.load_session(id).await.unwrap().unwrap();
+        let persisted = store.expect_session(id).await;
         assert_eq!(
             read_runtime_state(&persisted).waiting_for_children,
             runtime.waiting_for_children
@@ -12811,7 +12623,7 @@ mod tests {
         )
         .await;
 
-        let durable = store.load_session(parent_id).await.unwrap().unwrap();
+        let durable = store.expect_session(parent_id).await;
         assert!(read_runtime_state(&durable).waiting_for_children.is_some());
         assert_eq!(durable.messages.len(), 1);
         assert_eq!(durable.messages[0].content, "durable root turn");
@@ -12879,7 +12691,7 @@ mod tests {
         };
 
         ChildCompletionHandler::on_child_completed(coordinator.as_ref(), completion.clone()).await;
-        let durable_parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let durable_parent = store.expect_session(parent_id).await;
         let durable_runtime = read_runtime_state(&durable_parent);
         assert!(durable_runtime.waiting_for_children.is_none());
         assert_eq!(durable_runtime.status, AgentStatusState::Idle);
@@ -12925,7 +12737,7 @@ mod tests {
         let mut parent = Session::new(parent_id, "model");
         parent.add_message(Message::assistant("root is still reasoning", None));
         store.save_session(&parent).await.unwrap();
-        let before = store.load_session(parent_id).await.unwrap().unwrap();
+        let before = store.expect_session(parent_id).await;
 
         let mut child = Session::new_child(child_id, parent_id, "model", "Child");
         child.set_last_run_status("completed");
@@ -12943,7 +12755,7 @@ mod tests {
         )
         .await;
 
-        let after = store.load_session(parent_id).await.unwrap().unwrap();
+        let after = store.expect_session(parent_id).await;
         assert_eq!(after.updated_at, before.updated_at);
         assert_eq!(
             serde_json::to_value(&after.messages).unwrap(),
@@ -12977,9 +12789,7 @@ mod tests {
         save_completion_test_child(&store, parent_id, sibling_id, "running").await;
         save_completion_test_child(&store, parent_id, "retained-child", "completed").await;
 
-        let other_store = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let other_store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         save_completion_test_child(&other_store, parent_id, sibling_id, "completed").await;
         assert!(store
             .list_child_run_statuses(parent_id)
@@ -13001,7 +12811,7 @@ mod tests {
         assert_eq!(delivered, [reported_id, sibling_id]);
         assert_eq!(reservations.load(Ordering::SeqCst), 1);
         assert_eq!(launches.load(Ordering::SeqCst), 1);
-        let parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let parent = store.expect_session(parent_id).await;
         assert!(read_runtime_state(&parent).waiting_for_children.is_none());
         assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
     }
@@ -13009,11 +12819,7 @@ mod tests {
     #[tokio::test]
     async fn settled_parent_keeps_a_project_manager_on_the_authorized_activation_path() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let locked = LockedSessionStore::new(store.clone());
         let mut manager = Session::new("idle-project-manager", "model");
         manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
@@ -13051,11 +12857,7 @@ mod tests {
     #[tokio::test]
     async fn settled_parent_reuses_only_a_current_idle_gate_and_keeps_history() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let locked = LockedSessionStore::new(store.clone());
         let mut session = Session::new("idle-headless-parent", "model");
         session.add_message(Message::user("original input"));
@@ -13064,7 +12866,7 @@ mod tests {
         write_runtime_state(&mut session, &gate);
         session.set_last_run_status("suspended");
         store.save_session(&session).await.unwrap();
-        let original = store.load_session(&session.id).await.unwrap().unwrap();
+        let original = store.expect_session(&session.id).await;
         let ready = settled_inbox_parent(&locked, &session.id)
             .await
             .unwrap()
@@ -13089,7 +12891,7 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        let saved = store.load_session(&session.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&session.id).await;
         assert_eq!(
             saved.metadata["runtime.suspend_reason"],
             "waiting_for_children"
@@ -13099,11 +12901,7 @@ mod tests {
     #[tokio::test]
     async fn latest_locked_activation_mutation_preserves_wait_armed_after_stale_load() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let locked = LockedSessionStore::new(storage);
         let mut session = Session::new("activation-stale-wait", "model");
@@ -13111,7 +12909,7 @@ mod tests {
         store.save_session(&session).await.unwrap();
 
         // The activation path has already loaded this stale, wait-free snapshot.
-        let stale = store.load_session(&session.id).await.unwrap().unwrap();
+        let stale = store.expect_session(&session.id).await;
         assert!(read_runtime_state(&stale).waiting_for_children.is_none());
 
         locked
@@ -13159,11 +12957,7 @@ mod tests {
     #[tokio::test]
     async fn partial_child_and_bash_backlogs_remain_inert_after_inbox_reopen() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         store
             .save_session(&Session::new("restart-child-parent", "model"))
             .await
@@ -13631,11 +13425,7 @@ mod tests {
         );
 
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         store
             .save_session(&Session::new("session", "model"))
             .await
@@ -13709,11 +13499,8 @@ mod tests {
 
     async fn temp_store() -> (tempfile::TempDir, Arc<dyn Storage>, LockedSessionStore) {
         let temp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::v2::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("storage init"),
-        );
+        let storage: Arc<dyn Storage> =
+            bamboo_storage::v2::SessionStoreV2::shared_for_test(temp.path()).await;
         let persistence = LockedSessionStore::new(storage.clone());
         (temp, storage, persistence)
     }

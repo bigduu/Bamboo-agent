@@ -171,7 +171,7 @@ impl TaskLoopContext {
         reason: Option<&str>,
         round: Option<u32>,
     ) -> bool {
-        let reason = reason.map(str::trim).filter(|value| !value.is_empty());
+        let reason = reason.and_then(bamboo_domain::trim_nonempty);
         if item.status == status {
             if let Some(reason) = reason {
                 Self::append_item_notes(item, reason);

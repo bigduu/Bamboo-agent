@@ -1,10 +1,10 @@
 //! Real Server/Connect dispatch and HTTP decision coverage for host authority.
-
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test, web, App};
 use bamboo_agent_core::tools::{
-    ExecutingSupervisorObservation, FunctionCall, Tool, ToolCall, ToolCtx, ToolError, ToolOutcome,
-    ToolResult, ToolSchema,
+    ExecutingSupervisorObservation, Tool, ToolCall, ToolCtx, ToolError, ToolOutcome, ToolResult,
+    ToolSchema,
 };
 use bamboo_agent_core::{Message, Session};
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
@@ -42,25 +42,22 @@ impl LLMProvider for Probe {
     ) -> Result<bamboo_llm::LLMStream, bamboo_llm::LLMError> {
         self.provider_calls.fetch_add(1, Ordering::SeqCst);
         let output = if self.next_call.swap(false, Ordering::SeqCst) {
-            bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall {
-                id: CALL.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: if self.shell_call.load(Ordering::SeqCst) {
-                        "default::exec_command"
-                    } else {
-                        "default::session_control"
-                    }
-                    .into(),
-                    arguments: if self.shell_call.load(Ordering::SeqCst) {
-                        json!({"cmd":"current-command"})
-                    } else {
-                        json!({"action":"followup", "target_session_id":TARGET,
-                            "operation_id":"transport-operation", "message":"continue the authorized work"})
-                    }
-                    .to_string(),
-                },
-            }])
+            let name = if self.shell_call.load(Ordering::SeqCst) {
+                "default::exec_command"
+            } else {
+                "default::session_control"
+            };
+            let arguments = if self.shell_call.load(Ordering::SeqCst) {
+                json!({"cmd":"current-command"})
+            } else {
+                json!({"action":"followup", "target_session_id":TARGET,
+                    "operation_id":"transport-operation", "message":"continue the authorized work"})
+            };
+            bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall::function(
+                CALL,
+                name,
+                arguments.to_string(),
+            )])
         } else {
             bamboo_llm::LLMChunk::Token("done".into())
         };
@@ -448,12 +445,7 @@ impl Fixture {
     }
 
     pub(crate) async fn reload(&self) -> Session {
-        self.state
-            .storage
-            .load_session(&self.session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.state.storage.expect_session(&self.session_id).await
     }
 
     pub(crate) async fn decision(&self) -> PermissionDecision {
@@ -642,15 +634,13 @@ impl Fixture {
             web::post().to(crate::handlers::agent::sessions::select_root_mode),
         ))
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&uri)
-                .set_json(json!({"birth_token":before.root_mode_birth_token(),
-                "expected_epoch":before.root_mode_transition_epoch, "thinking_mode":"ultra"}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(
+                &uri,
+                json!({"birth_token":before.root_mode_birth_token(),
+                "expected_epoch":before.root_mode_transition_epoch, "thinking_mode":"ultra"}),
+            )
+            .await;
         let status = response.status();
         let body: Value = test::read_body_json(response).await;
         assert_eq!(status, actix_web::http::StatusCode::OK, "{body}");
@@ -907,23 +897,15 @@ impl Fixture {
             let supervisor = self
                 .state
                 .storage
-                .load_session(&self.original.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&self.original.session_id)
+                .await;
             assert!(!supervisor.root_orchestration_only_enabled());
             assert_eq!(
                 supervisor.supervisor_incarnation_id(),
                 Some(self.original.incarnation_id)
             );
         }
-        let target = self
-            .state
-            .storage
-            .load_session(TARGET)
-            .await
-            .unwrap()
-            .unwrap();
+        let target = self.state.storage.expect_session(TARGET).await;
         assert_eq!(target.messages.len(), 1);
         assert_eq!(target.messages[0].content, "independent target history");
     }
@@ -1066,14 +1048,7 @@ async fn server_native_typed_supervisor_approval_fixture_replay_body() {
             .permission_config()
             .unwrap();
         permissions.publish_persistent_policy(policy.revision, policy.data.as_ref());
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&uri)
-                .set_json(&decision)
-                .to_request(),
-        )
-        .await;
+        let stale = app.post_json(&uri, &decision).await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
         let refreshed = permissions
             .pending_request(&fixture.original.session_id, CALL)
@@ -1088,14 +1063,7 @@ async fn server_native_typed_supervisor_approval_fixture_replay_body() {
                 .state
                 .session_store
                 .interrupt_full_save_at_main_for_test(&fixture.session_id, false);
-            let failed = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(&uri)
-                    .set_json(&decision)
-                    .to_request(),
-            )
-            .await;
+            let failed = app.post_json(&uri, &decision).await;
             assert_eq!(
                 failed.status(),
                 actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -1113,14 +1081,7 @@ async fn server_native_typed_supervisor_approval_fixture_replay_body() {
                 .decision_receipt(&fixture.session_id, CALL, &decision.request_generation)
                 .is_none());
         }
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&uri)
-                .set_json(&decision)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json(&uri, &decision).await;
         if corrupt {
             assert_eq!(
                 response.status(),
@@ -1255,17 +1216,12 @@ async fn server_old_decision_cannot_answer_a_recreated_supervisor_body() {
         web::post().to(crate::handlers::agent::respond::submit_permission_decision),
     ))
     .await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!(
-                "/sessions/{}/permission-decisions",
-                old.session_id
-            ))
-            .set_json(&old_decision)
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            &format!("/sessions/{}/permission-decisions", old.session_id),
+            &old_decision,
+        )
+        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
     assert_eq!(
         serde_json::to_value(fixture.reload().await).unwrap(),

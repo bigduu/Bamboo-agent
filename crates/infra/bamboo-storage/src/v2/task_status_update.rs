@@ -88,12 +88,8 @@ pub(crate) fn validate_task_status_update_base(
             if base.id != id {
                 return Ok(());
             }
-            let changed = || {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    SessionAuthorityConflict("Task status update base changed".into()),
-                )
-            };
+            let changed =
+                || SessionAuthorityConflict::would_block("Task status update base changed");
             let current = current.ok_or_else(changed)?;
             if current.kind != base.kind
                 || current.created_at != base.created_at
@@ -131,22 +127,19 @@ mod tests {
     #[tokio::test]
     async fn task_status_update_final_writer_checks_the_observed_base() {
         let directory = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .unwrap();
+        let storage = SessionStoreV2::for_test(directory.path()).await;
         let now = chrono::Utc::now();
         let mut original = Session::new("task-status-writer-race", "model");
-        original.set_task_list(TaskList {
-            session_id: original.id.clone(),
-            title: "Plan".into(),
-            items: vec![TaskItem {
+        original.set_task_list(TaskList::at(
+            original.id.clone(),
+            "Plan".into(),
+            vec![TaskItem {
                 id: "step".into(),
                 description: "Check result".into(),
                 ..Default::default()
             }],
-            created_at: now,
-            updated_at: now,
-        });
+            now,
+        ));
         original.set_task_list_version_meta("1");
         storage.save_session(&original).await.unwrap();
 

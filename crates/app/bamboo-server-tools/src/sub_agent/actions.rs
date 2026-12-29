@@ -49,8 +49,8 @@ impl SubAgentTool {
             || expected_child_created_at.is_some()
             || expected_assignment_sha256.is_some()
         {
-            return Err(ToolError::InvalidArguments(
-                "result selectors require view=typed_result".into(),
+            return Err(ToolError::invalid_arguments(
+                "result selectors require view=typed_result",
             ));
         }
         let result = match view.as_deref().unwrap_or("overview") {
@@ -60,9 +60,8 @@ impl SubAgentTool {
                     || limit.is_some()
                     || max_bytes.is_some()
                 {
-                    return Err(ToolError::InvalidArguments(
-                        "overview does not accept cursor, message_id, limit, or max_bytes"
-                            .to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "overview does not accept cursor, message_id, limit, or max_bytes",
                     ));
                 }
                 child_session::get_child_action(
@@ -340,12 +339,7 @@ impl SubAgentTool {
                     .await
                     .ok()
                     .and_then(|child| child.last_run_status())
-                    .filter(|status| {
-                        matches!(
-                            status.as_str(),
-                            "completed" | "error" | "timeout" | "cancelled" | "skipped"
-                        )
-                    }),
+                    .filter(|status| bamboo_domain::is_terminal_child_status(status)),
             };
             if let Some(status) = terminal_status {
                 // Reuse an earlier call's durable wait without taking

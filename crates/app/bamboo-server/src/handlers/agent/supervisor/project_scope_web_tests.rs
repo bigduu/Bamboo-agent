@@ -4,7 +4,7 @@ use crate::app_state::supervisor_owner_authorization::test_support::write_work_d
 use crate::{app_state::AppState, routes::configure_routes};
 use actix_web::{
     http::{Method, StatusCode},
-    test, web, App,
+    test, web,
 };
 use bamboo_domain::{ProjectId, SupervisorReference};
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
@@ -42,12 +42,7 @@ impl Fixture {
         json!({"incarnation_id":self.supervisor.incarnation_id,"expected_state_revision":revision,"allowed_projects":self.projects})
     }
     async fn call(&self, method: Method, body: Option<Value>) -> (StatusCode, Value) {
-        let app = test::init_service(
-            App::new()
-                .app_data(self.state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(self.state.clone(), configure_routes).await;
         let mut request = test::TestRequest::default()
             .method(method)
             .uri(URI)
@@ -72,10 +67,8 @@ impl Fixture {
         let authority = self
             .state
             .storage
-            .load_root_authority(&self.supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&self.supervisor.session_id)
+            .await;
         assert!(authority.messages.is_empty());
         assert!(!self.state.config.read().await.features.ticket_mutation);
         assert!(!self.state.config.read().await.features.ticket_dispatch);
@@ -155,10 +148,8 @@ async fn existing_access_http_local_put_needs_no_new_login_and_survives_restart(
     assert_eq!(scope.allowed_projects, f.projects.into_iter().collect());
     let authority = recovered
         .storage
-        .load_root_authority(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&f.supervisor.session_id)
+        .await;
     assert!(authority.messages.is_empty());
     assert!(!recovered.config.read().await.features.ticket_mutation);
     assert!(!recovered.config.read().await.features.ticket_dispatch);

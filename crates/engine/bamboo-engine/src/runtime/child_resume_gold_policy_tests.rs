@@ -37,11 +37,7 @@ impl LLMProvider for Alias {
 
 async fn fixture(provider: Arc<dyn LLMProvider>) -> (tempfile::TempDir, Agent) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
     let storage: Arc<dyn bamboo_agent_core::storage::Storage> = store.clone();
     let persistence: Arc<dyn RuntimeSessionPersistence> =
         Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));

@@ -9,10 +9,7 @@ use bamboo_domain::{
 };
 
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("session_authority: {message}"),
-    )
+    crate::invalid_data(format!("session_authority: {message}"))
 }
 
 fn writer_conflict(error: io::Error) -> io::Error {
@@ -228,11 +225,7 @@ impl SessionStoreV2 {
         current
             .check_execution_compatibility()
             .map_err(|error| invalid(&error.to_string()))?;
-        let mode = current
-            .agent_runtime_state
-            .as_ref()
-            .map(|runtime| runtime.effective_permission_mode())
-            .unwrap_or_default();
+        let mode = current.runtime_permission_mode();
         reserve(mode).await
     }
 

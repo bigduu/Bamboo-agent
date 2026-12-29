@@ -105,9 +105,8 @@ impl EditTool {
             .filter(|line| !line.trim().is_empty())
             .count();
         if non_empty_lines < MIN_REPLACE_ALL_LINES {
-            return Err(ToolError::InvalidArguments(
-                "replace_all requires old_string to contain at least one non-empty line"
-                    .to_string(),
+            return Err(ToolError::invalid_arguments(
+                "replace_all requires old_string to contain at least one non-empty line",
             ));
         }
 
@@ -264,25 +263,21 @@ impl EditTool {
         line_number: Option<usize>,
     ) -> Result<AppliedEdit, ToolError> {
         if old_string == new_string {
-            return Err(ToolError::InvalidArguments(
-                "new_string must be different from old_string".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "new_string must be different from old_string",
             ));
         }
         if old_string.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "old_string must be non-empty".to_string(),
-            ));
+            return Err(ToolError::invalid_arguments("old_string must be non-empty"));
         }
 
         if let Some(line) = line_number {
             if line == 0 {
-                return Err(ToolError::InvalidArguments(
-                    "line_number must be >= 1".to_string(),
-                ));
+                return Err(ToolError::invalid_arguments("line_number must be >= 1"));
             }
             if replace_all {
-                return Err(ToolError::InvalidArguments(
-                    "line_number cannot be combined with replace_all=true".to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "line_number cannot be combined with replace_all=true",
                 ));
             }
         }
@@ -290,9 +285,7 @@ impl EditTool {
         let candidates = Self::collect_candidates(content, old_string, new_string);
 
         if candidates.is_empty() {
-            return Err(ToolError::Execution(
-                "old_string not found in target file".to_string(),
-            ));
+            return Err(ToolError::execution("old_string not found in target file"));
         }
 
         if !replace_all && candidates.len() != 1 && line_number.is_none() {
@@ -364,9 +357,7 @@ impl EditTool {
 
         let normalized = patch.replace("\r\n", "\n");
         if normalized.trim().is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "patch must be non-empty".to_string(),
-            ));
+            return Err(ToolError::invalid_arguments("patch must be non-empty"));
         }
         if normalized.len() > MAX_PATCH_BYTES {
             return Err(ToolError::InvalidArguments(format!(
@@ -410,8 +401,8 @@ impl EditTool {
             let old_block = read_part(SEP)?;
             let new_block = read_part(REPLACE)?;
             if old_block.is_empty() {
-                return Err(ToolError::InvalidArguments(
-                    "Patch SEARCH block must be non-empty".to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "Patch SEARCH block must be non-empty",
                 ));
             }
             if old_block.len() > MAX_PATCH_BLOCK_BYTES || new_block.len() > MAX_PATCH_BLOCK_BYTES {
@@ -433,9 +424,7 @@ impl EditTool {
     ) -> Result<AppliedEdit, ToolError> {
         if let Some(line) = line_number {
             if line == 0 {
-                return Err(ToolError::InvalidArguments(
-                    "line_number must be >= 1".to_string(),
-                ));
+                return Err(ToolError::invalid_arguments("line_number must be >= 1"));
             }
         }
         let blocks = Self::parse_patch_blocks(patch)?;
@@ -571,8 +560,8 @@ impl Tool for EditTool {
         let file_path = parsed.file_path.trim();
         let path = Path::new(file_path);
         if !path.is_absolute() {
-            return Err(ToolError::InvalidArguments(
-                "file_path must be an absolute path".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "file_path must be an absolute path",
             ));
         }
 
@@ -582,9 +571,8 @@ impl Tool for EditTool {
                 Ok(validated) => Some(validated),
                 Err(ReadState::Unread) => return Err(read_tracker::missing_snapshot_error()),
                 Err(ReadState::Stale) => {
-                    return Err(ToolError::Execution(
-                        "Target file changed after last Read; call Read again before Edit"
-                            .to_string(),
+                    return Err(ToolError::execution(
+                        "Target file changed after last Read; call Read again before Edit",
                     ));
                 }
                 Err(ReadState::Fresh) => unreachable!("Fresh is returned as a validated read"),
@@ -605,8 +593,7 @@ impl Tool for EditTool {
         let patch = parsed
             .patch
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .and_then(bamboo_domain::trim_nonempty);
         let old_string = parsed.old_string.as_deref();
         let new_string = parsed.new_string.as_deref();
 
@@ -622,22 +609,17 @@ impl Tool for EditTool {
                 || Self::has_meaningful_optional_text(new_string)
                 || requested_replace_all
             {
-                return Err(ToolError::InvalidArguments(
-                    "patch mode cannot be combined with old_string/new_string/replace_all"
-                        .to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "patch mode cannot be combined with old_string/new_string/replace_all",
                 ));
             }
             Self::apply_patch_mode(&content, patch_text, parsed.line_number)?
         } else {
             let old = old_string.ok_or_else(|| {
-                ToolError::InvalidArguments(
-                    "old_string is required unless patch mode is used".to_string(),
-                )
+                ToolError::invalid_arguments("old_string is required unless patch mode is used")
             })?;
             let new = new_string.ok_or_else(|| {
-                ToolError::InvalidArguments(
-                    "new_string is required unless patch mode is used".to_string(),
-                )
+                ToolError::invalid_arguments("new_string is required unless patch mode is used")
             })?;
             Self::apply_single_replacement(
                 &content,
@@ -704,12 +686,9 @@ impl Tool for EditTool {
         }
         content_diagnostics::attach_file_diagnostics(&mut payload, path, &updated);
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: payload.to_string(),
-            display_preference: Some("Default".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, payload.to_string()).with_display_preference("Default"),
+        ))
     }
 }
 
@@ -721,18 +700,8 @@ mod tests {
 
     fn ctx(session_id: &str) -> ToolCtx {
         ToolCtx {
-            executing_caller: None,
-            executing_supervisor: None,
             session_id: Some(std::sync::Arc::from(session_id)),
-            tool_call_id: std::sync::Arc::from("call_1"),
-            event_tx: None,
-            available_tool_schemas: std::sync::Arc::from(Vec::new()),
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            async_completion_sink: None,
-            bash_completion_sink: None,
+            ..ToolCtx::none("call_1")
         }
     }
 
@@ -903,18 +872,8 @@ mod tests {
                     "new_string": "rust"
                 }),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session_1")),
-                    tool_call_id: std::sync::Arc::from(call_id),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none(call_id)
                 },
             )
             .await;
@@ -924,18 +883,8 @@ mod tests {
             .invoke(
                 json!({"file_path": file.path()}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session_1")),
-                    tool_call_id: std::sync::Arc::from(call_id),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none(call_id)
                 },
             )
             .await
@@ -949,18 +898,8 @@ mod tests {
                     "new_string": "rust"
                 }),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session_1")),
-                    tool_call_id: std::sync::Arc::from(call_id),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none(call_id)
                 },
             )
             .await
@@ -2114,18 +2053,8 @@ mod tests {
             .invoke(
                 json!({ "file_path": file.path() }),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session_edit_diag")),
-                    tool_call_id: std::sync::Arc::from("call_1"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("call_1")
                 },
             )
             .await
@@ -2140,18 +2069,8 @@ mod tests {
                     "new_string": "{"
                 }),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session_edit_diag")),
-                    tool_call_id: std::sync::Arc::from("call_2"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("call_2")
                 },
             )
             .await

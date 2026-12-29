@@ -7,11 +7,7 @@ mod expired_plain_owner_tests {
     async fn check_admission(case: &str) {
         eprintln!("expired initial owner admission case: {case}");
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let parent = Session::new("expired-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("expired-child", &parent, "model", "original");
@@ -104,16 +100,12 @@ mod expired_plain_owner_tests {
                 .unwrap();
             assert_eq!(claims.len(), 1);
         }
-        let before = store.load_session(&child.id).await.unwrap().unwrap();
+        let before = store.expect_session(&child.id).await;
         let before_backlog = inbox.inspect(&child.id).await.unwrap();
         if case == "changed-birth" {
             child.created_at += chrono::Duration::milliseconds(1);
         }
-        let second = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().into())
-                .await
-                .unwrap(),
-        );
+        let second = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let binding = actor_binding(
             second.clone(),
             Arc::new(bamboo_storage::FileSessionInbox::new(
@@ -145,7 +137,7 @@ mod expired_plain_owner_tests {
         }
         if case != "accepted" {
             assert!(prepared.is_err(), "{case}: replacement must be refused");
-            let actual = second.load_session(&before.id).await.unwrap().unwrap();
+            let actual = second.expect_session(&before.id).await;
             assert_eq!(
                 serde_json::to_value(&actual.messages).unwrap(),
                 serde_json::to_value(&before.messages).unwrap(),
@@ -177,7 +169,7 @@ mod expired_plain_owner_tests {
             .validate_fence(&old.fence(), chrono::Utc::now())
             .await
             .is_err());
-        let actual = second.load_session(&before.id).await.unwrap().unwrap();
+        let actual = second.expect_session(&before.id).await;
         assert_eq!(actual.created_at, before.created_at);
         assert_eq!(actual.parent_session_id, before.parent_session_id);
         assert_eq!(actual.root_session_id, before.root_session_id);

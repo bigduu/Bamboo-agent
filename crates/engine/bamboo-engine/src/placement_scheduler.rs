@@ -293,6 +293,7 @@ fn registration(
 
 #[cfg(test)]
 mod tests {
+    use bamboo_infrastructure::test_support::within_secs;
     use std::{collections::BTreeSet, path::Path, process::Command, sync::Arc};
 
     use bamboo_broker::{
@@ -405,7 +406,7 @@ mod tests {
     }
 
     async fn wait_for_worker(parent: &mut BrokerClient) {
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if parent
                     .observe_host("worker", "worker")
@@ -418,8 +419,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
     }
 
     #[tokio::test]
@@ -565,13 +565,12 @@ mod tests {
                 );
                 scheduler.registry().release_slot(&lease).await.unwrap();
                 drop(worker);
-                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                within_secs(3, async {
                     while !parent.list_connected("worker").await.unwrap().is_empty() {
                         tokio::task::yield_now().await;
                     }
                 })
-                .await
-                .unwrap();
+                .await;
                 let mut departed = decisions.begin("reviewer", "worker");
                 assert!(scheduler
                     .reserve_pool_worker(&mut parent, request, &mut departed, &cancel)
@@ -676,21 +675,20 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         };
-        let (reserved, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let (reserved, ()) = within_secs(6, async {
             tokio::join!(
                 scheduler.reserve_pool_worker(&mut parent, request, &mut retry, &cancel),
                 release
             )
         })
-        .await
-        .unwrap();
+        .await;
         let pending = reserved.unwrap();
         assert_eq!(pending.reservation().lease.epoch, 2);
         assert!(!retry.transient());
         drop(retry);
         assert_eq!(decisions.last().unwrap().eligible, 1);
         drop(pending);
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        within_secs(3, async {
             while !registry
                 .inspect_host("trusted-worker")
                 .await
@@ -702,8 +700,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         server.abort();
     }
 
@@ -747,7 +744,7 @@ mod tests {
                 .await
                 .unwrap();
         replacement.subscribe_environment_lease_v1().await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if parent
                     .observe_host("worker", "worker")
@@ -760,8 +757,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let next = scheduler
             .observe_scoped_host(
                 &mut parent,

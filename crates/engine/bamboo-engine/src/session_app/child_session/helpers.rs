@@ -71,8 +71,7 @@ pub fn format_child_assignment_with_background(
     background_context: Option<&str>,
 ) -> String {
     let background = background_context
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .map(|value| format!("\n\n{value}"))
         .unwrap_or_default();
 

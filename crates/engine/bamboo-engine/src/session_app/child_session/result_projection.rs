@@ -1,4 +1,5 @@
 //! Bounded projection of child-reported content. No reported reference is read.
+pub(super) use bamboo_domain::is_lowercase_hex_64 as lowercase_sha256;
 use bamboo_domain::{ChildContextBinding, Message, MessagePhase, Session};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -584,13 +585,6 @@ pub(crate) fn plain_child_report_message(message: &Message) -> bool {
         && message.compressed_by_event_id.is_none()
         && message.compression_level == 0
         && !message.content.starts_with("[post-compaction-recovery]")
-}
-
-pub(super) fn lowercase_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Deserialize, Serialize)]

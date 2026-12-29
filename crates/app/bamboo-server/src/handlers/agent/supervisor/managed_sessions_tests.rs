@@ -169,13 +169,7 @@ async fn call_uri(
 #[actix_web::test]
 async fn managed_directory_pages_and_opens_child_history_past_the_old_child_census_limit() {
     let f = Fixture::new(false).await;
-    let parent = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = f.state.storage.expect_session("target-a").await;
     let mut child = Session::new_child_of("known-child", &parent, "test-model", "Known child");
     child.set_project_id_meta(f.project.to_string());
     child.add_message(Message::user("known child history"));
@@ -262,19 +256,11 @@ async fn managed_directory_pages_and_opens_child_history_past_the_old_child_cens
 #[actix_web::test]
 async fn managed_directory_keeps_a_child_committed_before_catalog_publication() {
     let f = Fixture::new(false).await;
-    let parent = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = f.state.storage.expect_session("target-a").await;
     let mut child = Session::new_child_of("interrupted-child", &parent, "test-model", "Child");
     child.set_project_id_meta(f.project.to_string());
     child.add_message(Message::user("durable Child history"));
-    let writer = bamboo_storage::SessionStoreV2::new(f.home.path().into())
-        .await
-        .unwrap();
+    let writer = bamboo_storage::SessionStoreV2::for_test(f.home.path()).await;
     writer.interrupt_full_save_at_main_for_test(&child.id, false);
     assert!(writer
         .save_session(&child)
@@ -457,13 +443,7 @@ async fn managed_sessions_denied_targets_and_invalid_requests_have_no_side_effec
     let mut other = Session::new("foreign-root", "unused-model");
     other.set_project_id_meta(other_project.to_string());
     f.state.storage.save_session(&other).await.unwrap();
-    let parent = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = f.state.storage.expect_session("target-a").await;
     let mut child = Session::new_child_of("not-a-root", &parent, "model", "Child");
     // new_child_of captures birth/ancestry, not the parent's Project. This
     // synthetic Child must have the same valid canonical Project before the
@@ -587,13 +567,7 @@ async fn managed_sessions_stale_links_need_explicit_confirmation_and_deleted_tar
             .0,
         StatusCode::OK
     );
-    let mut changed = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut changed = f.state.storage.expect_session("target-a").await;
     changed.model = "different-target-model".into();
     changed.metadata_version += 1;
     f.state.storage.save_session(&changed).await.unwrap();
@@ -760,13 +734,7 @@ async fn managed_history_binds_snapshot_to_observed_target_and_keeps_legacy_hist
 
     // A normal append in the same birth is still the same target, including
     // when a client requests the existing cursor/projection semantics.
-    let mut original = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut original = f.state.storage.expect_session("target-a").await;
     // The pre-existing quiet cache has the same birth, but misses the newly
     // persisted history. Identity equality is not a freshness proof.
     f.state.sessions.insert(
@@ -806,19 +774,11 @@ async fn managed_history_binds_snapshot_to_observed_target_and_keeps_legacy_hist
     original.messages.truncate(1);
     original.token_usage = Some(bamboo_domain::TokenBudgetUsage {
         system_tokens: 2,
-        summary_tokens: 0,
         window_tokens: 3,
         total_tokens: 5,
         max_context_tokens: 100,
         budget_limit: 100,
-        truncation_occurred: false,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
     f.state.storage.save_session(&original).await.unwrap();
     let (status, shortened) = f
@@ -866,12 +826,7 @@ async fn managed_history_binds_snapshot_to_observed_target_and_keeps_legacy_hist
     // Legacy cache publication is independent of this bound endpoint.
     let _ = f.state.sessions.remove("target-a");
     // Legacy GET remains available with its existing, weaker ID-only contract.
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(f.state.clone(), configure_routes).await;
     let request = test::TestRequest::get()
         .uri("/api/v1/history/target-a")
         .peer_addr("127.0.0.1:12345".parse().unwrap())
@@ -947,13 +902,7 @@ async fn managed_history_uses_durable_snapshot_even_with_a_same_birth_cache() {
         .unwrap()["current_user_target"]
         .clone();
     let binding = json!({"supervisor": f.supervisor, "target": target});
-    let mut cached = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut cached = f.state.storage.expect_session("target-a").await;
     cached.add_message(Message::user("synthetic cache-only same-birth message"));
     f.state.sessions.insert(
         "target-a".into(),
@@ -1016,13 +965,7 @@ async fn managed_history_uses_durable_snapshot_even_with_a_same_birth_cache() {
 #[actix_web::test]
 async fn managed_history_binds_ordinary_child_and_its_ancestry() {
     let f = Fixture::new(false).await;
-    let parent = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = f.state.storage.expect_session("target-a").await;
     let mut child = Session::new_child_of("child-a", &parent, "model", "Synthetic child");
     child.set_project_id_meta(f.project.to_string());
     let mut older = Message::user("synthetic child history");
@@ -1108,13 +1051,7 @@ async fn managed_clear_readback_binds_full_count_pending_and_local_activity() {
         .await;
     assert!(default_history.get("bound_clear_evidence").is_none());
 
-    let mut session = f
-        .state
-        .storage
-        .load_session("target-a")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = f.state.storage.expect_session("target-a").await;
     session.messages.clear();
     f.state.storage.save_session(&session).await.unwrap();
     let (status, empty) = f
@@ -1287,12 +1224,7 @@ async fn managed_clear_readback_follows_acknowledged_c1() {
         .find(|row| row["session_id"] == "target-a")
         .unwrap()["current_user_target"]
         .clone();
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(f.state.clone(), configure_routes).await;
     let request = test::TestRequest::post()
         .uri("/api/v1/sessions/target-a/clear")
         .peer_addr("127.0.0.1:12345".parse().unwrap())
@@ -1341,13 +1273,7 @@ async fn managed_clear_readback_refuses_permission_replay_or_uncertain_save() {
         "permission.replay_save_recovery_required",
     ] {
         let f = Fixture::new(false).await;
-        let mut session = f
-            .state
-            .storage
-            .load_session("target-a")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = f.state.storage.expect_session("target-a").await;
         session.metadata.insert(marker.into(), "synthetic".into());
         f.state.storage.save_session(&session).await.unwrap();
         let (_, directory) = f.call(Method::GET, None, None).await;
@@ -1358,12 +1284,7 @@ async fn managed_clear_readback_refuses_permission_replay_or_uncertain_save() {
             .find(|row| row["session_id"] == "target-a")
             .unwrap()["current_user_target"]
             .clone();
-        let app = test::init_service(
-            App::new()
-                .app_data(f.state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(f.state.clone(), configure_routes).await;
         let clear = test::TestRequest::post()
             .uri("/api/v1/sessions/target-a/clear")
             .peer_addr("127.0.0.1:12345".parse().unwrap())
@@ -1372,13 +1293,7 @@ async fn managed_clear_readback_refuses_permission_replay_or_uncertain_save() {
         assert_eq!(response.status(), StatusCode::OK, "{marker}");
         let receipt: Value = test::read_body_json(response).await;
         assert_eq!(receipt["success"], true, "{marker}");
-        let stored = f
-            .state
-            .storage
-            .load_session("target-a")
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = f.state.storage.expect_session("target-a").await;
         assert!(stored.messages.is_empty(), "{marker}");
         assert!(stored.pending_question.is_none(), "{marker}");
         assert!(stored.token_usage.is_none(), "{marker}");
@@ -1423,13 +1338,7 @@ async fn managed_clear_readback_allows_idle_plan_after_c1_preflight() {
         bamboo_domain::PlanModeStatus::Finalizing,
     ] {
         let f = Fixture::new(false).await;
-        let mut session = f
-            .state
-            .storage
-            .load_session("target-a")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = f.state.storage.expect_session("target-a").await;
         let mut runtime = bamboo_domain::AgentRuntimeState::new("synthetic-c1-plan");
         runtime.plan_mode = Some(bamboo_domain::PlanModeState {
             entered_at: chrono::Utc::now(),
@@ -1447,12 +1356,7 @@ async fn managed_clear_readback_allows_idle_plan_after_c1_preflight() {
             .find(|row| row["session_id"] == "target-a")
             .unwrap()["current_user_target"]
             .clone();
-        let app = test::init_service(
-            App::new()
-                .app_data(f.state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(f.state.clone(), configure_routes).await;
         let detail = test::TestRequest::get()
             .uri("/api/v1/sessions/target-a")
             .peer_addr("127.0.0.1:12345".parse().unwrap())
@@ -1492,13 +1396,7 @@ async fn managed_clear_readback_allows_idle_plan_after_c1_preflight() {
             "has_pending_question":false,"has_pending_approval":false})
         );
         assert_eq!(history["bound_token_usage"], Value::Null);
-        let after = f
-            .state
-            .storage
-            .load_session("target-a")
-            .await
-            .unwrap()
-            .unwrap();
+        let after = f.state.storage.expect_session("target-a").await;
         assert_eq!(
             after
                 .agent_runtime_state
@@ -1532,13 +1430,7 @@ async fn managed_clear_readback_blocks_real_waits_even_with_idle_plan() {
         "running_runner",
     ] {
         let f = Fixture::new(false).await;
-        let mut session = f
-            .state
-            .storage
-            .load_session("target-a")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = f.state.storage.expect_session("target-a").await;
         session.messages.clear();
         let mut runtime = bamboo_domain::AgentRuntimeState::new("synthetic-c1-plan");
         runtime.plan_mode = Some(bamboo_domain::PlanModeState {
@@ -1610,13 +1502,7 @@ async fn managed_clear_readback_blocks_real_waits_even_with_idle_plan() {
             f.state.storage.save_session(&child).await.unwrap();
         }
         f.state.storage.save_session(&session).await.unwrap();
-        let durable = f
-            .state
-            .storage
-            .load_session("target-a")
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = f.state.storage.expect_session("target-a").await;
         let durable_runtime = durable.agent_runtime_state.as_ref().unwrap();
         match case {
             "approval" => assert_eq!(
@@ -1658,12 +1544,7 @@ async fn managed_clear_readback_blocks_real_waits_even_with_idle_plan() {
                 .insert("target-a".into(), runner);
         }
         // Observe exactly the fields used by the existing Lotus C1 preflight.
-        let app = test::init_service(
-            App::new()
-                .app_data(f.state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(f.state.clone(), configure_routes).await;
         let detail = test::TestRequest::get()
             .uri("/api/v1/sessions/target-a")
             .peer_addr("127.0.0.1:12345".parse().unwrap())

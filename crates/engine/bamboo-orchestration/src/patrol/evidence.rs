@@ -143,28 +143,27 @@ pub struct AdoptedProject<'a> {
 impl<'a> AdoptedProject<'a> {
     pub fn for_assignment(snapshot: &'a Snapshot, scope: &Scope) -> Result<Self> {
         super::host::project(snapshot, scope)
-            .map_err(|_| Error::ScopeDenied("invalid evidence snapshot scope".into()))?;
+            .map_err(|_| Error::denied("invalid evidence snapshot scope"))?;
         if super::host::current_assignment_id(snapshot, &scope.work_id)
             .map_err(|_| Error::RevisionConflict)?
             .as_deref()
             != Some(scope.assignment_id.as_str())
         {
-            return Err(Error::ScopeDenied(
-                "current evidence attempt required".into(),
-            ));
+            return Err(Error::denied("current evidence attempt required"));
         }
         let assignment = snapshot
             .assignments
             .get(&scope.assignment_id)
-            .ok_or_else(|| Error::ScopeDenied("evidence Assignment missing".into()))?;
+            .ok_or_else(|| Error::denied("evidence Assignment missing"))?;
         let spec = &snapshot
             .intents
             .get(&assignment.dispatch_key)
             .ok_or(Error::IdempotencyConflict)?
             .immutable_spec;
-        let hash = spec.project_context_hash.as_ref().ok_or_else(|| {
-            Error::ResourceBlocked("Assignment has no adopted Project context".into())
-        })?;
+        let hash = spec
+            .project_context_hash
+            .as_ref()
+            .ok_or_else(|| Error::blocked("Assignment has no adopted Project context"))?;
         let context = snapshot
             .project
             .contexts
@@ -336,7 +335,7 @@ impl<R: Serialize, S: Serialize> EvidencePlan<R, S> {
             .evidence
             .sources
             .get_mut(index)
-            .ok_or_else(|| Error::ScopeDenied("evidence source index out of range".into()))?;
+            .ok_or_else(|| Error::denied("evidence source index out of range"))?;
         source.outcome = bound_source(outcome);
         let bytes = reserved_bytes(&self.evidence)?;
         if bytes > MAX_WORK_PATROL_EVIDENCE_BYTES {
@@ -387,7 +386,7 @@ pub fn bound_source<R: Serialize, S: Serialize>(
 }
 fn resource(context: &ProjectContextSnapshot, manifest: &ProjectManifest) -> Result<()> {
     if manifest.id != context.project_id || manifest.status != ProjectStatus::Active {
-        return Err(Error::ResourceBlocked("adopted Project unavailable".into()));
+        return Err(Error::blocked("adopted Project unavailable"));
     }
     if context.project_revision > manifest.revision
         || context.resource_revision != manifest.resource_revision

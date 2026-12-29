@@ -41,7 +41,7 @@ async fn remote_parent_queue_holds_the_source_actor_and_replays_across_replaceme
     };
 
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("parent", "model");
     let child = Session::new_child_of("child", &parent, "model", "short");
     store.save_session(&parent).await.unwrap();
@@ -173,7 +173,7 @@ async fn final_send_checks_canonical_project_metadata_birth_and_complete_ancesto
         "target-ancestor",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut left = Session::new("left", "model");
         left.set_project_id_meta("left-project");
         let mut right = Session::new("right", "model");
@@ -267,7 +267,7 @@ async fn final_send_checks_canonical_project_metadata_birth_and_complete_ancesto
 #[tokio::test]
 async fn raw_host_port_rejects_forged_source_thread_reply_kind_and_operation() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let caller = Session::new("caller", "model");
     let mut target = Session::new("target", "model");
     target.set_project_id_meta("target-project");
@@ -334,7 +334,7 @@ fn scoped_publication_and_all_physical_guards_survive_started_job_shutdown() {
 fn physical_retention(scoped: bool) {
     let f = Fixture::new();
     let (caller, target, token) = f.runtime.block_on(async {
-        let mut target = f.store.load_session("target").await.unwrap().unwrap();
+        let mut target = f.store.expect_session("target").await;
         target.set_project_id_meta("target-project");
         target.metadata_version = target.metadata_version.checked_add(1).unwrap();
         f.store.save_session(&target).await.unwrap();
@@ -442,7 +442,7 @@ fn physical_retention(scoped: bool) {
     let target_id = target.id.clone();
     let mutation = scoped.then(|| {
         f.runtime.spawn(async move {
-            let mut target = other.load_session(&target_id).await.unwrap().unwrap();
+            let mut target = other.expect_session(&target_id).await;
             target.metadata_version += 1;
             other.save_session(&target).await.unwrap();
         })

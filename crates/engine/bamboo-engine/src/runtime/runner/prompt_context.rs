@@ -13,88 +13,30 @@ pub(crate) use external_memory::{
     PROMPT_MEMORY_OBSERVABILITY_KEY,
 };
 
-pub(super) fn strip_existing_external_memory(prompt: &str) -> String {
-    external_memory::strip_existing_external_memory(prompt)
-}
-
 /// The ledger agenda and context usage for this round, carried by the
 /// existing volatile `ExternalMemory` block.
-pub(crate) fn render_external_memory_section(
-    session: &bamboo_agent_core::Session,
-) -> Option<String> {
-    external_memory::rendered_external_memory_section(session)
-}
-
-pub(super) fn merge_system_prompt_with_contexts(
-    base_prompt: &str,
-    skill_context: &str,
-    tool_guide_context: &str,
-) -> String {
-    system_sections::merge_system_prompt_with_contexts(
-        base_prompt,
-        skill_context,
-        tool_guide_context,
-    )
-}
-
-pub(super) fn strip_existing_skill_context(prompt: &str) -> String {
-    system_sections::strip_existing_skill_context(prompt)
-}
-
-pub(super) fn append_core_agent_directives(base_prompt: &str, directives: &str) -> String {
-    system_sections::append_core_agent_directives(base_prompt, directives)
-}
-
-pub(super) fn strip_existing_core_directives(prompt: &str) -> String {
-    system_sections::strip_existing_core_directives(prompt)
-}
-
-pub(super) fn strip_existing_tool_guide_context(prompt: &str) -> String {
-    system_sections::strip_existing_tool_guide_context(prompt)
-}
-
-pub(super) fn strip_existing_env_context(prompt: &str) -> String {
-    system_sections::strip_existing_env_context(prompt)
-}
-
+pub(crate) use external_memory::rendered_external_memory_section as render_external_memory_section;
+pub(super) use external_memory::strip_existing_external_memory;
 /// Render the session-goal section body (for the volatile [`GoalState`] block).
-pub(crate) fn render_goal_section(objective: &str) -> String {
-    goal::render_goal_section(objective)
-}
-
+pub(crate) use goal::render_goal_section;
 /// Strip a legacy goal block from a (possibly persisted) system prompt.
-pub(super) fn strip_existing_goal(prompt: &str) -> String {
-    goal::strip_existing_goal(prompt)
-}
-
-pub(super) fn strip_existing_task_list(prompt: &str) -> String {
-    task::strip_existing_task_list(prompt)
-}
-
-pub(super) fn strip_existing_plan_mode_instructions(prompt: &str) -> String {
-    plan_mode::strip_existing_plan_mode_instructions(prompt)
-}
-
-pub(super) fn strip_existing_plan_runtime_context(prompt: &str) -> String {
-    plan_runtime::strip_existing_plan_runtime_context(prompt)
-}
-
+pub(super) use goal::strip_existing_goal;
 /// Render the plan-mode section text from session state (`None` when inactive).
 /// The agent loop builds this into a volatile `PlanModeState` block rather than
 /// injecting it into the system message.
-pub(crate) fn render_plan_mode_section(session: &bamboo_agent_core::Session) -> Option<String> {
-    plan_mode::render_plan_mode_section(session)
-}
-
+pub(crate) use plan_mode::render_plan_mode_section;
+pub(super) use plan_mode::strip_existing_plan_mode_instructions;
 /// Render the durable plan-execution context text from session state plus
 /// persisted plan artifacts (`None` when plan mode is inactive). Built into a
 /// volatile `PlanRuntimeState` block.
-pub(crate) fn render_plan_runtime_section(
-    session: &bamboo_agent_core::Session,
-    app_data_dir: Option<&std::path::Path>,
-) -> Option<String> {
-    plan_runtime::build_plan_runtime_context(session, app_data_dir)
-}
+pub(crate) use plan_runtime::build_plan_runtime_context as render_plan_runtime_section;
+pub(super) use plan_runtime::strip_existing_plan_runtime_context;
+pub(super) use system_sections::{
+    append_core_agent_directives, merge_system_prompt_with_contexts,
+    strip_existing_core_directives, strip_existing_env_context, strip_existing_skill_context,
+    strip_existing_tool_guide_context,
+};
+pub(super) use task::strip_existing_task_list;
 
 #[cfg(test)]
 mod tests;

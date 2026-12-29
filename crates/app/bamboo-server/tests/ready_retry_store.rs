@@ -1,4 +1,5 @@
 //! Real filesystem/CAS/fault-boundary checks using disposable Host roots only.
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_orchestration::ready_recovery::{
     ReadyRetryKey, ReadyRetryPhase, ReadyRetryRecord, ReadyRetryRequest, ReadyRetryStore,
 };
@@ -224,10 +225,7 @@ async fn cancelled_caller_cannot_release_its_blocking_writer_or_refund_the_charg
             .compare_exchange(&key("work"), Some(1), reserved())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), receive)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, receive).await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     let reader = FileReadyRetryStore::new(root.path());
@@ -236,7 +234,7 @@ async fn cancelled_caller_cannot_release_its_blocking_writer_or_refund_the_charg
         Err(Error::ResourceBlocked(_))
     ));
     release.send(()).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let result = within_secs(5, async {
         loop {
             match reader.load(&key("work")).await {
                 Ok(value) => break value.unwrap(),
@@ -245,8 +243,7 @@ async fn cancelled_caller_cannot_release_its_blocking_writer_or_refund_the_charg
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(result.record, reserved());
     assert_eq!(result.revision, 2);
 }
@@ -269,10 +266,7 @@ async fn concurrent_first_reader_keeps_bootstrap_under_the_stable_lock() {
         }),
     );
     let task = tokio::spawn(async move { first.load(&key("work")).await });
-    tokio::time::timeout(Duration::from_secs(5), receive)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, receive).await.unwrap();
     let second = FileReadyRetryStore::new(root.path());
     assert!(matches!(
         second.load(&key("work")).await,

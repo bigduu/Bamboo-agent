@@ -109,20 +109,8 @@ async fn real_bamboo_binary_serves_a_subagent_run() {
         .expect("connect to real worker");
     client
         .send(ParentFrame::Run(RunSpec {
-            assignment: "ping pong".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
             execution_epoch: 1,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("ping pong")
         }))
         .await
         .unwrap();

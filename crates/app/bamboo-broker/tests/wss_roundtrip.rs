@@ -16,32 +16,26 @@ use std::time::Duration;
 
 use bamboo_broker::{BrokerClient, BrokerCore, BrokerServer, BrokerTarget};
 use bamboo_subagent::{AgentRef, AskBody, AskMode, InboxKind, InboxMessage, MsgId, ReplyBody};
-use chrono::Utc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 const TOKEN: &str = "secret-token";
 
 fn agent(id: &str) -> AgentRef {
-    AgentRef {
-        session_id: id.into(),
-        role: None,
-    }
+    AgentRef::session(id)
 }
 
 fn ask(from: &str) -> InboxMessage {
-    InboxMessage {
-        id: MsgId::new(),
-        from: agent(from),
-        kind: InboxKind::Ask,
-        body: serde_json::to_value(AskBody {
+    InboxMessage::new(
+        MsgId::new(),
+        agent(from),
+        InboxKind::Ask,
+        serde_json::to_value(AskBody {
             question: "what's your status?".into(),
             mode: AskMode::Query,
         })
         .unwrap(),
-        created_at: Utc::now(),
-        correlation_id: None,
-    }
+    )
 }
 
 async fn recv(client: &mut BrokerClient) -> InboxMessage {
@@ -169,17 +163,16 @@ async fn ask_reply_round_trip_over_wss_with_trusted_self_signed_cert() {
     assert_eq!(got.kind, InboxKind::Ask);
     child.ack(got.id.clone()).await.expect("child acks ask");
 
-    let reply = InboxMessage {
-        id: MsgId::new(),
-        from: agent("child"),
-        kind: InboxKind::Reply,
-        body: serde_json::to_value(ReplyBody {
+    let reply = InboxMessage::new(
+        MsgId::new(),
+        agent("child"),
+        InboxKind::Reply,
+        serde_json::to_value(ReplyBody {
             answer: "all systems nominal, encrypted".into(),
         })
         .unwrap(),
-        created_at: Utc::now(),
-        correlation_id: Some(the_ask.id.clone()),
-    };
+    )
+    .with_correlation_id(the_ask.id.clone());
     child
         .deliver("parent", reply)
         .await
@@ -369,17 +362,16 @@ async fn self_signed_requires_trust_across_broker_helpers() {
         child
             .deliver(
                 "caller",
-                InboxMessage {
-                    id: MsgId::new(),
-                    from: agent("child"),
-                    kind: InboxKind::Reply,
-                    body: serde_json::to_value(ReplyBody {
+                InboxMessage::new(
+                    MsgId::new(),
+                    agent("child"),
+                    InboxKind::Reply,
+                    serde_json::to_value(ReplyBody {
                         answer: "ok".into(),
                     })
                     .unwrap(),
-                    created_at: Utc::now(),
-                    correlation_id: Some(msg.id),
-                },
+                )
+                .with_correlation_id(msg.id),
             )
             .await
             .unwrap();
@@ -508,17 +500,16 @@ async fn overlapping_ca_rotation_keeps_the_authorized_reply_mailbox() {
             worker
                 .deliver(
                     "caller",
-                    InboxMessage {
-                        id: MsgId::new(),
-                        from: agent("worker"),
-                        kind: InboxKind::Reply,
-                        body: serde_json::to_value(ReplyBody {
+                    InboxMessage::new(
+                        MsgId::new(),
+                        agent("worker"),
+                        InboxKind::Reply,
+                        serde_json::to_value(ReplyBody {
                             answer: question.to_owned(),
                         })
                         .unwrap(),
-                        created_at: Utc::now(),
-                        correlation_id: Some(msg.id),
-                    },
+                    )
+                    .with_correlation_id(msg.id),
                 )
                 .await
                 .unwrap();

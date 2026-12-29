@@ -53,7 +53,7 @@ pub async fn validate_root(request: web::Json<ValidateRootRequest>) -> Response 
     let canonical = blocking(move || git::root(Path::new(&root))).await?;
     let path = canonical
         .to_str()
-        .ok_or_else(|| AppError::BadRequest("Worktree root must be UTF-8".into()))?;
+        .ok_or_else(|| AppError::bad_request("Worktree root must be UTF-8"))?;
     Ok(HttpResponse::Ok().json(json!({ "path": path })))
 }
 
@@ -392,8 +392,8 @@ pub async fn create(
 ) -> Response {
     let project = project(&state, &id)?;
     if project.status != ProjectStatus::Active {
-        return Err(AppError::BadRequest(
-            "Archived Projects cannot create worktrees".into(),
+        return Err(AppError::bad_request(
+            "Archived Projects cannot create worktrees",
         ));
     }
     let request = request.into_inner();
@@ -402,7 +402,7 @@ pub async fn create(
         .root
         .or_else(|| preferences.project_roots.get(id.as_str()).cloned())
         .or(preferences.default_root)
-        .ok_or_else(|| AppError::BadRequest("Select a worktree root directory first".into()))?;
+        .ok_or_else(|| AppError::bad_request("Select a worktree root directory first"))?;
     let (path, project_owned_at_revision) = blocking(move || {
         let repo = PathBuf::from(&request.repository);
         let canonical = repo

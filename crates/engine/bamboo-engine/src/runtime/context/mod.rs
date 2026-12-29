@@ -166,9 +166,7 @@ pub(crate) fn legacy_unwrapped_workspace_context_bounds(prompt: &str) -> Option<
         }
 
         let metadata_is_generated = prompt[metadata_start..guidance_start]
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
+            .lines().filter_map(bamboo_domain::trim_nonempty)
             .all(|line| {
                 matches!(
                     line,
@@ -355,7 +353,7 @@ fn replace_prompt_block(
     let mut current =
         strip_prompt_blocks(prompt, start_marker, end_marker, IncompleteBlock::Truncate);
 
-    if let Some(replacement) = replacement.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(replacement) = replacement.and_then(bamboo_domain::trim_nonempty) {
         if !current.trim().is_empty() {
             current = current.trim().to_string();
             current.push_str("\n\n");
@@ -386,7 +384,7 @@ pub fn assemble_system_prompt_with_project(
     _workspace_path: Option<&str>,
 ) -> String {
     let mut prompt = base.trim().to_string();
-    if let Some(extra) = enhance.map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(extra) = enhance.and_then(bamboo_domain::trim_nonempty) {
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
         }

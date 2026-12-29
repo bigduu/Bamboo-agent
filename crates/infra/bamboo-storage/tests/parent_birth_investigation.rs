@@ -54,15 +54,13 @@ fn assert_uninitialized(home: &Path, root: &str, id: &str) {
 
 fn claim(id: &str) -> ActorActivationClaim {
     let now = Utc::now();
-    ActorActivationClaim {
-        actor_id: id.into(),
-        run_id: "local-birth-reproduction".into(),
-        lease_owner: "fake-local-owner".into(),
-        lease_expires_at: now + Duration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    ActorActivationClaim::local_for(
+        id.into(),
+        "local-birth-reproduction".into(),
+        "fake-local-owner".into(),
         now,
-    }
+        Duration::minutes(5),
+    )
 }
 
 async fn replace_parent(

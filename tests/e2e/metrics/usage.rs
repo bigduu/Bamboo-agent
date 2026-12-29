@@ -1,7 +1,7 @@
 use actix_web::{test, web, App};
 use bamboo_agent::agent::{Message, Session};
 use bamboo_agent::server::handlers;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 
 #[actix_web::test]
 async fn test_metrics_usage_breakdown_endpoint() {
@@ -14,36 +14,27 @@ async fn test_metrics_usage_breakdown_endpoint() {
     session.updated_at = session.created_at;
     session.messages.push(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "tool-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "load_skill".to_string(),
-                arguments: r#"{"skill_id":"ui-styling"}"#.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "tool-1",
+            "load_skill",
+            r#"{"skill_id":"ui-styling"}"#,
+        )]),
     ));
     session.messages.push(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "tool-2".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "mcp__playwright__browser_snapshot".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "tool-2",
+            "mcp__playwright__browser_snapshot",
+            "{}",
+        )]),
     ));
     session.messages.push(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "tool-3".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Read".to_string(),
-                arguments: r#"{"file_path":"/tmp/demo.txt"}"#.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "tool-3",
+            "Read",
+            r#"{"file_path":"/tmp/demo.txt"}"#,
+        )]),
     ));
     state
         .storage

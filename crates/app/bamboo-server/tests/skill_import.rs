@@ -100,10 +100,9 @@ async fn imports_leave_legacy_workflows_untouched_and_respect_their_declared_ids
     fs::create_dir_all(&existing).unwrap();
     fs::create_dir_all(&workflows).unwrap();
     fs::write(existing.join("SKILL.md"), MARKDOWN).unwrap();
-    state.skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: skills.clone(),
-        ..Default::default()
-    }));
+    state.skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        skills.clone(),
+    )));
     let state = web::Data::new(state);
     let app = test::init_service(
         App::new()

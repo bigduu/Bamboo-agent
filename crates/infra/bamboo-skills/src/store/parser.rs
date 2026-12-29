@@ -253,15 +253,11 @@ fn build_skill(
 
     let compatibility = compatibility
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+        .and_then(bamboo_domain::trim_nonempty_owned);
 
     let license = license
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+        .and_then(bamboo_domain::trim_nonempty_owned);
 
     let mut tool_refs = Vec::new();
     for tool_ref in allowed_tools.into_refs() {

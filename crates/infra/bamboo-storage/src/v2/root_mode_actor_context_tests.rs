@@ -39,15 +39,13 @@ fn request(root: &Session, epoch: u64, enabled: bool) -> RootModeOperationReques
 async fn activate(store: &SessionStoreV2, root: &Session) -> RootActorRuntimeWrite {
     let now = Utc::now();
     let activation = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: root.id.clone(),
-            run_id: Uuid::new_v4().to_string(),
-            lease_owner: "fixture-host".into(),
-            lease_expires_at: now + chrono::Duration::minutes(5),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            root.id.clone(),
+            Uuid::new_v4().to_string(),
+            "fixture-host".into(),
             now,
-        })
+            chrono::Duration::minutes(5),
+        ))
         .await
         .unwrap();
     store
@@ -83,7 +81,7 @@ fn canonical(directory: &Path) -> Vec<Vec<u8>> {
 #[tokio::test]
 async fn root_mode_activated_idle_resets_context_both_directions_across_restart() {
     let home = tempfile::tempdir().unwrap();
-    let first = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let first = SessionStoreV2::for_test(home.path()).await;
     let original = root();
     first.save_session(&original).await.unwrap();
     let old_owner = activate(&first, &original).await;
@@ -101,7 +99,7 @@ async fn root_mode_activated_idle_resets_context_both_directions_across_restart(
     let select = request(&original, 0, true);
     // Reproduce the original mode port's ordinary-save path on the exact
     // activated fixture before exercising the authorized control-plane path.
-    let mut unfenced_mode = first.load_session(&original.id).await.unwrap().unwrap();
+    let mut unfenced_mode = first.expect_session(&original.id).await;
     unfenced_mode.set_root_orchestration_only(true).unwrap();
     unfenced_mode
         .record_root_mode_operation(RootModeOperationReceipt {
@@ -123,7 +121,7 @@ async fn root_mode_activated_idle_resets_context_both_directions_across_restart(
     first.flush_search_index().await;
     drop(first);
 
-    let restarted = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(
         restarted.root_mode_operation(&select).await.unwrap(),
         committed
@@ -138,7 +136,7 @@ async fn root_mode_activated_idle_resets_context_both_directions_across_restart(
             .unwrap(),
         committed
     );
-    let ultra = restarted.load_session(&original.id).await.unwrap().unwrap();
+    let ultra = restarted.expect_session(&original.id).await;
     assert!(ultra.root_orchestration_only_enabled());
     assert_eq!(ultra.root_tool_authority_revision, 1);
     assert_eq!(ultra.root_mode_transition_epoch, 1);
@@ -168,12 +166,8 @@ async fn root_mode_activated_idle_resets_context_both_directions_across_restart(
     let second = restarted.root_mode_operation(&standard).await.unwrap();
     restarted.flush_search_index().await;
     drop(restarted);
-    let final_store = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let durable = final_store
-        .load_session(&original.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let final_store = SessionStoreV2::for_test(home.path()).await;
+    let durable = final_store.expect_session(&original.id).await;
     assert!(!durable.root_orchestration_only_enabled());
     assert_eq!(durable.root_tool_authority_revision, 2);
     assert_eq!(durable.root_mode_transition_epoch, 2);
@@ -227,7 +221,7 @@ async fn root_mode_activated_idle_resets_context_both_directions_across_restart(
 #[tokio::test]
 async fn root_mode_running_owner_cannot_restore_pre_transition_context() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let original = root();
     store.save_session(&original).await.unwrap();
     let owner = activate(&store, &original).await;
@@ -252,13 +246,13 @@ async fn root_mode_running_owner_cannot_restore_pre_transition_context() {
         store.inspect_actor(&original.id).await.unwrap(),
         actor_before
     );
-    let mut current = store.load_session(&original.id).await.unwrap().unwrap();
+    let mut current = store.expect_session(&original.id).await;
     current.conversation_summary.as_mut().unwrap().content = "current owner context".into();
     store
         .save_root_actor_runtime(&owner, &current, true, Arc::new(|_| {}))
         .await
         .unwrap();
-    let loaded = store.load_session(&original.id).await.unwrap().unwrap();
+    let loaded = store.expect_session(&original.id).await;
     assert_eq!(loaded.model_context_state, current.model_context_state);
     assert_eq!(
         serde_json::to_value(&loaded.conversation_summary).unwrap(),
@@ -270,21 +264,17 @@ async fn root_mode_running_owner_cannot_restore_pre_transition_context() {
 #[tokio::test]
 async fn root_mode_supervisor_retains_its_existing_context_writer_authority() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let bootstrap = store
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let mut original = store
-        .load_session(&bootstrap.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut original = store.expect_session(&bootstrap.session_id).await;
     assert!(!original.authority_identity.is_ordinary());
     original.model_context_state = root().model_context_state;
     original.provider_transcript = root().provider_transcript;
     store.save_session(&original).await.unwrap();
-    let original = store.load_session(&original.id).await.unwrap().unwrap();
+    let original = store.expect_session(&original.id).await;
     let select = request(&original, 0, true);
     let record = |request: &RootModeOperationRequest| RootModeOperationReceipt {
         operation_id: request.operation_id.clone(),
@@ -314,7 +304,7 @@ async fn root_mode_supervisor_retains_its_existing_context_writer_authority() {
         )
     );
     let standard = request(&original, 1, false);
-    let mut expected = store.load_session(&original.id).await.unwrap().unwrap();
+    let mut expected = store.expect_session(&original.id).await;
     expected.set_root_orchestration_only(false).unwrap();
     expected
         .record_root_mode_operation(record(&standard))
@@ -332,13 +322,9 @@ async fn root_mode_supervisor_retains_its_existing_context_writer_authority() {
     store.flush_search_index().await;
     drop(store);
 
-    let restarted = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let durable = restarted.load_session(&original.id).await.unwrap().unwrap();
-    let authority = restarted
-        .load_root_authority(&original.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
+    let durable = restarted.expect_session(&original.id).await;
+    let authority = restarted.expect_root_authority(&original.id).await;
     assert_eq!(durable.authority_identity, original.authority_identity);
     assert_eq!(authority.authority_identity, original.authority_identity);
     assert!(!durable.root_orchestration_only_enabled());
@@ -362,7 +348,7 @@ async fn root_mode_supervisor_retains_its_existing_context_writer_authority() {
 #[tokio::test]
 async fn root_mode_actor_replacement_waits_for_committed_reset_and_old_owner_stays_fenced() {
     let home = tempfile::tempdir().unwrap();
-    let first = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let first = SessionStoreV2::for_test(home.path()).await;
     let original = root();
     first.save_session(&original).await.unwrap();
     let old_owner = activate(&first, &original).await;
@@ -374,7 +360,7 @@ async fn root_mode_actor_replacement_waits_for_committed_reset_and_old_owner_sta
         )
         .await
         .unwrap();
-    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
     let (reached, release) = first.pause_full_save_before_filesystem_commit_for_test(&original.id);
     let select = request(&original, 0, true);
     let (committed, owner) = tokio::join!(first.root_mode_operation(&select), async {
@@ -392,7 +378,7 @@ async fn root_mode_actor_replacement_waits_for_committed_reset_and_old_owner_sta
         RootModeOperationDecision::Terminal(_)
     ));
     assert!(owner.fence.attempt > old_owner.fence.attempt);
-    let mut current = second.load_session(&original.id).await.unwrap().unwrap();
+    let mut current = second.expect_session(&original.id).await;
     assert_eq!(
         current.model_context_state.as_ref().unwrap().prefix_epoch,
         4
@@ -410,10 +396,8 @@ async fn root_mode_actor_replacement_waits_for_committed_reset_and_old_owner_sta
         .unwrap();
     assert_eq!(
         first
-            .load_session(&original.id)
+            .expect_session(&original.id)
             .await
-            .unwrap()
-            .unwrap()
             .conversation_summary
             .unwrap()
             .content,
@@ -426,7 +410,7 @@ async fn root_mode_actor_replacement_waits_for_committed_reset_and_old_owner_sta
 #[tokio::test]
 async fn root_mode_running_snapshot_adopts_missed_round_trip_before_owned_checkpoint() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut running = root();
     store.save_session(&running).await.unwrap();
     let owner = activate(&store, &running).await;
@@ -438,7 +422,7 @@ async fn root_mode_running_snapshot_adopts_missed_round_trip_before_owned_checkp
         .root_mode_operation(&request(&running, 1, false))
         .await
         .unwrap();
-    let durable = store.load_session(&running.id).await.unwrap().unwrap();
+    let durable = store.expect_session(&running.id).await;
     assert_eq!(running.root_thinking_mode(), durable.root_thinking_mode());
     running.adopt_root_tool_authority_from(&durable).unwrap();
     assert_eq!(running.model_context_state, durable.model_context_state);
@@ -447,7 +431,7 @@ async fn root_mode_running_snapshot_adopts_missed_round_trip_before_owned_checkp
         .save_root_actor_runtime(&owner, &running, false, Arc::new(|_| {}))
         .await
         .unwrap();
-    let after = store.load_session(&running.id).await.unwrap().unwrap();
+    let after = store.expect_session(&running.id).await;
     assert_eq!(after.model_context_state, durable.model_context_state);
     assert_eq!(after.root_mode_transition_epoch, 2);
     assert_eq!(after.root_mode_operations, durable.root_mode_operations);
@@ -458,11 +442,11 @@ async fn root_mode_running_snapshot_adopts_missed_round_trip_before_owned_checkp
 async fn root_mode_serializes_running_checkpoint_and_finish_without_context_rollback() {
     for finish in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let first = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let first = SessionStoreV2::for_test(home.path()).await;
         let original = root();
         first.save_session(&original).await.unwrap();
         let owner = activate(&first, &original).await;
-        let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let second = SessionStoreV2::for_test(home.path()).await;
         let (reached, release) =
             first.pause_full_save_before_filesystem_commit_for_test(&original.id);
         let select = request(&original, 0, true);
@@ -500,7 +484,7 @@ async fn root_mode_serializes_running_checkpoint_and_finish_without_context_roll
             committed.unwrap(),
             RootModeOperationDecision::Terminal(_)
         ));
-        let current = second.load_session(&original.id).await.unwrap().unwrap();
+        let current = second.expect_session(&original.id).await;
         assert!(current.root_orchestration_only_enabled());
         assert_eq!(current.root_mode_transition_epoch, 1);
         assert_eq!(
@@ -520,7 +504,7 @@ async fn root_mode_serializes_running_checkpoint_and_finish_without_context_roll
 async fn root_mode_unknown_actor_witness_rejects_reset_but_recovery_still_fences() {
     for witness in ["actor-authority.json", "actor-authority.initialized.json"] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let original = root();
         store.save_session(&original).await.unwrap();
         activate(&store, &original).await;
@@ -544,7 +528,7 @@ async fn root_mode_unknown_actor_witness_rejects_reset_but_recovery_still_fences
                 ..
             })
         ));
-        let current = store.load_session(&original.id).await.unwrap().unwrap();
+        let current = store.expect_session(&original.id).await;
         assert_eq!(current.model_context_state, original.model_context_state);
         assert!(!current.root_orchestration_only_enabled());
         assert_eq!(store.root_mode_operation(&select).await.unwrap(), recovered);
@@ -555,16 +539,16 @@ async fn root_mode_unknown_actor_witness_rejects_reset_but_recovery_still_fences
 #[tokio::test]
 async fn root_mode_context_capability_rejects_unrelated_or_fabricated_changes() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let original = root();
     store.save_session(&original).await.unwrap();
-    let original = store.load_session(&original.id).await.unwrap().unwrap();
+    let original = store.expect_session(&original.id).await;
     activate(&store, &original).await;
     store
         .root_mode_operation(&request(&original, 0, true))
         .await
         .unwrap();
-    let candidate = store.load_session(&original.id).await.unwrap().unwrap();
+    let candidate = store.expect_session(&original.id).await;
     let directory = store.sessions_dir.join(&original.id);
     let permit =
         root_context::RootModeContextWrite::capture(directory.clone(), &original, &candidate)
@@ -591,7 +575,7 @@ async fn root_mode_context_capability_rejects_unrelated_or_fabricated_changes() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn root_mode_rechecks_actor_witness_at_actual_filesystem_publication() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let original = root();
     store.save_session(&original).await.unwrap();
     activate(&store, &original).await;
@@ -633,14 +617,14 @@ async fn scheduled_startup_profile_conflict_does_not_write_or_publish() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let home = tempfile::tempdir().unwrap();
-    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let first = SessionStoreV2::shared_for_test(home.path()).await;
     let root = scheduled_startup_root("scheduled-startup-conflict");
     first.save_session(&root).await.unwrap();
-    let original = first.load_session(&root.id).await.unwrap().unwrap();
+    let original = first.expect_session(&root.id).await;
     let owner = activate(&first, &original).await;
-    let expected = first.load_session(&root.id).await.unwrap().unwrap();
-    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let mut changed = second.load_session(&root.id).await.unwrap().unwrap();
+    let expected = first.expect_session(&root.id).await;
+    let second = SessionStoreV2::for_test(home.path()).await;
+    let mut changed = second.expect_session(&root.id).await;
     changed.model = "model-b".into();
     changed.model_ref = Some(bamboo_domain::ProviderModelRef::new("account-b", "model-b"));
     changed.set_provider_name("account-b");
@@ -652,7 +636,7 @@ async fn scheduled_startup_profile_conflict_does_not_write_or_publish() {
         .into_iter()
         .map(|name| std::fs::read(directory.join(name)).unwrap())
         .collect();
-    let durable_before = second.load_session(&root.id).await.unwrap().unwrap();
+    let durable_before = second.expect_session(&root.id).await;
     let root_publications = Arc::new(AtomicUsize::new(0));
     let root_count = root_publications.clone();
     let publisher: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |_| {
@@ -683,7 +667,7 @@ async fn scheduled_startup_profile_conflict_does_not_write_or_publish() {
     assert_eq!(serde_json::to_value(&candidate).unwrap(), candidate_before);
     assert_eq!(root_publications.load(Ordering::SeqCst), 0);
     assert_eq!(local_publications.load(Ordering::SeqCst), 0);
-    let durable_after = second.load_session(&root.id).await.unwrap().unwrap();
+    let durable_after = second.expect_session(&root.id).await;
     assert_eq!(
         serde_json::to_value(durable_after).unwrap(),
         serde_json::to_value(durable_before).unwrap()
@@ -700,7 +684,7 @@ async fn bound_background_wait_startup_yields_to_stop_from_another_store() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let home = tempfile::tempdir().unwrap();
-    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let first = SessionStoreV2::shared_for_test(home.path()).await;
     let handle = "background-command";
     let mut root = Session::new("bound-background-startup-stop", "model");
     let mut runtime = bamboo_domain::AgentRuntimeState::new("previous-run");
@@ -724,9 +708,9 @@ async fn bound_background_wait_startup_yields_to_stop_from_another_store() {
     root.metadata
         .insert("runtime.background_exec_id".into(), handle.into());
     first.save_session(&root).await.unwrap();
-    let original = first.load_session(&root.id).await.unwrap().unwrap();
+    let original = first.expect_session(&root.id).await;
     let owner = activate(&first, &original).await;
-    let expected = first.load_session(&root.id).await.unwrap().unwrap();
+    let expected = first.expect_session(&root.id).await;
 
     let mut candidate = expected.clone();
     let resumed = candidate.agent_runtime_state.as_mut().unwrap();
@@ -739,8 +723,8 @@ async fn bound_background_wait_startup_yields_to_stop_from_another_store() {
         "Background command outcome is unknown.",
     ));
 
-    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let mut stopping = second.load_session(&root.id).await.unwrap().unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
+    let mut stopping = second.expect_session(&root.id).await;
     let receipt_key = format!(
         "{}{handle}",
         crate::session_merge::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX
@@ -779,7 +763,7 @@ async fn bound_background_wait_startup_yields_to_stop_from_another_store() {
     assert_conflict(error);
     assert_eq!(publications.load(Ordering::SeqCst), 0);
     assert_eq!(canonical(&directory), durable_before);
-    let saved = second.load_session(&root.id).await.unwrap().unwrap();
+    let saved = second.expect_session(&root.id).await;
     assert_eq!(saved.metadata[&receipt_key], receipt.to_string());
     assert!(saved
         .agent_runtime_state
@@ -795,7 +779,7 @@ async fn bound_missing_child_wait_startup_yields_to_a_registered_wait_from_anoth
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let home = tempfile::tempdir().unwrap();
-    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let first = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = Session::new("bound-missing-child-wait-startup", "model");
     let mut runtime = AgentRuntimeState::new("previous-run");
     runtime.status = AgentStatusState::Suspended;
@@ -812,9 +796,9 @@ async fn bound_missing_child_wait_startup_yields_to_a_registered_wait_from_anoth
         "waiting_for_children".into(),
     );
     first.save_session(&root).await.unwrap();
-    let original = first.load_session(&root.id).await.unwrap().unwrap();
+    let original = first.expect_session(&root.id).await;
     let owner = activate(&first, &original).await;
-    let expected = first.load_session(&root.id).await.unwrap().unwrap();
+    let expected = first.expect_session(&root.id).await;
 
     let mut candidate = expected.clone();
     let resumed = candidate.agent_runtime_state.as_mut().unwrap();
@@ -825,7 +809,7 @@ async fn bound_missing_child_wait_startup_yields_to_a_registered_wait_from_anoth
         "The saved child wait is missing.",
     ));
 
-    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
     let (registered, count) = second
         .register_child_wait_control_plane(
             &expected,
@@ -860,7 +844,7 @@ async fn bound_missing_child_wait_startup_yields_to_a_registered_wait_from_anoth
     assert_conflict(error);
     assert_eq!(publications.load(Ordering::SeqCst), 0);
     assert_eq!(canonical(&directory), durable_before);
-    let saved = second.load_session(&root.id).await.unwrap().unwrap();
+    let saved = second.expect_session(&root.id).await;
     assert_eq!(
         saved.agent_runtime_state.unwrap().waiting_for_children,
         registered_wait
@@ -873,7 +857,7 @@ async fn scheduled_startup_commits_and_publishes_with_inherited_wait() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = scheduled_startup_root("scheduled-startup-success");
     let mut runtime = bamboo_domain::AgentRuntimeState::new("previous-run");
     runtime.waiting_for_children = Some(bamboo_domain::WaitingForChildrenState::for_children(
@@ -883,9 +867,9 @@ async fn scheduled_startup_commits_and_publishes_with_inherited_wait() {
     ));
     root.agent_runtime_state = Some(runtime);
     store.save_session(&root).await.unwrap();
-    let original = store.load_session(&root.id).await.unwrap().unwrap();
+    let original = store.expect_session(&root.id).await;
     let owner = activate(&store, &original).await;
-    let expected = store.load_session(&root.id).await.unwrap().unwrap();
+    let expected = store.expect_session(&root.id).await;
     let inherited = bamboo_domain::InheritedChildWait::capture(&expected).unwrap();
     let root_publications = Arc::new(AtomicUsize::new(0));
     let root_count = root_publications.clone();
@@ -909,7 +893,7 @@ async fn scheduled_startup_commits_and_publishes_with_inherited_wait() {
         })
         .await
         .unwrap();
-    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&root.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("running"));
     assert_eq!(saved.model_ref, expected.model_ref);
     assert_eq!(saved.provider_name(), expected.provider_name());
@@ -932,10 +916,10 @@ async fn scheduled_startup_commits_and_publishes_with_inherited_wait() {
 #[tokio::test]
 async fn scheduled_startup_without_root_writer_fails_closed() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let root = scheduled_startup_root("scheduled-startup-unbound");
     store.save_session(&root).await.unwrap();
-    let expected = store.load_session(&root.id).await.unwrap().unwrap();
+    let expected = store.expect_session(&root.id).await;
     let mut candidate = expected.clone();
     candidate.set_last_run_status("running");
     let storage: Arc<dyn Storage> = store.clone();
@@ -949,7 +933,7 @@ async fn scheduled_startup_without_root_writer_fails_closed() {
     assert!(error
         .get_ref()
         .is_some_and(|cause| cause.is::<SessionAuthorityConflict>()));
-    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&root.id).await;
     assert_eq!(saved.last_run_status(), expected.last_run_status());
     assert_eq!(saved.model_ref, expected.model_ref);
 }
@@ -960,7 +944,7 @@ async fn bound_response_does_not_overwrite_concurrent_profile_change() {
 
     for change in ["model", "question", "response", "consumed"] {
         let home = tempfile::tempdir().unwrap();
-        let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let first = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = scheduled_startup_root("response-profile-race");
         root.metadata.remove("created_by_schedule_id");
         root.metadata
@@ -977,10 +961,10 @@ async fn bound_response_does_not_overwrite_concurrent_profile_change() {
             false,
         );
         first.save_session(&root).await.unwrap();
-        let original = first.load_session(&root.id).await.unwrap().unwrap();
+        let original = first.expect_session(&root.id).await;
         let owner = activate(&first, &original).await;
         let other_owner = owner.clone();
-        let second = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let second = SessionStoreV2::shared_for_test(home.path()).await;
         let root_publications = Arc::new(AtomicUsize::new(0));
         let count = root_publications.clone();
         let publisher: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |_| {
@@ -1020,7 +1004,7 @@ async fn bound_response_does_not_overwrite_concurrent_profile_change() {
         tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
             .await
             .expect("response must reach the controlled mutation");
-        let mut changed = second.load_session(&root.id).await.unwrap().unwrap();
+        let mut changed = second.expect_session(&root.id).await;
         match change {
             "model" => {
                 changed.model = "model-b".into();
@@ -1066,7 +1050,7 @@ async fn bound_response_does_not_overwrite_concurrent_profile_change() {
         assert!(error
             .get_ref()
             .is_some_and(|cause| cause.is::<SessionAuthorityConflict>()));
-        let durable = second.load_session(&root.id).await.unwrap().unwrap();
+        let durable = second.expect_session(&root.id).await;
         assert_eq!(durable.model_ref, changed.model_ref);
         assert_eq!(durable.pending_question, changed.pending_question);
         assert_eq!(
@@ -1105,10 +1089,10 @@ async fn basic_root_writer_without_profile_cas_reports_unsupported() {
         }
     }
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let root = scheduled_startup_root("unsupported-profile-cas");
     store.save_session(&root).await.unwrap();
-    let original = store.load_session(&root.id).await.unwrap().unwrap();
+    let original = store.expect_session(&root.id).await;
     let owner = activate(&store, &original).await;
     let storage: Arc<dyn Storage> = Arc::new(BasicOnly);
     let writer = crate::session_merge::LockedSessionStore::new(storage)
@@ -1122,7 +1106,7 @@ async fn basic_root_writer_without_profile_cas_reports_unsupported() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_response_preserves_cross_instance_inherited_wait_completion() {
     let home = tempfile::tempdir().unwrap();
-    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let first = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = scheduled_startup_root("response-inherited-wait-race");
     let mut runtime = bamboo_domain::AgentRuntimeState::new("previous-run");
     runtime.waiting_for_children = Some(bamboo_domain::WaitingForChildrenState::for_children(
@@ -1139,10 +1123,10 @@ async fn bound_response_preserves_cross_instance_inherited_wait_completion() {
         false,
     );
     first.save_session(&root).await.unwrap();
-    let original = first.load_session(&root.id).await.unwrap().unwrap();
+    let original = first.expect_session(&root.id).await;
     let inherited = bamboo_domain::InheritedChildWait::capture(&original).unwrap();
     let owner = activate(&first, &original).await;
-    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
     let storage: Arc<dyn Storage> = first.clone();
     let bound = Arc::new(
         crate::session_merge::LockedSessionStore::new(storage)
@@ -1174,7 +1158,7 @@ async fn bound_response_preserves_cross_instance_inherited_wait_completion() {
     tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
         .await
         .expect("response must reach the controlled mutation");
-    let mut completed = second.load_session(&root.id).await.unwrap().unwrap();
+    let mut completed = second.expect_session(&root.id).await;
     completed
         .agent_runtime_state
         .as_mut()
@@ -1189,7 +1173,7 @@ async fn bound_response_preserves_cross_instance_inherited_wait_completion() {
         .unwrap()
         .waiting_for_children
         .is_none());
-    let durable = second.load_session(&root.id).await.unwrap().unwrap();
+    let durable = second.expect_session(&root.id).await;
     assert!(durable
         .agent_runtime_state
         .as_ref()
@@ -1215,12 +1199,12 @@ fn running_checkpoint(id: &str) -> Session {
 #[tokio::test]
 async fn running_checkpoint_reads_peer_commit_after_waiting_for_the_physical_writer() {
     let home = tempfile::tempdir().unwrap();
-    let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let first = SessionStoreV2::shared_for_test(home.path()).await;
     let root = running_checkpoint("paired-writers");
     first.save_session(&root).await.unwrap();
     let owner = activate(&first, &root).await;
-    let second = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-    let mut incoming = second.load_session(&root.id).await.unwrap().unwrap();
+    let second = SessionStoreV2::shared_for_test(home.path()).await;
+    let mut incoming = second.expect_session(&root.id).await;
     let mut peer = incoming.clone();
     peer.add_message(bamboo_domain::Message::user("peer suffix"));
     incoming.add_message(bamboo_domain::Message::user("runner suffix"));
@@ -1278,8 +1262,8 @@ async fn running_checkpoint_reads_peer_commit_after_waiting_for_the_physical_wri
     );
     first.flush_search_index().await;
     second.flush_search_index().await;
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let saved = reopened.load_session(&root.id).await.unwrap().unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
+    let saved = reopened.expect_session(&root.id).await;
     assert_eq!(
         serde_json::to_value(saved.messages).unwrap(),
         serde_json::to_value(committed.messages).unwrap()
@@ -1289,7 +1273,7 @@ async fn running_checkpoint_reads_peer_commit_after_waiting_for_the_physical_wri
 #[tokio::test]
 async fn running_checkpoint_cancellation_and_lost_owner_do_not_publish() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let root = running_checkpoint("cancelled-checkpoint");
     store.save_session(&root).await.unwrap();
     let owner = activate(&store, &root).await;
@@ -1299,7 +1283,7 @@ async fn running_checkpoint_cancellation_and_lost_owner_do_not_publish() {
             Arc::new(|_| panic!("uncommitted publication")),
         )
         .unwrap();
-    let mut candidate = store.load_session(&root.id).await.unwrap().unwrap();
+    let mut candidate = store.expect_session(&root.id).await;
     candidate.add_message(bamboo_domain::Message::user("uncommitted"));
     let (reached, _release) = store.pause_full_save_at_main_for_test(&root.id, false);
     let bound = Arc::new(bound);
@@ -1329,7 +1313,7 @@ async fn running_checkpoint_cancellation_and_lost_owner_do_not_publish() {
     assert_eq!(serde_json::to_value(&candidate).unwrap(), original);
     assert_conflict(err);
     assert_eq!(canonical(&store.sessions_dir.join(&root.id)), before);
-    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&root.id).await;
     assert_eq!(saved.messages.len(), 1);
     store.flush_search_index().await;
 }
@@ -1337,12 +1321,12 @@ async fn running_checkpoint_cancellation_and_lost_owner_do_not_publish() {
 #[tokio::test]
 async fn running_checkpoint_adopts_peer_task_before_publishing_the_snapshot() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let root = running_checkpoint("checkpoint-task");
     store.save_session(&root).await.unwrap();
     let owner = activate(&store, &root).await;
-    let mut incoming = store.load_session(&root.id).await.unwrap().unwrap();
-    let peer = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let mut incoming = store.expect_session(&root.id).await;
+    let peer = SessionStoreV2::for_test(home.path()).await;
     let mut updated = incoming.clone();
     updated.task_list = Some(super::tests::transaction_task_list(&root.id, "peer task"));
     updated.set_task_list_version_meta("1");
@@ -1370,7 +1354,7 @@ async fn running_checkpoint_adopts_peer_task_before_publishing_the_snapshot() {
         .await
         .unwrap();
     assert!(published);
-    let latest = peer.load_session(&root.id).await.unwrap().unwrap();
+    let latest = peer.expect_session(&root.id).await;
     for observed in [&incoming, &latest] {
         assert_eq!(
             serde_json::to_value(&observed.task_list).unwrap(),

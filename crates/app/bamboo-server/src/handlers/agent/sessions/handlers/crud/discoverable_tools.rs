@@ -1,7 +1,8 @@
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use bamboo_agent_core::Session;
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 use crate::handlers::agent::sessions::session_not_found;
 
 use super::super::super::types::{ActivateDiscoverableToolsRequest, DiscoverableToolsResponse};
@@ -22,9 +23,10 @@ pub async fn list_discoverable_tools(
             return Ok(session_not_found(&session_id));
         }
         Err(error) => {
-            return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(format!("Failed to load session: {error}"))
-            })));
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to load session: {error}"),
+            ));
         }
     };
 

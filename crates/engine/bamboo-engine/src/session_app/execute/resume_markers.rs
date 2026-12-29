@@ -47,11 +47,7 @@ pub fn has_pending_user_message(session: &Session) -> bool {
 /// run stopped after checkpointing the input, an ordinary Execute cannot
 /// mistake its retained transcript tail for a fresh user turn.
 pub(crate) fn is_paced_loop_iteration_message(message: &Message) -> bool {
-    let Some(envelope) = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("session_message"))
-    else {
+    let Some(envelope) = message.metadata_value("session_message") else {
         return false;
     };
     let is = |path: &str, expected: &str| {

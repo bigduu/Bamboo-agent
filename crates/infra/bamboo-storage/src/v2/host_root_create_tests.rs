@@ -18,9 +18,7 @@ impl Drop for ReleaseHook {
 
 async fn fixture() -> (tempfile::TempDir, SessionStoreV2, Session) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut caller = Session::new("caller", "model");
     caller.set_project_id_meta("caller-project");
     store.save_session(&caller).await.unwrap();
@@ -79,11 +77,7 @@ async fn explicit_create_permit_creates_independent_root_for_each_original_role(
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let supervisor = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     let ancestor = ActorAncestorObservation {
         actor_id: caller.id.clone(),
         session_created_at: caller.created_at,
@@ -117,7 +111,7 @@ async fn explicit_create_permit_creates_independent_root_for_each_original_role(
             )
             .await
             .unwrap();
-        let created = store.load_session(&candidate.id).await.unwrap().unwrap();
+        let created = store.expect_session(&candidate.id).await;
         assert_eq!(created.kind, SessionKind::Root);
         assert_eq!(created.root_session_id, candidate.id);
         assert!(created.parent_session_id.is_none());
@@ -156,14 +150,14 @@ async fn exact_retry_preserves_existing_work_and_rejects_a_recreated_birth() {
         .create_host_scoped_root(&token, &observed, operation, Some(1), &candidate)
         .await
         .unwrap();
-    let mut worked = store.load_session(&candidate.id).await.unwrap().unwrap();
+    let mut worked = store.expect_session(&candidate.id).await;
     worked.add_message(Message::assistant("independent work survives retry", None));
     store.save_session(&worked).await.unwrap();
     store
         .create_host_scoped_root(&token, &observed, operation, None, &candidate)
         .await
         .unwrap();
-    let after = store.load_session(&candidate.id).await.unwrap().unwrap();
+    let after = store.expect_session(&candidate.id).await;
     assert_eq!(after.messages.len(), 1);
     assert_eq!(after.messages[0].content, "independent work survives retry");
     let mut different_birth = candidate.clone();
@@ -173,12 +167,7 @@ async fn exact_retry_preserves_existing_work_and_rejects_a_recreated_birth() {
         .await
         .is_err());
     assert_eq!(
-        store
-            .load_session(&candidate.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at,
+        store.expect_session(&candidate.id).await.created_at,
         candidate.created_at
     );
 }
@@ -269,12 +258,7 @@ async fn revoked_or_replaced_token_never_authorizes_creation_or_retry() {
         .await
         .is_err());
     assert_eq!(
-        store
-            .load_session(&candidate.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at,
+        store.expect_session(&candidate.id).await.created_at,
         candidate.created_at
     );
 }
@@ -407,11 +391,7 @@ async fn observed_supervisor_creation_uses_its_role_not_a_legacy_host_acl() {
         })
         .await
         .unwrap();
-    let supervisor = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor = store.expect_session(&reference.session_id).await;
     let original = SessionCallerReference::from(&supervisor);
     let operation = Uuid::new_v4();
     let candidate = request_candidate(&supervisor, operation, &home.path().join("workspace"));
@@ -431,12 +411,7 @@ async fn observed_supervisor_creation_uses_its_role_not_a_legacy_host_acl() {
         .unwrap();
     assert!(created.changed);
     assert_eq!(
-        store
-            .load_session(&candidate.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at,
+        store.expect_session(&candidate.id).await.created_at,
         candidate.created_at
     );
     store
@@ -480,11 +455,7 @@ async fn observed_supervisor_creation_retains_absence_and_rejects_another_genera
         })
         .await
         .unwrap();
-    let supervisor = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor = store.expect_session(&reference.session_id).await;
     let operation = Uuid::new_v4();
     let candidate = request_candidate(&supervisor, operation, &home.path().join("workspace"));
     let original = SessionCallerReference::from(&supervisor);

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use bamboo_broker::{BrokerClient, BrokerCore, BrokerLimits, BrokerServer};
 use bamboo_subagent::{AgentRef, AskBody, AskMode, InboxKind, InboxMessage, MsgId, ReplyBody};
-use chrono::Utc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
@@ -83,25 +82,20 @@ async fn stopping_listener_releases_live_connections() {
 }
 
 fn agent(id: &str) -> AgentRef {
-    AgentRef {
-        session_id: id.into(),
-        role: None,
-    }
+    AgentRef::session(id)
 }
 
 fn ask(from: &str) -> InboxMessage {
-    InboxMessage {
-        id: MsgId::new(),
-        from: agent(from),
-        kind: InboxKind::Ask,
-        body: serde_json::to_value(AskBody {
+    InboxMessage::new(
+        MsgId::new(),
+        agent(from),
+        InboxKind::Ask,
+        serde_json::to_value(AskBody {
             question: "what's your status?".into(),
             mode: AskMode::Query,
         })
         .unwrap(),
-        created_at: Utc::now(),
-        correlation_id: None,
-    }
+    )
 }
 
 async fn recv(client: &mut BrokerClient) -> InboxMessage {
@@ -141,17 +135,16 @@ async fn ask_reply_round_trip_over_ws() {
     child.ack(got.id.clone()).await.expect("child acks ask");
 
     // Child answers: deliver a Reply correlated to the ask, back to the parent.
-    let reply = InboxMessage {
-        id: MsgId::new(),
-        from: agent("child"),
-        kind: InboxKind::Reply,
-        body: serde_json::to_value(ReplyBody {
+    let reply = InboxMessage::new(
+        MsgId::new(),
+        agent("child"),
+        InboxKind::Reply,
+        serde_json::to_value(ReplyBody {
             answer: "all systems nominal".into(),
         })
         .unwrap(),
-        created_at: Utc::now(),
-        correlation_id: Some(the_ask.id.clone()),
-    };
+    )
+    .with_correlation_id(the_ask.id.clone());
     child
         .deliver("parent", reply.clone())
         .await

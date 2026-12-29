@@ -3,7 +3,7 @@
 //! coordinator, local runner and canonical writers are the assembled server.
 use super::AppState;
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_domain::{
     ActorActivationStatus, ActorDirectoryPort, ParentQuestion, ParentQuestionOutcome,
@@ -68,14 +68,11 @@ impl Request {
             "assembled execution must expose its real SubAgent tool"
         );
         self.reply
-            .send(Reply::Tool(ToolCall {
-                id: call_id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: arguments.to_string(),
-                },
-            }))
+            .send(Reply::Tool(ToolCall::function(
+                call_id,
+                "SubAgent",
+                arguments.to_string(),
+            )))
             .expect("live provider request");
     }
 
@@ -189,13 +186,8 @@ async fn wait_until_finished(
                     // Child to finish. Drive only its proven completion wake.
                     request.complete(ROOT_RESULT);
                 }
-                let parent = state
-                    .storage
-                    .load_session(parent_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let child = state.storage.load_session(child_id).await.unwrap().unwrap();
+                let parent = state.storage.expect_session(parent_id).await;
+                let child = state.storage.expect_session(child_id).await;
                 let runners_done = {
                     let runners = state.agent_runners.read().await;
                     [parent_id, child_id].into_iter().all(|id| {
@@ -226,7 +218,7 @@ async fn wait_until_finished(
         .await;
     if result.is_err() {
         for id in [parent_id, child_id] {
-            let session = state.storage.load_session(id).await.unwrap().unwrap();
+            let session = state.storage.expect_session(id).await;
             eprintln!(
                 "unfinished {id}: status={:?}, error={:?}, metadata={:?}, router={:?}, runner={:?}, actor={:?}, inbox={:?}, messages={:?}",
                 session.last_run_status(), session.last_run_error(), session.metadata,
@@ -351,18 +343,8 @@ async fn native_child_real_subagent_question_parent_reply_and_inbox_resume_witho
     assert_eq!(question.child.created_at, child.created_at);
     assert_eq!(question.parent.session_id, parent_id);
     assert_eq!(question.parent.created_at, parent.created_at);
-    let waiting = state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let current_parent = state
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let waiting = state.storage.expect_session(&child_id).await;
+    let current_parent = state.storage.expect_session(&parent_id).await;
     assert_eq!(
         waiting.pending_question.as_ref().unwrap().source,
         PendingQuestionSource::DirectParent
@@ -453,18 +435,8 @@ async fn native_child_real_subagent_question_parent_reply_and_inbox_resume_witho
         .headless_run_deadline_for(&parent_id)
         .is_none());
 
-    let saved_parent = state
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let saved_child = state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved_parent = state.storage.expect_session(&parent_id).await;
+    let saved_child = state.storage.expect_session(&child_id).await;
     assert!(saved_parent
         .messages
         .iter()
@@ -574,14 +546,7 @@ async fn installed_root_subagent(
     args: serde_json::Value,
 ) -> serde_json::Value {
     use bamboo_agent_core::tools::{ToolExecutionContext, ToolOutcome};
-    let call = ToolCall {
-        id: call_id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function(call_id, "SubAgent", args.to_string());
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(parent_id);
     ctx.root_session_id = Some(parent_id);
@@ -733,12 +698,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
             .any(|message| message.content.contains(CHILD_INPUT)),
         "real SubAgent creation must preserve the assignment in its rendered Child prompt"
     );
-    let running = state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let running = state.storage.expect_session(&child_id).await;
     assert_eq!(running.kind, bamboo_domain::SessionKind::Child);
     assert_eq!(
         running.parent_session_id.as_deref(),
@@ -835,12 +795,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
                 "{:?}",
                 next.messages
             );
-            let saved = state
-                .storage
-                .load_session(&child_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.storage.expect_session(&child_id).await;
             assert_eq!(saved.created_at, running.created_at);
             assert_eq!(
                 saved
@@ -865,12 +820,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     assert_eq!(cancelled["observed_status"], "cancelled");
     tokio::time::timeout(WAIT, async {
         loop {
-            let saved = state
-                .storage
-                .load_session(&child_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.storage.expect_session(&child_id).await;
             if saved.last_run_status().as_deref() == Some("cancelled")
                 && state
                     .session_activation_router
@@ -890,12 +840,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
         "cancel must drop the active provider future"
     );
     drop(child_call);
-    let stopped = state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stopped = state.storage.expect_session(&child_id).await;
     assert_eq!(stopped.created_at, running.created_at);
     assert_eq!(stopped.metadata["runtime.local_task.state"], "stopped");
     uuid::Uuid::parse_str(&stopped.metadata["runtime.local_task.instance"]).unwrap();

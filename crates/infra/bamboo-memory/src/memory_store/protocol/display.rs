@@ -107,8 +107,7 @@ pub fn count_chars(value: &str) -> usize {
 pub fn derive_summary(content: &str, max_chars: usize) -> String {
     let collapsed = content
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter_map(bamboo_domain::trim_nonempty)
         .collect::<Vec<_>>()
         .join(" ");
     let (summary, truncated) = truncate_chars(&collapsed, max_chars);

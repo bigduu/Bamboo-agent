@@ -203,12 +203,7 @@ impl ClusterTool {
 }
 
 fn tool_json(value: Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        result: value.to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    }
+    ToolResult::text(true, value.to_string())
 }
 
 #[async_trait]
@@ -408,15 +403,7 @@ mod tests {
     }
 
     fn local_node(id: &str) -> Node {
-        Node {
-            id: id.to_string(),
-            label: id.to_string(),
-            placement: NodePlacement::Local,
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        }
+        Node::trusted_for_test(id.to_string(), id.to_string(), NodePlacement::Local)
     }
 
     #[tokio::test]
@@ -431,12 +418,10 @@ mod tests {
         let mut config = Config::default();
         config.cluster_fabric.nodes = vec![local_node("n1")];
         config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: endpoint.clone(),
             token: "t".into(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         let cfg = Arc::new(RwLock::new(config));
 

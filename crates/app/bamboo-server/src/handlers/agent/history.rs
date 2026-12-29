@@ -77,23 +77,19 @@ pub enum HistoryProjection {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct HistoryQuery {
     /// When set, return only UI-visible messages appended *after* the message
     /// with this id (a delta). Falls back to the full history if the id is not
     /// found (e.g. the client is far behind, or the message was edited away).
-    #[serde(default)]
     pub since_message_id: Option<String>,
     /// Return an empty observation while the requested input is absent.
-    #[serde(default)]
     pub require_cursor: bool,
     /// Maximum recent page size before extending left to keep a tool group.
-    #[serde(default)]
     pub limit: Option<usize>,
     /// The opaque boundary returned by the previous page in this transcript.
-    #[serde(default)]
     pub before_message_id: Option<String>,
     /// The default remains the existing full-fidelity history contract.
-    #[serde(default)]
     pub projection: Option<HistoryProjection>,
 }
 
@@ -365,10 +361,7 @@ pub async fn handler(
                 }
                 cached
             }
-            Err(e)
-                if e.get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-            {
+            Err(e) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&e) => {
                 tracing::error!(%session_id, %e, "session history authority unavailable during active execution");
                 return authority_unavailable_response(&session_id);
             }
@@ -421,10 +414,7 @@ pub async fn handler(
             Ok(None) => {
                 return session_not_found(&session_id);
             }
-            Err(e)
-                if e.get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-            {
+            Err(e) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&e) => {
                 tracing::error!(%session_id, %e, "session history authority unavailable on cold load");
                 return authority_unavailable_response(&session_id);
             }
@@ -565,10 +555,7 @@ fn committed_history_response<T: Serialize>(
         Ok(None) => session_not_found(session_id),
         Err(error) => {
             tracing::error!(%session_id, %error, "committed history page could not be read");
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-            {
+            if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
                 return authority_unavailable_response(session_id);
             }
             HttpResponse::InternalServerError().json(serde_json::json!({
@@ -712,12 +699,7 @@ fn history_cursor(
     witness.update(scope.conversation_revision.to_be_bytes());
     witness.update((index as u64).to_be_bytes());
     hash_history_field(&mut witness, session_id);
-    let role = match message.role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    };
+    let role = message.role.as_str();
     hash_history_field(&mut witness, role);
     hash_history_field(&mut witness, &message.content);
     hash_history_field(
@@ -1047,7 +1029,8 @@ mod cold_cap_tests {
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test, web};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -1142,20 +1125,9 @@ mod tests {
         .ok()
         .unwrap();
         let cursor = {
-            let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
-            let response = test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("{url}?limit=1"))
-                    .to_request(),
-            )
-            .await;
+            let state = AppState::test_data(home.path()).await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
+            let response = app.get(&format!("{url}?limit=1")).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response
@@ -1186,20 +1158,11 @@ mod tests {
         );
         drop(writer);
         store.flush_index().unwrap();
-        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let page: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("{url}?limit=2&before_message_id={cursor}"))
-                .to_request(),
-        )
-        .await;
+        let state = AppState::test_data(home.path()).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let page: Value = app
+            .get_json(&format!("{url}?limit=2&before_message_id={cursor}"))
+            .await;
         assert_eq!(page["total_message_count"], 5);
         assert_eq!(page["history_start_index"], 0);
         assert_eq!(
@@ -1217,21 +1180,11 @@ mod tests {
         .await;
         assert!(deferred["messages"][0].get("reasoning").is_none());
         let reference = deferred["reasoning_refs"]["0"].as_str().unwrap();
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("{url}/reasoning/{reference}"))
-                .to_request(),
-        )
-        .await;
+        let detail: Value = app.get_json(&format!("{url}/reasoning/{reference}")).await;
         assert_eq!(detail["reasoning"], "journal detail");
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("{url}?limit=2&before_message_id={cursor}x"))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .get(&format!("{url}?limit=2&before_message_id={cursor}x"))
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "history_cursor_stale");
@@ -1267,13 +1220,8 @@ mod tests {
             drop(log);
             store.flush_index().unwrap();
 
-            let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let state = AppState::test_data(home.path()).await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let url = format!("/api/v1/sessions/{id}/history");
             let mut samples = Vec::with_capacity(50);
             for _ in 0..=50 {
@@ -1305,7 +1253,7 @@ mod tests {
     async fn app_state_with_session(messages: Vec<Message>) -> (web::Data<AppState>, String) {
         let temp_dir = tempdir().expect("tempdir").keep();
         bamboo_config::paths::init_bamboo_dir(temp_dir.clone());
-        let state = web::Data::new(AppState::new(temp_dir).await.expect("app state"));
+        let state = AppState::test_data(temp_dir).await;
         let mut session = Session::new("hist-delta", "model");
         for m in messages {
             session.add_message(m);
@@ -1327,11 +1275,7 @@ mod tests {
     async fn active_history_rejects_broken_root_authority_instead_of_cached_transcript() {
         let home = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(home.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(home.path()).await;
         let id = "hist-root-authority";
         let mut root = Session::new(id, "model");
         root.add_message(Message::user("cached text"));
@@ -1351,19 +1295,8 @@ mod tests {
         let valid_proof = tokio::fs::read(&proof).await.unwrap();
         tokio::fs::write(&proof, b"{").await.unwrap();
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}/history"))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app.get(&format!("/api/v1/sessions/{id}/history")).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "session_authority_unavailable");
@@ -1371,13 +1304,7 @@ mod tests {
         assert!(!body.to_string().contains("cached text"));
 
         state.agent_runners.write().await.remove(id);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}/history"))
-                .to_request(),
-        )
-        .await;
+        let response = app.get(&format!("/api/v1/sessions/{id}/history")).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "session_authority_unavailable");
@@ -1389,13 +1316,7 @@ mod tests {
             .join(id)
             .join("session.json");
         tokio::fs::write(&main, b"{").await.unwrap();
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}/history"))
-                .to_request(),
-        )
-        .await;
+        let response = app.get(&format!("/api/v1/sessions/{id}/history")).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "session_authority_unavailable");
@@ -1403,9 +1324,9 @@ mod tests {
 
     #[actix_web::test]
     async fn deferred_history_reads_one_visible_reasoning_occurrence_and_rejects_rewrites() {
-        use bamboo_domain::{FunctionCall, ToolCall};
+        use bamboo_domain::ToolCall;
         let home = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let id = "deferred-history";
         let mut root = Session::new(id, "model");
         let mut first =
@@ -1418,14 +1339,7 @@ mod tests {
         let thought = "saved reasoning ".repeat(10000);
         let mut call = Message::assistant_with_reasoning(
             "",
-            Some(vec![ToolCall {
-                id: "call-1".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("call-1", "Read", "{}")]),
             Some(thought.clone()),
         )
         .with_reasoning_signature(Some("signature".into()));
@@ -1436,12 +1350,7 @@ mod tests {
         root.add_message(call);
         root.add_message(Message::tool_result("call-1", "read result"));
         state.storage.save_session(&root).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let request = || {
             test::TestRequest::get()
                 .uri(&format!("/api/v1/history/{id}"))
@@ -1476,11 +1385,9 @@ mod tests {
         root.add_message(Message::user("appended"));
         state.storage.save_session(&root).await.unwrap();
         let detail = |reference: &str| {
-            test::TestRequest::get()
-                .uri(&format!(
-                    "/api/v1/sessions/{id}/history/reasoning/{reference}"
-                ))
-                .to_request()
+            crate::test_http::get(&format!(
+                "/api/v1/sessions/{id}/history/reasoning/{reference}"
+            ))
         };
         for (position, expected) in [("0", "first thought"), ("1", thought.as_str())] {
             let reference = refs[position].as_str().unwrap();
@@ -1506,7 +1413,7 @@ mod tests {
 
     #[actix_web::test]
     async fn paged_history_recovers_originals_in_order_after_append_and_restart() {
-        use bamboo_domain::{FunctionCall, ImageUrlRef, MessagePart, ToolCall};
+        use bamboo_domain::{ImageUrlRef, MessagePart, ToolCall};
 
         let home = tempdir().expect("tempdir");
         let data_dir = home.path().to_path_buf();
@@ -1534,14 +1441,7 @@ mod tests {
         // The latest 100 would start inside the tool batch on its System row.
         let mut call = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "tool-pair".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "synthetic".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("tool-pair", "synthetic", "{}")]),
         );
         call.compressed = true;
         let tool_call_message_id = call.id.clone();
@@ -1563,14 +1463,9 @@ mod tests {
         root.add_message(internal);
 
         let latest = {
-            let state = web::Data::new(AppState::new(data_dir.clone()).await.unwrap());
+            let state = AppState::test_data(data_dir.clone()).await;
             state.storage.save_session(&root).await.unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let response = test::call_service(
                 &app,
                 test::TestRequest::get()
@@ -1591,11 +1486,7 @@ mod tests {
             assert_eq!(latest["messages"].as_array().unwrap().len(), 101);
             assert_eq!(latest["history_start_index"], 2_004);
             assert!(latest["next_before_message_id"].is_string());
-            let legacy: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get().uri(&url).to_request(),
-            )
-            .await;
+            let legacy: Value = app.get_json(&url).await;
             assert_eq!(legacy["messages"].as_array().unwrap().len(), 2_000);
             assert!(legacy.get("next_before_message_id").is_none());
 
@@ -1605,23 +1496,14 @@ mod tests {
             latest
         };
 
-        let state = web::Data::new(AppState::new(data_dir).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let state = AppState::test_data(data_dir).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let mut observed = latest["messages"].as_array().unwrap().clone();
         let mut cursor = latest["next_before_message_id"].as_str().map(str::to_owned);
         while let Some(before) = cursor {
-            let page: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("{url}?limit=100&before_message_id={before}"))
-                    .to_request(),
-            )
-            .await;
+            let page: Value = app
+                .get_json(&format!("{url}?limit=100&before_message_id={before}"))
+                .await;
             assert_eq!(page["total_message_count"], expected_ids.len() + 1);
             let next = page["next_before_message_id"].as_str().map(str::to_owned);
             assert_ne!(next.as_deref(), Some(before.as_str()));
@@ -1639,13 +1521,9 @@ mod tests {
             observed[0]["content_parts"][0]["image_url"]["url"],
             format!("/api/v1/sessions/{session_id}/attachments/original.png")
         );
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("{url}?limit=100&before_message_id=obsolete"))
-                .to_request(),
-        )
-        .await;
+        let stale = app
+            .get(&format!("{url}?limit=100&before_message_id=obsolete"))
+            .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(stale).await;
         assert_eq!(body["error"]["code"], "history_cursor_stale");
@@ -1667,7 +1545,7 @@ mod tests {
             .collect(),
         )
         .await;
-        let canonical = state.storage.load_session(&id).await.unwrap().unwrap();
+        let canonical = state.storage.expect_session(&id).await;
         let mut legacy = serde_json::to_value(canonical).unwrap();
         legacy["messages"][1]["id"] = Value::String("repeated".into());
         let missing = legacy["messages"][2].as_object_mut().unwrap();
@@ -1682,21 +1560,12 @@ mod tests {
         tokio::fs::write(&main, serde_json::to_vec(&legacy).unwrap())
             .await
             .unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let base = format!("/api/v1/sessions/{id}/history?limit=1");
         let mut next = Some(base.clone());
         let mut observed = Vec::new();
         while let Some(url) = next {
-            let page: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get().uri(&url).to_request(),
-            )
-            .await;
+            let page: Value = app.get_json(&url).await;
             assert_eq!(page["total_message_count"], 5);
             assert_eq!(page["history_start_index"], 4 - observed.len());
             observed.extend(seqs(&page["messages"]));
@@ -1729,34 +1598,19 @@ mod tests {
             Message::user("m3"),
         ])
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         // Full history.
-        let full: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/history/{id}"))
-                .to_request(),
-        )
-        .await;
+        let full: Value = app.get_json(&format!("/api/v1/history/{id}")).await;
         assert_eq!(full["is_delta"], false);
         assert_eq!(seqs(&full["messages"]), vec!["m1", "m2", "m3"]);
         let cursor = full["messages"][0]["id"].as_str().unwrap().to_string();
 
         // Delta from the first message: should be exactly the tail [m2, m3],
         // including the assistant message which has no MessageAppended event.
-        let delta: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/history/{id}?since_message_id={cursor}"))
-                .to_request(),
-        )
-        .await;
+        let delta: Value = app
+            .get_json(&format!("/api/v1/history/{id}?since_message_id={cursor}"))
+            .await;
         assert_eq!(delta["is_delta"], true);
         assert_eq!(seqs(&delta["messages"]), vec!["m2", "m3"]);
     }
@@ -1789,22 +1643,13 @@ mod tests {
             Message::tool_result("call-1", "PRIVATE_TOOL_RESULT"),
         ])
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let body: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!(
-                    "/api/v1/sessions/{id}/history?projection=messages"
-                ))
-                .to_request(),
-        )
-        .await;
+        let body: Value = app
+            .get_json(&format!(
+                "/api/v1/sessions/{id}/history?projection=messages"
+            ))
+            .await;
 
         assert_eq!(body["projection"], "messages");
         assert_eq!(
@@ -1854,22 +1699,13 @@ mod tests {
             .map(|index| Message::user(format!("message-{index}")))
             .collect();
         let (state, id) = app_state_with_session(messages).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let projected: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!(
-                    "/api/v1/sessions/{id}/history?projection=messages"
-                ))
-                .to_request(),
-        )
-        .await;
+        let projected: Value = app
+            .get_json(&format!(
+                "/api/v1/sessions/{id}/history?projection=messages"
+            ))
+            .await;
         assert_eq!(projected["truncated"], true);
         assert_eq!(
             projected["total_message_count"],
@@ -1883,13 +1719,9 @@ mod tests {
             format!("message-{}", super::MAX_HISTORY_MESSAGES + 4)
         );
 
-        let full: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}/history"))
-                .to_request(),
-        )
-        .await;
+        let full: Value = app
+            .get_json(&format!("/api/v1/sessions/{id}/history"))
+            .await;
         assert_eq!(full["truncated"], true);
         assert_eq!(
             full["messages"].as_array().unwrap().len(),
@@ -1907,34 +1739,19 @@ mod tests {
             Message::user("third"),
         ])
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let base = format!("/api/v1/sessions/{id}/history?projection=messages");
-        let projected: Value =
-            test::call_and_read_body_json(&app, test::TestRequest::get().uri(&base).to_request())
-                .await;
+        let projected: Value = app.get_json(&base).await;
         let first_id = projected["messages"][0]["id"].as_str().unwrap();
-        let delta: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("{base}&since_message_id={first_id}"))
-                .to_request(),
-        )
-        .await;
+        let delta: Value = app
+            .get_json(&format!("{base}&since_message_id={first_id}"))
+            .await;
         assert_eq!(delta["is_delta"], true);
         assert_eq!(seqs(&delta["messages"]), vec!["second", "third"]);
 
-        let full: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}/history"))
-                .to_request(),
-        )
-        .await;
+        let full: Value = app
+            .get_json(&format!("/api/v1/sessions/{id}/history"))
+            .await;
         let tool_id = full["messages"]
             .as_array()
             .unwrap()
@@ -1944,13 +1761,9 @@ mod tests {
             .as_str()
             .unwrap();
         for cursor in ["unknown", tool_id] {
-            let recovery: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("{base}&since_message_id={cursor}"))
-                    .to_request(),
-            )
-            .await;
+            let recovery: Value = app
+                .get_json(&format!("{base}&since_message_id={cursor}"))
+                .await;
             assert_eq!(recovery["is_delta"], false);
             assert_eq!(
                 seqs(&recovery["messages"]),
@@ -1963,11 +1776,7 @@ mod tests {
     async fn history_response_includes_goal_state() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let mut session = Session::new("hist-goal", "model");
         session.add_message(Message::user("do it"));
         // Seed the durable goal state exactly as the engine persists it.
@@ -1992,20 +1801,9 @@ mod tests {
         );
         state.save_and_cache_session(&mut session).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/history/hist-goal")
-                .to_request(),
-        )
-        .await;
+        let resp: Value = app.get_json("/api/v1/history/hist-goal").await;
 
         // The runtime goal state is surfaced so the frontend can show live progress.
         assert_eq!(resp["goal_state"]["status"], "complete");
@@ -2024,22 +1822,13 @@ mod tests {
     async fn delta_history_unknown_cursor_falls_back_to_full() {
         let (state, id) =
             app_state_with_session(vec![Message::user("a"), Message::user("b")]).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!(
-                    "/api/v1/history/{id}?since_message_id=does-not-exist"
-                ))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .get(&format!(
+                "/api/v1/history/{id}?since_message_id=does-not-exist"
+            ))
+            .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body: Value = test::read_body_json(resp).await;
         assert_eq!(body["is_delta"], false);
@@ -2056,31 +1845,22 @@ mod tests {
             Message::assistant("the reply", None),
         ])
         .await;
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
         for projection in ["", "&projection=messages"] {
             let url = format!("/api/v1/sessions/{id}/history?require_cursor=true{projection}");
-            let missing: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("{url}&since_message_id=pending"))
-                    .to_request(),
-            )
-            .await;
+            let missing: Value = app
+                .get_json(&format!("{url}&since_message_id=pending"))
+                .await;
             assert_eq!(missing["cursor_found"], false);
             assert_eq!(missing["is_delta"], false);
             assert_eq!(missing["messages"], serde_json::json!([]));
             assert_eq!(missing["total_message_count"], 0);
-            let found: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("{url}&since_message_id={cursor}"))
-                    .to_request(),
-            )
-            .await;
+            let found: Value = app
+                .get_json(&format!("{url}&since_message_id={cursor}"))
+                .await;
             assert_eq!(found["is_delta"], true);
             assert_eq!(seqs(&found["messages"]), vec!["the reply"]);
-            let invalid =
-                test::call_service(&app, test::TestRequest::get().uri(&url).to_request()).await;
+            let invalid = app.get(&url).await;
             assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
         }
     }
@@ -2091,20 +1871,9 @@ mod tests {
     #[actix_web::test]
     async fn history_not_found_uses_canonical_error_envelope() {
         let (state, _id) = app_state_with_session(vec![]).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/history/does-not-exist")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/history/does-not-exist").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let body: Value = test::read_body_json(resp).await;
@@ -2119,20 +1888,11 @@ mod tests {
     #[actix_web::test]
     async fn history_is_reachable_via_canonical_nested_path() {
         let (state, id) = app_state_with_session(vec![Message::user("hi")]).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}/history"))
-                .to_request(),
-        )
-        .await;
+        let resp: Value = app
+            .get_json(&format!("/api/v1/sessions/{id}/history"))
+            .await;
         assert_eq!(seqs(&resp["messages"]), vec!["hi"]);
     }
 }

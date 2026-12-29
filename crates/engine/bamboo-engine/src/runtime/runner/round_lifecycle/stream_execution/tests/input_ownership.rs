@@ -184,22 +184,18 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             &prepared,
             &tools,
             &LlmStreamFrame {
-                event_tx: &events,
-                cancel_token: &CancellationToken::new(),
-                session_id: "ownership",
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::with_safety_margin(
-                    usage.input_tokens + 128 + reserve,
-                    128,
-                    Default::default(),
-                    0,
-                ),
                 observation_progress_hint: (case == "other_hint").then_some("progress"),
-                prompt_memory_exposure: None,
+                ..LlmStreamFrame::test(
+                    &events,
+                    &CancellationToken::new(),
+                    "ownership",
+                    &TokenBudget::with_safety_margin(
+                        usage.input_tokens + 128 + reserve,
+                        128,
+                        Default::default(),
+                        0,
+                    ),
+                )
             },
         ),
     )

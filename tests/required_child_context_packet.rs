@@ -75,8 +75,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
         match probe.root_calls.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 let mut packet = probe.packet.clone();
-                let disk = SessionStoreV2::new(probe.workspace.clone()).await.unwrap();
-                let parent = disk.load_session("packet-root").await.unwrap().unwrap();
+                let disk = SessionStoreV2::for_test(probe.workspace.clone()).await;
+                let parent = disk.expect_session("packet-root").await;
                 packet.source_user_message_ids = vec![parent
                     .messages
                     .iter()
@@ -98,7 +98,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 )
             }
             1 if probe.case == Case::Complete => {
-                let disk = SessionStoreV2::new(probe.workspace.clone()).await.unwrap();
+                let disk = SessionStoreV2::for_test(probe.workspace.clone()).await;
                 let child_id = disk
                     .list_index_entries()
                     .await
@@ -119,7 +119,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             {
                 // Each process/store owns an index cache; reopen the reader to
                 // observe the actual host's newly persisted Child entry.
-                let disk = SessionStoreV2::new(probe.workspace.clone()).await.unwrap();
+                let disk = SessionStoreV2::for_test(probe.workspace.clone()).await;
                 let entries = disk.list_index_entries().await;
                 let child_id = entries
                     .iter()
@@ -128,7 +128,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     .id
                     .clone();
                 if !probe.case.normal_success() {
-                    let mut child = disk.load_session(&child_id).await.unwrap().unwrap();
+                    let mut child = disk.expect_session(&child_id).await;
                     let mut binding = ChildContextBinding::from_session(&child).unwrap().unwrap();
                     let tiny = probe.case == Case::TinyBudget;
                     child.token_budget = Some(TokenBudget::with_safety_margin(
@@ -220,7 +220,7 @@ fn start_host(data: &Path, port: u16) -> Host {
     )
 }
 async fn await_host(host: &mut Host, client: &reqwest::Client, base: &str, data: &Path) {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bamboo_infrastructure::test_support::within_secs(30, async {
         loop {
             assert!(
                 host.0.try_wait().unwrap().is_none(),
@@ -238,8 +238,7 @@ async fn await_host(host: &mut Host, client: &reqwest::Client, base: &str, data:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
 }
 async fn fixture(case: Case) {
     eprintln!("actual CLI case {case:?}");
@@ -323,7 +322,7 @@ async fn fixture(case: Case) {
     let base = format!("http://127.0.0.1:{port}/api/v1");
     // Seed only the synthetic background before the Host starts. The first
     // human message arrives over real HTTP after the live configuration change.
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     let mut parent = bamboo_domain::Session::new("packet-root", "root-packet-test");
     // Chat sets the requested permission mode only when creating a session.
     // Preserve this fixture's original mode now that it seeds an existing Root.
@@ -476,7 +475,7 @@ async fn fixture(case: Case) {
             );
         }
     };
-    let current = SessionStoreV2::new(data.clone()).await.unwrap();
+    let current = SessionStoreV2::for_test(data.clone()).await;
     let child_entries: Vec<_> = current
         .list_index_entries()
         .await
@@ -513,12 +512,8 @@ async fn fixture(case: Case) {
                 .collect::<Vec<_>>(),
             std::fs::read_to_string(data.join("host.log")).unwrap()
         );
-        let reopened = SessionStoreV2::new(data.clone()).await.unwrap();
-        let child = reopened
-            .load_session(&child_entries[0].id)
-            .await
-            .unwrap()
-            .unwrap();
+        let reopened = SessionStoreV2::for_test(data.clone()).await;
+        let child = reopened.expect_session(&child_entries[0].id).await;
         let binding = ChildContextBinding::from_session(&child).unwrap().unwrap();
         assert_eq!(binding.payload.parent_created_at, parent.created_at);
         assert_eq!(binding.payload.background.len(), 8);
@@ -986,17 +981,7 @@ async fn cold_typed_inspection(
         }
         let ctx = ToolExecutionContext {
             session_id: Some("packet-root"),
-            root_session_id: None,
-            tool_call_id: "cold-report",
-            executing_supervisor: None,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("cold-report")
         }
         .to_tool_ctx();
         if let Some(call) = recovery.filter(|_| view == "typed_result") {

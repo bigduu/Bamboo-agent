@@ -109,8 +109,8 @@ pub trait SkillCatalogCallerResolver: Send + Sync {
         &self,
         _ctx: &bamboo_agent_core::tools::ToolCtx,
     ) -> Result<SkillCatalogCaller, ToolError> {
-        Err(ToolError::Execution(
-            "Current preappend caller resolution is unavailable".into(),
+        Err(ToolError::execution(
+            "Current preappend caller resolution is unavailable",
         ))
     }
 
@@ -127,8 +127,8 @@ pub trait SkillCatalogCallerResolver: Send + Sync {
         _ctx: &bamboo_agent_core::tools::ToolCtx,
         _expected: &SkillCatalogCaller,
     ) -> Result<(), ToolError> {
-        Err(ToolError::Execution(
-            "Current Skill caller authority validation is unavailable".into(),
+        Err(ToolError::execution(
+            "Current Skill caller authority validation is unavailable",
         ))
     }
 }
@@ -220,9 +220,7 @@ impl SkillToolAccess {
         session_id: Option<&str>,
     ) -> Result<SessionSkillScope, ToolError> {
         let session_id = session_id.ok_or_else(|| {
-            ToolError::Execution(
-                "Skill runtime tools require a session_id in tool context".to_string(),
-            )
+            ToolError::execution("Skill runtime tools require a session_id in tool context")
         })?;
         let session = self
             .session_for_context(Some(session_id))
@@ -246,9 +244,7 @@ impl SkillToolAccess {
                     ))
                 })?;
                 let project_store = self.project_store.as_ref().ok_or_else(|| {
-                    ToolError::Execution(
-                        "Assigned Project skill resolution is unavailable".to_string(),
-                    )
+                    ToolError::execution("Assigned Project skill resolution is unavailable")
                 })?;
                 project_store.get(&project_id).map_err(|error| {
                     ToolError::Execution(format!("Assigned Project is unavailable: {error}"))

@@ -19,12 +19,9 @@ pub(super) struct TaskConversationWitness {
 }
 
 fn conflict(reason: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        bamboo_domain::SessionAuthorityConflict(format!(
-            "Task undo conversation changed: {reason}"
-        )),
-    )
+    bamboo_domain::SessionAuthorityConflict::would_block(format!(
+        "Task undo conversation changed: {reason}"
+    ))
 }
 
 impl TaskConversationWitness {

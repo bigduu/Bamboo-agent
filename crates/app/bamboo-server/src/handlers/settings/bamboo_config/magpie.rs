@@ -243,15 +243,15 @@ fn require_incarnation(http: &HttpRequest, current: uuid::Uuid) -> Result<(), Ap
         .and_then(|value| value.to_str().ok())
         .and_then(|value| uuid::Uuid::parse_str(value).ok());
     if values.next().is_some() {
-        return Err(AppError::BadRequest(
-            "Expected exactly one Bamboo Host incarnation".into(),
+        return Err(AppError::bad_request(
+            "Expected exactly one Bamboo Host incarnation",
         ));
     }
     match supplied {
         Some(value) if value == current => Ok(()),
         Some(_) => Err(AppError::MagpieHostChanged),
-        None => Err(AppError::BadRequest(
-            "A valid Bamboo Host incarnation is required".into(),
+        None => Err(AppError::bad_request(
+            "A valid Bamboo Host incarnation is required",
         )),
     }
 }
@@ -266,7 +266,7 @@ pub async fn get_bound_magpie_capability(
     let providers = &state
         .config_facade
         .as_ref()
-        .ok_or_else(|| AppError::BadRequest("Provider settings are unavailable".into()))?
+        .ok_or_else(|| AppError::bad_request("Provider settings are unavailable"))?
         .registry()
         .providers;
     let revision = providers.snapshot().revision;
@@ -574,19 +574,7 @@ fn connect(
 }
 
 fn chat_only_defaults(chat: ProviderModelRef) -> bamboo_config::DefaultsConfig {
-    bamboo_config::DefaultsConfig {
-        chat,
-        fast: None,
-        task_summary: None,
-        vision: None,
-        memory_background: None,
-        planning: None,
-        search: None,
-        code_review: None,
-        work_review: None,
-        sub_agent: None,
-        subagent_models: Default::default(),
-    }
+    bamboo_config::DefaultsConfig::for_chat(chat)
 }
 
 fn previous_provider_is_available(config: &Config, provider: &str) -> bool {
@@ -775,9 +763,9 @@ async fn connect_magpie_guarded(
         )
         .await
         .map_err(map_mutation_error)?;
-    let chat = rx.await.map_err(|_| {
-        AppError::InternalError(anyhow::anyhow!("Magpie setup receipt unavailable"))
-    })?;
+    let chat = rx
+        .await
+        .map_err(|_| anyhow::anyhow!("Magpie setup receipt unavailable"))?;
     Ok(json!({
         "revision": revision,
         "provider_instance_id": response_id,
@@ -830,8 +818,8 @@ async fn disconnect_magpie_guarded(
                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         })
     {
-        return Err(AppError::BadRequest(
-            "expected the exact Magpie provider instance identifier".to_owned(),
+        return Err(AppError::bad_request(
+            "expected the exact Magpie provider instance identifier",
         ));
     }
     let id = request.provider_instance_id;
@@ -855,9 +843,9 @@ async fn disconnect_magpie_guarded(
         )
         .await
         .map_err(map_mutation_error)?;
-    let (chat, retained, may_still_route) = rx.await.map_err(|_| {
-        AppError::InternalError(anyhow::anyhow!("Magpie disconnect receipt unavailable"))
-    })?;
+    let (chat, retained, may_still_route) = rx
+        .await
+        .map_err(|_| anyhow::anyhow!("Magpie disconnect receipt unavailable"))?;
     Ok(HttpResponse::Ok().json(json!({
         "revision": revision,
         "provider_instance_id": response_id,
@@ -871,6 +859,7 @@ async fn disconnect_magpie_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, App};
     use serde_json::Value;
 
@@ -1225,7 +1214,7 @@ mod tests {
                 serde_json::to_vec(&saved).unwrap(),
             )
             .unwrap();
-            let mut state = AppState::new(path.to_path_buf()).await.unwrap();
+            let mut state = AppState::for_test(path.to_path_buf()).await;
             state.stop_config_watcher_for_test();
             // Use the same durable credential transaction as actual pairing.
             // Using only an in-memory verifier diverges from the on-disk
@@ -1575,7 +1564,7 @@ mod tests {
             serde_json::to_vec(&serialized).unwrap(),
         )
         .unwrap();
-        let mut state = AppState::new(home.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(home.path()).await;
         state.stop_config_watcher_for_test();
         let state = web::Data::new(state);
         let app = test::init_service(
@@ -1599,7 +1588,7 @@ mod tests {
                 .peer_addr("127.0.0.1:39933".parse().unwrap())
                 .insert_header((header::HOST, "127.0.0.1:9562"))
         };
-        let get = || test::TestRequest::get().uri("/settings").to_request();
+        let get = || crate::test_http::get("/settings");
         let before: Value = test::call_and_read_body_json(&app, get()).await;
         let revision = before["revision"].as_u64().unwrap();
         let body = json!({
@@ -1640,27 +1629,15 @@ mod tests {
         ] {
             let mut body = json!({"expected_revision": after["revision"], "data": after["data"]});
             body["data"]["provider_instances"][id][MAGPIE_MANAGEMENT_KEY] = attempted;
-            let result = test::call_service(
-                &app,
-                test::TestRequest::put()
-                    .uri("/settings")
-                    .set_json(body)
-                    .to_request(),
-            )
-            .await;
+            let result = app.put_json("/settings", body).await;
             assert_eq!(result.status(), StatusCode::BAD_REQUEST);
         }
         let mut unrelated = json!({"expected_revision": after["revision"], "data": after["data"]});
         unrelated["data"]["provider_instances"]["user-provider"]["label"] =
             json!("User's renamed provider");
-        let changed: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::put()
-                .uri("/settings")
-                .set_json(unrelated)
-                .to_request(),
-        )
-        .await;
+        let changed: Value =
+            test::call_and_read_body_json(&app, crate::test_http::put_json("/settings", unrelated))
+                .await;
         assert_eq!(
             changed["data"]["provider_instances"]["user-provider"]["label"],
             "User's renamed provider"

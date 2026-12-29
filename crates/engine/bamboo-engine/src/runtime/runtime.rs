@@ -1009,10 +1009,7 @@ impl AgentRuntime {
             .as_ref()
             .map(|config| config.mode())
             .unwrap_or(self.permission_mode);
-        let active_plan_gate = session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some());
+        let active_plan_gate = session.has_plan_overlay();
 
         // Explicit SDK role overrides retain their supplied client/name seam.
         // Unset roles use the same strict live defaults as Host consumers.

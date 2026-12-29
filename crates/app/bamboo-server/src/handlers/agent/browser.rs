@@ -39,6 +39,30 @@ fn error_response(error: BrowserError) -> HttpResponse {
         .json(json!({"error":{"message":error.to_string(),"type":"browser_error","code":code}}))
 }
 
+fn json_response(result: Result<Value, BrowserError>) -> HttpResponse {
+    match result {
+        Ok(value) => HttpResponse::Ok().json(value),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn command(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    action: &str,
+    arguments: impl FnOnce() -> Result<Value, BrowserError>,
+) -> HttpResponse {
+    let session_id = path.into_inner();
+    // An unknown session takes precedence over command-specific validation.
+    if !known_session(&state, &session_id).await {
+        return missing_session();
+    }
+    match arguments() {
+        Ok(args) => json_response(state.browser.command(&session_id, action, args).await),
+        Err(error) => error_response(error),
+    }
+}
+
 async fn known_session(state: &AppState, session_id: &str) -> bool {
     state
         .session_store
@@ -105,14 +129,12 @@ pub async fn open(
         Ok(request) => request,
         Err(error) => return error_response(error),
     };
-    match state
-        .browser
-        .open_with_mode_in_epoch(&session_id, epoch, request.profile_mode)
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    json_response(
+        state
+            .browser
+            .open_with_mode_in_epoch(&session_id, epoch, request.profile_mode)
+            .await,
+    )
 }
 
 #[cfg(test)]
@@ -177,10 +199,7 @@ pub async fn state(state: web::Data<AppState>, path: web::Path<String>) -> HttpR
     if !known_session(&state, &session_id).await {
         return missing_session();
     }
-    match state.browser.state(&session_id).await {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    json_response(state.browser.state(&session_id).await)
 }
 
 pub async fn close(state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
@@ -201,11 +220,22 @@ pub struct TabCreateRequest {
     url: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabTargetRequest {
     tab_id: String,
     expected_epoch: u64,
+}
+
+impl TabTargetRequest {
+    fn arguments(&self) -> Result<Value, BrowserError> {
+        if !valid_tab_id(&self.tab_id) {
+            return Err(BrowserError::Invalid(
+                "tab_id must be a 24-character lowercase hex ID".into(),
+            ));
+        }
+        Ok(json!(self))
+    }
 }
 
 pub async fn tab_create(
@@ -213,21 +243,14 @@ pub async fn tab_create(
     path: web::Path<String>,
     body: web::Json<TabCreateRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    let mut args = json!({"expected_epoch":body.expected_epoch});
-    if let Some(raw_url) = &body.url {
-        match http_browser_url(raw_url) {
-            Ok(url) => args["url"] = json!(url.as_str()),
-            Err(error) => return error_response(error),
+    command(state, path, "tab_create", || {
+        let mut args = json!({"expected_epoch":body.expected_epoch});
+        if let Some(raw_url) = &body.url {
+            args["url"] = json!(http_browser_url(raw_url)?.as_str());
         }
-    }
-    match state.browser.command(&session_id, "tab_create", args).await {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+        Ok(args)
+    })
+    .await
 }
 
 pub async fn tab_activate(
@@ -235,27 +258,7 @@ pub async fn tab_activate(
     path: web::Path<String>,
     body: web::Json<TabTargetRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    if !valid_tab_id(&body.tab_id) {
-        return error_response(BrowserError::Invalid(
-            "tab_id must be a 24-character lowercase hex ID".into(),
-        ));
-    }
-    match state
-        .browser
-        .command(
-            &session_id,
-            "tab_activate",
-            json!({"tab_id":body.tab_id,"expected_epoch":body.expected_epoch}),
-        )
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    command(state, path, "tab_activate", || body.arguments()).await
 }
 
 pub async fn tab_close(
@@ -263,27 +266,7 @@ pub async fn tab_close(
     path: web::Path<String>,
     body: web::Json<TabTargetRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    if !valid_tab_id(&body.tab_id) {
-        return error_response(BrowserError::Invalid(
-            "tab_id must be a 24-character lowercase hex ID".into(),
-        ));
-    }
-    match state
-        .browser
-        .command(
-            &session_id,
-            "tab_close",
-            json!({"tab_id":body.tab_id,"expected_epoch":body.expected_epoch}),
-        )
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    command(state, path, "tab_close", || body.arguments()).await
 }
 
 #[derive(Deserialize)]
@@ -313,29 +296,14 @@ pub async fn navigate(
     path: web::Path<String>,
     body: web::Json<NavigateRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    let url = match http_browser_url(&body.url) {
-        Ok(url) => url,
-        Err(error) => return error_response(error),
-    };
-    match state
-        .browser
-        .command(
-            &session_id,
-            "navigate",
-            json!({"url":url.as_str(),"expected_epoch":body.expected_epoch}),
-        )
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    command(state, path, "navigate", || {
+        let url = http_browser_url(&body.url)?;
+        Ok(json!({"url":url.as_str(),"expected_epoch":body.expected_epoch}))
+    })
+    .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryRequest {
     direction: String,
@@ -347,30 +315,18 @@ pub async fn history(
     path: web::Path<String>,
     body: web::Json<HistoryRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    if !matches!(body.direction.as_str(), "back" | "forward" | "reload") {
-        return error_response(BrowserError::Invalid(
-            "direction must be back, forward, or reload".into(),
-        ));
-    }
-    match state
-        .browser
-        .command(
-            &session_id,
-            "history",
-            json!({"direction":body.direction,"expected_epoch":body.expected_epoch}),
-        )
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    command(state, path, "history", || {
+        if !matches!(body.direction.as_str(), "back" | "forward" | "reload") {
+            return Err(BrowserError::Invalid(
+                "direction must be back, forward, or reload".into(),
+            ));
+        }
+        Ok(json!(body.into_inner()))
+    })
+    .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewportRequest {
     width: u32,
@@ -389,36 +345,21 @@ pub async fn viewport(
     path: web::Path<String>,
     body: web::Json<ViewportRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    if !(320..=MAX_VIEWPORT_AXIS).contains(&body.width)
-        || !(240..=MAX_VIEWPORT_AXIS).contains(&body.height)
-        || !(1.0..=2.0).contains(&body.device_scale_factor)
-    {
-        return error_response(BrowserError::Invalid(format!(
-            "expected viewport 320..{MAX_VIEWPORT_AXIS} by 240..{MAX_VIEWPORT_AXIS} at 1..2x"
-        )));
-    }
-    match state
-        .browser
-        .command(
-            &session_id,
-            "viewport",
-            json!({
-                "width":body.width, "height":body.height,
-                "device_scale_factor":body.device_scale_factor, "expected_epoch":body.expected_epoch
-            }),
-        )
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    command(state, path, "viewport", || {
+        if !(320..=MAX_VIEWPORT_AXIS).contains(&body.width)
+            || !(240..=MAX_VIEWPORT_AXIS).contains(&body.height)
+            || !(1.0..=2.0).contains(&body.device_scale_factor)
+        {
+            return Err(BrowserError::Invalid(format!(
+                "expected viewport 320..{MAX_VIEWPORT_AXIS} by 240..{MAX_VIEWPORT_AXIS} at 1..2x"
+            )));
+        }
+        Ok(json!(body.into_inner()))
+    })
+    .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputRequest {
     Click {
@@ -449,50 +390,20 @@ pub async fn input(
     path: web::Path<String>,
     body: web::Json<InputRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    let args = match body.into_inner() {
-        InputRequest::Click {
-            x,
-            y,
-            button,
-            expected_epoch,
-        } => {
-            if !button
-                .as_deref()
-                .is_none_or(|button| matches!(button, "left" | "right" | "middle"))
-            {
-                return error_response(BrowserError::Invalid("invalid mouse button".into()));
-            }
-            json!({"kind":"click","x":x,"y":y,"button":button,"expected_epoch":expected_epoch})
+    command(state, path, "input", || {
+        if matches!(
+            &*body,
+            InputRequest::Click { button: Some(button), .. }
+                if !matches!(button.as_str(), "left" | "right" | "middle")
+        ) {
+            return Err(BrowserError::Invalid("invalid mouse button".into()));
         }
-        InputRequest::Scroll {
-            x,
-            y,
-            delta_x,
-            delta_y,
-            expected_epoch,
-        } => {
-            json!({"kind":"scroll","x":x,"y":y,"delta_x":delta_x,"delta_y":delta_y,"expected_epoch":expected_epoch})
-        }
-        InputRequest::Type {
-            text,
-            expected_epoch,
-        } => json!({"kind":"type","text":text,"expected_epoch":expected_epoch}),
-        InputRequest::Key {
-            key,
-            expected_epoch,
-        } => json!({"kind":"key","key":key,"expected_epoch":expected_epoch}),
-    };
-    match state.browser.command(&session_id, "input", args).await {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+        Ok(json!(body.into_inner()))
+    })
+    .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogResponseRequest {
     dialog_id: String,
@@ -506,31 +417,19 @@ pub async fn dialog_respond(
     path: web::Path<String>,
     body: web::Json<DialogResponseRequest>,
 ) -> HttpResponse {
-    let session_id = path.into_inner();
-    if !known_session(&state, &session_id).await {
-        return missing_session();
-    }
-    if !valid_tab_id(&body.dialog_id)
-        || body
-            .text
-            .as_ref()
-            .is_some_and(|text| text.encode_utf16().count() > 4096)
-        || (!body.accept && body.text.is_some())
-    {
-        return error_response(BrowserError::Invalid("invalid dialog response".into()));
-    }
-    match state
-        .browser
-        .command(
-            &session_id,
-            "dialog_respond",
-            json!({"dialog_id":body.dialog_id,"accept":body.accept,"text":body.text,"expected_epoch":body.expected_epoch}),
-        )
-        .await
-    {
-        Ok(value) => HttpResponse::Ok().json(value),
-        Err(error) => error_response(error),
-    }
+    command(state, path, "dialog_respond", || {
+        if !valid_tab_id(&body.dialog_id)
+            || body
+                .text
+                .as_ref()
+                .is_some_and(|text| text.encode_utf16().count() > 4096)
+            || (!body.accept && body.text.is_some())
+        {
+            return Err(BrowserError::Invalid("invalid dialog response".into()));
+        }
+        Ok(json!(body.into_inner()))
+    })
+    .await
 }
 
 pub async fn dom(state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {

@@ -133,10 +133,8 @@ impl Fixture {
         let binding = service.published().unwrap().1.binding;
         let mut parent = state
             .storage
-            .load_root_authority(&binding.supervisor_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&binding.supervisor_session_id)
+            .await;
         parent.reasoning_effort = Some(ReasoningEffort::High);
         state.storage.save_session(&parent).await.unwrap();
         let project = state.project_store.create("Work role route", None).unwrap();
@@ -145,11 +143,7 @@ impl Fixture {
             .bind_workspace(
                 &project.id,
                 project.revision,
-                WorkspaceBinding {
-                    path: workspace.repo.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace.repo.clone()),
             )
             .unwrap();
         let contract = Contract {
@@ -165,13 +159,7 @@ impl Fixture {
                 &authority,
                 "role-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "w".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract.clone(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("w".into(), contract.clone()),
                     Operation::AssociateProject {
                         ticket_id: "w".into(),
                         project_id: project.id.clone(),
@@ -278,13 +266,7 @@ impl Fixture {
         let snapshot = self.service.published().unwrap().1;
         let assignment = &snapshot.assignments[dispatched["receipt"]["ids"]["a"].as_str().unwrap()];
         let child_id = assignment.runtime.as_ref().unwrap().session_id.clone();
-        let child = self
-            .state
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = self.state.storage.expect_session(&child_id).await;
         assert_eq!(child.model_ref.as_ref().unwrap().provider, account);
         assert_eq!(child.model_ref.as_ref().unwrap().model, model);
         assert_eq!(
@@ -310,23 +292,14 @@ impl Fixture {
             .unwrap();
         assert_eq!(replay["receipt"], dispatched["receipt"]);
         assert_eq!(replay["errors"], json!([]));
-        let reloaded = self
-            .state
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let reloaded = self.state.storage.expect_session(&child_id).await;
         assert_eq!(reloaded.model_ref, child.model_ref);
         assert_eq!(reloaded.reasoning_effort, child.reasoning_effort);
         assert_eq!(self.service.published().unwrap().1.assignments.len(), 1);
         assert!(self.requests.try_recv().is_err());
-        request.reply.send(LLMChunk::ToolCalls(vec![ToolCall {
-            id: "role-owned-task".into(), tool_type: "function".into(),
-            function: FunctionCall { name: "Task".into(), arguments: json!({"tasks":[{
+        request.reply.send(LLMChunk::ToolCalls(vec![ToolCall::function("role-owned-task", "Task", json!({"tasks":[{
                 "id":"role-step", "content":"Verify the configured model and effort", "status":"completed"
-            }]}).to_string() },
-        }])).unwrap();
+            }]}).to_string())])).unwrap();
         let final_request = tokio::time::timeout(WAIT, self.requests.recv())
             .await
             .unwrap()
@@ -495,13 +468,7 @@ async fn native_work_profile_override_does_not_borrow_discarded_role_effort() {
             .unwrap();
         assert_eq!(replay, dispatched);
         assert_eq!(fixture.service.published().unwrap().0, commit);
-        let reloaded = fixture
-            .state
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let reloaded = fixture.state.storage.expect_session(&child_id).await;
         assert_eq!(reloaded.created_at, child.created_at);
         assert_eq!(
             reloaded.child_launch_generation(),

@@ -14,8 +14,7 @@ fn file_path(args: &Value) -> Option<&str> {
     args.get("file_path")
         .or_else(|| args.get("path"))?
         .as_str()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
 }
 
 fn matching_read(call: &ToolCall, target: &str) -> bool {
@@ -98,18 +97,11 @@ pub(super) fn explain_missing_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
+
     use serde_json::json;
 
     fn read(id: &str, name: &str, path: &str) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({"path":path}).to_string(),
-            },
-        }
+        ToolCall::function(id, name, json!({"path":path}).to_string())
     }
 
     #[test]

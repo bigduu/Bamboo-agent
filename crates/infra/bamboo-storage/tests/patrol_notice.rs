@@ -13,14 +13,12 @@ fn notice(target: &str) -> SessionMessageEnvelope {
         subsystem: "ticket_patrol".into(),
     };
     envelope.kind = SessionMessageKind::RuntimeInstruction;
-    envelope.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-        instruction: "ticket_patrol_escalation_v1".into(),
-        content: Some(SessionMessageContent::text(
-            "Inspect current facts; no recovery is established.",
-        )),
-        data: Some(serde_json::json!({"operation":"one-incident"})),
-        provider_message: None,
-    });
+    envelope.body =
+        SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+            "ticket_patrol_escalation_v1".into(),
+            SessionMessageContent::text("Inspect current facts; no recovery is established."),
+            Some(serde_json::json!({"operation":"one-incident"})),
+        ));
     envelope
 }
 
@@ -33,11 +31,7 @@ async fn real_inbox_stages_one_notice_reopens_and_dedupes_without_activation() {
         .await
         .unwrap();
     let supervisor: SupervisorReference = (&bootstrap).into();
-    let mut session = store
-        .load_session(&bootstrap.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = store.expect_session(&bootstrap.session_id).await;
     let envelope = notice(&bootstrap.session_id);
     let gate = bamboo_domain::AdmissionGate::default();
     let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
@@ -108,11 +102,7 @@ async fn stale_incarnation_business_revision_and_forged_origin_leave_no_notice()
         .unwrap();
     let reference: SupervisorReference = (&bootstrap).into();
     let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
-    let mut session = store
-        .load_session(&bootstrap.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = store.expect_session(&bootstrap.session_id).await;
     let envelope = notice(&bootstrap.session_id);
     let gate = bamboo_domain::AdmissionGate::default();
     assert!(inbox

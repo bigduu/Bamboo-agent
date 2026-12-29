@@ -347,11 +347,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let service = SupervisorSessionService::new(store.clone());
         let supervisor: SupervisorReference = (&service
             .get_or_create_default("supervisor-model")
@@ -459,8 +455,7 @@ async fn supervisor_followup_preserves_roots_and_rejects_mismatched_target_refer
     );
     assert!(bamboo_domain::ClassifiedToolIdentity::from_schema_name("session_control").is_some());
     for id in ["a", "b"] {
-        let before =
-            serde_json::to_value(f.store.load_session(id).await.unwrap().unwrap()).unwrap();
+        let before = serde_json::to_value(f.store.expect_session(id).await).unwrap();
         let result = f
             .invoke(id, "operation-1", "Continue your original task")
             .await;
@@ -486,7 +481,7 @@ async fn supervisor_followup_preserves_roots_and_rejects_mismatched_target_refer
         );
         assert_eq!(
             before,
-            serde_json::to_value(f.store.load_session(id).await.unwrap().unwrap()).unwrap()
+            serde_json::to_value(f.store.expect_session(id).await).unwrap()
         );
         assert_eq!(f.inbox.inspect(id).await.unwrap().interrupt_generation, 0);
     }
@@ -517,11 +512,7 @@ async fn supervisor_followup_exact_retry_survives_activation_failure_reopen_and_
     assert_eq!(pending["activation"], "activation_pending");
     assert_eq!(f.inbox.inspect("a").await.unwrap().pending, 1);
     f.activation.fail.store(false, Ordering::SeqCst);
-    let store = Arc::new(
-        SessionStoreV2::new(f.home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(f.home.path()).await;
     let inbox = Arc::new(FileSessionInbox::new(
         store.clone(),
         SessionInboxLimits::default(),
@@ -539,7 +530,7 @@ async fn supervisor_followup_exact_retry_survives_activation_failure_reopen_and_
     assert_eq!(retry["receipt_id"], pending["receipt_id"]);
     assert_eq!(retry["generation"], pending["generation"]);
     let claim = inbox.claim("a", 10).await.unwrap().remove(0);
-    let mut target = store.load_session("a").await.unwrap().unwrap();
+    let mut target = store.expect_session("a").await;
     target.add_message(claim.envelope.to_provider_message().unwrap());
     store.save_session(&target).await.unwrap();
     inbox.ack("a", &claim).await.unwrap();
@@ -570,10 +561,8 @@ async fn supervisor_followup_exact_retry_survives_activation_failure_reopen_and_
     assert!(result.result.contains("a original context"));
     assert_eq!(
         store
-            .load_session("a")
+            .expect_session("a")
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .filter(|m| m.id == claim.envelope.id.as_str())

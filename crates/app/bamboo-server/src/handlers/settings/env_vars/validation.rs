@@ -17,8 +17,8 @@ const MAX_VALUE_LEN: usize = 65_536;
 /// Validate a single env var name.
 pub fn validate_env_var_name(name: &str) -> Result<(), AppError> {
     if name.is_empty() {
-        return Err(AppError::BadRequest(
-            "Environment variable name cannot be empty".to_string(),
+        return Err(AppError::bad_request(
+            "Environment variable name cannot be empty",
         ));
     }
     if name.len() > MAX_NAME_LEN {

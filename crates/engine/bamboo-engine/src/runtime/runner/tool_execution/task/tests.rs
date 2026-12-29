@@ -10,7 +10,7 @@ use super::maybe_handle_taskwrite;
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_agent_core::{AgentEvent, Message, Session};
 use bamboo_domain::{AgentRuntimeState, RuntimeSessionPersistence, TaskItemStatus};
 
@@ -214,27 +214,19 @@ impl RuntimeSessionPersistence for SaveOnlyPersistence {
 
 fn task_call_and_result() -> (ToolCall, ToolResult) {
     (
-        ToolCall {
-            id: "task-call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Task".to_string(),
-                arguments: serde_json::json!({
-                    "tasks": [{
-                        "content": "Refactor module",
-                        "status": "in_progress",
-                        "activeForm": "Refactoring module"
-                    }]
-                })
-                .to_string(),
-            },
-        },
-        ToolResult {
-            success: true,
-            result: "ok".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        },
+        ToolCall::function(
+            "task-call-1",
+            "Task",
+            serde_json::json!({
+                "tasks": [{
+                    "content": "Refactor module",
+                    "status": "in_progress",
+                    "activeForm": "Refactoring module"
+                }]
+            })
+            .to_string(),
+        ),
+        ToolResult::text(true, "ok"),
     )
 }
 
@@ -251,11 +243,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
 
     for from_child in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let (root_id, child_id) = ("task-progress-root", "task-progress-child");
         let mut root = Session::new(root_id, "model");
         root.add_message(Message::user("Make a three-step plan"));
@@ -413,7 +401,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         assert!(rx.try_recv().is_err());
         let committed_version = committed_version.to_string();
         for snapshot in [
-            store.load_session(&session_id).await.unwrap().unwrap(),
+            store.expect_session(&session_id).await,
             repository.load(&session_id).await.unwrap(),
         ] {
             assert_eq!(snapshot.messages.len(), 1);
@@ -425,7 +413,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         }
         if from_child {
             let original = serde_json::to_value(&original).unwrap();
-            let durable = store.load_session(root_id).await.unwrap().unwrap();
+            let durable = store.expect_session(root_id).await;
             let cached = repository.load(root_id).await.unwrap();
             assert_eq!(durable.messages.len(), 1);
             assert_eq!(durable.task_list_version_meta().as_deref(), Some("3"));
@@ -443,11 +431,7 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
 
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().to_path_buf();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(data.clone())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(data.clone()).await;
     let mut session = Session::new("task-progress-rebase-root", "model");
     session.set_task_list(
         TaskTool::task_list_from_args(
@@ -464,7 +448,7 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
     let mut tracker = TaskLoopContext::from_session(&session);
     tracker.as_mut().unwrap().version = 20;
 
-    let second_store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
+    let second_store = bamboo_storage::SessionStoreV2::for_test(data).await;
     let mut winner = session.clone();
     winner.set_task_list_version_meta("4");
     let item = &mut winner.task_list.as_mut().unwrap().items[1];
@@ -544,7 +528,7 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
     assert_eq!(version, Some(21));
     assert_eq!(serde_json::to_value(&task_list.items[1]).unwrap(), expected);
     assert!(tracker.as_ref().unwrap().matches_task_plan(&session));
-    let saved = store.load_session(&session_id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session_id).await;
     assert_eq!(
         task_list_value(&saved),
         serde_json::to_value(task_list).unwrap()
@@ -766,18 +750,16 @@ async fn child_taskwrite_publishes_the_rebased_local_snapshot() {
     let root_id = "rebased-task-root";
     let child_id = "rebased-task-child";
     let now = chrono::Utc::now();
-    let authoritative_task_list = bamboo_domain::TaskList {
-        session_id: child_id.to_string(),
-        title: "Evaluator authority".to_string(),
-        items: vec![bamboo_domain::TaskItem {
-            id: "evaluated-task".to_string(),
-            description: "Evaluator-owned task".to_string(),
-            status: TaskItemStatus::Completed,
-            ..bamboo_domain::TaskItem::default()
-        }],
-        created_at: now,
-        updated_at: now,
-    };
+    let authoritative_task_list = bamboo_domain::TaskList::at(
+        child_id.to_string(),
+        "Evaluator authority".to_string(),
+        vec![bamboo_domain::TaskItem::new(
+            "evaluated-task".to_string(),
+            "Evaluator-owned task".to_string(),
+            TaskItemStatus::Completed,
+        )],
+        now,
+    );
     let persistence = Arc::new(RebasingTaskPersistence::new(
         authoritative_task_list.clone(),
     ));
@@ -855,11 +837,7 @@ async fn child_taskwrite_publishes_the_rebased_local_snapshot() {
 #[tokio::test]
 async fn child_taskwrite_custom_fallback_full_load_and_save_preserve_message_histories() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .expect("SessionStoreV2"),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     let mut root = Session::new("fallback-root", "model");
     root.add_message(Message::user("root history must survive"));
     store.save_session(&root).await.expect("seed root");
@@ -973,11 +951,7 @@ async fn child_taskwrite_default_atomic_port_preserves_custom_full_session_state
 #[tokio::test]
 async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated_root_state() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .expect("SessionStoreV2"),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     let mut durable_root = Session::new("reload-root", "model");
     durable_root.add_message(Message::user("durable root transcript"));
     durable_root.agent_runtime_state = Some(AgentRuntimeState::new("latest-root-run"));
@@ -1133,20 +1107,8 @@ async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated
 
 #[tokio::test]
 async fn maybe_handle_taskwrite_ignores_non_task_calls() {
-    let tool_call = ToolCall {
-        id: "read-call-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "Read".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: "ok".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let tool_call = ToolCall::function("read-call-1", "Read", "{}");
+    let result = ToolResult::text(true, "ok");
 
     let mut session = Session::new("session-1", "model");
     let mut task_context: Option<TaskLoopContext> = None;
@@ -1265,11 +1227,7 @@ async fn check_replan_method_write(method_field: &str) {
     let lease = targets::pending(&session);
     assert_eq!(lease.len(), 1);
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     store.save_session(&session).await.unwrap();
     let repository = Arc::new(crate::SessionRepository::new(
         Default::default(),
@@ -1306,7 +1264,7 @@ async fn check_replan_method_write(method_field: &str) {
         })
     ));
     assert!(rx.try_recv().is_err());
-    let saved = store.load_session("replan").await.unwrap().unwrap();
+    let saved = store.expect_session("replan").await;
     assert_eq!(targets::pending(&saved), lease);
     let list = saved.task_list.unwrap();
     let item = &list.items[0];

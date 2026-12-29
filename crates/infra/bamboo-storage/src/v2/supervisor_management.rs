@@ -1134,9 +1134,8 @@ impl SessionStoreV2 {
             });
         }
         if state.revision != expected_state_revision {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                SessionAuthorityConflict("Supervisor state changed before Root creation".into()),
+            return Err(SessionAuthorityConflict::would_block(
+                "Supervisor state changed before Root creation",
             ));
         }
         // Check only a new birth. An exact replay uses the canonical Root's
@@ -1205,11 +1204,8 @@ impl SessionStoreV2 {
             .clone()
             .unwrap_or_else(|| empty_state(request.supervisor.incarnation_id));
         if state.revision != request.expected_state_revision {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                SessionAuthorityConflict(
-                    "Supervisor management revision changed; reload scope before retrying".into(),
-                ),
+            return Err(SessionAuthorityConflict::would_block(
+                "Supervisor management revision changed; reload scope before retrying",
             ));
         }
         let changed = match &request.mutation {
@@ -1365,17 +1361,13 @@ mod observer_lock_order_tests {
     #[tokio::test]
     async fn observer_lock_order_rejects_non_root_slots_before_waiting_for_supervisor() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let receipt = store
             .get_or_create_default_supervisor("model")
             .await
             .unwrap();
         let reference = SupervisorReference::from(&receipt);
-        let parent = store
-            .load_root_authority(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = store.expect_root_authority(&receipt.session_id).await;
         let mut child = Session::new_child_of("a-observer", &parent, "model", "observe");
         child
             .agent_runtime_state

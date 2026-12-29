@@ -6,18 +6,6 @@ use bamboo_engine::session_app::session_create::{
 };
 use bamboo_llm::Config;
 
-macro_rules! test_config {
-    (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };
-    (@assign $config:ident, memory, $value:expr) => { *$config.memory_mut() = $value; };
-    (@assign $config:ident, subagents, $value:expr) => { *$config.subagents_mut() = $value; };
-    (@assign $config:ident, $field:ident, $value:expr) => { $config.$field = $value; };
-    ($($field:ident: $value:expr),* $(,)?) => {{
-        let mut config = Config::default();
-        $(test_config!(@assign config, $field, $value);)*
-        config
-    }};
-}
-
 const BUILTIN_FALLBACK: &str = crate::app_state::DEFAULT_BASE_PROMPT;
 
 fn config_from_server(config: &Config) -> CreateSessionConfig {
@@ -31,15 +19,14 @@ fn config_from_server(config: &Config) -> CreateSessionConfig {
 
 #[test]
 fn model_from_request_uses_provider_default_when_absent_or_blank() {
-    let config = test_config! {
-        provider: "openai".to_string(),
-        providers: ProviderConfigs {
-            openai: Some(bamboo_config::OpenAIConfig {
-                model: Some("fixture-model".to_string()),
-                ..Default::default()
-            }),
+    let mut config = Config::default();
+    config.provider = "openai".to_string();
+    *config.providers_mut() = ProviderConfigs {
+        openai: Some(bamboo_config::OpenAIConfig {
+            model: Some("fixture-model".to_string()),
             ..Default::default()
-        },
+        }),
+        ..Default::default()
     };
     let expected = config
         .get_model()
@@ -56,18 +43,11 @@ fn model_from_request_uses_provider_default_when_absent_or_blank() {
 fn build_new_session_applies_title_and_system_prompt_metadata() {
     let config = Config::default();
     let input = CreateSessionInput {
-        id: "session-1".to_string(),
-        project_id: None,
-        category: None,
         title: Some("  Sprint Session  ".to_string()),
-        title_generated: None,
         system_prompt: Some("  You are helpful  ".to_string()),
         model: Some("gpt-5".to_string()),
-        model_ref: None,
         reasoning_effort: Some(ReasoningEffort::High),
-        gold_config_json: None,
-        workspace_path: None,
-        permission_mode: None,
+        ..CreateSessionInput::new("session-1".to_string())
     };
 
     let session = build_new_session(&input, &config_from_server(&config));
@@ -100,23 +80,13 @@ fn build_new_session_applies_title_and_system_prompt_metadata() {
 
 #[test]
 fn build_new_session_uses_global_default_template_when_request_prompt_is_missing() {
-    let config = test_config! {
-        provider: "copilot".to_string(),
-        providers: ProviderConfigs::default(),
-    };
+    let mut config = Config::default();
+    config.provider = "copilot".to_string();
+    *config.providers_mut() = ProviderConfigs::default();
     let input = CreateSessionInput {
-        id: "session-1".to_string(),
-        project_id: None,
-        category: None,
         title: Some("New Session".to_string()),
-        title_generated: None,
-        system_prompt: None,
         model: Some("gpt-5".to_string()),
-        model_ref: None,
-        reasoning_effort: None,
-        gold_config_json: None,
-        workspace_path: None,
-        permission_mode: None,
+        ..CreateSessionInput::new("session-1".to_string())
     };
 
     let session = build_new_session(&input, &config_from_server(&config));
@@ -132,10 +102,9 @@ fn build_new_session_uses_global_default_template_when_request_prompt_is_missing
 
 #[test]
 fn reasoning_effort_from_request_falls_back_to_provider_default() {
-    let config = test_config! {
-        provider: "copilot".to_string(),
-        providers: ProviderConfigs::default(),
-    };
+    let mut config = Config::default();
+    config.provider = "copilot".to_string();
+    *config.providers_mut() = ProviderConfigs::default();
 
     assert_eq!(
         resolve_reasoning_effort(None, config.get_reasoning_effort()),

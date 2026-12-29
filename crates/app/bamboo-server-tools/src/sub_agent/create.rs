@@ -350,21 +350,19 @@ impl SubAgentTool {
             max_total_secs,
         } = request;
         if write_paths.is_some() && !compact {
-            return Err(ToolError::InvalidArguments(
-                "Use a new compact chat for write_paths".into(),
+            return Err(ToolError::invalid_arguments(
+                "Use a new compact chat for write_paths",
             ));
         }
         if let Some(packet) = &context_packet {
-            packet
-                .validate()
-                .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            packet.validate().map_err(ToolError::invalid_arguments)?;
             if lifecycle.as_deref().is_some_and(|value| value != "oneshot")
                 || name.is_some()
                 || context.is_some()
                 || fork_last_messages.unwrap_or_default() > 0
             {
-                return Err(ToolError::InvalidArguments(
-                    "required_child_context_unsupported: fresh one-shot only".into(),
+                return Err(ToolError::invalid_arguments(
+                    "required_child_context_unsupported: fresh one-shot only",
                 ));
             }
         }
@@ -380,9 +378,7 @@ impl SubAgentTool {
                     .executing_caller_for(&parent.id)
                     .is_some_and(|caller| !caller.matches_session(&parent))
                 {
-                    return Err(ToolError::Execution(
-                        "idle Child draft parent changed".into(),
-                    ));
+                    return Err(ToolError::execution("idle Child draft parent changed"));
                 }
                 let call = bamboo_domain::IdleChildDraftCall::new(
                     &parent,
@@ -390,7 +386,7 @@ impl SubAgentTool {
                     &ctx.tool_call_id,
                     request,
                 )
-                .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+                .map_err(ToolError::invalid_arguments)?;
                 Ok((call, *admission))
             })
             .transpose()?;
@@ -398,9 +394,7 @@ impl SubAgentTool {
         let responsibility = normalize_required_text(responsibility, "responsibility")?;
         let prompt = if compact {
             if prompt.trim().is_empty() {
-                return Err(ToolError::InvalidArguments(
-                    "message must be non-empty".into(),
-                ));
+                return Err(ToolError::invalid_arguments("message must be non-empty"));
             }
             prompt
         } else {
@@ -415,9 +409,7 @@ impl SubAgentTool {
         let is_resident = lifecycle.as_deref().map(str::trim) == Some("resident");
         let resident_name = is_resident.then(|| {
             name.as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(str::to_string)
+                .and_then(bamboo_domain::trim_nonempty_owned)
                 .unwrap_or_else(|| subagent_type.clone())
         });
         let recorded_resident = match (&draft_call, &resident_name) {
@@ -447,8 +439,8 @@ impl SubAgentTool {
                 .map_err(tool_error_from_child_session)?
                 .is_some()
         {
-            return Err(ToolError::InvalidArguments(
-                "named_profile_requires_fresh_local_child".into(),
+            return Err(ToolError::invalid_arguments(
+                "named_profile_requires_fresh_local_child",
             ));
         }
 
@@ -456,9 +448,7 @@ impl SubAgentTool {
             .child_scope(&parent, workspace, recovered_assignment.as_ref(), compact)
             .await?;
         if recovered_assignment.is_none() && parent.model.trim().is_empty() {
-            return Err(ToolError::Execution(
-                "parent session model is empty".to_string(),
-            ));
+            return Err(ToolError::execution("parent session model is empty"));
         }
 
         let launch = Launch::requested(auto_run, wait);
@@ -669,8 +659,7 @@ impl SubAgentTool {
             );
             // Model precedence: explicit `model` arg > per-subagent_type
             // routing (resolver) > engine defaults (None).
-            let model_ref_override = match model.as_deref().map(str::trim).filter(|m| !m.is_empty())
-            {
+            let model_ref_override = match model.as_deref().and_then(bamboo_domain::trim_nonempty) {
                 Some(spec) => Some(parse_model_spec(
                     spec,
                     &parent,

@@ -27,8 +27,8 @@ pub(super) async fn prepare_request(
     let input_messages = responses_input_to_chat_messages(request.input)?;
 
     if input_messages.is_empty() && instructions.is_none() {
-        return Err(AppError::BadRequest(
-            "Missing `input`: at least one message is required".to_string(),
+        return Err(AppError::bad_request(
+            "Missing `input`: at least one message is required",
         ));
     }
 

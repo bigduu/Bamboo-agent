@@ -100,11 +100,7 @@ pub(crate) fn admitted_paced_loop(
     else {
         return false;
     };
-    let Some(marker) = message
-        .metadata
-        .as_ref()
-        .and_then(|meta| meta.get("session_message"))
-    else {
+    let Some(marker) = message.metadata_value("session_message") else {
         return false;
     };
     let Ok(envelope) = SessionMessageEnvelope::deserialize(marker) else {

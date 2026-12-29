@@ -43,9 +43,7 @@ pub fn sanitize_malformed_tool_chains(session: &mut Session) -> usize {
             message
                 .tool_call_id
                 .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
+                .and_then(bamboo_domain::trim_nonempty_owned)
         })
         .collect();
 
@@ -101,8 +99,7 @@ pub fn sanitize_malformed_tool_chains(session: &mut Session) -> usize {
         message
             .tool_call_id
             .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .is_some_and(|id| valid_tool_call_ids.contains(id))
     });
     let after_tool_results = session
@@ -179,15 +176,8 @@ mod tests {
     use super::*;
 
     fn make_tool_call(id: &str) -> bamboo_agent_core::tools::ToolCall {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall};
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "test_tool".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        use bamboo_agent_core::tools::ToolCall;
+        ToolCall::function(id.to_string(), "test_tool", "{}")
     }
 
     #[test]

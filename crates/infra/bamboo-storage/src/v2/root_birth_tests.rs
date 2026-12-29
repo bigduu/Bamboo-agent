@@ -22,7 +22,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let supervisor = SupervisorReference::from(
             &store
                 .get_or_create_default_supervisor("model")
@@ -161,12 +161,7 @@ async fn root_birth_existing_root_progress_and_scope_reads_remain_shared() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        f.store
-            .load_root_authority(&progress.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .title,
+        f.store.expect_root_authority(&progress.id).await.title,
         progress.title
     );
     let observations = [HostScopeSessionObservation::capture(&progress, vec![]).unwrap()];
@@ -204,12 +199,7 @@ async fn root_birth_all_entrypoints_wait_for_retained_shared_authority() {
             .await
             .unwrap()
             .unwrap();
-        let actual = f
-            .store
-            .load_root_authority(&candidate.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let actual = f.store.expect_root_authority(&candidate.id).await;
         assert_eq!(actual.created_at, candidate.created_at);
         assert_eq!(actual.kind, SessionKind::Root);
     }
@@ -257,12 +247,7 @@ async fn root_birth_final_shared_writer_guard_and_missing_title_fail_closed() {
     // before acquiring physical guards, and therefore uses the birth fence.
     f.store.save_runtime_state(&root).await.unwrap();
     assert_eq!(
-        f.store
-            .load_root_authority(&root.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at,
+        f.store.expect_root_authority(&root.id).await.created_at,
         root.created_at
     );
     // A dangling index must not convert a runtime-only checkpoint into birth.
@@ -348,7 +333,7 @@ async fn root_birth_cancel_retains_exclusive_owner_and_pending_proof_stays_close
                 .await
                 .unwrap(),
         );
-        let reopened = SessionStoreV2::new(f.home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(f.home.path()).await;
         assert!(reopened.load_root_authority(&candidate.id).await.is_err());
         assert!(route.publish(&f.store, &candidate).await.is_err());
         assert_eq!(

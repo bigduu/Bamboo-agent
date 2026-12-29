@@ -83,12 +83,7 @@ fn data_result(action: &str, data: impl serde::Serialize) -> ToolResult {
 }
 
 fn json_result(payload: serde_json::Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        result: payload.to_string(),
-        display_preference: Some("json".into()),
-        images: Vec::new(),
-    }
+    ToolResult::text(true, payload.to_string()).with_display_preference("json")
 }
 
 fn store_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> ToolError {
@@ -104,8 +99,8 @@ fn validate_new_durable_type(
     memory_type: DurableMemoryType,
 ) -> Result<(), ToolError> {
     if scope == MemoryScope::Global && memory_type == DurableMemoryType::Project {
-        return Err(ToolError::InvalidArguments(
-            "Project-typed memory requires Project or an assigned Section scope".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "Project-typed memory requires Project or an assigned Section scope",
         ));
     }
     Ok(())
@@ -160,7 +155,7 @@ impl MemoryTool {
     }
 
     async fn session_for_context(&self, ctx: &ToolCtx) -> Result<Option<Box<Session>>, ToolError> {
-        let unavailable = || ToolError::Execution("Memory caller is no longer current".into());
+        let unavailable = || ToolError::execution("Memory caller is no longer current");
         let id = ctx.session_id().ok_or_else(unavailable)?;
         if let Some(caller) = ctx.executing_caller.as_deref() {
             // Never let a stale cache entry or a reused session id select a
@@ -186,10 +181,7 @@ impl MemoryTool {
         ctx: &ToolCtx,
         requested_scope: Option<MemoryScope>,
     ) -> Result<ResolvedMemoryAccess, ToolError> {
-        let explicit = explicit
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
+        let explicit = explicit.and_then(bamboo_domain::trim_nonempty_owned);
         let session = self.session_for_context(ctx).await?;
         let project = match session
             .as_deref()
@@ -208,8 +200,8 @@ impl MemoryTool {
                 .as_deref()
                 .is_some_and(|requested| requested != project_id.as_str())
             {
-                return Err(ToolError::InvalidArguments(
-                    "project_key cannot override the session's assigned Project".to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "project_key cannot override the session's assigned Project",
                 ));
             }
             let section_id = if matches!(requested_scope, Some(MemoryScope::Section) | None) {
@@ -235,13 +227,13 @@ impl MemoryTool {
             return Err(ToolError::InvalidArguments(SECTION_UNAVAILABLE.to_string()));
         }
         if explicit.is_some() {
-            return Err(ToolError::InvalidArguments(
-                "project_key requires the session to be assigned to that Project".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "project_key requires the session to be assigned to that Project",
             ));
         }
         if requested_scope == Some(MemoryScope::Project) {
-            return Err(ToolError::InvalidArguments(
-                "Project memory requires an assigned Project".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "Project memory requires an assigned Project",
             ));
         }
         Ok(ResolvedMemoryAccess {
@@ -470,9 +462,9 @@ impl Tool for MemoryTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("memory requires a session_id in tool context".to_string())
-        })?;
+        let session_id = ctx
+            .session_id()
+            .ok_or_else(|| ToolError::execution("memory requires a session_id in tool context"))?;
 
         let parsed = Self::parse_arguments(args, ctx.plan_read_only)?;
         let note = |action, topic: Option<String>, content: Option<String>, max_chars| async move {
@@ -507,7 +499,7 @@ impl Tool for MemoryTool {
                     .store
                     .reflect(scope, session_id, exp)
                     .await
-                    .map_err(|err| ToolError::Execution(err.to_string()))?;
+                    .map_err(ToolError::execution)?;
                 access
                     .visibility()
                     .await?
@@ -521,12 +513,12 @@ impl Tool for MemoryTool {
                     .store
                     .recall_lessons(scope, &query)
                     .await
-                    .map_err(|err| ToolError::Execution(err.to_string()))?;
+                    .map_err(ToolError::execution)?;
                 if let Some(session) = access.session.as_deref() {
                     access
                         .store
                         .filter_once(session, &mut data)
-                        .map_err(|err| ToolError::Execution(err.to_string()))?;
+                        .map_err(ToolError::execution)?;
                 }
                 Ok(data_result("lessons", data))
             }

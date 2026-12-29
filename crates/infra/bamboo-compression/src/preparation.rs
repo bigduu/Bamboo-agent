@@ -33,9 +33,7 @@ pub fn is_protected_history_omission_notice(message: &Message) -> bool {
     message.role == Role::System
         && message.content == PROTECTED_HISTORY_OMISSION_TEXT
         && message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("runtime_kind"))
+            .metadata_value("runtime_kind")
             .and_then(serde_json::Value::as_str)
             == Some(PROTECTED_HISTORY_OMISSION_KIND)
 }
@@ -948,8 +946,8 @@ mod tests {
     use crate::counter::TiktokenTokenCounter;
     use crate::counter::TokenCounter;
     use crate::types::BudgetStrategy;
+    use bamboo_domain::ToolCall;
     use bamboo_domain::{ConversationSummary, Message, Role};
-    use bamboo_domain::{FunctionCall, ToolCall};
     use std::collections::HashMap;
 
     struct DeterministicCounter {
@@ -991,14 +989,7 @@ mod tests {
     }
 
     fn create_named_tool_call(id: &str, name: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), "{}")
     }
 
     fn make_session_with_messages(messages: Vec<Message>) -> Session {

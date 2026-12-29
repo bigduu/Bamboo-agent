@@ -1,3 +1,4 @@
+use crate::test_http::TestApp as _;
 use actix_service::{map_config, IntoServiceFactory};
 use actix_web::http::{header, StatusCode};
 use actix_web::{test, web, App};
@@ -33,13 +34,8 @@ async fn keyword_masking_activity_counts_only_current_host_handles_once() {
     }
 
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let state = AppState::test_data(dir.path()).await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let first = Arc::new(Fixture);
     state
         .provider_registry
@@ -72,13 +68,8 @@ async fn keyword_masking_activity_counts_only_current_host_handles_once() {
 #[actix_web::test]
 async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads() {
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let state = AppState::test_data(dir.path()).await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let request = |body: serde_json::Value| {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/keyword-masking/preview")
@@ -172,7 +163,7 @@ async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads()
 #[actix_web::test]
 async fn keyword_masking_legacy_reset_rechecks_owner_after_waiting_for_publication() {
     let dir = tempdir().unwrap();
-    let mut state = AppState::new(dir.path().into()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.config_facade = None;
     let (device, token) = crate::handlers::settings::issue_device_token("legacy reset fixture");
     let id = device.device_id.clone();
@@ -180,12 +171,7 @@ async fn keyword_masking_legacy_reset_rechecks_owner_after_waiting_for_publicati
     access.devices.push(device);
     state.config.write().await.access_control = Some(access);
     let state = web::Data::new(state);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let marker = dir.path().join("connect.json.bak");
     std::fs::write(&marker, b"fixture").unwrap();
     let req = test::TestRequest::post()
@@ -217,13 +203,8 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
     use actix_web::http::Method;
     use serde_json::json;
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let state = AppState::test_data(dir.path()).await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let path = "/api/v1/bamboo/config/sections/model-policy";
     let legacy = "/api/v1/bamboo/keyword-masking";
     let config = "/api/v1/bamboo/config";
@@ -370,18 +351,13 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
 #[actix_web::test]
 async fn keyword_masking_preview_verifies_device_at_publication() {
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let state = AppState::test_data(dir.path()).await;
     let (device, token) = crate::handlers::settings::issue_device_token("preview fixture");
     let id = device.device_id.clone();
     let mut access = password_access_control();
     access.devices.push(device);
     state.config.write().await.access_control = Some(access);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let request = || {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/keyword-masking/preview")
@@ -418,8 +394,8 @@ async fn keyword_masking_preview_verifies_device_at_publication() {
 #[actix_web::test]
 async fn keyword_masking_preview_rejects_nonowners_and_never_echoes_errors() {
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
-    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    let state = AppState::test_data(dir.path()).await;
+    let app = crate::test_http::app(state, configure_routes).await;
     let path = "/api/v1/bamboo/keyword-masking/preview";
     let marker = "preview-only-synthetic-value";
     for (peer, token) in [
@@ -493,13 +469,8 @@ async fn keyword_masking_preview_rejects_nonowners_and_never_echoes_errors() {
 #[actix_web::test]
 async fn keyword_masking_preview_uses_rust_rules_without_saving_the_draft() {
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let state = AppState::test_data(dir.path()).await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     for prefix in ["/api/v1", "/v1"] {
         let path = format!("{prefix}/bamboo/keyword-masking/preview");
         for draft in [true, false] {
@@ -548,12 +519,7 @@ async fn keyword_masking_preview_uses_rust_rules_without_saving_the_draft() {
 async fn browser_routes_require_access_and_an_existing_chat_session() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
     for (method, uri) in [
         ("PUT", "/api/v1/browser/sessions/missing"),
         ("GET", "/api/v1/browser/sessions/missing"),
@@ -598,17 +564,15 @@ async fn browser_routes_require_access_and_an_existing_chat_session() {
         "/api/v1/browser/sessions/missing/frame",
         "/api/v1/browser/sessions/missing/screenshot",
     ] {
-        let request = test::TestRequest::get().uri(uri).to_request();
+        let request = crate::test_http::get(uri);
         assert_eq!(
             test::call_service(&app, request).await.status(),
             StatusCode::NOT_FOUND,
             "{uri}"
         );
     }
-    let open = test::TestRequest::put()
-        .uri("/api/v1/browser/sessions/missing")
-        .set_json(serde_json::json!({}))
-        .to_request();
+    let open =
+        crate::test_http::put_json("/api/v1/browser/sessions/missing", serde_json::json!({}));
     assert_eq!(
         test::call_service(&app, open).await.status(),
         StatusCode::NOT_FOUND
@@ -623,10 +587,7 @@ async fn browser_routes_require_access_and_an_existing_chat_session() {
         } else {
             serde_json::json!({"expected_epoch":1,"tab_id":"missing"})
         };
-        let request = test::TestRequest::post()
-            .uri(uri)
-            .set_json(body)
-            .to_request();
+        let request = crate::test_http::post_json(uri, body);
         assert_eq!(
             test::call_service(&app, request).await.status(),
             StatusCode::NOT_FOUND,
@@ -634,12 +595,12 @@ async fn browser_routes_require_access_and_an_existing_chat_session() {
         );
     }
 
-    let missing_dialog = test::TestRequest::post()
-        .uri("/api/v1/browser/sessions/missing/dialog")
-        .set_json(serde_json::json!({
+    let missing_dialog = crate::test_http::post_json(
+        "/api/v1/browser/sessions/missing/dialog",
+        serde_json::json!({
             "dialog_id":"a".repeat(24),"accept":true,"expected_epoch":1
-        }))
-        .to_request();
+        }),
+    );
     assert_eq!(
         test::call_service(&app, missing_dialog).await.status(),
         StatusCode::NOT_FOUND
@@ -656,10 +617,10 @@ async fn browser_routes_require_access_and_an_existing_chat_session() {
             "a".repeat(10_000),
         ] {
             let uri = format!("/api/v1/browser/sessions/known-browser-chat/tabs/{path}");
-            let request = test::TestRequest::post()
-                .uri(&uri)
-                .set_json(serde_json::json!({"tab_id":tab_id,"expected_epoch":1}))
-                .to_request();
+            let request = crate::test_http::post_json(
+                &uri,
+                serde_json::json!({"tab_id":tab_id,"expected_epoch":1}),
+            );
             assert_eq!(
                 test::call_service(&app, request).await.status(),
                 StatusCode::BAD_REQUEST,
@@ -667,12 +628,12 @@ async fn browser_routes_require_access_and_an_existing_chat_session() {
             );
         }
     }
-    let invalid_dialog = test::TestRequest::post()
-        .uri("/api/v1/browser/sessions/known-browser-chat/dialog")
-        .set_json(serde_json::json!({
+    let invalid_dialog = crate::test_http::post_json(
+        "/api/v1/browser/sessions/known-browser-chat/dialog",
+        serde_json::json!({
             "dialog_id":"a".repeat(10_000),"accept":true,"expected_epoch":1
-        }))
-        .to_request();
+        }),
+    );
     assert_eq!(
         test::call_service(&app, invalid_dialog).await.status(),
         StatusCode::BAD_REQUEST
@@ -694,57 +655,39 @@ async fn browser_tab_routes_identify_the_active_dom_screenshot_and_frame() {
     let session_id = "browser-tab-route-integration";
     let mut session = Session::new(session_id, "test-model");
     state.save_and_cache_session(&mut session).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let base = format!("/api/v1/browser/sessions/{session_id}");
 
-    let opened = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri(&base)
-            .set_json(json!({}))
-            .to_request(),
-    )
-    .await;
+    let opened = app.put_json(&base, json!({})).await;
     assert_eq!(opened.status(), StatusCode::OK);
     let opened: Value = test::read_body_json(opened).await;
     assert!(opened["active_tab_id"].is_null());
     assert!(opened["tabs"].as_array().unwrap().is_empty());
-    let invalid_url = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs"))
-            .set_json(json!({"expected_epoch":opened["page_epoch"],"url":"file:///tmp/secret"}))
-            .to_request(),
-    )
-    .await;
+    let invalid_url = app
+        .post_json(
+            &format!("{base}/tabs"),
+            json!({"expected_epoch":opened["page_epoch"],"url":"file:///tmp/secret"}),
+        )
+        .await;
     assert_eq!(invalid_url.status(), StatusCode::BAD_REQUEST);
 
-    let first = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs"))
-            .set_json(json!({"expected_epoch":opened["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let first = app
+        .post_json(
+            &format!("{base}/tabs"),
+            json!({"expected_epoch":opened["page_epoch"]}),
+        )
+        .await;
     assert_eq!(first.status(), StatusCode::OK);
     let first: Value = test::read_body_json(first).await;
     let first_tab = first["active_tab_id"].as_str().unwrap().to_string();
     assert_eq!(first["tabs"].as_array().unwrap().len(), 1);
 
-    let created = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs"))
-            .set_json(json!({"expected_epoch":first["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let created = app
+        .post_json(
+            &format!("{base}/tabs"),
+            json!({"expected_epoch":first["page_epoch"]}),
+        )
+        .await;
     assert_eq!(created.status(), StatusCode::OK);
     let created: Value = test::read_body_json(created).await;
     let second_tab = created["active_tab_id"].as_str().unwrap().to_string();
@@ -752,24 +695,12 @@ async fn browser_tab_routes_identify_the_active_dom_screenshot_and_frame() {
     assert_ne!(first_tab, second_tab);
     assert_eq!(created["tabs"].as_array().unwrap().len(), 2);
 
-    let dom = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/dom"))
-            .to_request(),
-    )
-    .await;
+    let dom = app.get(&format!("{base}/dom")).await;
     assert_eq!(dom.status(), StatusCode::OK);
     let dom: Value = test::read_body_json(dom).await;
     assert_eq!(dom["active_tab_id"], second_tab);
 
-    let screenshot = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/screenshot"))
-            .to_request(),
-    )
-    .await;
+    let screenshot = app.get(&format!("{base}/screenshot")).await;
     assert_eq!(screenshot.status(), StatusCode::OK);
     assert_eq!(
         screenshot.headers().get("X-Tab-Id").unwrap(),
@@ -786,13 +717,7 @@ async fn browser_tab_routes_identify_the_active_dom_screenshot_and_frame() {
     );
     assert!(test::read_body(screenshot).await.len() > 1000);
 
-    let frame = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/frame?after=0&wait_ms=5000"))
-            .to_request(),
-    )
-    .await;
+    let frame = app.get(&format!("{base}/frame?after=0&wait_ms=5000")).await;
     assert_eq!(frame.status(), StatusCode::OK);
     assert_eq!(
         frame.headers().get("X-Tab-Id").unwrap(),
@@ -809,27 +734,23 @@ async fn browser_tab_routes_identify_the_active_dom_screenshot_and_frame() {
     );
     assert!(test::read_body(frame).await.len() > 1000);
 
-    let activated = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs/activate"))
-            .set_json(json!({"tab_id":first_tab,"expected_epoch":created["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let activated = app
+        .post_json(
+            &format!("{base}/tabs/activate"),
+            json!({"tab_id":first_tab,"expected_epoch":created["page_epoch"]}),
+        )
+        .await;
     assert_eq!(activated.status(), StatusCode::OK);
     let activated: Value = test::read_body_json(activated).await;
     assert_eq!(activated["active_tab_id"], first_tab);
     assert_ne!(activated["page_epoch"], created["page_epoch"]);
 
-    let stale = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs/close"))
-            .set_json(json!({"tab_id":second_tab,"expected_epoch":created["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let stale = app
+        .post_json(
+            &format!("{base}/tabs/close"),
+            json!({"tab_id":second_tab,"expected_epoch":created["page_epoch"]}),
+        )
+        .await;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     let closed =
         test::call_service(&app, test::TestRequest::delete().uri(&base).to_request()).await;
@@ -876,45 +797,25 @@ async fn browser_frame_route_recovers_after_viewport_then_navigation() {
     let session_id = "browser-frame-route-recovery";
     let mut session = Session::new(session_id, "test-model");
     state.save_and_cache_session(&mut session).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let base = format!("/api/v1/browser/sessions/{session_id}");
-    let opened = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri(&base)
-            .set_json(json!({}))
-            .to_request(),
-    )
-    .await;
+    let opened = app.put_json(&base, json!({})).await;
     assert_eq!(opened.status(), StatusCode::OK);
     let opened: Value = test::read_body_json(opened).await;
 
-    let alpha = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/navigate"))
-            .set_json(json!({
+    let alpha = app
+        .post_json(
+            &format!("{base}/navigate"),
+            json!({
                 "url":format!("http://{address}/alpha"),
                 "expected_epoch":opened["page_epoch"]
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(alpha.status(), StatusCode::OK);
     let alpha: Value = test::read_body_json(alpha).await;
     let tab_id = alpha["active_tab_id"].as_str().unwrap();
-    let alpha_frame = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/frame?after=0&wait_ms=5000"))
-            .to_request(),
-    )
-    .await;
+    let alpha_frame = app.get(&format!("{base}/frame?after=0&wait_ms=5000")).await;
     assert_eq!(alpha_frame.status(), StatusCode::OK);
     let alpha_seq: u64 = alpha_frame
         .headers()
@@ -926,66 +827,42 @@ async fn browser_frame_route_recovers_after_viewport_then_navigation() {
         .unwrap();
 
     for (width, height, scale) in [(2049, 1300, 1.0), (1100, 2049, 2.0), (1100, 1300, 2.1)] {
-        let invalid = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{base}/viewport"))
-                .set_json(
-                    json!({"width":width,"height":height,"device_scale_factor":scale,
+        let invalid = app
+            .post_json(
+                &format!("{base}/viewport"),
+                json!({"width":width,"height":height,"device_scale_factor":scale,
                     "expected_epoch":alpha["page_epoch"]}),
-                )
-                .to_request(),
-        )
-        .await;
+            )
+            .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     }
 
-    let resized = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/viewport"))
-            .set_json(json!({"width":1100,"height":1300,"device_scale_factor":2,"expected_epoch":alpha["page_epoch"]}))
-            .to_request(),
-    )
+    let resized = app.post_json(&format!("{base}/viewport"), json!({"width":1100,"height":1300,"device_scale_factor":2,"expected_epoch":alpha["page_epoch"]}))
     .await;
     assert_eq!(resized.status(), StatusCode::OK);
     let resized: Value = test::read_body_json(resized).await;
-    let beta = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/navigate"))
-            .set_json(json!({
+    let beta = app
+        .post_json(
+            &format!("{base}/navigate"),
+            json!({
                 "url":format!("http://{address}/beta"),
                 "expected_epoch":resized["page_epoch"]
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(beta.status(), StatusCode::OK);
     let beta: Value = test::read_body_json(beta).await;
     assert_eq!(beta["active_tab_id"], tab_id);
     assert_ne!(beta["page_epoch"], resized["page_epoch"]);
 
-    let dom = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/dom"))
-            .to_request(),
-    )
-    .await;
+    let dom = app.get(&format!("{base}/dom")).await;
     assert_eq!(dom.status(), StatusCode::OK);
     let dom: Value = test::read_body_json(dom).await;
     assert_eq!(dom["active_tab_id"], tab_id);
     assert_eq!(dom["page_epoch"], beta["page_epoch"]);
     assert!(dom["snapshot"].as_str().unwrap().contains("Beta recovery"));
 
-    let screenshot = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/screenshot"))
-            .to_request(),
-    )
-    .await;
+    let screenshot = app.get(&format!("{base}/screenshot")).await;
     assert_eq!(screenshot.status(), StatusCode::OK);
     assert_eq!(screenshot.headers().get("X-Tab-Id").unwrap(), tab_id);
     assert_eq!(
@@ -994,13 +871,7 @@ async fn browser_frame_route_recovers_after_viewport_then_navigation() {
     );
     assert!(test::read_body(screenshot).await.starts_with(&[0xff, 0xd8]));
 
-    let frame = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/frame?after=0&wait_ms=5000"))
-            .to_request(),
-    )
-    .await;
+    let frame = app.get(&format!("{base}/frame?after=0&wait_ms=5000")).await;
     assert_eq!(frame.status(), StatusCode::OK);
     assert_eq!(frame.headers().get("X-Tab-Id").unwrap(), tab_id);
     assert_eq!(
@@ -1070,43 +941,27 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
         let mut session = Session::new(session_id, "test-model");
         state.save_and_cache_session(&mut session).await;
     }
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let base = "/api/v1/browser/sessions/dialog-owner";
-    let opened = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri(base)
-            .set_json(json!({}))
-            .to_request(),
-    )
-    .await;
+    let opened = app.put_json(base, json!({})).await;
     assert_eq!(opened.status(), StatusCode::OK);
     let opened: Value = test::read_body_json(opened).await;
-    let navigated = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/navigate"))
-            .set_json(
-                json!({"url":format!("http://{address}/"),"expected_epoch":opened["page_epoch"]}),
-            )
-            .to_request(),
-    )
-    .await;
+    let navigated = app
+        .post_json(
+            &format!("{base}/navigate"),
+            json!({"url":format!("http://{address}/"),"expected_epoch":opened["page_epoch"]}),
+        )
+        .await;
     assert_eq!(navigated.status(), StatusCode::OK);
     let navigated: Value = test::read_body_json(navigated).await;
     let foreground_tab_id = navigated["active_tab_id"].as_str().unwrap().to_string();
     let epoch = navigated["page_epoch"].as_u64().unwrap();
 
     let click = |epoch| {
-        test::TestRequest::post()
-            .uri(&format!("{base}/input"))
-            .set_json(json!({"kind":"click","x":50,"y":35,"expected_epoch":epoch}))
-            .to_request()
+        crate::test_http::post_json(
+            &format!("{base}/input"),
+            json!({"kind":"click","x":50,"y":35,"expected_epoch":epoch}),
+        )
     };
     let pending = test::call_service(&app, click(epoch)).await;
     assert_eq!(pending.status(), StatusCode::OK);
@@ -1116,8 +971,7 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
     assert_eq!(pending["pending_dialog"]["message"], "Private dialog");
     assert_eq!(pending["pending_dialog"]["page_epoch"], epoch);
 
-    let state_response =
-        test::call_service(&app, test::TestRequest::get().uri(base).to_request()).await;
+    let state_response = app.get(base).await;
     assert_eq!(state_response.status(), StatusCode::OK);
     let browser_state: Value = test::read_body_json(state_response).await;
     assert_eq!(browser_state["pending_dialog"]["dialog_id"], dialog_id);
@@ -1126,13 +980,7 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
         StatusCode::CONFLICT
     );
     for path in ["dom", "screenshot"] {
-        let blocked = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("{base}/{path}"))
-                .to_request(),
-        )
-        .await;
+        let blocked = app.get(&format!("{base}/{path}")).await;
         assert_eq!(blocked.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(blocked).await;
         assert_eq!(body["error"]["code"], "dialog_pending");
@@ -1144,36 +992,26 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
         .invoke(json!({"action":"snapshot"}), owner_read_ctx)
         .await
         .is_err_and(|error| error.to_string().contains("use browser tabs")));
-    let wrong = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/dialog"))
-            .set_json(json!({"dialog_id":"0".repeat(24),"accept":true,"expected_epoch":epoch}))
-            .to_request(),
-    )
-    .await;
+    let wrong = app
+        .post_json(
+            &format!("{base}/dialog"),
+            json!({"dialog_id":"0".repeat(24),"accept":true,"expected_epoch":epoch}),
+        )
+        .await;
     assert_eq!(wrong.status(), StatusCode::CONFLICT);
 
     // The HTTP handler serializes omitted text as null. The host must accept
     // that as an absent prompt value for alert/confirm responses.
-    let accepted = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/dialog"))
-            .set_json(json!({"dialog_id":dialog_id,"accept":true,"expected_epoch":epoch}))
-            .to_request(),
-    )
-    .await;
+    let accepted = app
+        .post_json(
+            &format!("{base}/dialog"),
+            json!({"dialog_id":dialog_id,"accept":true,"expected_epoch":epoch}),
+        )
+        .await;
     assert_eq!(accepted.status(), StatusCode::OK);
     let accepted: Value = test::read_body_json(accepted).await;
     assert!(accepted.get("pending_dialog").is_none());
-    let dom = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/dom"))
-            .to_request(),
-    )
-    .await;
+    let dom = app.get(&format!("{base}/dom")).await;
     assert_eq!(dom.status(), StatusCode::OK);
     let dom: Value = test::read_body_json(dom).await;
     assert!(dom["html"]
@@ -1218,24 +1056,16 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
     assert!(result.get("pending_dialog").is_none());
     assert_eq!(result["page_epoch"], epoch);
 
-    let created = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs"))
-            .set_json(json!({"expected_epoch":result["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let created = app
+        .post_json(
+            &format!("{base}/tabs"),
+            json!({"expected_epoch":result["page_epoch"]}),
+        )
+        .await;
     assert_eq!(created.status(), StatusCode::OK);
     let created: Value = test::read_body_json(created).await;
     let background_tab_id = created["active_tab_id"].as_str().unwrap().to_string();
-    let background = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/navigate"))
-            .set_json(json!({"url":format!("http://{address}/background"),"expected_epoch":created["page_epoch"]}))
-            .to_request(),
-    )
+    let background = app.post_json(&format!("{base}/navigate"), json!({"url":format!("http://{address}/background"),"expected_epoch":created["page_epoch"]}))
     .await;
     assert_eq!(background.status(), StatusCode::OK);
     let background: Value = test::read_body_json(background).await;
@@ -1243,14 +1073,12 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
         test::call_service(&app, click(background["page_epoch"].as_u64().unwrap())).await;
     assert_eq!(scheduled.status(), StatusCode::OK);
     let scheduled: Value = test::read_body_json(scheduled).await;
-    let activated = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs/activate"))
-            .set_json(json!({"tab_id":foreground_tab_id,"expected_epoch":scheduled["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let activated = app
+        .post_json(
+            &format!("{base}/tabs/activate"),
+            json!({"tab_id":foreground_tab_id,"expected_epoch":scheduled["page_epoch"]}),
+        )
+        .await;
     assert_eq!(activated.status(), StatusCode::OK);
     let mut background_pending: Value = test::read_body_json(activated).await;
     for _ in 0..50 {
@@ -1258,8 +1086,7 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let response =
-            test::call_service(&app, test::TestRequest::get().uri(base).to_request()).await;
+        let response = app.get(base).await;
         background_pending = test::read_body_json(response).await;
     }
     assert_eq!(background_pending["active_tab_id"], foreground_tab_id);
@@ -1271,36 +1098,26 @@ async fn browser_dialog_http_and_model_share_one_chat_without_cross_chat_respons
         background_pending["pending_dialog"]["page_epoch"],
         background_pending["page_epoch"]
     );
-    let answered = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/dialog"))
-            .set_json(json!({
+    let answered = app
+        .post_json(
+            &format!("{base}/dialog"),
+            json!({
                 "dialog_id":background_pending["pending_dialog"]["dialog_id"],
                 "accept":true,"expected_epoch":background_pending["page_epoch"]
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(answered.status(), StatusCode::OK);
     let answered: Value = test::read_body_json(answered).await;
     assert_eq!(answered["active_tab_id"], foreground_tab_id);
-    let activated = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&format!("{base}/tabs/activate"))
-            .set_json(json!({"tab_id":background_tab_id,"expected_epoch":answered["page_epoch"]}))
-            .to_request(),
-    )
-    .await;
+    let activated = app
+        .post_json(
+            &format!("{base}/tabs/activate"),
+            json!({"tab_id":background_tab_id,"expected_epoch":answered["page_epoch"]}),
+        )
+        .await;
     assert_eq!(activated.status(), StatusCode::OK);
-    let background_dom = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{base}/dom"))
-            .to_request(),
-    )
-    .await;
+    let background_dom = app.get(&format!("{base}/dom")).await;
     assert_eq!(background_dom.status(), StatusCode::OK);
     let background_dom: Value = test::read_body_json(background_dom).await;
     assert!(background_dom["html"]
@@ -1327,7 +1144,7 @@ async fn persistence_route_reports_provider_transcript_footprints() {
     use serde_json::{json, Value};
 
     let data_dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data_dir.path()).await;
     let mut session = Session::new("transcript-footprint-session", "test-model");
     let argument = "private-footprint-fixture 雪\n\"";
     let groups_by_route: [(&str, &[&[&str]]); 3] = [
@@ -1372,20 +1189,13 @@ async fn persistence_route_reports_provider_transcript_footprints() {
         }
     }
     state.session_store.save_session(&session).await.unwrap();
-    let loaded = state
-        .session_store
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let loaded = state.session_store.expect_session(&session.id).await;
     assert_eq!(loaded.provider_transcript, session.provider_transcript);
     let compact_bytes = serde_json::to_vec(&loaded.provider_transcript)
         .unwrap()
         .len();
-    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
-    let request = test::TestRequest::get()
-        .uri("/api/v1/metrics/persistence")
-        .to_request();
+    let app = crate::test_http::app(state, configure_routes).await;
+    let request = crate::test_http::get("/api/v1/metrics/persistence");
     let response = test::call_service(&app, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = test::read_body(response).await;
@@ -1514,7 +1324,7 @@ async fn bamboo_v1_routes_resolve_under_both_canonical_and_legacy_prefix() {
         "/api/v1/commands/example/a/b",
         "/v1/commands/example/a/b",
     ] {
-        let req = test::TestRequest::get().uri(uri).to_request();
+        let req = crate::test_http::get(uri);
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "GET {uri}");
     }
@@ -1569,7 +1379,7 @@ async fn session_subresource_routes_resolve_under_nested_and_flat_alias() {
 async fn remote_unverified_request_is_blocked_by_access_middleware() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::get()
         .uri("/v1/bamboo/workflows")
@@ -1583,7 +1393,7 @@ async fn remote_unverified_request_is_blocked_by_access_middleware() {
 async fn lifecycle_hook_dry_run_is_blocked_by_access_middleware() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     for uri in ["/api/v1/bamboo/hooks/test", "/v1/bamboo/hooks/test"] {
         let response = test::call_service(
@@ -1606,7 +1416,7 @@ async fn lifecycle_hook_dry_run_is_blocked_by_access_middleware() {
 async fn workflow_run_routes_are_blocked_by_the_same_access_middleware() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
     for (method, uri) in [
         ("POST", "/api/v1/sessions/session/workflow-runs"),
         ("GET", "/api/v1/sessions/session/workflow-runs"),
@@ -1644,7 +1454,7 @@ async fn workflow_run_routes_are_blocked_by_the_same_access_middleware() {
 async fn plugin_routes_are_blocked_by_the_same_access_middleware() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::get()
         .uri("/api/v1/plugins")
@@ -1658,7 +1468,7 @@ async fn plugin_routes_are_blocked_by_the_same_access_middleware() {
 async fn access_bootstrap_endpoints_remain_public() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     for req in [
         test::TestRequest::get()
@@ -1678,7 +1488,7 @@ async fn access_bootstrap_endpoints_remain_public() {
 #[actix_web::test]
 async fn frontend_bootstrap_is_public_canonical_request_aware_and_secret_free() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let app_state = AppState::test_data(data_dir.path()).await;
     let (device, device_token) =
         crate::handlers::settings::issue_device_token("SECRET_BOOTSTRAP_DEVICE_LABEL");
     let device_id = device.device_id.clone();
@@ -1692,7 +1502,7 @@ async fn frontend_bootstrap_is_public_canonical_request_aware_and_secret_free() 
         access.devices.push(device);
         config.access_control = Some(access);
     }
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     // The canonical bootstrap stays public even though ordinary agent routes
     // are credential-gated. Its response reports policy separately from the
@@ -1839,7 +1649,7 @@ async fn frontend_bootstrap_is_public_canonical_request_aware_and_secret_free() 
 async fn verified_cookie_allows_remote_request_through_middleware() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let verify_req = test::TestRequest::post()
         .uri("/v1/bamboo/access/verify")
@@ -1874,7 +1684,7 @@ async fn verified_cookie_allows_remote_request_through_middleware() {
 async fn system_prompt_snapshot_route_returns_project_dream_over_http() {
     let data_dir = tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(data_dir.path().to_path_buf());
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let app_state = AppState::test_data(data_dir.path()).await;
 
     let mut session = bamboo_agent_core::Session::new("session-http-project-dream", "gpt-5");
     session.add_message(bamboo_agent_core::Message::system(
@@ -1886,7 +1696,7 @@ async fn system_prompt_snapshot_route_returns_project_dream_over_http() {
         .await
         .expect("save session");
 
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::get()
         .uri("/api/v1/sessions/session-http-project-dream/system-prompt")
@@ -1923,7 +1733,7 @@ async fn system_prompt_snapshot_route_returns_project_dream_over_http() {
 async fn local_request_bypasses_access_middleware() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::get()
         .uri("/v1/bamboo/workflows")
@@ -1956,12 +1766,12 @@ async fn dev_reset_route_registered_when_dev_endpoints_enabled() {
 #[actix_web::test]
 async fn v2_stream_route_is_registered_and_reaches_handler() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app_state = AppState::test_data(data_dir.path()).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     // Loopback peer (default test peer is 127.0.0.1) → `local_bypass`, so the
     // access middleware lets the request through to the handler.
-    let req = test::TestRequest::get().uri("/v2/stream").to_request();
+    let req = crate::test_http::get("/v2/stream");
     let resp = test::call_service(&app, req).await;
 
     assert_ne!(
@@ -1990,7 +1800,7 @@ async fn v2_stream_route_is_registered_and_reaches_handler() {
 async fn v2_stream_upgrade_is_open_but_siblings_stay_gated() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     // Remote, no cookie/header credential. The upgrade is whitelisted, so the
     // middleware does NOT reject it: the request reaches the WS handler, and a
@@ -2048,15 +1858,13 @@ fn password_access_control() -> AccessControlConfig {
         repair_required: false,
         password_hash: Some(SECRET_HASH.to_string()),
         password_salt: Some(SECRET_SALT.to_string()),
-        password_credential_ref: None,
         password_configured: false,
-        updated_at: None,
-        devices: Vec::new(),
+        ..Default::default()
     }
 }
 
 async fn password_state(data_dir: &std::path::Path) -> web::Data<AppState> {
-    let state = web::Data::new(AppState::new(data_dir.to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data_dir.to_path_buf()).await;
     state.config.write().await.access_control = Some(password_access_control());
     state
 }
@@ -2068,12 +1876,7 @@ async fn password_state(data_dir: &std::path::Path) -> web::Data<AppState> {
 async fn v2_pair_issues_token_that_authenticates_remote_request() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Pair (public route; self-gates on root password).
     let pair_req = test::TestRequest::post()
@@ -2126,7 +1929,7 @@ async fn v2_pair_issues_token_that_authenticates_remote_request() {
 async fn v2_pair_rejects_wrong_root_password() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::post()
         .uri("/v2/pair")
@@ -2141,8 +1944,8 @@ async fn v2_pair_rejects_wrong_root_password() {
 #[actix_web::test]
 async fn v2_pair_requires_root_password_to_be_set() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app_state = AppState::test_data(data_dir.path()).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::post()
         .uri("/v2/pair")
@@ -2159,12 +1962,7 @@ async fn v2_pair_requires_root_password_to_be_set() {
 async fn password_change_preserves_paired_devices() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Pair a device.
     let pair_req = test::TestRequest::post()
@@ -2246,12 +2044,7 @@ async fn v2_pair_code_redeems_once_and_token_authenticates() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
     inject_code(&app_state, "842913", Duration::from_secs(120));
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Redeem the code.
     let redeem = test::TestRequest::post()
@@ -2295,9 +2088,9 @@ async fn v2_pair_code_redeems_once_and_token_authenticates() {
 #[actix_web::test]
 async fn v2_pair_code_expired_is_rejected() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let app_state = AppState::test_data(data_dir.path()).await;
     inject_expired_code(&app_state, "111111");
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::post()
         .uri("/v2/pair")
@@ -2314,8 +2107,8 @@ async fn v2_pair_code_expired_is_rejected() {
 #[actix_web::test]
 async fn v2_pair_code_unknown_is_rejected() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app_state = AppState::test_data(data_dir.path()).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::post()
         .uri("/v2/pair")
@@ -2333,13 +2126,8 @@ async fn v2_pair_code_unknown_is_rejected() {
 #[actix_web::test]
 async fn v2_pair_code_brute_force_guard_trips_then_recovers() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app_state = AppState::test_data(data_dir.path()).await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // 10 wrong codes trip the cooldown.
     for _ in 0..10 {
@@ -2390,12 +2178,7 @@ async fn v2_devices_list_excludes_secret_material() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
     inject_code(&app_state, "424242", Duration::from_secs(120));
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Pair a device so the list is non-empty.
     let redeem = test::TestRequest::post()
@@ -2447,7 +2230,7 @@ async fn v2_devices_list_excludes_secret_material() {
 #[actix_web::test]
 async fn v2_devices_delete_revokes_and_404s_unknown() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let app_state = AppState::test_data(data_dir.path()).await;
     app_state
         .update_access_control_credentials(0, true, Default::default(), |config| {
             config.access_control = Some(password_access_control());
@@ -2456,12 +2239,7 @@ async fn v2_devices_delete_revokes_and_404s_unknown() {
         .await
         .unwrap();
     inject_code(&app_state, "333333", Duration::from_secs(120));
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Pair.
     let redeem = test::TestRequest::post()
@@ -2534,12 +2312,7 @@ async fn v2_devices_rotate_swaps_token_and_404s_unknown() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
     inject_code(&app_state, "555555", Duration::from_secs(120));
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Pair.
     let redeem = test::TestRequest::post()
@@ -2617,7 +2390,7 @@ async fn v2_devices_rotate_swaps_token_and_404s_unknown() {
 async fn v2_pair_code_requires_auth() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     let req = test::TestRequest::post()
         .uri("/v2/pair/code")
@@ -2636,7 +2409,7 @@ async fn v2_pair_code_requires_auth() {
 async fn v2_pair_code_local_issue_then_redeem() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+    let app = crate::test_http::app(app_state, configure_routes).await;
 
     // Local request → bypass → reaches the gated handler.
     let code_req = test::TestRequest::post()
@@ -2797,7 +2570,7 @@ async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_count
         password_test_https_config,
     ))
     .await;
-    let http = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    let http = crate::test_http::app(state, configure_routes).await;
     let request = |password: &str| {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/access/verify")
@@ -2846,12 +2619,7 @@ async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_count
 async fn access_verify_loopback_is_never_throttled() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // 10 wrong attempts from a loopback host — well over the threshold.
     for _ in 0..10 {
@@ -2876,12 +2644,7 @@ async fn access_verify_loopback_is_never_throttled() {
 async fn v2_pair_root_password_throttles_after_threshold() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     let attacker = "203.0.113.60:7777".parse().unwrap();
     let wrong = || {
@@ -2914,12 +2677,7 @@ async fn v2_pair_root_password_throttles_after_threshold() {
 async fn root_password_throttle_does_not_block_code_path() {
     let data_dir = tempdir().unwrap();
     let app_state = password_state(data_dir.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
     // Trip the root-password guard for this IP (>= threshold wrong root passwords).
     let attacker = "203.0.113.61:8888".parse().unwrap();
@@ -2957,9 +2715,8 @@ async fn local_install_target_returns_the_selected_host_skill_directory() {
     let profiles = tempdir().unwrap();
     for name in ["one", "two"] {
         let profile = profiles.path().join(name);
-        let app_state = web::Data::new(AppState::new(profile.clone()).await.unwrap());
-        let app =
-            test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
+        let app_state = AppState::test_data(profile.clone()).await;
+        let app = crate::test_http::app(app_state, configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -3036,7 +2793,7 @@ async fn local_install_target_returns_the_selected_host_skill_directory() {
 #[actix_web::test]
 async fn local_install_target_does_not_bypass_required_bamboo_access() {
     let data_dir = tempdir().unwrap();
-    let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let app_state = AppState::test_data(data_dir.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(app_state)

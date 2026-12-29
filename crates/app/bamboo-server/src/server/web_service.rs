@@ -244,6 +244,7 @@ impl Drop for WebService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
 
     #[actix_web::test]
     async fn shared_factory_raises_json_body_limit() {
@@ -264,14 +265,7 @@ mod tests {
                 .route("/echo", web::post().to(echo)),
         )
         .await;
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/echo")
-                .set_json(&payload)
-                .to_request(),
-        )
-        .await;
+        let resp = app.post_json("/echo", &payload).await;
         assert_eq!(
             resp.status(),
             StatusCode::OK,
@@ -280,14 +274,7 @@ mod tests {
 
         // Control: a plain `App` (actix's ~2MB default) rejects the same body.
         let app_default = test::init_service(App::new().route("/echo", web::post().to(echo))).await;
-        let resp_default = test::call_service(
-            &app_default,
-            test::TestRequest::post()
-                .uri("/echo")
-                .set_json(&payload)
-                .to_request(),
-        )
-        .await;
+        let resp_default = app_default.post_json("/echo", &payload).await;
         assert_eq!(
             resp_default.status(),
             StatusCode::PAYLOAD_TOO_LARGE,

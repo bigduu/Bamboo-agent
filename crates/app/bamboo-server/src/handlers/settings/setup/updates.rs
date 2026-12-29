@@ -13,7 +13,7 @@ pub(super) fn set_setup_complete(
         .or_insert_with(|| serde_json::json!({}));
     let setup_obj = setup_entry
         .as_object_mut()
-        .ok_or_else(|| AppError::BadRequest("config.setup must be a JSON object".to_string()))?;
+        .ok_or_else(|| AppError::bad_request("config.setup must be a JSON object"))?;
 
     setup_obj.insert("completed".to_string(), Value::Bool(true));
     setup_obj.insert("completed_at".to_string(), Value::String(completed_at));

@@ -48,11 +48,7 @@ impl LLMProvider for FakeProvider {
         self.peak.fetch_max(active, Ordering::SeqCst);
         self.seen.lock().unwrap().push(messages.to_vec());
         if let Some(storage) = self.durable.as_ref() {
-            let stored = storage
-                .load_session("counted-fixture")
-                .await
-                .unwrap()
-                .unwrap();
+            let stored = storage.expect_session("counted-fixture").await;
             let state = read_loop_state(&stored).unwrap().unwrap();
             assert_eq!(
                 stored
@@ -81,27 +77,21 @@ impl LLMProvider for FakeProvider {
             ));
         }
         let output = if self.task_question {
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: format!("task-question-{n}"),
-                tool_type: "function".into(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "Task".into(),
-                    arguments: serde_json::json!({
-                        "tasks": [{"id":"own", "content":"Own blocked step", "status":"blocked"}],
-                        "question": {"prompt":"Own precise question"}
-                    })
-                    .to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                format!("task-question-{n}"),
+                "Task",
+                serde_json::json!({
+                    "tasks": [{"id":"own", "content":"Own blocked step", "status":"blocked"}],
+                    "question": {"prompt":"Own precise question"}
+                })
+                .to_string(),
+            )])
         } else if self.tools_forever {
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: format!("read-{n}"),
-                tool_type: "function".into(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "Read".into(),
-                    arguments: r#"{"file_path":"fixture"}"#.into(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                format!("read-{n}"),
+                "Read",
+                r#"{"file_path":"fixture"}"#,
+            )])
         } else {
             LLMChunk::Token(format!("iteration answer {n}"))
         };
@@ -128,12 +118,7 @@ struct FakeTools;
 impl ToolExecutor for FakeTools {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
         assert_eq!(call.function.name, "Read");
-        Ok(ToolResult {
-            success: true,
-            result: "fixture content".into(),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(true, "fixture content"))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -150,13 +135,7 @@ fn config(iterations: u32, rounds: u32) -> AgentLoopConfig {
     AgentLoopConfig {
         model_name: Some("fake-only".into()),
         counted_loop: Some(CountedLoopConfig::new(iterations, rounds)),
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         ..Default::default()
     }
 }
@@ -269,11 +248,8 @@ async fn counted_exact_k_accumulates_context_and_has_one_terminal_complete() {
 #[tokio::test]
 async fn counted_state_is_checkpointed_before_each_dispatch_and_at_completion() {
     let dir = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn Storage> = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().into())
-            .await
-            .unwrap(),
-    );
+    let storage: Arc<dyn Storage> =
+        bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
     let mut session = Session::new("counted-fixture", "fake-only");
     storage.save_session(&session).await.unwrap();
     let mut cfg = config(3, 3);
@@ -287,7 +263,7 @@ async fn counted_state_is_checkpointed_before_each_dispatch_and_at_completion() 
     });
     let (result, events) = run(&mut session, cfg, provider, CancellationToken::new()).await;
     result.unwrap();
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert_eq!(
         read_loop_state(&durable).unwrap(),
         read_loop_state(&session).unwrap()
@@ -378,7 +354,7 @@ async fn counted_stop_during_an_admitted_round_drains_only_that_round() {
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(complete_count(&outcome.1), 1);
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert_eq!(
         read_loop_state(&durable).unwrap().unwrap().status,
         LoopStatus::Stopped
@@ -414,7 +390,7 @@ async fn counted_session_cancel_persists_cancelled_without_false_complete() {
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(complete_count(&outcome.1), 0);
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert_eq!(
         read_loop_state(&durable).unwrap().unwrap().status,
         LoopStatus::Cancelled
@@ -442,7 +418,7 @@ async fn counted_provider_failure_persists_failed_and_never_starts_another_itera
     assert!(result.is_err());
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(complete_count(&events), 0);
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     let state = read_loop_state(&durable).unwrap().unwrap();
     assert_eq!(state.status, LoopStatus::Failed);
     assert_eq!(state.iterations_completed, 1);
@@ -560,11 +536,8 @@ fn interrupted_state() -> LoopState {
 #[tokio::test]
 async fn counted_restart_is_explicitly_unsupported_and_never_replays_an_admission() {
     let dir = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn Storage> = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().into())
-            .await
-            .unwrap(),
-    );
+    let storage: Arc<dyn Storage> =
+        bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
     let mut session = Session::new("counted-fixture", "fake-only");
     session.add_message(Message::user(PROMPT));
     session.metadata.insert(
@@ -573,7 +546,7 @@ async fn counted_restart_is_explicitly_unsupported_and_never_replays_an_admissio
     );
     storage.save_session(&session).await.unwrap();
     for _ in 0..2 {
-        let mut reloaded = storage.load_session(&session.id).await.unwrap().unwrap();
+        let mut reloaded = storage.expect_session(&session.id).await;
         let router = crate::session_activation::SessionActivationRouter::new();
         let registration = router
             .register_run(&session.id, "replacement-owner")
@@ -614,7 +587,7 @@ async fn counted_restart_is_explicitly_unsupported_and_never_replays_an_admissio
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         assert_eq!(reloaded.messages.len(), 1);
     }
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert_eq!(
         read_loop_state(&durable).unwrap().unwrap().status,
         LoopStatus::RecoveryUnsupported
@@ -761,7 +734,7 @@ async fn counted_initial_checkpoint_failure_cannot_be_resaved_as_live() {
             .checkpoint_runtime_session(&mut session)
             .await
             .unwrap();
-        let mut durable = storage.load_session(&session.id).await.unwrap().unwrap();
+        let mut durable = storage.expect_session(&session.id).await;
         assert_eq!(
             read_loop_state(&durable).unwrap().unwrap().status,
             LoopStatus::Failed
@@ -842,14 +815,14 @@ async fn counted_cancel_after_admission_terminalizes_the_runtime_before_provider
     let runtime = session.agent_runtime_state.as_ref().unwrap();
     assert_eq!(runtime.status, bamboo_domain::AgentStatusState::Cancelled);
     assert!(runtime.round.last_round_id.is_some());
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert_eq!(read_loop_state(&durable).unwrap().unwrap(), state);
     assert_eq!(
         durable.agent_runtime_state.as_ref().unwrap().status,
         bamboo_domain::AgentStatusState::Cancelled
     );
     storage.save_session(&session).await.unwrap();
-    let saved_again = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved_again = storage.expect_session(&session.id).await;
     assert_eq!(
         saved_again.agent_runtime_state.as_ref().unwrap().status,
         bamboo_domain::AgentStatusState::Cancelled
@@ -1047,11 +1020,7 @@ async fn counted_ticket_question_yield_preserves_wait_without_claiming_budget_ex
         bamboo_tickets::RequestKind::Question
     );
     assert!(snapshot.submissions.is_empty());
-    let mut durable = storage
-        .load_session(&fixture.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut durable = storage.expect_session(&fixture.session.id).await;
     assert_eq!(read_loop_state(&durable).unwrap().unwrap(), state);
     assert_eq!(
         durable.metadata[crate::ticket_worker_plan::TICKET_QUESTION_YIELD_KEY],
@@ -1076,11 +1045,7 @@ async fn counted_ticket_question_yield_preserves_wait_without_claiming_budget_ex
 async fn counted_public_request_reuses_activation_owner_and_rejects_overlap() {
     use crate::runtime::{Agent, ExecuteRequestBuilder};
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
     let storage: Arc<dyn Storage> = store.clone();
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -1151,11 +1116,10 @@ async fn counted_public_request_reuses_activation_owner_and_rejects_overlap() {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         // An ordinary raw request has no ownership either. Its live snapshot
         // must not fence or checkpoint the physically executing counted owner.
-        let mut ordinary = storage.load_session(&session_id).await.unwrap().unwrap();
+        let mut ordinary = storage.expect_session(&session_id).await;
         let ordinary_before = serde_json::to_value(&ordinary).unwrap();
         let durable_before =
-            serde_json::to_value(storage.load_session(&session_id).await.unwrap().unwrap())
-                .unwrap();
+            serde_json::to_value(storage.expect_session(&session_id).await).unwrap();
         let (ordinary_tx, mut ordinary_rx) = mpsc::channel(512);
         let error = agent
             .execute(
@@ -1167,8 +1131,7 @@ async fn counted_public_request_reuses_activation_owner_and_rejects_overlap() {
         assert!(error.to_string().contains("recovery unsupported"));
         assert_eq!(serde_json::to_value(&ordinary).unwrap(), ordinary_before);
         assert_eq!(
-            serde_json::to_value(storage.load_session(&session_id).await.unwrap().unwrap())
-                .unwrap(),
+            serde_json::to_value(storage.expect_session(&session_id).await).unwrap(),
             durable_before
         );
         assert!(ordinary_rx.try_recv().is_err());
@@ -1324,7 +1287,7 @@ async fn counted_session_cancel_wins_simultaneous_stop_and_budget_boundaries() {
         assert!(result.unwrap_err().is_cancelled());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(complete_count(&events), 0);
-        let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&session.id).await;
         assert_eq!(
             read_loop_state(&durable).unwrap().unwrap().status,
             LoopStatus::Cancelled
@@ -1395,7 +1358,7 @@ async fn counted_cancel_during_terminal_checkpoint_keeps_cancelled_error_and_no_
         assert!(result.unwrap_err().is_cancelled());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(complete_count(&events), 0);
-        let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&session.id).await;
         assert_eq!(
             read_loop_state(&durable).unwrap().unwrap().status,
             LoopStatus::Cancelled
@@ -1478,11 +1441,7 @@ async fn counted_complete_waits_for_terminal_checkpoint_and_never_publishes_fail
                     events.push(event);
                 }
                 assert_eq!(complete_count(&events), 0, "checkpoint is still pending");
-                let stored = storage
-                    .load_session("counted-fixture")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let stored = storage.expect_session("counted-fixture").await;
                 assert_eq!(
                     read_loop_state(&stored).unwrap().unwrap().status,
                     LoopStatus::Finalizing
@@ -1515,12 +1474,12 @@ async fn counted_complete_waits_for_terminal_checkpoint_and_never_publishes_fail
                 bamboo_domain::AgentStatusState::Completed
             }
         );
-        let stored = storage.load_session(&session.id).await.unwrap().unwrap();
+        let stored = storage.expect_session(&session.id).await;
         assert_eq!(read_loop_state(&stored).unwrap().unwrap().status, expected);
         // The host's later normal/error save cannot accidentally restore the
         // in-memory Completed value from the failed checkpoint attempt.
         storage.save_session(&session).await.unwrap();
-        let saved_again = storage.load_session(&session.id).await.unwrap().unwrap();
+        let saved_again = storage.expect_session(&session.id).await;
         assert_eq!(
             read_loop_state(&saved_again).unwrap().unwrap().status,
             expected
@@ -1617,7 +1576,7 @@ async fn counted_after_round_failure_has_no_premature_complete() {
         .to_string()
         .contains("synthetic post-round failure"));
     assert_eq!(complete_count(&events), 0);
-    let stored = storage.load_session(&session.id).await.unwrap().unwrap();
+    let stored = storage.expect_session(&session.id).await;
     assert_eq!(
         read_loop_state(&stored).unwrap().unwrap().status,
         LoopStatus::Failed
@@ -1704,7 +1663,7 @@ async fn counted_invalid_terminal_state_has_no_complete_and_host_save_keeps_fail
             bamboo_domain::AgentStatusState::Failed
         );
         storage.save_session(&session).await.unwrap();
-        let stored = storage.load_session(&session.id).await.unwrap().unwrap();
+        let stored = storage.expect_session(&session.id).await;
         assert_eq!(
             stored.agent_runtime_state.as_ref().unwrap().status,
             bamboo_domain::AgentStatusState::Failed

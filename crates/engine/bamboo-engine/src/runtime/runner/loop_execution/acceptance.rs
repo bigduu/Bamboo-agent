@@ -197,18 +197,11 @@ mod tests {
         arguments: serde_json::Value,
         exit_code: i32,
     ) -> [Message; 2] {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+        use bamboo_agent_core::tools::ToolCall;
         [
             Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "run".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: arguments.to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function("run", name, arguments.to_string())]),
             ),
             Message::tool_result_with_status(
                 "run",

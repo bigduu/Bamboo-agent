@@ -75,8 +75,8 @@ pub async fn test_lifecycle_hook(
         LifecycleHookTestType::Command => {
             let command = payload.command.unwrap_or_default();
             if command.trim().is_empty() {
-                return Err(AppError::BadRequest(
-                    "lifecycle hook command must not be empty".to_string(),
+                return Err(AppError::bad_request(
+                    "lifecycle hook command must not be empty",
                 ));
             }
             LifecycleHookHandler::command(command, timeout_ms)
@@ -85,15 +85,12 @@ pub async fn test_lifecycle_hook(
             let path = payload.path.unwrap_or_default();
             let path = path.trim();
             if path.is_empty() {
-                return Err(AppError::BadRequest(
-                    "lifecycle script path must not be empty".to_string(),
+                return Err(AppError::bad_request(
+                    "lifecycle script path must not be empty",
                 ));
             }
             if lifecycle_script_extension(path).is_none() {
-                return Err(AppError::BadRequest(
-                    "lifecycle script path must end in .js, .mjs, .cjs, .py, .sh, .ps1, .bat, or .cmd"
-                        .to_string(),
-                ));
+                return Err(AppError::bad_request("lifecycle script path must end in .js, .mjs, .cjs, .py, .sh, .ps1, .bat, or .cmd"));
             }
             let runner = payload.runner.unwrap_or_default();
             if !runner.supports_path(path) {
@@ -113,9 +110,7 @@ pub async fn test_lifecycle_hook(
     }
     let output = bamboo_engine::test_lifecycle_handler(&payload.event, &handler, fallback_cwd)
         .await
-        .map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!("lifecycle hook dry run failed: {error}"))
-        })?;
+        .map_err(|error| anyhow::anyhow!("lifecycle hook dry run failed: {error}"))?;
 
     Ok(HttpResponse::Ok().json(output))
 }
@@ -123,7 +118,12 @@ pub async fn test_lifecycle_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{http::StatusCode, test, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test};
+
+    fn test_hook_route(cfg: &mut actix_web::web::ServiceConfig) {
+        cfg.route("/hooks/test", web::post().to(test_lifecycle_hook));
+    }
 
     #[actix_web::test]
     async fn managed_update_host_refuses_after_settings_hook_dry_run() {
@@ -138,44 +138,35 @@ mod tests {
         );
         state.wait_for_boot_reconcile_services().await;
         assert!(!state.config.read().await.lifecycle_hooks.enabled);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .route("/hooks/test", web::post().to(test_lifecycle_hook)),
-        )
-        .await;
-        let invalid = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/hooks/test")
-                .set_json(serde_json::json!({"event": "Unknown", "command": "exit 99"}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), test_hook_route).await;
+        let invalid = app
+            .post_json(
+                "/hooks/test",
+                serde_json::json!({"event": "Unknown", "command": "exit 99"}),
+            )
+            .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
         assert!(state
             .managed_lifecycle_hook_admission()
             .unwrap()
             .try_hold("busy", "dispatched")
             .is_ok());
-        let executed = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/hooks/test")
-                .set_json(serde_json::json!({
+        let executed = app
+            .post_json(
+                "/hooks/test",
+                serde_json::json!({
                     "event": "PreToolUse",
                     "command": "printf 'managed dry-run fixture'; exit 7"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(executed.status(), StatusCode::OK);
         let result: serde_json::Value = test::read_body_json(executed).await;
         assert_eq!(result["stdout"], "managed dry-run fixture");
         assert_eq!(result["exit_code"], 7);
 
         let mut preparation = state.begin_planned_update().await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(10), async {
+        let error = bamboo_infrastructure::test_support::within_secs(10, async {
             loop {
                 match preparation.observe().await {
                     Err(error) => break error,
@@ -186,8 +177,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("lifecycle hook"));
         drop(preparation);
@@ -197,26 +187,15 @@ mod tests {
     #[actix_web::test]
     async fn dry_run_returns_raw_exit_and_captured_streams() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .route("/hooks/test", web::post().to(test_lifecycle_hook)),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state, test_hook_route).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/hooks/test")
-                .set_json(serde_json::json!({
+        let response = app.post_json("/hooks/test", serde_json::json!({
                     "event": "PreToolUse",
                     "matcher": "^Bash$",
                     "command": "printf '%s' \"$BAMBOO_HOOK_EVENT\"; printf 'diagnostic' >&2; exit 7",
                     "timeout_ms": 2_000
                 }))
-                .to_request(),
-        )
         .await;
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -230,25 +209,18 @@ mod tests {
     #[actix_web::test]
     async fn dry_run_rejects_unknown_event_before_execution() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .route("/hooks/test", web::post().to(test_lifecycle_hook)),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state, test_hook_route).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/hooks/test")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/hooks/test",
+                serde_json::json!({
                     "event": "Unknown",
                     "command": "exit 99"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
@@ -266,28 +238,21 @@ process.stdin.on("end", () => process.stdout.write(raw));
 "#,
         )
         .unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .route("/hooks/test", web::post().to(test_lifecycle_hook)),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state, test_hook_route).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/hooks/test")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/hooks/test",
+                serde_json::json!({
                     "event": "BambooModelCallUsage",
                     "type": "script",
                     "path": "usage.js",
                     "runner": "node",
                     "timeout_ms": 5_000
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -325,27 +290,20 @@ process.stdin.on("end", () => {
 "#,
         )
         .unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .route("/hooks/test", web::post().to(test_lifecycle_hook)),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state, test_hook_route).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/hooks/test")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/hooks/test",
+                serde_json::json!({
                     "event": "PreToolUse",
                     "type": "script",
                     "path": "hook.js",
                     "runner": "node"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;

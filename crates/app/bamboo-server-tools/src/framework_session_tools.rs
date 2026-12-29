@@ -379,9 +379,8 @@ impl SessionRootCreatePort for UnconfiguredRootCreator {
         _: &SessionCallerReference,
         _: SupervisedRootCreateRequest,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "session_root_creator_unconfigured: no caller-scoped Root creation port is installed"
-                .into(),
+        Err(ToolError::execution(
+            "session_root_creator_unconfigured: no caller-scoped Root creation port is installed",
         ))
     }
 }

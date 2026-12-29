@@ -183,8 +183,8 @@ impl Tool for ReadTool {
 
         let path = Path::new(parsed.file_path.trim());
         if !path.is_absolute() {
-            return Err(ToolError::InvalidArguments(
-                "file_path must be an absolute path".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "file_path must be an absolute path",
             ));
         }
         if Self::is_blocked_device_path(path) {
@@ -223,12 +223,9 @@ impl Tool for ReadTool {
 
             let rendered =
                 render_directory_entries(&entries, parsed.offset.unwrap_or(0), parsed.limit);
-            return Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: rendered,
-                display_preference: Some("Collapsible".to_string()),
-                images: Vec::new(),
-            }));
+            return Ok(ToolOutcome::Completed(
+                ToolResult::text(true, rendered).with_display_preference("Collapsible"),
+            ));
         }
 
         if metadata.len() > MAX_TRACKED_FILE_SIZE {
@@ -265,24 +262,15 @@ impl Tool for ReadTool {
 
 fn render_read(parsed: &ReadArgs, bytes: &[u8]) -> ToolResult {
     if bytes.contains(&0) {
-        return ToolResult {
-            success: true,
-            result: "[Binary file omitted]".to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        };
+        return ToolResult::text(true, "[Binary file omitted]")
+            .with_display_preference("Collapsible");
     }
 
     let content = String::from_utf8_lossy(bytes);
     let rendered =
         render_file_with_line_numbers(&content, parsed.offset.unwrap_or(0), parsed.limit);
 
-    ToolResult {
-        success: true,
-        result: rendered,
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    }
+    ToolResult::text(true, rendered).with_display_preference("Collapsible")
 }
 
 #[cfg(test)]
@@ -331,18 +319,8 @@ mod tests {
             .unwrap();
         let file_path = file.path().to_string_lossy().to_string();
         let make_ctx = || ToolCtx {
-            executing_caller: None,
-            executing_supervisor: None,
             session_id: Some(std::sync::Arc::from("session_binary_read")),
-            tool_call_id: std::sync::Arc::from("call_1"),
-            event_tx: None,
-            available_tool_schemas: std::sync::Arc::from(Vec::new()),
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            async_completion_sink: None,
-            bash_completion_sink: None,
+            ..ToolCtx::none("call_1")
         };
 
         let read_tool = ReadTool::new();

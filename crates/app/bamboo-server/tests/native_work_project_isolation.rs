@@ -1,6 +1,6 @@
 //! Two real Project workers and an isolated denied-read probe over existing Host ports.
 use actix_web::{body::MessageBody, http::StatusCode, test, web, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{ProjectId, Role, Session, TaskItemStatus, WorkspaceBinding};
 use bamboo_engine::ticket_worker_plan::{TicketWorkerPlan, WorkerLocalPlan};
@@ -161,14 +161,11 @@ async fn next(requests: &mut mpsc::UnboundedReceiver<ModelRequest>) -> ModelRequ
 fn reply_call(request: ModelRequest, id: &str, name: &str, arguments: Value) {
     request
         .reply
-        .send(LLMChunk::ToolCalls(vec![ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: arguments.to_string(),
-            },
-        }]))
+        .send(LLMChunk::ToolCalls(vec![ToolCall::function(
+            id,
+            name,
+            arguments.to_string(),
+        )]))
         .unwrap();
 }
 
@@ -192,12 +189,7 @@ async fn complete_own_work(
     let service = state.tickets.service().unwrap();
     let snapshot = service.published().unwrap().1;
     let receipt = snapshot.assignments[assignment].runtime.as_ref().unwrap();
-    let mut child = state
-        .storage
-        .load_session(&receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = state.storage.expect_session(&receipt.session_id).await;
     assert!(
         child.project_id_meta().is_none(),
         "Work must retain its global Supervisor's tree Project"
@@ -426,13 +418,12 @@ async fn native_work_read_activity_cannot_advance_the_committed_plan() {
     .await
     .expect("original connection receives the first committed plan");
     let reads = (0..4)
-        .map(|index| ToolCall {
-            id: format!("read-activity-{index}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: json!({"file_path":work.path()}).to_string(),
-            },
+        .map(|index| {
+            ToolCall::function(
+                format!("read-activity-{index}"),
+                "Read",
+                json!({"file_path":work.path()}).to_string(),
+            )
         })
         .collect::<Vec<_>>();
     let read_ids = reads
@@ -450,12 +441,7 @@ async fn native_work_read_activity_cannot_advance_the_committed_plan() {
     let plan = &before.assignments[&assignment].plan;
     assert_eq!(plan.plan_revision, 1);
     assert_eq!(plan.steps[0].status, Some(StepStatus::InProgress));
-    let child = state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = state.storage.expect_session(&child_id).await;
     assert_eq!(child.task_list_version_meta().as_deref(), Some("1"));
     assert_eq!(
         child.task_list.as_ref().unwrap().items[0].status,
@@ -568,12 +554,7 @@ async fn native_work_read_activity_cannot_advance_the_committed_plan() {
         stopped.assignments[&assignment].plan.steps[0].status,
         Some(StepStatus::Completed)
     );
-    let child = state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = state.storage.expect_session(&child_id).await;
     assert_eq!(child.task_list_version_meta().as_deref(), Some("2"));
     assert_eq!(
         child.task_list.as_ref().unwrap().items[0].status,
@@ -618,11 +599,7 @@ async fn two_project_native_results_and_denied_reads_survive_host_restart() {
             .bind_workspace(
                 &pa.id,
                 pa.revision,
-                WorkspaceBinding {
-                    path: wa.worktree.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(wa.worktree.clone()),
             )
             .unwrap();
         let pb = state
@@ -634,11 +611,7 @@ async fn two_project_native_results_and_denied_reads_survive_host_restart() {
             .bind_workspace(
                 &pb.id,
                 pb.revision,
-                WorkspaceBinding {
-                    path: wb.worktree.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(wb.worktree.clone()),
             )
             .unwrap();
         assert_ne!(pa.id, pb.id);
@@ -818,12 +791,7 @@ async fn two_project_native_results_and_denied_reads_survive_host_restart() {
             .runtime
             .as_ref()
             .unwrap();
-        let child = state
-            .storage
-            .load_session(&probe_child.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = state.storage.expect_session(&probe_child.session_id).await;
         let denied = child
             .messages
             .iter()

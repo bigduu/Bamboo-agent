@@ -15,16 +15,12 @@ use tokio::sync::Notify;
 /// or a first mutation in this session. Callers can use the same diagnostic
 /// when adding context from a previously recorded Read.
 pub fn missing_snapshot_error() -> bamboo_agent_core::ToolError {
-    bamboo_agent_core::ToolError::Execution(
-        "No current Read snapshot for this file in this session. Call Read on the file in this session, then retry the change.".into(),
-    )
+    bamboo_agent_core::ToolError::execution("No current Read snapshot for this file in this session. Call Read on the file in this session, then retry the change.")
 }
 
 /// Write observed an existing target before checking the live baseline.
 pub fn missing_overwrite_snapshot_error() -> ToolError {
-    ToolError::Execution(
-        "Write found an existing file at this path. This worker needs a current snapshot before replacing it. Call Read in this session to review the contents first.".into(),
-    )
+    ToolError::execution("Write found an existing file at this path. This worker needs a current snapshot before replacing it. Call Read in this session to review the contents first.")
 }
 
 const MAX_TRACKED_SESSIONS: usize = 2_000;

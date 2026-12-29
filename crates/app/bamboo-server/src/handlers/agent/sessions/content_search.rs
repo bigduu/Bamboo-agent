@@ -69,15 +69,13 @@ async fn handler(
     let request = request.into_inner();
     let query = request.query.trim();
     if query.is_empty() || query.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS {
-        return Err(AppError::BadRequest(
-            "query must contain 1 to 256 characters".into(),
+        return Err(AppError::bad_request(
+            "query must contain 1 to 256 characters",
         ));
     }
     let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(AppError::BadRequest(
-            "limit must be between 1 and 50".into(),
-        ));
+        return Err(AppError::bad_request("limit must be between 1 and 50"));
     }
 
     let session_id = request.session_id.as_deref();

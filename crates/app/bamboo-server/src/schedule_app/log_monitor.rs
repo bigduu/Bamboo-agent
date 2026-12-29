@@ -10,9 +10,8 @@ use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult
 use bamboo_agent_core::workspace_state::WorkspaceResolver;
 use bamboo_domain::{
     ProjectId, ProjectStatus, Session, SessionActivationPolicy, SessionCallerReference,
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction, Storage,
-    SupervisorReference, DEFAULT_SUPERVISOR_SESSION_ID,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionRuntimeInstruction,
+    Storage, SupervisorReference, DEFAULT_SUPERVISOR_SESSION_ID,
 };
 use bamboo_projects::ProjectStore;
 use cap_std::fs::File;
@@ -353,26 +352,14 @@ async fn deliver_alert(
         "project_id":monitor.spec.project_id, "relative_path":monitor.spec.relative_path,
         "matched_lines":alert.matched_lines,
     });
-    let envelope = SessionMessageEnvelope {
-        id: SessionMessageId::stable("supervisor-log-monitor:v1", &json!([monitor.owner, data])),
-        source: SessionMessageSource::Runtime { subsystem: TOOL_NAME.to_owned() },
-        target_session_id: target.clone(),
-        kind: SessionMessageKind::RuntimeInstruction,
-        body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-            instruction: "log_monitor_alert_v1".into(),
-            content: Some(SessionMessageContent::text(format!(
+    let envelope = SessionMessageEnvelope::runtime_instruction(SessionMessageId::stable("supervisor-log-monitor:v1", &json!([monitor.owner, data])), TOOL_NAME.to_owned(), target.clone(), SessionRuntimeInstruction::with_content(
+"log_monitor_alert_v1".into(),
+SessionMessageContent::text(format!(
                 "A scheduled log check found {} matching new lines in {} under Project {}. Monitor Session {} recorded the check.",
                 alert.matched_lines, json!(monitor.spec.relative_path), monitor.spec.project_id, monitor_id,
-            ))),
-            data: Some(data),
-            provider_message: None,
-        }),
-        created_at: alert.observed_at,
-        thread_id: None,
-        in_reply_to: None,
-        attempt: None,
-        correlation_id: None,
-    };
+            )),
+Some(data),
+), alert.observed_at, None);
     let receipt = inbox
         .deliver_runtime_for_target(&envelope, monitor.owner.created_at)
         .await
@@ -628,26 +615,21 @@ impl Tool for SupervisorLogMonitorTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let args: Args = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        let args: Args = serde_json::from_value(args).map_err(ToolError::invalid_arguments)?;
         if ctx.plan_read_only && !matches!(args, Args::List) {
-            return Err(ToolError::Execution(
-                "Log monitor changes require execution mode".into(),
+            return Err(ToolError::execution(
+                "Log monitor changes require execution mode",
             ));
         }
         let caller = ctx
             .executing_caller_for(DEFAULT_SUPERVISOR_SESSION_ID)
             .ok_or_else(|| {
-                ToolError::Execution(
-                    "Log monitor requires the original executing Supervisor".into(),
-                )
+                ToolError::execution("Log monitor requires the original executing Supervisor")
             })?;
         let reference = ctx
             .executing_supervisor_for(DEFAULT_SUPERVISOR_SESSION_ID)
             .map(|observation| observation.supervisor_reference())
-            .ok_or_else(|| {
-                ToolError::Execution("Log monitor requires Supervisor authority".into())
-            })?;
+            .ok_or_else(|| ToolError::execution("Log monitor requires Supervisor authority"))?;
         let _gate = self.store.log_monitor_gate.lock().await;
         let result: io::Result<Value> = async {
             let session = self.storage.load_execution_admission_snapshot(DEFAULT_SUPERVISOR_SESSION_ID)
@@ -671,7 +653,7 @@ impl Tool for SupervisorLogMonitorTool {
                 Args::Resume { monitor_id } => self.set_active(&monitor_id, &owner, true).await.map(monitor_view),
             }
         }.await;
-        let view = result.map_err(|error| ToolError::Execution(error.to_string()))?;
+        let view = result.map_err(ToolError::execution)?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
             view.to_string(),

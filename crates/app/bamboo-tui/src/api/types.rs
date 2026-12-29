@@ -46,10 +46,9 @@ pub struct CommandItem {
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct CommandListResponse {
-    #[serde(default)]
     pub commands: Vec<CommandItem>,
-    #[serde(default)]
     pub total: usize,
 }
 
@@ -153,16 +152,12 @@ impl SessionPermissionMode {
 /// envelope (`ListSessionsResponse`, #421/#252) so the list can be paginated
 /// instead of growing without bound as session count grows forever.
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct ListSessionsEnvelope {
-    #[serde(default)]
     pub sessions: Vec<SessionSummary>,
-    #[serde(default)]
     pub total: usize,
-    #[serde(default)]
     pub limit: usize,
-    #[serde(default)]
     pub offset: usize,
-    #[serde(default)]
     pub next_offset: Option<usize>,
 }
 
@@ -196,10 +191,9 @@ pub enum SessionTreeKind {
 }
 
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct SessionTreePlacement {
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub host: String,
 }
 
@@ -268,16 +262,12 @@ impl SessionTreeSummary {
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct ListSessionTreeEnvelope {
-    #[serde(default)]
     pub sessions: Vec<SessionTreeSummary>,
-    #[serde(default)]
     pub total: usize,
-    #[serde(default)]
     pub limit: usize,
-    #[serde(default)]
     pub offset: usize,
-    #[serde(default)]
     pub next_offset: Option<usize>,
 }
 
@@ -291,10 +281,9 @@ pub struct GetSessionTreeEnvelope {
 /// `function` payload of a [`HistoryToolCall`] — mirrors the server's
 /// `FunctionCall` (`bamboo-domain::session::tool_types::FunctionCall`).
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct HistoryFunctionCall {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub arguments: String,
 }
 
@@ -668,16 +657,12 @@ fn default_permission_rule_source() -> PermissionRuleSource {
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct PermissionPolicyConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub mode: Option<EffectivePermissionMode>,
-    #[serde(default)]
     pub confirm_threshold: Option<RiskLevel>,
-    #[serde(default)]
     pub ask_rules: Vec<String>,
-    #[serde(default)]
     pub durable_rules: Vec<DurablePermissionRule>,
 }
 
@@ -1236,20 +1221,17 @@ pub struct ScheduleView {
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct ScheduleStateView {
-    #[serde(default)]
     pub next_fire_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub last_finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 pub struct ScheduleRunConfigView {
-    #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
     pub task_message: Option<String>,
-    #[serde(default)]
     pub workflow_target: Option<serde_json::Value>,
 }
 
@@ -1368,18 +1350,13 @@ pub struct CatalogModelRef {
 /// defaulted so an older server remains readable and unknown support is never
 /// presented as guaranteed support.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct CatalogModelCapabilities {
-    #[serde(default)]
     pub supports_tools: bool,
-    #[serde(default)]
     pub supports_vision: bool,
-    #[serde(default)]
     pub supports_reasoning: bool,
-    #[serde(default)]
     pub supports_streaming: Option<bool>,
-    #[serde(default)]
     pub max_context_tokens: Option<u32>,
-    #[serde(default)]
     pub max_output_tokens: Option<u32>,
 }
 

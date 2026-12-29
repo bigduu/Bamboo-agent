@@ -544,9 +544,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use bamboo_domain::{
-        ActorDirectoryPort, FunctionCall, Message, PendingQuestionSource,
-        SessionActivationDisposition, SessionActivationError, SessionActivationPort,
-        SessionInboxPort, ToolCall,
+        ActorDirectoryPort, Message, PendingQuestionSource, SessionActivationDisposition,
+        SessionActivationError, SessionActivationPort, SessionInboxPort, ToolCall,
     };
 
     struct Active;
@@ -589,11 +588,7 @@ mod tests {
             nested_parent: bool,
         ) -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let mut parent = if nested_parent {
                 let root = Session::new("ancestor-root", "test-model");
                 store.save_session(&root).await.unwrap();
@@ -610,14 +605,11 @@ mod tests {
             }
             child.messages.push(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "question-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "AskUserQuestion".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "question-call",
+                    "AskUserQuestion",
+                    "{}",
+                )]),
             ));
             child.messages.push(Message::tool_result_with_status(
                 "question-call",
@@ -698,35 +690,20 @@ mod tests {
                 .unwrap()
                 .remove(0);
             assert_eq!(claim.envelope.id, self.question.id);
-            let mut parent = self
-                .store
-                .load_session("direct-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let mut parent = self.store.expect_session("direct-parent").await;
             parent.add_message(claim.envelope.to_provider_message().unwrap());
             self.store.save_session(&parent).await.unwrap();
             self.inbox.ack("direct-parent", &claim).await.unwrap();
         }
 
         async fn commit_answer_before_expired_deadline(&self) -> Session {
-            let mut parent = self
-                .store
-                .load_session("direct-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let mut parent = self.store.expect_session("direct-parent").await;
             parent.add_message(self.question.envelope().to_provider_message().unwrap());
             self.store.save_session(&parent).await.unwrap();
 
             // Persist the exact Child state produced by an answer CAS that
             // committed just before the deadline. Its fanout is still pending.
-            let mut child = self
-                .store
-                .load_session("direct-child")
-                .await
-                .unwrap()
-                .unwrap();
+            let mut child = self.store.expect_session("direct-child").await;
             let resolution = ParentQuestionResolution::answered(
                 &self.question,
                 self.question.deadline - chrono::Duration::milliseconds(1),
@@ -767,18 +744,8 @@ mod tests {
                     .unwrap(),
                 ReconcileDisposition::Done
             );
-            let parent = self
-                .store
-                .load_session("direct-parent")
-                .await
-                .unwrap()
-                .unwrap();
-            let child = self
-                .store
-                .load_session("direct-child")
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = self.store.expect_session("direct-parent").await;
+            let child = self.store.expect_session("direct-child").await;
             let resolution =
                 ParentQuestionResolution::from_child(&parent, &child, &self.question.id).unwrap();
             let terminal_id = resolution.terminal_envelope().unwrap().id;
@@ -836,8 +803,8 @@ mod tests {
         fixture.deliver_parent_request().await;
         let store = &fixture.store;
         let coordinator = &fixture.coordinator;
-        let mut child = store.load_session("direct-child").await.unwrap().unwrap();
-        let parent = store.load_session("direct-parent").await.unwrap().unwrap();
+        let mut child = store.expect_session("direct-child").await;
+        let parent = store.expect_session("direct-parent").await;
         let mut other = Session::new_child_of("other", &parent, "test-model", "Other");
         other.set_pending_question(
             "pause".into(),
@@ -884,12 +851,7 @@ mod tests {
         let parked = coordinator.scan_child(&entry, None).await.unwrap();
         assert_eq!(parked.retry_at, Some(fixture.question.deadline));
 
-        let parent = fixture
-            .store
-            .load_session("direct-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = fixture.store.expect_session("direct-parent").await;
         let (_, recorded) = outcome::answer(
             &fixture.store,
             &coordinator.sessions,
@@ -906,10 +868,8 @@ mod tests {
         assert!(coordinator.scan_child(&entry, Some(parked)).await.is_none());
         assert!(fixture
             .store
-            .load_session("direct-child")
+            .expect_session("direct-child")
             .await
-            .unwrap()
-            .unwrap()
             .pending_question
             .is_none());
         fixture.assert_answer_fanout_once().await;
@@ -923,8 +883,8 @@ mod tests {
         let coordinator = &fixture.coordinator;
         let entry = store.get_index_entry("direct-child").await.unwrap();
         let parked = coordinator.scan_child(&entry, None).await.unwrap();
-        let parent = store.load_session("direct-parent").await.unwrap().unwrap();
-        let mut child = store.load_session("direct-child").await.unwrap().unwrap();
+        let parent = store.expect_session("direct-parent").await;
+        let mut child = store.expect_session("direct-child").await;
         let replacement = ParentQuestion::issue_at(
             &parent,
             &child,
@@ -1007,12 +967,7 @@ mod tests {
             retry_at: Some(fixture.question.deadline),
         };
         assert!(coordinator.scan_child(&entry, Some(parked)).await.is_none());
-        let child = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let child = fixture.store.expect_session("direct-child").await;
         assert!(child.pending_question.is_none());
         assert_eq!(
             child.metadata["runtime.suspend_reason"],
@@ -1034,12 +989,7 @@ mod tests {
             .resolve_answer("direct-parent", fixture.question.id.as_str(), "A")
             .await
             .is_err());
-        let child = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let child = fixture.store.expect_session("direct-child").await;
         assert!(child.pending_question.is_some());
         assert!(
             ParentQuestionResolution::from_orphan_child(&child, &fixture.question.id).is_none(),
@@ -1056,21 +1006,14 @@ mod tests {
             .retire_actor("ancestor-root", Utc::now())
             .await
             .unwrap();
-        let restarted_store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(fixture.home.path().into())
-                .await
-                .unwrap(),
-        );
+        let restarted_store =
+            bamboo_storage::SessionStoreV2::shared_for_test(fixture.home.path()).await;
         let (restarted_inbox, restarted) = Fixture::runtime(&fixture.home, restarted_store.clone());
         assert_eq!(
             restarted.reconcile_child("direct-child").await.unwrap(),
             ReconcileDisposition::Done
         );
-        let grandchild = restarted_store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let grandchild = restarted_store.expect_session("direct-child").await;
         assert!(grandchild.pending_question.is_none());
         assert_eq!(
             grandchild
@@ -1079,11 +1022,7 @@ mod tests {
                 .map(String::as_str),
             Some("blocked_needs_input")
         );
-        let parent = restarted_store
-            .load_session("direct-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = restarted_store.expect_session("direct-parent").await;
         assert!(request_envelope(&parent, &fixture.question.id).is_none());
         assert!(restarted_inbox
             .claim("direct-parent", 1)
@@ -1102,21 +1041,14 @@ mod tests {
             .retire_actor("ancestor-root", Utc::now())
             .await
             .unwrap();
-        let restarted_store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(fixture.home.path().into())
-                .await
-                .unwrap(),
-        );
+        let restarted_store =
+            bamboo_storage::SessionStoreV2::shared_for_test(fixture.home.path()).await;
         let (restarted_inbox, restarted) = Fixture::runtime(&fixture.home, restarted_store.clone());
         assert_eq!(
             restarted.reconcile_child("direct-child").await.unwrap(),
             ReconcileDisposition::Done
         );
-        let grandchild = restarted_store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let grandchild = restarted_store.expect_session("direct-child").await;
         assert!(grandchild.pending_question.is_none());
         assert_eq!(
             grandchild
@@ -1151,11 +1083,7 @@ mod tests {
         drop(fixture.coordinator);
         drop(fixture.inbox);
         drop(fixture.store);
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(fixture.home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(fixture.home.path()).await;
         let (inbox, coordinator) = Fixture::runtime(&fixture.home, store);
         assert!(matches!(
             coordinator.reconcile_child("direct-child").await.unwrap(),
@@ -1173,12 +1101,7 @@ mod tests {
     async fn answered_child_cas_replays_parent_terminal_and_child_wake_after_restart() {
         let fixture = Fixture::new(Utc::now()).await;
         fixture.deliver_parent_request().await;
-        let parent = fixture
-            .store
-            .load_session("direct-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = fixture.store.expect_session("direct-parent").await;
         let (state, recorded) = outcome::answer(
             &fixture.store,
             &fixture.coordinator.sessions,
@@ -1194,17 +1117,13 @@ mod tests {
         drop(fixture.coordinator);
         drop(fixture.inbox);
         drop(fixture.store);
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(fixture.home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(fixture.home.path()).await;
         let (inbox, coordinator) = Fixture::runtime(&fixture.home, store.clone());
         assert_eq!(
             coordinator.reconcile_child("direct-child").await.unwrap(),
             ReconcileDisposition::Done
         );
-        let child = store.load_session("direct-child").await.unwrap().unwrap();
+        let child = store.expect_session("direct-child").await;
         assert!(child.pending_question.is_none());
         assert!(child
             .messages
@@ -1213,7 +1132,7 @@ mod tests {
                 |message| message.tool_call_id.as_deref() == Some("question-call")
                     && message.content == "A"
             ));
-        let parent = store.load_session("direct-parent").await.unwrap().unwrap();
+        let parent = store.expect_session("direct-parent").await;
         assert!(outcome::terminal_recorded(
             &parent,
             &ParentQuestionResolution::from_child(&parent, &child, &fixture.question.id).unwrap(),
@@ -1244,12 +1163,7 @@ mod tests {
                 .unwrap(),
             ReconcileDisposition::Done
         );
-        let child = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let child = fixture.store.expect_session("direct-child").await;
         assert!(child.pending_question.is_none());
         assert_eq!(
             child
@@ -1277,12 +1191,7 @@ mod tests {
         assert_eq!(
             wake.envelope.id,
             ParentQuestionResolution::from_child(
-                &fixture
-                    .store
-                    .load_session("direct-parent")
-                    .await
-                    .unwrap()
-                    .unwrap(),
+                &fixture.store.expect_session("direct-parent").await,
                 &child,
                 &fixture.question.id,
             )
@@ -1296,12 +1205,7 @@ mod tests {
     #[tokio::test]
     async fn lost_parent_at_deadline_blocks_child_without_forging_parent_transcript() {
         let fixture = Fixture::new(Utc::now() - chrono::Duration::seconds(241)).await;
-        let parent = fixture
-            .store
-            .load_session("direct-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = fixture.store.expect_session("direct-parent").await;
         let parent_file = fixture
             .home
             .path()
@@ -1315,12 +1219,7 @@ mod tests {
                 .unwrap(),
             ReconcileDisposition::Done
         );
-        let child = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let child = fixture.store.expect_session("direct-child").await;
         assert!(child.pending_question.is_none());
         assert_eq!(
             child
@@ -1361,12 +1260,7 @@ mod tests {
                 .unwrap(),
             ReconcileDisposition::Done
         );
-        let child = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let child = fixture.store.expect_session("direct-child").await;
         assert!(child.pending_question.is_none());
         assert_eq!(
             child
@@ -1375,12 +1269,7 @@ mod tests {
                 .map(String::as_str),
             Some("blocked_needs_input")
         );
-        let parent = fixture
-            .store
-            .load_session("direct-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = fixture.store.expect_session("direct-parent").await;
         assert!(request_envelope(&parent, &fixture.question.id).is_none());
     }
 
@@ -1411,12 +1300,7 @@ mod tests {
         )
         .await
         .is_err());
-        let pending = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let pending = fixture.store.expect_session("direct-child").await;
         assert!(pending.pending_question.is_some());
         assert!(matches!(
             ParentQuestionResolution::from_orphan_child(&pending, &fixture.question.id)
@@ -1441,12 +1325,7 @@ mod tests {
                 .unwrap(),
             ReconcileDisposition::RetryAt(_)
         ));
-        let pending = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let pending = fixture.store.expect_session("direct-child").await;
         assert!(pending.pending_question.is_some());
         assert!(!pending
             .metadata
@@ -1480,19 +1359,9 @@ mod tests {
         };
         assert!(due < fixture.question.deadline);
         assert!(due <= Utc::now() + chrono::Duration::seconds(6));
-        let parent = fixture
-            .store
-            .load_session("direct-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = fixture.store.expect_session("direct-parent").await;
         assert!(request_envelope(&parent, &fixture.question.id).is_none());
-        let child = fixture
-            .store
-            .load_session("direct-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let child = fixture.store.expect_session("direct-child").await;
         assert!(child.pending_question.is_some());
     }
 }

@@ -458,9 +458,7 @@ fn has_pending_repeat(session: &Session, state: &LoopState) -> bool {
     }
     let counted = |message: &Message| {
         message
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get("runtime_kind"))
+            .metadata_value("runtime_kind")
             .and_then(serde_json::Value::as_str)
             == Some("counted_loop_iteration")
     };

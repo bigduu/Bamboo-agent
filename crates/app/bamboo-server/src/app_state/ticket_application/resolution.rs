@@ -1,8 +1,8 @@
 use super::*;
 use bamboo_domain::SessionActivationPolicy;
 use bamboo_domain::{
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionProviderMessage,
+    SessionRuntimeInstruction,
 };
 use serde::Deserialize;
 
@@ -26,15 +26,13 @@ impl TicketApplication {
                         snapshot.binding.scope_id == format!("supervisor/{incarnation}")
                     })
             })
-            .ok_or_else(|| Error::ScopeDenied("canonical Supervisor session changed".into()))?;
+            .ok_or_else(|| Error::denied("canonical Supervisor session changed"))?;
         // Ingress registration can run ahead of Inbox delivery. Pick the
         // latest Human input checkpointed in the transcript, then test its
         // resolution state. Older or queued input cannot become the default.
         let latest = session.messages.iter().rev().find(|message| {
             message
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("session_message"))
+                .metadata_value("session_message")
                 .and_then(|value| SessionMessageEnvelope::deserialize(value).ok())
                 .is_some_and(|envelope| {
                     envelope.id.as_str() == message.id && envelope.is_human_interactive_input()
@@ -56,7 +54,7 @@ impl TicketApplication {
             .get(message_id)
             .and_then(|r| r.ingress.as_ref())
             .map(|r| r.user_id.clone())
-            .ok_or_else(|| Error::ScopeDenied("canonical Host Human ingress missing".into()))?;
+            .ok_or_else(|| Error::denied("canonical Host Human ingress missing"))?;
         self.authority(Principal::User { user_id }).await
     }
 
@@ -99,16 +97,12 @@ impl TicketApplication {
         message_id: &str,
         proposal: &MessageProposal,
     ) -> Result<Value> {
-        if !self.config.read().await.features.ticket_mutation {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket mutation feature is disabled".into(),
-            ));
-        }
+        self.require_ticket_mutation().await?;
         let mut admission = Some(
             self.update_admission
                 .enter()
                 .await
-                .map_err(|error| Error::ResourceBlocked(error.to_string()))?,
+                .map_err(Error::blocked)?,
         );
         let (service, authority) = self.message_authority(message_id).await?;
         let prior = service.message_resolution(&authority, message_id)?;
@@ -203,16 +197,10 @@ impl TicketApplication {
         binding: &ScopeBinding,
         message_id: &str,
     ) -> Result<()> {
-        if !self.config.read().await.features.ticket_mutation {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket mutation feature is disabled".into(),
-            ));
-        }
+        self.require_ticket_mutation().await?;
         let (service, authority) = self.authority(principal).await?;
         if &service.published()?.1.binding != binding {
-            return Err(Error::ScopeDenied(
-                "Supervisor scope binding changed".into(),
-            ));
+            return Err(Error::denied("Supervisor scope binding changed"));
         }
         // The store checks the owner and the immutable proposal under its
         // writer lock. The exact dismissal can replay; a saved Work proposal
@@ -236,17 +224,14 @@ impl TicketApplication {
         })?;
         let display = format!("Ticket decision committed at seq {}. Read work_overview and exact requests before scheduling any ready work.", receipt.committed_seq);
         let content = SessionMessageContent::text(display);
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::stable(
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(
                 "ticket-decision-wake-v1",
                 &json!({"operation_id":receipt.operation_id,"request_hash":receipt.request_hash}),
             ),
-            source: SessionMessageSource::Runtime {
-                subsystem: "ticket_application".into(),
-            },
-            target_session_id: DEFAULT_SUPERVISOR_SESSION_ID.into(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            "ticket_application".into(),
+            DEFAULT_SUPERVISOR_SESSION_ID.into(),
+            SessionRuntimeInstruction {
                 instruction: "ticket_decision_committed_v1".into(),
                 content: Some(content.clone()),
                 data: Some(
@@ -260,13 +245,10 @@ impl TicketApplication {
                         .clone(),
                     never_compress: true,
                 }),
-            }),
-            created_at: chrono::Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            },
+            chrono::Utc::now(),
+            None,
+        );
         messenger
             .send_with_policy(envelope, SessionActivationPolicy::InterruptSpecificWait)
             .await

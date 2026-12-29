@@ -326,12 +326,10 @@ mod tests {
         a.set_workspace_path_meta("/project");
         a.set_last_run_status("running");
         let now = Utc::now();
-        a.task_list = Some(bamboo_domain::TaskList {
-            session_id: a.id.clone(),
-            title: String::new(),
-            created_at: now,
-            updated_at: now,
-            items: vec![bamboo_domain::TaskItem {
+        a.task_list = Some(bamboo_domain::TaskList::at(
+            a.id.clone(),
+            String::new(),
+            vec![bamboo_domain::TaskItem {
                 id: "edit".into(),
                 status: TaskItemStatus::InProgress,
                 evidence: vec![bamboo_domain::TaskEvidence {
@@ -342,7 +340,8 @@ mod tests {
                 }],
                 ..Default::default()
             }],
-        });
+            now,
+        ));
         let mut b = a.clone();
         b.id = "b".into();
         b.task_list.as_mut().unwrap().session_id = b.id.clone();

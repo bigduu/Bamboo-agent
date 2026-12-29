@@ -64,9 +64,8 @@ pub(super) fn spawn(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        subscribe, web, AppState, Duration, Encoding, HashMap, OutFrame, StreamExt, StreamMap,
-    };
+    use super::super::{subscribe, AppState, Encoding, HashMap, OutFrame, StreamExt, StreamMap};
+    use bamboo_infrastructure::test_support::within_secs;
     use tempfile::tempdir;
     #[actix_web::test]
     async fn child_activity_requires_owner_and_a_canonical_child_activation() {
@@ -76,11 +75,7 @@ mod tests {
             ActorPlacementIntent,
         };
         let dir = tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(dir.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let state = AppState::test_data(dir.path().canonicalize().unwrap()).await;
         let root = Session::new("activity-root", "PRIVATE-MODEL");
         let child =
             Session::new_child_of("activity-child", &root, "PRIVATE-MODEL", "PRIVATE-TITLE");
@@ -118,15 +113,13 @@ mod tests {
             .unwrap();
         let now = chrono::Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: "PRIVATE-RUN".into(),
-                lease_owner: "PRIVATE-HOST".into(),
-                lease_expires_at: now + chrono::Duration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                "PRIVATE-RUN".into(),
+                "PRIVATE-HOST".into(),
                 now,
-            })
+                chrono::Duration::minutes(5),
+            ))
             .await
             .unwrap();
         store
@@ -166,11 +159,7 @@ mod tests {
             queues.contains_key(&ch),
             "authorized Child needs its own activity channel"
         );
-        let (_, OutFrame::Text(raw)) = tokio::time::timeout(Duration::from_secs(5), queues.next())
-            .await
-            .unwrap()
-            .unwrap()
-        else {
+        let (_, OutFrame::Text(raw)) = within_secs(5, queues.next()).await.unwrap() else {
             panic!("expected activity JSON");
         };
         assert!(!raw.contains("PRIVATE"));
@@ -215,11 +204,7 @@ mod tests {
                 arguments: serde_json::json!({"path": "PRIVATE-PATH"}),
             },
         );
-        let (_, OutFrame::Text(raw)) = tokio::time::timeout(Duration::from_secs(5), queues.next())
-            .await
-            .unwrap()
-            .unwrap()
-        else {
+        let (_, OutFrame::Text(raw)) = within_secs(5, queues.next()).await.unwrap() else {
             panic!("expected running call");
         };
         assert!(!raw.contains("PRIVATE"));
@@ -236,11 +221,7 @@ mod tests {
                 result: bamboo_domain::ToolResult::text(true, "PRIVATE-OUTPUT"),
             },
         );
-        let (_, OutFrame::Text(raw)) = tokio::time::timeout(Duration::from_secs(5), queues.next())
-            .await
-            .unwrap()
-            .unwrap()
-        else {
+        let (_, OutFrame::Text(raw)) = within_secs(5, queues.next()).await.unwrap() else {
             panic!("expected completed call");
         };
         assert!(!raw.contains("PRIVATE"));
@@ -260,12 +241,7 @@ mod tests {
             true,
         )
         .await;
-        let (_, OutFrame::Binary(raw)) =
-            tokio::time::timeout(Duration::from_secs(5), queues.next())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
+        let (_, OutFrame::Binary(raw)) = within_secs(5, queues.next()).await.unwrap() else {
             panic!("expected current state on resubscription");
         };
         let reopened: serde_json::Value = rmp_serde::from_slice(&raw).unwrap();

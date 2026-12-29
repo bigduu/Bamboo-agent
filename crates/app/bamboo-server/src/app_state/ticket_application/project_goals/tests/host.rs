@@ -199,10 +199,8 @@ async fn callers_can_propose_but_only_the_owner_can_enable_a_goal_and_read_acros
     let second = state.project_store.create("Second", None).unwrap().id;
     let owner = state
         .storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let caller = SessionCallerReference::from(&owner);
     let listing = app
         .supervisor_project_manager(
@@ -260,10 +258,8 @@ async fn callers_can_propose_but_only_the_owner_can_enable_a_goal_and_read_acros
         .unwrap();
     let manager = state
         .storage
-        .load_root_authority(&binding.session_id.to_string())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&binding.session_id.to_string())
+        .await;
     let pm = SessionCallerReference::from(&manager);
     let scoped = app
         .project_manager_work(&pm, ManagerRequest::Goal {})
@@ -466,12 +462,7 @@ async fn event_only_wait_reports_new_manager_input_without_another_inference() {
         entry.clone()
     };
     let identity = entry.identity.clone().unwrap();
-    let mut manager = state
-        .storage
-        .load_session(&identity.manager)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut manager = state.storage.expect_session(&identity.manager).await;
     let job = Arc::new(check::Job {
         id: id.clone(),
         timed: false,
@@ -557,12 +548,7 @@ async fn owner_routes_are_uncached_and_deny_work_credentials() {
     let host = Host::boot(false).await;
     let id = host.state.project_store.create("Scope", None).unwrap().id;
     let uri = format!("/api/v1/projects/{id}/goals");
-    let app = webtest::init_service(
-        App::new()
-            .app_data(host.state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(host.state.clone(), configure_routes).await;
     let worker = webtest::init_service(
         App::new()
             .app_data(host.state.clone())

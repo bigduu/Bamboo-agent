@@ -101,7 +101,7 @@ impl GlobTool {
         let entries = search_traversal::walk(&root, parsed.include_ignored, Some(pattern), cancel);
         for entry in entries {
             if cancel.is_cancelled() {
-                return Err(ToolError::Execution("Glob cancelled".into()));
+                return Err(ToolError::execution("Glob cancelled"));
             }
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -135,7 +135,7 @@ impl GlobTool {
         }
 
         if cancel.is_cancelled() {
-            return Err(ToolError::Execution("Glob cancelled".into()));
+            return Err(ToolError::execution("Glob cancelled"));
         }
         matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -158,12 +158,9 @@ impl GlobTool {
             ));
         }
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: result_lines.join("\n"),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, result_lines.join("\n")).with_display_preference("Collapsible"),
+        ))
     }
 }
 
@@ -200,8 +197,8 @@ impl Tool for GlobTool {
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid Glob args: {}", e)))?;
 
         if parsed.include_ignored && parsed.path.is_none() {
-            return Err(ToolError::InvalidArguments(
-                "include_ignored requires an explicit path.".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "include_ignored requires an explicit path.",
             ));
         }
 

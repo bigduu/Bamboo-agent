@@ -1796,7 +1796,7 @@ mod tests {
     use bamboo_config::{Config, OpenAIConfig, ProviderConfigs, ProxyAuth};
     use bamboo_mcp::{McpServerConfig, StdioConfig, TransportConfig};
     use serde_json::json;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
 
     #[test]
     fn subagent_worker_errors_require_process_level_hard_exit() {
@@ -1889,17 +1889,9 @@ mod tests {
         *config.providers_mut() = ProviderConfigs {
             openai: Some(OpenAIConfig {
                 api_key: "sk-cli-secret".to_string(),
-                api_key_from_env: false,
-                api_key_encrypted: None,
-                credential_ref: None,
                 base_url: Some("https://api.openai.com/v1".to_string()),
                 model: Some("gpt-4o".to_string()),
-                fast_model: None,
-                vision_model: None,
-                reasoning_effort: None,
-                responses_only_models: vec![],
-                request_overrides: None,
-                extra: BTreeMap::new(),
+                ..Default::default()
             }),
             ..ProviderConfigs::default()
         };

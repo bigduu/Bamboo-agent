@@ -1,5 +1,6 @@
 use crate::app_state::AppState;
-use actix_web::{web, HttpResponse};
+use crate::error::json_error;
+use actix_web::{http::StatusCode, web, HttpResponse};
 use bamboo_compression::threshold_sweep::{
     jsonl::scan_session_logs, Recommendation, ThresholdSweepOptions, ThresholdSweepReport,
 };
@@ -143,11 +144,7 @@ pub async fn compression_threshold_sweep(
     state: web::Data<AppState>,
     query: web::Query<SweepQuery>,
 ) -> HttpResponse {
-    let bad_request = |reason| {
-        HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(reason),
-        }))
-    };
+    let bad_request = |reason| json_error(StatusCode::BAD_REQUEST, reason);
     let range = match query.range() {
         Ok(range) => range,
         Err(reason) => return bad_request(reason),
@@ -253,7 +250,7 @@ mod tests {
     #[actix_web::test]
     async fn cached_requests_finish_while_an_unrelated_scan_owns_the_gate() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().to_owned()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let query = || {
             web::Query(SweepQuery {
                 start_date: None,
@@ -266,12 +263,11 @@ mod tests {
             .status()
             .is_success());
         let _other_scan = state.compression_sweep_cache.scan.lock().await;
-        let hit = tokio::time::timeout(
-            Duration::from_secs(2),
+        let hit = bamboo_infrastructure::test_support::within_secs(
+            2,
             compression_threshold_sweep(state.clone(), query()),
         )
-        .await
-        .unwrap();
+        .await;
         assert!(hit.status().is_success());
     }
 }

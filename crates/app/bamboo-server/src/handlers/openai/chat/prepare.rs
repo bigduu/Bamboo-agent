@@ -20,15 +20,15 @@ pub(super) async fn prepare_chat_request(
         None | Some(serde_json::Value::Bool(false)) => false,
         Some(serde_json::Value::Bool(true)) => true,
         _ => {
-            return Err(AppError::BadRequest(
-                "bamboo_require_vision must be boolean".into(),
+            return Err(AppError::bad_request(
+                "bamboo_require_vision must be boolean",
             ))
         }
     };
     let vision_provider = if require_vision {
         if stream || request.tools.is_some() || request.tool_choice.is_some() {
-            return Err(AppError::BadRequest(
-                "Vision decisions require non-streaming requests without tools".into(),
+            return Err(AppError::bad_request(
+                "Vision decisions require non-streaming requests without tools",
             ));
         }
         let target = super::super::models::vision_target(&config_snapshot)
@@ -36,15 +36,15 @@ pub(super) async fn prepare_chat_request(
                 Some(&target.provider) == provider_name.as_ref() && target.model == resolved_model
             })
             .ok_or_else(|| {
-                AppError::BadRequest("Configured Vision target changed or is unavailable".into())
+                AppError::bad_request("Configured Vision target changed or is unavailable")
             })?;
         let provider = app_state
             .provider_registry
             .provider_for_configured_model(&config_snapshot, &target)
-            .map_err(|_| AppError::BadRequest("Configured Vision account is unavailable".into()))?;
+            .map_err(|_| AppError::bad_request("Configured Vision account is unavailable"))?;
         if !provider.supports_vision(&resolved_model).await {
-            return Err(AppError::BadRequest(
-                "Configured model does not support images".into(),
+            return Err(AppError::bad_request(
+                "Configured model does not support images",
             ));
         }
         Some(provider)
@@ -68,8 +68,8 @@ pub(super) async fn prepare_chat_request(
                 .any(|part| matches!(part, bamboo_domain::MessagePart::ImageUrl { .. }))
         })
     {
-        return Err(AppError::BadRequest(
-            "Vision request requires an image after preflight".into(),
+        return Err(AppError::bad_request(
+            "Vision request requires an image after preflight",
         ));
     }
     let internal_tools = convert_tools(request.tools)?;

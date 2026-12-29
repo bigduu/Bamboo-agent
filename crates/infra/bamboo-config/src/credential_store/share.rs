@@ -2,6 +2,7 @@
 //! loader, migration, environment hydration, key discovery, or file access.
 
 use super::*;
+use crate::config_store::invalid_config;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +81,7 @@ pub(crate) struct ShareCredentialSnapshot {
 }
 
 fn unavailable() -> ConfigStoreError {
-    ConfigStoreError::Validation("saved sharing credentials are unavailable".to_string())
+    invalid_config("saved sharing credentials are unavailable")
 }
 
 impl ShareCredentialSnapshot {

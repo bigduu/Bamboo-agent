@@ -93,8 +93,8 @@ impl HostFrameworkSessionTool {
             guard,
         };
         if proof.tool.name() != kind.execution_name() || !proof.is_current() {
-            return Err(ToolError::Execution(
-                "framework_session_instance_unavailable".into(),
+            return Err(ToolError::execution(
+                "framework_session_instance_unavailable",
             ));
         }
         Ok(proof)
@@ -143,20 +143,16 @@ impl HostFrameworkSessionTool {
         ctx: &ToolCtx,
     ) -> Result<(), ToolError> {
         if !self.is_current() {
-            return Err(ToolError::Execution(
-                "framework_session_instance_changed".into(),
-            ));
+            return Err(ToolError::execution("framework_session_instance_changed"));
         }
         if ctx.plan_read_only && self.classify(args).mutability == super::ToolMutability::Mutating {
-            return Err(ToolError::Execution(
-                "framework_session_read_only: mutating Session operation is blocked".into(),
+            return Err(ToolError::execution(
+                "framework_session_read_only: mutating Session operation is blocked",
             ));
         }
         self.guard.check(self.kind, call, args, ctx).await?;
         if !self.is_current() {
-            return Err(ToolError::Execution(
-                "framework_session_instance_changed".into(),
-            ));
+            return Err(ToolError::execution("framework_session_instance_changed"));
         }
         Ok(())
     }
@@ -181,9 +177,7 @@ impl HostFrameworkSessionTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         if !self.is_current() {
-            return Err(ToolError::Execution(
-                "framework_session_instance_changed".into(),
-            ));
+            return Err(ToolError::execution("framework_session_instance_changed"));
         }
         self.tool.invoke(args, ctx).await
     }

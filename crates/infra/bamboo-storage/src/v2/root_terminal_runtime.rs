@@ -21,10 +21,7 @@ struct RootObservation {
     metadata_version: u64,
 }
 fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid Root runtime observation",
-    )
+    crate::invalid_data("invalid Root runtime observation")
 }
 fn observation(session: &Session, fence: &ActorActivationFence) -> io::Result<RootObservation> {
     if session.id != fence.actor_id {

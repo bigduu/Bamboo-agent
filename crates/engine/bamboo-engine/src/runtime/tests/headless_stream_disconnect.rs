@@ -59,16 +59,15 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
         let (tx, _rx) = mpsc::channel(256);
         let scope = Arc::new(ExecCommandScope::headless(&session.id));
         let (log, capture) = capture_child_log();
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
+        let result = bamboo_infrastructure::test_support::within_secs(
+            10,
             scope.scope(agent.execute_with_upstream_retry(
                 &mut session,
                 direct_request(tx, CancellationToken::new()),
                 policy,
             )),
         )
-        .await
-        .unwrap();
+        .await;
         drop(capture);
         retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 1);
         assert_eq!(generation_requests(&server).await.len(), 2, "{policy:?}");
@@ -76,7 +75,7 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
             matches!(result, Err(AgentError::LLMNonRetryable(_))),
             "{result:?}"
         );
-        let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&session.id).await;
         assert!(!serde_json::to_string(&saved.messages)
             .unwrap()
             .contains(PRIVATE));
@@ -170,14 +169,13 @@ async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expecte
     let scope = headless.then(|| Arc::new(ExecCommandScope::headless(&session.id)));
     let (log, capture) = capture_child_log();
     let execute = agent.execute(&mut session, direct_request(tx, CancellationToken::new()));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    bamboo_infrastructure::test_support::within_secs(10, async {
         match scope {
             Some(scope) => scope.scope(execute).await,
             None => execute.await,
         }
     })
     .await
-    .unwrap()
     .unwrap();
     drop(capture);
     retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 1, 0);
@@ -208,7 +206,7 @@ async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expecte
     }
     assert_eq!(pulses, expected_pulses);
     assert_eq!(answer, "recovered");
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     assert_eq!(
         saved
             .messages
@@ -349,7 +347,7 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
         assert!(result.is_err(), "{case}");
         assert_eq!(generation_requests(&server).await.len(), expected, "{case}");
         assert_eq!(tools.0.load(Ordering::SeqCst), 0);
-        let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&session.id).await;
         if !matches!(case, "deadline" | "tokens") {
             let interrupted = saved
                 .messages
@@ -444,13 +442,12 @@ async fn keepalive_only_chat_uses_one_reserved_send_without_replaying_the_turn()
             Duration::from_secs(60),
         )),
     ));
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+    let (result, ()) = bamboo_infrastructure::test_support::within_secs(15, async {
         tokio::join!(execute, serve)
     })
-    .await
-    .unwrap();
+    .await;
     result.unwrap();
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     assert_eq!(
         saved
             .messages
@@ -509,15 +506,14 @@ async fn headless_alternative_observation_preserves_exact_streamed_and_stored_an
         .await
         .unwrap();
     let (tx, mut rx) = mpsc::channel(256);
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    bamboo_infrastructure::test_support::within_secs(
+        10,
         scope.scope(agent.execute(&mut session, direct_request(tx, CancellationToken::new()))),
     )
     .await
-    .unwrap()
     .unwrap();
     assert_eq!(generation_requests(&server).await.len(), 1);
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     assert_eq!(scope.assumption_summary()["alternative"], 1);
     let answer = saved.messages.last().unwrap();
     assert_eq!(answer.content, ANSWER);
@@ -531,5 +527,5 @@ async fn headless_alternative_observation_preserves_exact_streamed_and_stored_an
         }
     }
     assert_eq!(streamed, ANSWER);
-    assert_eq!(visible, [answer.id.clone()]);
+    assert_eq!(visible, std::slice::from_ref(&answer.id));
 }

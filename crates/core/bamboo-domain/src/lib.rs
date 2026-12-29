@@ -70,3 +70,22 @@ pub use token_usage::{TokenUsage, MAX_DURABLE_TOKEN_COUNT};
 pub use tool_names::*;
 pub use tool_types::*;
 pub use workflow::*;
+
+/// Format check for persisted 64-character lowercase hexadecimal identifiers.
+pub fn is_lowercase_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Trim surrounding whitespace and treat a whitespace-only value as absent.
+pub fn trim_nonempty(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Owned counterpart of [`trim_nonempty`] for values kept beyond the input's lifetime.
+pub fn trim_nonempty_owned(value: &str) -> Option<String> {
+    trim_nonempty(value).map(str::to_owned)
+}

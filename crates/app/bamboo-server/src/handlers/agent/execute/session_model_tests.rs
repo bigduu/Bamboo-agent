@@ -107,26 +107,19 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     assert!(first.starts_with("/first/"), "{first}");
     assert_eq!(body["model"], "model-a");
     assert_eq!(body["reasoning_effort"], "low");
-    let invalid = test::call_service(
-        &app,
-        test::TestRequest::patch()
-            .uri(&uri)
-            .set_json(json!({"provider":"missing-provider"}))
-            .to_request(),
-    )
-    .await;
+    let invalid = app
+        .patch_json(&uri, json!({"provider":"missing-provider"}))
+        .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-    let patched = test::call_service(
-        &app,
-        test::TestRequest::patch()
-            .uri(&uri)
-            .set_json(json!({
+    let patched = app
+        .patch_json(
+            &uri,
+            json!({
                 "model_ref":{"provider":"second","model":"model-b"},
                 "reasoning_effort":"high"
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     let status = patched.status();
     let saved: Value = test::read_body_json(patched).await;
     assert!(status.is_success(), "{status} {saved}");
@@ -154,14 +147,9 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
         .unwrap()
         .iter()
         .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call_list"));
-    let patched = test::call_service(
-        &app,
-        test::TestRequest::patch()
-            .uri(&uri)
-            .set_json(json!({"clear_reasoning_effort":true}))
-            .to_request(),
-    )
-    .await;
+    let patched = app
+        .patch_json(&uri, json!({"clear_reasoning_effort":true}))
+        .await;
     assert!(patched.status().is_success());
     respond
         .send(reply(
@@ -179,7 +167,7 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
         .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(id).await;
             let still_running = state
                 .agent_runners
                 .read()
@@ -207,15 +195,7 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     .await
     .expect("same run completes with the last confirmed profile");
     // A client with stale composer defaults posts another user turn to the same Session.
-    let chat = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/chat")
-            .set_json(
-                json!({"session_id":id,"message":"Follow up on the inspection.","model":"model-a","execution":{"provider":"first","model":"test-model"}}),
-            )
-            .to_request(),
-    )
+    let chat = app.post_json("/chat", json!({"session_id":id,"message":"Follow up on the inspection.","model":"model-a","execution":{"provider":"first","model":"test-model"}}))
     .await;
     let status = chat.status();
     let result: Value = test::read_body_json(chat).await;
@@ -242,9 +222,12 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
     })
     .await
     .expect("second provider entered retry backoff");
-    let patched = test::call_service(&app, test::TestRequest::patch().uri(&uri)
-        .set_json(json!({"model_ref":{"provider":"first","model":"model-a"},"reasoning_effort":"medium"}))
-        .to_request()).await;
+    let patched = app
+        .patch_json(
+            &uri,
+            json!({"model_ref":{"provider":"first","model":"model-a"},"reasoning_effort":"medium"}),
+        )
+        .await;
     let status = patched.status();
     let saved: Value = test::read_body_json(patched).await;
     assert!(status.is_success(), "{status} {saved}");
@@ -257,7 +240,7 @@ async fn live_model_selection_applies_to_next_tool_round_and_survives_completion
         .unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(id).await;
             if saved
                 .messages
                 .iter()

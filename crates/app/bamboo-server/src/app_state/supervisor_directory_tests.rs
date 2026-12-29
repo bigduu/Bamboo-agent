@@ -77,11 +77,7 @@ async fn session_control_schema_keeps_directory_params_with_root_run_installed()
 
 async fn fixture() -> (tempfile::TempDir, Arc<SessionStoreV2>, SupervisorReference) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let reference: SupervisorReference = (&store
         .get_or_create_default_supervisor("model")
         .await
@@ -356,11 +352,7 @@ async fn directory_paginates_with_stable_cursor() {
         })
         .await
         .unwrap();
-    let refreshed = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let refreshed = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     let stale = directory
         .directory(
             &supervisor_ctx(&refreshed),

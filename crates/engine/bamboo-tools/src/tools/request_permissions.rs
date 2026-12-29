@@ -96,22 +96,20 @@ impl Tool for RequestPermissionsTool {
     ) -> Result<ToolOutcome, ToolError> {
         let reason = args["reason"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArguments("Missing 'reason' parameter".to_string()))?
+            .ok_or_else(|| ToolError::invalid_arguments("Missing 'reason' parameter"))?
             .trim();
 
         if reason.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "'reason' cannot be empty".to_string(),
-            ));
+            return Err(ToolError::invalid_arguments("'reason' cannot be empty"));
         }
 
-        let permissions = args["permissions"].as_array().ok_or_else(|| {
-            ToolError::InvalidArguments("Missing 'permissions' array parameter".to_string())
-        })?;
+        let permissions = args["permissions"]
+            .as_array()
+            .ok_or_else(|| ToolError::invalid_arguments("Missing 'permissions' array parameter"))?;
 
         if permissions.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "'permissions' array must contain at least one item".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "'permissions' array must contain at least one item",
             ));
         }
         if permissions.len() > MAX_PROACTIVE_PERMISSION_BATCH {

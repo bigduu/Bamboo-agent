@@ -99,7 +99,7 @@ impl SupervisedRootRunController {
                 Ok(Ok(DeliverySource { workspace, claim }))
             })
             .await
-            .map_err(|_| ToolError::Execution("managed_delivery_source_unavailable".into()))?;
+            .map_err(|_| ToolError::execution("managed_delivery_source_unavailable"))?;
         let source = match source {
             Ok(source) => source,
             Err(reason) => return Ok(unavailable(reason)),
@@ -139,7 +139,7 @@ impl SupervisedRootRunController {
                 Ok(current == Some(workspace_at_read.as_str()))
             })
             .await
-            .map_err(|_| ToolError::Execution("managed_delivery_source_unavailable".into()))?;
+            .map_err(|_| ToolError::execution("managed_delivery_source_unavailable"))?;
         if !same_workspace {
             return Ok(unavailable("git_workspace_changed"));
         }

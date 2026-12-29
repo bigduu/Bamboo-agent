@@ -32,10 +32,7 @@ fn error(status: StatusCode, code: &str, message: impl ToString) -> HttpResponse
 // Once canonical publication is issued, an untyped I/O error cannot prove
 // no commit occurred. Match the existing native adapter's conservative boundary.
 pub(super) fn publication_error(failure: io::Error) -> HttpResponse {
-    if failure
-        .get_ref()
-        .is_some_and(|inner| inner.is::<bamboo_domain::SessionAuthorityConflict>())
-    {
+    if bamboo_domain::SessionAuthorityConflict::is_cause_of(&failure) {
         error(StatusCode::CONFLICT, "scope_revision_conflict", failure)
     } else {
         error(StatusCode::SERVICE_UNAVAILABLE, "scope_outcome_unconfirmed", "The scope publication outcome is unknown. Read canonical scope; do not automatically replay the PUT or infer a successful receipt.")

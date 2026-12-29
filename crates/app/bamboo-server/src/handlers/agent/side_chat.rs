@@ -934,9 +934,11 @@ fn model_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
+    use bamboo_infrastructure::test_support::within_secs;
     use std::sync::Arc;
 
-    use actix_web::{http::StatusCode, test, App};
+    use actix_web::{http::StatusCode, test};
     use bamboo_agent_core::ToolSchema;
     use bamboo_llm::{
         provider::ProviderModelInfo, LLMError, LLMProvider, LLMStream, ProviderRegistry,
@@ -1022,14 +1024,11 @@ mod tests {
     }
 
     async fn next_call(calls: &mut mpsc::UnboundedReceiver<Call>) -> Call {
-        tokio::time::timeout(Duration::from_secs(10), calls.recv())
-            .await
-            .unwrap()
-            .unwrap()
+        within_secs(10, calls.recv()).await.unwrap()
     }
 
     async fn wait_for_status(state: &AppState, source_id: &str, status: TurnStatus) -> SideChat {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within_secs(10, async {
             loop {
                 if let Some(chat) = read_record(state, source_id)
                     .await
@@ -1044,7 +1043,6 @@ mod tests {
             }
         })
         .await
-        .unwrap()
     }
 
     #[actix_web::test]
@@ -1128,21 +1126,16 @@ mod tests {
             state.save_and_cache_session(source).await;
         }
         let [first, second, after] = &sources;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let turn_request = |source: &Session, id: Uuid| {
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/sessions/{}/side-chat/turns", source.id))
-                .set_json(json!({
+            crate::test_http::post_json(
+                &format!("/api/v1/sessions/{}/side-chat/turns", source.id),
+                json!({
                     "id": id,
                     "source_generation": source_generation(source),
                     "message": "What is the status?"
-                }))
-                .to_request()
+                }),
+            )
         };
         let first_run = Uuid::new_v4();
         assert_eq!(
@@ -1196,17 +1189,15 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
-        let stopped = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!(
+        let stopped = app
+            .post_json(
+                &format!(
                     "/api/v1/sessions/{}/side-chat/runs/{second_run}/stop",
                     second.id
-                ))
-                .set_json(json!({"chat_id": second_body["side_chat"]["id"]}))
-                .to_request(),
-        )
-        .await;
+                ),
+                json!({"chat_id": second_body["side_chat"]["id"]}),
+            )
+            .await;
         assert_eq!(stopped.status(), StatusCode::ACCEPTED);
         wait_for_status(&state, &second.id, TurnStatus::Stopped).await;
         assert!(first_call.reply.is_closed() && second_call.reply.is_closed());
@@ -1224,7 +1215,7 @@ mod tests {
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within_secs(10, async {
             while !matches!(
                 preparation.observe_committed().await.unwrap(),
                 crate::app_state::planned_update::HostUpdateReadiness::Ready
@@ -1232,13 +1223,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         state.shutdown().await;
 
-        let reopened = bamboo_storage::SessionStoreV2::new(home.path().to_owned())
-            .await
-            .unwrap();
+        let reopened = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
         for (source, run, expected_status, expected_answer) in [
             (first, first_run, TurnStatus::Completed, answer),
             (second, second_run, TurnStatus::Stopped, ""),
@@ -1301,12 +1289,7 @@ mod tests {
         crate::handlers::agent::events::mark_pending_turn(&mut source);
         state.save_and_cache_session(&mut source).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let endpoint = format!("/api/v1/sessions/{}/side-chat", source.id);
         for (path, payload, status) in [
             ("turns".into(), "{}".to_owned(), StatusCode::BAD_REQUEST),
@@ -1339,36 +1322,22 @@ mod tests {
             let body: Value = test::read_body_json(rejected).await;
             assert_eq!(body["error"]["type"], "api_error");
         }
-        let absent: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri(&endpoint).to_request(),
-        )
-        .await;
+        let absent: Value = app.get_json(&endpoint).await;
         assert!(absent["side_chat"].is_null());
         let generation = absent["source_generation"].as_str().unwrap();
-        let missing_source = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions/missing-side-source/side-chat/turns")
-                .set_json(json!({"id": Uuid::new_v4(), "source_generation": generation, "message": "Unowned"}))
-                .to_request(),
-        ).await;
+        let missing_source = app.post_json("/api/v1/sessions/missing-side-source/side-chat/turns", json!({"id": Uuid::new_v4(), "source_generation": generation, "message": "Unowned"})).await;
         assert_eq!(missing_source.status(), StatusCode::NOT_FOUND);
         let missing_body: Value = test::read_body_json(missing_source).await;
         assert_eq!(missing_body["error"]["message"], "Main chat not found");
         assert_eq!(missing_body["error"]["type"], "api_error");
         assert!(!home.path().join("side-chat-locks").exists());
 
-        let execute = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(
-                    serde_json::json!({"action":"resume","session_id":source.id,"execution":{}}),
-                )
-                .to_request(),
-        )
-        .await;
+        let execute = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":source.id,"execution":{}}),
+            )
+            .await;
         assert_eq!(execute.status(), StatusCode::ACCEPTED);
         let main = next_call(&mut calls).await;
         let main_progress = "I'm comparing Cargo.lock and Cargo.toml.";
@@ -1402,14 +1371,7 @@ mod tests {
             "message": "Why would the lockfile fail?",
             "quote": { "message_id": quote_source, "text": "lockfile failure" },
         });
-        let send = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{endpoint}/turns"))
-                .set_json(&question)
-                .to_request(),
-        )
-        .await;
+        let send = app.post_json(&format!("{endpoint}/turns"), &question).await;
         assert_eq!(send.status(), StatusCode::ACCEPTED);
         let started: Value = test::read_body_json(send).await;
         let chat_id = started["side_chat"]["id"].as_str().unwrap();
@@ -1433,24 +1395,19 @@ mod tests {
 
         let replay: Value = test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri(&format!("{endpoint}/turns"))
-                .set_json(&question)
-                .to_request(),
+            crate::test_http::post_json(&format!("{endpoint}/turns"), &question),
         )
         .await;
         assert_eq!(replay["side_chat"]["id"], chat_id);
         assert_eq!(replay["side_chat"]["turns"].as_array().unwrap().len(), 1);
         assert!(calls.try_recv().is_err());
 
-        let cancelled = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{endpoint}/runs/{turn_id}/stop"))
-                .set_json(json!({ "chat_id": chat_id }))
-                .to_request(),
-        )
-        .await;
+        let cancelled = app
+            .post_json(
+                &format!("{endpoint}/runs/{turn_id}/stop"),
+                json!({ "chat_id": chat_id }),
+            )
+            .await;
         assert_eq!(cancelled.status(), StatusCode::ACCEPTED);
         let stopped = wait_for_status(&state, &source.id, TurnStatus::Stopped).await;
         assert_eq!(stopped.turns[0].id, turn_id);
@@ -1458,10 +1415,7 @@ mod tests {
         assert!(!main.reply.is_closed());
 
         let retry_id = Uuid::new_v4();
-        let retry = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("{endpoint}/turns"))
-            .set_json(json!({ "id": retry_id, "source_generation": generation, "expected_chat_id": chat_id, "previous_turn_id": turn_id }))
-            .to_request()).await;
+        let retry = app.post_json(&format!("{endpoint}/turns"), json!({ "id": retry_id, "source_generation": generation, "expected_chat_id": chat_id, "previous_turn_id": turn_id })).await;
         assert_eq!(retry.status(), StatusCode::ACCEPTED);
         let second = next_call(&mut calls).await;
         second
@@ -1486,14 +1440,9 @@ mod tests {
         main.reply.send(LLMChunk::Done).unwrap();
         drop(main.reply);
         let main_answer = format!("{main_progress}{main_completion}");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within_secs(10, async {
             loop {
-                let saved = state
-                    .storage
-                    .load_session(&source.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let saved = state.storage.expect_session(&source.id).await;
                 assert!(!saved
                     .messages
                     .iter()
@@ -1508,33 +1457,26 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
-        .await
-        .unwrap();
-
-        let restored: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri(&endpoint).to_request(),
-        )
         .await;
+
+        let restored: Value = app.get_json(&endpoint).await;
         assert_eq!(
             restored["side_chat"]["turns"][0]["answer"],
             "Cargo.lock disagrees with Cargo.toml."
         );
         let follow_up_id = Uuid::new_v4();
-        let follow_up = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{endpoint}/turns"))
-                .set_json(json!({
+        let follow_up = app
+            .post_json(
+                &format!("{endpoint}/turns"),
+                json!({
                     "id": follow_up_id,
                     "source_generation": generation,
                     "expected_chat_id": chat_id,
                     "previous_turn_id": retry_id,
                     "message": "What is the main chat doing now?",
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(follow_up.status(), StatusCode::ACCEPTED);
         let continued: Value = test::read_body_json(follow_up).await;
         assert_eq!(continued["side_chat"]["id"], chat_id);
@@ -1573,8 +1515,7 @@ mod tests {
         )
         .await;
         assert_eq!(deletion.status(), StatusCode::OK);
-        let deleted =
-            test::call_service(&app, test::TestRequest::get().uri(&endpoint).to_request()).await;
+        let deleted = app.get(&endpoint).await;
         assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
 
         // Ordinary inactive roots are accepted by the legacy clear route.
@@ -1583,26 +1524,15 @@ mod tests {
         clearable.add_message(Message::user("Context to clear."));
         state.storage.save_session(&clearable).await.unwrap();
         let clearable_endpoint = format!("/api/v1/sessions/{}/side-chat", clearable.id);
-        let previous: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&clearable_endpoint)
-                .to_request(),
-        )
-        .await;
+        let previous: Value = app.get_json(&clearable_endpoint).await;
         let first_question = json!({
             "id": Uuid::new_v4(),
             "source_generation": previous["source_generation"],
             "message": "Explain the context.",
         });
-        let send = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{clearable_endpoint}/turns"))
-                .set_json(&first_question)
-                .to_request(),
-        )
-        .await;
+        let send = app
+            .post_json(&format!("{clearable_endpoint}/turns"), &first_question)
+            .await;
         assert_eq!(send.status(), StatusCode::ACCEPTED);
         let active = next_call(&mut calls).await;
         let attachments = home
@@ -1620,13 +1550,7 @@ mod tests {
         )
         .await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let retained: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&clearable_endpoint)
-                .to_request(),
-        )
-        .await;
+        let retained: Value = app.get_json(&clearable_endpoint).await;
         assert_eq!(retained["source_generation"], previous["source_generation"]);
         assert_eq!(retained["side_chat"]["turns"][0]["status"], "running");
         assert!(!active.reply.is_closed());
@@ -1641,26 +1565,13 @@ mod tests {
         )
         .await;
         assert_eq!(clear.status(), StatusCode::OK);
-        let absent: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&clearable_endpoint)
-                .to_request(),
-        )
-        .await;
+        let absent: Value = app.get_json(&clearable_endpoint).await;
         assert!(absent["side_chat"].is_null());
-        tokio::time::timeout(Duration::from_secs(10), active.reply.closed())
-            .await
-            .unwrap();
+        within_secs(10, active.reply.closed()).await;
         assert_ne!(absent["source_generation"], previous["source_generation"]);
-        let replay = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{clearable_endpoint}/turns"))
-                .set_json(&first_question)
-                .to_request(),
-        )
-        .await;
+        let replay = app
+            .post_json(&format!("{clearable_endpoint}/turns"), &first_question)
+            .await;
         assert_eq!(replay.status(), StatusCode::CONFLICT);
         let replay_body: Value = test::read_body_json(replay).await;
         assert_eq!(

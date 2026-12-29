@@ -14,8 +14,8 @@ use tokio::sync::RwLock;
 
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{
-    FunctionSchema, Tool, ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome,
-    ToolResult, ToolSchema,
+    Tool, ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome, ToolResult,
+    ToolSchema,
 };
 use bamboo_agent_core::Session;
 use bamboo_llm::Config;
@@ -60,7 +60,7 @@ fn public_load_skill_receipt(result: &ToolResult) -> serde_json::Value {
 #[tokio::test]
 async fn real_runner_auto_load_skill_survives_final_save_and_restart() {
     use bamboo_agent_core::storage::AttachmentReader;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_engine::{Agent, ExecuteRequestBuilder};
     use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
     use futures::stream;
@@ -120,10 +120,9 @@ RUNNER_RUNTIME_INSTRUCTIONS"#,
         "RUNNER_PRIVATE_RESOURCE_SENTINEL",
     )
     .expect("private workflow resource");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("manager");
     let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
     let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -137,14 +136,11 @@ RUNNER_RUNTIME_INSTRUCTIONS"#,
             .expect("register load_skill")
             .build(),
     );
-    let call = ToolCall {
-        id: "call-load-runner-review".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "load_skill".to_string(),
-            arguments: serde_json::json!({"skill_id":"runner-review"}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "call-load-runner-review",
+        "load_skill",
+        serde_json::json!({"skill_id":"runner-review"}).to_string(),
+    );
     let provider = Arc::new(RecordingProvider {
         queue: AsyncMutex::new(vec![
             vec![Ok(LLMChunk::ToolCalls(vec![call])), Ok(LLMChunk::Done)],
@@ -316,7 +312,7 @@ RUNNER_RUNTIME_INSTRUCTIONS"#,
 #[tokio::test]
 async fn explicit_fail_closed_dynamic_context_stop_matrix_keeps_main_runner_alive() {
     use bamboo_agent_core::storage::AttachmentReader;
-    use bamboo_agent_core::tools::FunctionCall;
+
     use bamboo_engine::{Agent, ExecuteRequestBuilder};
     use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
     use futures::stream;
@@ -366,10 +362,9 @@ async fn explicit_fail_closed_dynamic_context_stop_matrix_keeps_main_runner_aliv
         .expect("skill");
     }
     std::fs::write(directory.path().join("README.md"), "workspace").expect("readme");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("manager");
     let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
     let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -395,13 +390,12 @@ async fn explicit_fail_closed_dynamic_context_stop_matrix_keeps_main_runner_aliv
             .expect("load tool")
             .build(),
     );
-    let activation_call = |id: &str, skill_id: &str| ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "load_skill".to_string(),
-            arguments: serde_json::json!({"skill_id": skill_id}).to_string(),
-        },
+    let activation_call = |id: &str, skill_id: &str| {
+        ToolCall::function(
+            id.to_string(),
+            "load_skill",
+            serde_json::json!({"skill_id": skill_id}).to_string(),
+        )
     };
     let answer = || {
         vec![
@@ -532,11 +526,9 @@ metadata:
 Use the dynamic context."#,
     )
     .expect("skill file");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: temp_dir.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        temp_dir.path().join("skills"),
+    )));
     manager.initialize().await.expect("manager");
     let session_id = "dynamic-context-session";
     let mut session = Session::new(session_id, "model");
@@ -572,18 +564,10 @@ Use the dynamic context."#,
     .with_test_context_tools(provider.clone());
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
     let context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "dynamic-load",
         event_tx: Some(&event_tx),
-        available_tool_schemas: None,
         bypass_permissions: true,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("dynamic-load")
     };
     for _ in 0..2 {
         let ToolOutcome::Completed(result) = tool
@@ -654,18 +638,8 @@ Use the dynamic context."#,
     .with_fail_closed_context_registry(provider.clone());
     let calls_before = provider.calls.load(Ordering::SeqCst);
     let production_context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(production_session_id),
-        root_session_id: None,
-        tool_call_id: "production-authority-load",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("production-authority-load")
     };
     let ToolOutcome::Completed(production) = production_tool
         .invoke(
@@ -814,11 +788,9 @@ metadata:
 Plan must block this provider before dispatch."#,
     )
     .expect("mutating skill file");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: temp_dir.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        temp_dir.path().join("skills"),
+    )));
     manager.initialize().await.expect("manager");
     let session_id = "dynamic-approval-session";
     let mut session = Session::new(session_id, "model");
@@ -844,18 +816,11 @@ Plan must block this provider before dispatch."#,
         .with_test_context_tools(provider.clone());
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
     let context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "dynamic-approval-load",
         event_tx: Some(&event_tx),
-        available_tool_schemas: None,
         bypass_permissions: true,
         auto_approve_permissions: true,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("dynamic-approval-load")
     };
     let ToolOutcome::Completed(result) = tool
         .invoke(
@@ -884,18 +849,11 @@ Plan must block this provider before dispatch."#,
         .contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY));
 
     let plan_read_context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "dynamic-plan-read-load",
         event_tx: Some(&event_tx),
-        available_tool_schemas: None,
-        bypass_permissions: false,
         auto_approve_permissions: true,
         plan_read_only: true,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("dynamic-plan-read-load")
     };
     let ToolOutcome::Completed(plan_read_result) = tool
         .invoke(
@@ -916,18 +874,11 @@ Plan must block this provider before dispatch."#,
     assert!(event_rx.try_recv().is_err());
 
     let invalid_write_context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "dynamic-invalid-write-load",
         event_tx: Some(&event_tx),
-        available_tool_schemas: None,
-        bypass_permissions: false,
         auto_approve_permissions: true,
         plan_read_only: true,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("dynamic-invalid-write-load")
     };
     let ToolOutcome::Completed(invalid_write_result) = tool
         .invoke(
@@ -1051,13 +1002,12 @@ impl ToolExecutor for DynamicProviderExecutor {
     fn list_tools(&self) -> Vec<ToolSchema> {
         ["Read", "Write"]
             .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: name.to_string(),
-                    description: "dynamic context provider".to_string(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
+            .map(|name| {
+                ToolSchema::function(
+                    name.to_string(),
+                    "dynamic context provider",
+                    serde_json::json!({"type":"object"}),
+                )
             })
             .collect()
     }
@@ -1102,11 +1052,9 @@ Use this demo skill."#,
     )
     .expect("skill file should be written");
 
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: temp_dir.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        temp_dir.path().join("skills"),
+    )));
     skill_manager
         .initialize()
         .await
@@ -1136,18 +1084,8 @@ Use this demo skill."#,
         bamboo_engine::SessionRepository::new(sessions, storage, persistence),
     );
     let ctx = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-1",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-1")
     };
 
     let error = tool
@@ -1166,11 +1104,9 @@ Use this demo skill."#,
 #[tokio::test]
 async fn load_skill_accepts_only_runtime_advertised_skill_ids() {
     let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: temp_dir.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        temp_dir.path().join("skills"),
+    )));
     skill_manager
         .initialize()
         .await
@@ -1197,18 +1133,8 @@ async fn load_skill_accepts_only_runtime_advertised_skill_ids() {
         .expect("publish automatic runtime selection");
     let tool = LoadSkillTool::new(skill_manager, config, repo.clone());
     let context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-runtime-allowlist",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-runtime-allowlist")
     };
 
     tool.invoke(
@@ -1267,10 +1193,9 @@ async fn automatic_shortlist_recovers_from_degradation_and_keeps_the_active_skil
         )
         .unwrap();
     }
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
         skills_dir,
-        ..Default::default()
-    }));
+    )));
     manager.initialize().await.unwrap();
     let id = "automatic-shortlist";
     let activation = manager
@@ -1376,11 +1301,9 @@ async fn runtime_generation_marker_prevents_stale_metadata_from_repinning_live_c
         )
         .expect("skill resource");
     }
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: skills_dir.clone(),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        skills_dir.clone(),
+    )));
     skill_manager
         .initialize()
         .await
@@ -1421,18 +1344,8 @@ async fn runtime_generation_marker_prevents_stale_metadata_from_repinning_live_c
         repo.clone(),
     );
     let context = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "runtime-pinned-load",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("runtime-pinned-load")
     };
 
     std::fs::write(
@@ -1507,11 +1420,9 @@ Use this demo skill."#,
     )
     .expect("skill file should be written");
 
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: temp_dir.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        temp_dir.path().join("skills"),
+    )));
     skill_manager
         .initialize()
         .await
@@ -1542,18 +1453,8 @@ Use this demo skill."#,
         ),
     );
     let ctx = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-2",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-2")
     };
 
     let _ = tool
@@ -1594,11 +1495,9 @@ Use this demo skill."#,
     std::fs::write(refs_dir.join("policy.md"), "line1\nline2\nline3\n")
         .expect("resource file should be written");
 
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: temp_dir.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        temp_dir.path().join("skills"),
+    )));
     skill_manager
         .initialize()
         .await
@@ -1625,32 +1524,12 @@ Use this demo skill."#,
     let read_tool = ReadSkillResourceTool::new(skill_manager, config, session_repo);
 
     let load_ctx = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-load",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-load")
     };
     let read_ctx = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-read",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-read")
     };
 
     let _ = load_tool
@@ -1732,11 +1611,9 @@ async fn session_workspace_skill_catalog_selection_and_runtime_roots_are_isolate
         .expect("exclusive skill");
     }
 
-    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: global_skills,
-        project_dir: None,
-        active_mode: None,
-    }));
+    let skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        global_skills,
+    )));
     skill_manager
         .initialize()
         .await
@@ -1879,10 +1756,7 @@ async fn session_workspace_skill_catalog_selection_and_runtime_roots_are_isolate
     );
     let sessions = bamboo_engine::SessionCache::default();
     for session in [&session_one, &session_two] {
-        sessions.insert(
-            session.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-        );
+        sessions.publish(session.clone());
     }
     let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
     storage.save_session(&session_one).await.expect("save one");
@@ -1908,18 +1782,8 @@ async fn session_workspace_skill_catalog_selection_and_runtime_roots_are_isolate
         ),
     ] {
         let context = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some(session_id),
-            root_session_id: None,
-            tool_call_id: "workspace-skill-call",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("workspace-skill-call")
         };
         let ToolOutcome::Completed(loaded) = load_tool
             .invoke(
@@ -2018,10 +1882,9 @@ async fn runtime_skill_store_keeps_project_home_across_workspace_switches() {
         .expect("write workspace skill");
     }
 
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: global_skills,
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        global_skills,
+    )));
     manager.initialize().await.expect("initialize manager");
     let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
     let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -2085,11 +1948,9 @@ Synthetic instructions.
     )
     .unwrap();
     std::fs::write(directory.path().join("input.txt"), "fixture input").unwrap();
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.unwrap();
     let session_id = "restricted-dynamic-running";
     let mut session = Session::new(session_id, "synthetic-only");
@@ -2133,7 +1994,7 @@ Synthetic instructions.
         if error.contains("Running") && error.contains("stop unconfirmed")),
         "{result:?}"
     );
-    let saved = storage.load_session(session_id).await.unwrap().unwrap();
+    let saved = storage.expect_session(session_id).await;
     for key in [
         bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
         bamboo_skills::ACTIVE_WORKFLOW_SNAPSHOT_METADATA_KEY,
@@ -2147,7 +2008,7 @@ Synthetic instructions.
 #[tokio::test]
 async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() {
     use bamboo_agent_core::storage::AttachmentReader;
-    use bamboo_agent_core::tools::FunctionCall;
+
     use bamboo_agent_core::Message;
     use bamboo_domain::CapabilityLoadingMode;
     use bamboo_engine::{Agent, ExecuteRequestBuilder};
@@ -2224,14 +2085,11 @@ async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() 
                 _ => panic!("unexpected provider round {round}"),
             };
             Ok(Box::pin(stream::iter([
-                Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                    id: request.0.into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: request.1.into(),
-                        arguments: request.2.to_string(),
-                    },
-                }])),
+                Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                    request.0,
+                    request.1,
+                    request.2.to_string(),
+                )])),
                 Ok(LLMChunk::Done),
             ])))
         }
@@ -2259,10 +2117,9 @@ async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() 
         )
         .unwrap();
     }
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
         skills_dir,
-        ..Default::default()
-    }));
+    )));
     manager.initialize().await.unwrap();
     let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
     let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));

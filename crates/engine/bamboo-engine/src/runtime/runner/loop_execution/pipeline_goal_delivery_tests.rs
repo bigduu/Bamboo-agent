@@ -41,8 +41,8 @@ async fn gold_terminal_checks_current_forge_proof_after_guardian_budget_exhausti
         .unwrap();
 
         let complete = expected == GoalRuntimeStatus::Complete;
-        assert_eq!(outcome.should_break, complete);
-        assert_eq!(outcome.sent_complete, complete);
+        assert_eq!(outcome.should_break(), complete);
+        assert_eq!(outcome.sent_complete(), complete);
         assert!(runtime.waiting_for_children.is_none());
         let goal = read_goal_state(session).unwrap();
         assert_eq!(goal.objective, objective);
@@ -112,17 +112,16 @@ async fn gold_terminal_checks_current_forge_proof_after_guardian_budget_exhausti
     let mut session = Session::new("reviewed-goal", "model");
     session.set_workspace_path_meta(root.path().to_string_lossy().into_owned());
     let now = Utc::now();
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "Delivery".into(),
-        items: vec![TaskItem {
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "Delivery".into(),
+        vec![TaskItem {
             id: "ship".into(),
             description: "Deliver PR #12".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     let mut guardian = ensure_guardian_state(&session);
     guardian.record_spawn("reviewer");
     guardian.record_verdict(

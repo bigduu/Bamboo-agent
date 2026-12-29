@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use bamboo_subagent::{AgentRef, AskBody, AskMode, InboxKind, InboxMessage, MsgId, ReplyBody};
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -168,18 +167,16 @@ pub async fn ask_over(
     mode: AskMode,
     timeout: Duration,
 ) -> BrokerResult<String> {
-    let msg = InboxMessage {
-        id: MsgId::new(),
-        from: me.clone(),
-        kind: InboxKind::Ask,
-        body: serde_json::to_value(AskBody {
+    let msg = InboxMessage::new(
+        MsgId::new(),
+        me.clone(),
+        InboxKind::Ask,
+        serde_json::to_value(AskBody {
             question: question.to_string(),
             mode,
         })
         .expect("AskBody serializes"),
-        created_at: Utc::now(),
-        correlation_id: None,
-    };
+    );
     let qid = msg.id.clone();
     // One deadline covers the delivery receipt, unrelated traffic, the reply,
     // and its durable ACK. Repeated unrelated messages cannot renew the ask.
@@ -234,14 +231,7 @@ pub async fn request_over(
     body: serde_json::Value,
     timeout: Duration,
 ) -> BrokerResult<serde_json::Value> {
-    let msg = InboxMessage {
-        id: MsgId::new(),
-        from: me.clone(),
-        kind,
-        body,
-        created_at: Utc::now(),
-        correlation_id: None,
-    };
+    let msg = InboxMessage::new(MsgId::new(), me.clone(), kind, body);
     let qid = msg.id.clone();
     let expected_reply = if kind == InboxKind::McpRequest {
         InboxKind::McpReply
@@ -289,28 +279,25 @@ mod tests {
     use crate::serve::serve_executor;
     use crate::server::BrokerServer;
     use crate::{BrokerLimits, PeerPolicy};
+    use chrono::Utc;
     use std::sync::Arc;
     use tokio::net::TcpListener;
 
     fn agent(session_id: &str) -> AgentRef {
-        AgentRef {
-            session_id: session_id.into(),
-            role: None,
-        }
+        AgentRef::session(session_id)
     }
 
     fn answer(from: &str, request: &InboxMessage, value: &str) -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: agent(from),
-            kind: InboxKind::Reply,
-            body: serde_json::to_value(ReplyBody {
+        InboxMessage::new(
+            MsgId::new(),
+            agent(from),
+            InboxKind::Reply,
+            serde_json::to_value(ReplyBody {
                 answer: value.into(),
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: Some(request.id.clone()),
-        }
+        )
+        .with_correlation_id(request.id.clone())
     }
 
     async fn start_test_broker() -> (String, tempfile::TempDir) {
@@ -516,14 +503,12 @@ mod tests {
             .await
             .unwrap();
         worker.subscribe().await.unwrap();
-        let unrelated = InboxMessage {
-            id: MsgId::new(),
-            from: agent("worker"),
-            kind: InboxKind::Task,
-            body: serde_json::json!({"keep":"for another consumer"}),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        let unrelated = InboxMessage::new(
+            MsgId::new(),
+            agent("worker"),
+            InboxKind::Task,
+            serde_json::json!({"keep":"for another consumer"}),
+        );
         let unrelated_id = unrelated.id.clone();
         let (stale_sent, stale_ready) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
@@ -613,10 +598,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &ep,
-                AgentRef {
-                    session_id: "w".into(),
-                    role: None,
-                },
+                AgentRef::session("w"),
                 "t",
                 Arc::new(bamboo_subagent::EchoExecutor),
             )
@@ -625,10 +607,7 @@ mod tests {
 
         let answer = ask_agent(
             &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
+            AgentRef::session("orch"),
             "t",
             "w",
             "ping pong",
@@ -641,16 +620,9 @@ mod tests {
 
         // A successful answer is durably ACKed before ask_agent returns.
         // Replacing its subscription must not replay the consumed Reply.
-        let mut replacement = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            "t",
-        )
-        .await
-        .unwrap();
+        let mut replacement = BrokerClient::connect(&endpoint, AgentRef::session("orch"), "t")
+            .await
+            .unwrap();
         replacement.subscribe().await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(150), replacement.next_message())
@@ -670,32 +642,25 @@ mod tests {
             let _ = server.serve(listener).await;
         });
         let endpoint = format!("ws://{addr}");
-        let me = AgentRef {
-            session_id: "orch".into(),
-            role: None,
-        };
+        let me = AgentRef::session("orch");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), "t")
             .await
             .unwrap();
         client.subscribe().await.unwrap();
         let sender_endpoint = endpoint.clone();
         let spam = tokio::spawn(async move {
-            let from = AgentRef {
-                session_id: "noise".into(),
-                role: None,
-            };
+            let from = AgentRef::session("noise");
             let mut sender = BrokerClient::connect(&sender_endpoint, from.clone(), "t")
                 .await
                 .unwrap();
             for _ in 0..60 {
-                let message = InboxMessage {
-                    id: MsgId::new(),
-                    from: from.clone(),
-                    kind: InboxKind::Reply,
-                    body: serde_json::json!({ "answer": "unrelated" }),
-                    created_at: Utc::now(),
-                    correlation_id: Some(MsgId::new()),
-                };
+                let message = InboxMessage::new(
+                    MsgId::new(),
+                    from.clone(),
+                    InboxKind::Reply,
+                    serde_json::json!({ "answer": "unrelated" }),
+                )
+                .with_correlation_id(MsgId::new());
                 sender.deliver("orch", message).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -764,10 +729,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &ep,
-                AgentRef {
-                    session_id: "w".into(),
-                    role: None,
-                },
+                AgentRef::session("w"),
                 "t",
                 Arc::new(ProbeOrPark(flag)),
             )
@@ -780,10 +742,7 @@ mod tests {
         // race the cancel — the poll loop below can't rescue a dropped cancel).
         let ready = ask_agent(
             &endpoint,
-            AgentRef {
-                session_id: "probe".into(),
-                role: None,
-            },
+            AgentRef::session("probe"),
             "t",
             "w",
             "ping",
@@ -796,10 +755,7 @@ mod tests {
         // Now the park ask against the (confirmed-subscribed) worker times out...
         let result = ask_agent(
             &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
+            AgentRef::session("orch"),
             "t",
             "w",
             "park on slow work",

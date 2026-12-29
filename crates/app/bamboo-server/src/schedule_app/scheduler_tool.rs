@@ -64,8 +64,8 @@ impl ScheduleTasksTool {
         run_config: ScheduleRunConfig,
     ) -> Result<ScheduleRunConfig, ToolError> {
         if run_config.workflow_target.is_some() {
-            return Err(ToolError::InvalidArguments(
-                "Workflow schedule targets require explicit human HTTP configuration".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "Workflow schedule targets require explicit human HTTP configuration",
             ));
         }
         super::run_config::validate_run_config(
@@ -75,7 +75,7 @@ impl ScheduleTasksTool {
             &self.config,
         )
         .await
-        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+        .map_err(ToolError::invalid_arguments)
     }
 
     fn caller_project_id(caller: &Session) -> Result<Option<bamboo_domain::ProjectId>, ToolError> {
@@ -293,13 +293,13 @@ impl Tool for ScheduleTasksTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let caller_session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("scheduler requires a session_id in tool context".to_string())
+            ToolError::execution("scheduler requires a session_id in tool context")
         })?;
 
         let caller = self.load_caller_session(caller_session_id).await?;
         if caller.kind != SessionKind::Root {
-            return Err(ToolError::Execution(
-                "scheduler is not allowed inside child sessions".to_string(),
+            return Err(ToolError::execution(
+                "scheduler is not allowed inside child sessions",
             ));
         }
 
@@ -319,12 +319,10 @@ impl Tool for ScheduleTasksTool {
                     })
                     .map(ScheduleView::from)
                     .collect::<Vec<_>>();
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({ "schedules": items }).to_string(),
-                    display_preference: Some("Collapsible".to_string()),
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(
+                    ToolResult::text(true, json!({ "schedules": items }).to_string())
+                        .with_display_preference("Collapsible"),
+                ))
             }
             ScheduleTasksArgs::Create {
                 name,
@@ -339,8 +337,8 @@ impl Tool for ScheduleTasksTool {
             } => {
                 let name = name.trim().to_string();
                 if name.is_empty() {
-                    return Err(ToolError::InvalidArguments(
-                        "name must be a non-empty string".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "name must be a non-empty string",
                     ));
                 }
                 if matches!(
@@ -350,8 +348,8 @@ impl Tool for ScheduleTasksTool {
                         ..
                     }
                 ) {
-                    return Err(ToolError::InvalidArguments(
-                        "trigger.every_seconds must be > 0".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "trigger.every_seconds must be > 0",
                     ));
                 }
                 let run_config = Self::apply_caller_project_identity(
@@ -377,16 +375,11 @@ impl Tool for ScheduleTasksTool {
                     )
                     .await
                     .map_err(|e| ToolError::Execution(format!("Failed to create schedule: {e}")))?;
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({
+                Ok(ToolOutcome::Completed(ToolResult::text(true, json!({
                         "schedule": ScheduleView::from(created),
                         "note": "With auto_execute false, each trigger saves the task for manual execution."
                     })
-                    .to_string(),
-                    display_preference: Some("Collapsible".to_string()),
-                    images: Vec::new(),
-                }))
+                    .to_string()).with_display_preference("Collapsible")))
             }
             ScheduleTasksArgs::Patch {
                 schedule_id,
@@ -401,8 +394,8 @@ impl Tool for ScheduleTasksTool {
                 run_config,
             } => {
                 if schedule_id.trim().is_empty() {
-                    return Err(ToolError::InvalidArguments(
-                        "schedule_id must be a non-empty string".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "schedule_id must be a non-empty string",
                     ));
                 }
                 if matches!(
@@ -412,8 +405,8 @@ impl Tool for ScheduleTasksTool {
                         ..
                     })
                 ) {
-                    return Err(ToolError::InvalidArguments(
-                        "trigger.every_seconds must be > 0".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "trigger.every_seconds must be > 0",
                     ));
                 }
 
@@ -434,9 +427,8 @@ impl Tool for ScheduleTasksTool {
                     })?;
                 Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &existing)?;
                 if existing.run_config.workflow_target.is_some() {
-                    return Err(ToolError::InvalidArguments(
-                        "Workflow schedules can only be updated through human HTTP configuration"
-                            .to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "Workflow schedules can only be updated through human HTTP configuration",
                     ));
                 }
 
@@ -467,17 +459,18 @@ impl Tool for ScheduleTasksTool {
                     )));
                 };
 
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({ "schedule": ScheduleView::from(schedule) }).to_string(),
-                    display_preference: Some("Collapsible".to_string()),
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(
+                    ToolResult::text(
+                        true,
+                        json!({ "schedule": ScheduleView::from(schedule) }).to_string(),
+                    )
+                    .with_display_preference("Collapsible"),
+                ))
             }
             ScheduleTasksArgs::Delete { schedule_id } => {
                 if schedule_id.trim().is_empty() {
-                    return Err(ToolError::InvalidArguments(
-                        "schedule_id must be a non-empty string".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "schedule_id must be a non-empty string",
                     ));
                 }
                 let schedule_id = schedule_id.trim();
@@ -500,17 +493,18 @@ impl Tool for ScheduleTasksTool {
                         schedule_id
                     )));
                 }
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({ "success": true, "schedule_id": schedule_id }).to_string(),
-                    display_preference: Some("Default".to_string()),
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(
+                    ToolResult::text(
+                        true,
+                        json!({ "success": true, "schedule_id": schedule_id }).to_string(),
+                    )
+                    .with_display_preference("Default"),
+                ))
             }
             ScheduleTasksArgs::RunNow { schedule_id } => {
                 if schedule_id.trim().is_empty() {
-                    return Err(ToolError::InvalidArguments(
-                        "schedule_id must be a non-empty string".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "schedule_id must be a non-empty string",
                     ));
                 }
                 let schedule_id = schedule_id.trim();
@@ -535,23 +529,24 @@ impl Tool for ScheduleTasksTool {
                     )));
                 };
 
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({
-                        "success": true,
-                        "schedule_id": submitted.schedule_id,
-                        "run_id": submitted.run_id,
-                        "enqueued_at": submitted.enqueued_at
-                    })
-                    .to_string(),
-                    display_preference: Some("Default".to_string()),
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(
+                    ToolResult::text(
+                        true,
+                        json!({
+                            "success": true,
+                            "schedule_id": submitted.schedule_id,
+                            "run_id": submitted.run_id,
+                            "enqueued_at": submitted.enqueued_at
+                        })
+                        .to_string(),
+                    )
+                    .with_display_preference("Default"),
+                ))
             }
             ScheduleTasksArgs::ListSessions { schedule_id } => {
                 if schedule_id.trim().is_empty() {
-                    return Err(ToolError::InvalidArguments(
-                        "schedule_id must be a non-empty string".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "schedule_id must be a non-empty string",
                     ));
                 }
                 let schedule_id = schedule_id.trim().to_string();
@@ -578,12 +573,13 @@ impl Tool for ScheduleTasksTool {
                     .map(|e| crate::handlers::agent::sessions::SessionSummary::from_entry(e, false))
                     .collect::<Vec<_>>();
 
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({ "schedule_id": schedule_id, "sessions": sessions }).to_string(),
-                    display_preference: Some("Collapsible".to_string()),
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(
+                    ToolResult::text(
+                        true,
+                        json!({ "schedule_id": schedule_id, "sessions": sessions }).to_string(),
+                    )
+                    .with_display_preference("Collapsible"),
+                ))
             }
         }
     }
@@ -619,9 +615,7 @@ mod tests {
     }
 
     use super::*;
-    use bamboo_agent_core::tools::{
-        FunctionCall, ToolCall, ToolExecutionContext, ToolExecutionSessionFlags,
-    };
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutionSessionFlags};
     use bamboo_domain::{PermissionAuditSnapshot, PermissionMode, SessionPermissionMode};
     use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
     use futures::stream;
@@ -660,18 +654,8 @@ mod tests {
 
     fn context(session_id: &str) -> ToolCtx {
         ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some(session_id),
-            root_session_id: None,
-            tool_call_id: "scheduler-test",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("scheduler-test")
         }
         .to_tool_ctx()
     }
@@ -689,14 +673,11 @@ mod tests {
         let scheduled_output = workspace.join("scheduled-auto.txt");
         let interactive_output = workspace.join("interactive-must-not-run.txt");
         let scheduled_command = format!("printf scheduled-auto > {}", scheduled_output.display());
-        let scheduled_call = ToolCall {
-            id: "scheduled-forced-ask".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "exec_command".to_string(),
-                arguments: serde_json::json!({"cmd": scheduled_command}).to_string(),
-            },
-        };
+        let scheduled_call = ToolCall::function(
+            "scheduled-forced-ask",
+            "exec_command",
+            serde_json::json!({"cmd": scheduled_command}).to_string(),
+        );
         let first_call_started = Arc::new(Notify::new());
         let release_first_call = Arc::new(Notify::new());
         let provider = Arc::new(ScriptedScheduleProvider {
@@ -786,32 +767,20 @@ mod tests {
             workspace.to_string_lossy().to_string(),
         );
         let interactive_command = format!("printf interactive > {}", interactive_output.display());
-        let interactive_call = ToolCall {
-            id: "interactive-forced-ask".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "exec_command".to_string(),
-                arguments: serde_json::json!({"cmd": interactive_command}).to_string(),
-            },
-        };
+        let interactive_call = ToolCall::function(
+            "interactive-forced-ask",
+            "exec_command",
+            serde_json::json!({"cmd": interactive_command}).to_string(),
+        );
         let (interactive_event_tx, mut interactive_event_rx) = tokio::sync::mpsc::channel(8);
         let interactive_result = state
             .tools_for(crate::tools::ToolSurface::Root)
             .execute_with_context(
                 &interactive_call,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some(&interactive.id),
-                    root_session_id: None,
-                    tool_call_id: &interactive_call.id,
                     event_tx: Some(&interactive_event_tx),
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&interactive_call.id)
                 },
             )
             .await
@@ -901,9 +870,7 @@ mod tests {
     async fn run_now_tool_rejects_unavailable_project_before_run_creation() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let mut caller = Session::new("scheduler-caller", "model");
         caller.kind = SessionKind::Root;
         state.storage.save_session(&caller).await.unwrap();
@@ -986,9 +953,7 @@ mod tests {
     async fn create_inherits_caller_project_and_fired_session_keeps_membership() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let project_path = tempfile::tempdir().expect("Project path");
         let project = state
             .project_store
@@ -1193,9 +1158,7 @@ mod tests {
     async fn fired_unassigned_explicit_workspace_is_published_before_clean_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let explicit_workspace = tempfile::tempdir().expect("explicit Schedule Workspace");
         let canonical = explicit_workspace
             .path()
@@ -1318,9 +1281,7 @@ mod tests {
     async fn fired_assigned_explicit_project_workspace_is_registered_before_clean_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let project_path = tempfile::tempdir().expect("explicit Project Workspace");
         let canonical = project_path
             .path()
@@ -1452,9 +1413,7 @@ mod tests {
     async fn create_rejects_project_override_and_invalid_caller_without_mutation() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let caller_project = state.project_store.create("Caller", None).unwrap();
         let other_project = state.project_store.create("Other", None).unwrap();
         let mut caller = Session::new("project-scheduler-caller", "model");
@@ -1514,9 +1473,7 @@ mod tests {
     async fn same_scope_patch_without_project_id_preserves_membership() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let project_path = tempfile::tempdir().expect("Project path");
         let project = state
             .project_store
@@ -1582,9 +1539,7 @@ mod tests {
     async fn foreign_project_schedules_are_hidden_and_rejected_without_mutation() {
         let dir = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(dir.path().to_path_buf());
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("AppState");
+        let state = crate::AppState::for_test(dir.path()).await;
         let caller_project = state.project_store.create("Caller", None).unwrap();
         let foreign_project = state.project_store.create("Foreign", None).unwrap();
         let mut caller = Session::new("schedule-scope-caller", "model");
@@ -1666,9 +1621,7 @@ mod tests {
     #[tokio::test]
     async fn llm_scheduler_refuses_create_patch_and_run_of_workflow_targets() {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let state = crate::AppState::for_test(dir.path()).await;
         let mut caller = Session::new("human-only-workflow-target-caller", "model");
         caller.kind = SessionKind::Root;
         state.storage.save_session(&caller).await.unwrap();

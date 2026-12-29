@@ -66,13 +66,7 @@ impl Fixture {
             .unwrap();
     }
     fn create(&self, title: &str, linked: bool) -> String {
-        let mut ops = vec![Operation::Create {
-            temp_id: "w".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract(title),
-            depends_on: BTreeSet::new(),
-        }];
+        let mut ops = vec![Operation::create_work("w".into(), contract(title))];
         if linked {
             ops.push(Operation::AssociateProject {
                 ticket_id: "w".into(),
@@ -87,17 +81,14 @@ impl Fixture {
             project_id: project(),
             project_revision: 1,
             resource_revision: 1,
-            workspace_binding: WorkspaceBinding {
-                path: self
-                    .workspace
+            workspace_binding: WorkspaceBinding::path_only(
+                self.workspace
                     .path()
                     .canonicalize()
                     .unwrap()
                     .to_string_lossy()
-                    .into(),
-                label: None,
-                git_common_dir: None,
-            },
+                    .into_owned(),
+            ),
             contract_revision: s.tickets[work].contract_revision,
             contract: s.tickets[work].contract.clone(),
             sources: BTreeMap::from([("requirements".into(), "revision-1".into())]),

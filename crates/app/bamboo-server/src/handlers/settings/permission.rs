@@ -109,9 +109,9 @@ pub async fn update_permission_ask_rules(
         Ok::<_, AppError>(snapshot)
     });
 
-    let snapshot = mutation.await.map_err(|error| {
-        AppError::InternalError(anyhow::anyhow!("permission mutation task failed: {error}"))
-    })??;
+    let snapshot = mutation
+        .await
+        .map_err(|error| anyhow::anyhow!("permission mutation task failed: {error}"))??;
     Ok(HttpResponse::Ok().json(AskRulesResponse::from_snapshot(&snapshot)))
 }
 
@@ -348,9 +348,7 @@ async fn commit_permission_candidate(
         Ok::<_, AppError>(snapshot)
     })
     .await
-    .map_err(|error| {
-        AppError::InternalError(anyhow::anyhow!("permission mutation task failed: {error}"))
-    })?
+    .map_err(|error| anyhow::anyhow!("permission mutation task failed: {error}"))?
 }
 
 pub async fn create_permission_rule(
@@ -387,9 +385,7 @@ pub async fn update_permission_rule(
     let rule_id = rule_id.into_inner();
     let request = payload.into_inner();
     if request.rule.id != rule_id {
-        return Err(AppError::BadRequest(
-            "rule id in path and body must match".to_string(),
-        ));
+        return Err(AppError::bad_request("rule id in path and body must match"));
     }
     request.rule.validate().map_err(AppError::BadRequest)?;
     let snapshot = app_state.permission_section.snapshot();
@@ -505,11 +501,7 @@ mod tests {
     #[tokio::test]
     async fn conflict_leaves_live_policy_and_disk_unchanged_then_valid_cas_publishes() {
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().to_path_buf())
-                .await
-                .expect("app state should initialize"),
-        );
+        let state = AppState::test_data(temp.path()).await;
 
         let conflict = update_permission_ask_rules(
             state.clone(),
@@ -563,11 +555,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_ask_rule_is_rejected_before_disk_or_live_mutation() {
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().to_path_buf())
-                .await
-                .expect("app state should initialize"),
-        );
+        let state = AppState::test_data(temp.path()).await;
 
         let error = update_permission_ask_rules(
             state.clone(),
@@ -598,11 +586,7 @@ mod tests {
     #[tokio::test]
     async fn policy_response_projects_active_runtime_grants() {
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().to_path_buf())
-                .await
-                .expect("app state should initialize"),
-        );
+        let state = AppState::test_data(temp.path()).await;
         let config = state.permission_checker.permission_config().unwrap();
         config.grant_scoped_session_permission(
             "session-a",
@@ -652,11 +636,7 @@ mod tests {
     #[tokio::test]
     async fn durable_rule_crud_is_cas_guarded_and_published_after_commit() {
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().to_path_buf())
-                .await
-                .expect("app state should initialize"),
-        );
+        let state = AppState::test_data(temp.path()).await;
 
         let created = create_permission_rule(
             state.clone(),
@@ -738,11 +718,7 @@ mod tests {
     #[tokio::test]
     async fn stale_rule_mutations_report_revision_conflict_before_semantic_state() {
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().to_path_buf())
-                .await
-                .expect("app state should initialize"),
-        );
+        let state = AppState::test_data(temp.path()).await;
 
         create_permission_rule(
             state.clone(),
@@ -803,11 +779,7 @@ mod tests {
     #[tokio::test]
     async fn default_session_permission_mode_round_trips_durably_and_live() {
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().to_path_buf())
-                .await
-                .expect("app state should initialize"),
-        );
+        let state = AppState::test_data(temp.path()).await;
 
         // Fresh state reports Default and the live checker mirrors it.
         let response = get_default_session_permission_mode(state.clone())

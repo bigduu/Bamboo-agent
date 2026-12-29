@@ -1,3 +1,4 @@
+use bamboo_infrastructure::test_support::await_within;
 use std::sync::Mutex;
 
 use actix_web::HttpServer;
@@ -171,7 +172,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         ))
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while let Some(frame) = socket.next().await {
             let Message::Text(frame) = frame.unwrap() else {
                 continue;
@@ -183,8 +184,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         }
         panic!("no live text before dispatch");
     })
-    .await
-    .unwrap();
+    .await;
     assert!(records(home.path(), &id).is_empty());
     assert_eq!(
         upstream.calls.lock().unwrap().len(),
@@ -196,7 +196,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
     tokio::time::timeout(WAIT, upstream.child_started.notified())
         .await
         .expect("native Actor dispatched the Child");
-    let (writer, task_id) = tokio::time::timeout(WAIT, async {
+    let (writer, task_id) = await_within(WAIT, async {
         loop {
             let log = store.load(&id).unwrap();
             if let Ok(writer) = store.open_writer(&id, log.position()) {
@@ -213,12 +213,11 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(records(home.path(), &id)[1]["task_id"], task_id);
     upstream.finish_child.notify_one();
 
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         let mut saw_final = false;
         while let Some(frame) = socket.next().await {
             let Message::Text(frame) = frame.unwrap() else {
@@ -235,15 +234,14 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         }
         panic!("no synthesized terminal response while the journal is locked");
     })
-    .await
-    .unwrap();
+    .await;
     let prefix = records(home.path(), &id);
     assert_eq!(prefix.len(), 2);
     assert_eq!(prefix[1]["type"], "delegation_requested");
-    let child = state.storage.load_session(&task_id).await.unwrap().unwrap();
+    let child = state.storage.expect_session(&task_id).await;
     assert_eq!(child.parent_session_id.as_deref(), Some(id.as_str()));
     assert_eq!(child.last_run_status().as_deref(), Some("completed"));
-    let parent = state.storage.load_session(&id).await.unwrap().unwrap();
+    let parent = state.storage.expect_session(&id).await;
     assert!(
         parent.messages.is_empty(),
         "the Actor lineage stub owns no Chat messages"
@@ -320,7 +318,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
         json!({"status":"completed","content":CHILD_RESULT})
     );
     assert_eq!(journal[3]["outcome"]["assistant"]["content"], FINAL);
-    let restored_child = state.storage.load_session(&task_id).await.unwrap().unwrap();
+    let restored_child = state.storage.expect_session(&task_id).await;
     assert_eq!(
         restored_child.child_launch_generation(),
         child.child_launch_generation()
@@ -335,14 +333,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
             .as_ref()
             .map(|state| &state.run_id)
     );
-    assert!(state
-        .storage
-        .load_session(&id)
-        .await
-        .unwrap()
-        .unwrap()
-        .messages
-        .is_empty());
+    assert!(state.storage.expect_session(&id).await.messages.is_empty());
     {
         let calls = upstream.calls.lock().unwrap();
         let turn_calls: Vec<_> = calls
@@ -486,7 +477,7 @@ async fn local_chat_writes_back_one_actor_result_and_reopens_without_dispatching
 
 #[actix_web::test]
 async fn local_chat_settles_recovered_delegation_without_the_saved_model() {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message as ChatMessage;
     use bamboo_domain::{ProviderModelRef, TokenUsage};
     use bamboo_storage::local_chat::{Input, Transcript};
@@ -511,17 +502,8 @@ async fn local_chat_settles_recovered_delegation_without_the_saved_model() {
             },
         )
         .unwrap();
-    let assignment = ChatMessage::assistant(
-        "",
-        Some(vec![ToolCall {
-            id: CALL.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: "{}".into(),
-            },
-        }]),
-    );
+    let assignment =
+        ChatMessage::assistant("", Some(vec![ToolCall::function(CALL, "SubAgent", "{}")]));
     let intent = log
         .request_delegation(&id, message_id, task_id, assignment, TokenUsage::default())
         .unwrap();

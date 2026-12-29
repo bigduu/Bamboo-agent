@@ -241,8 +241,7 @@ pub(crate) async fn run(
     target.validate(&board, ticket, false)?;
     let projects = state.project_store.clone();
     let options = tokio::task::spawn_blocking(move || {
-        let choices = dispatch_worktrees(&projects, &project, None)
-            .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+        let choices = dispatch_worktrees(&projects, &project, None).map_err(Error::unavailable)?;
         let worktrees: Vec<_> = choices
             .worktrees
             .into_iter()
@@ -267,6 +266,6 @@ pub(crate) async fn run(
         }))
     })
     .await
-    .map_err(|e| Error::AuthorityUnavailable(e.to_string()))??;
+    .map_err(Error::unavailable)??;
     Ok(HttpResponse::Ok().json(options))
 }

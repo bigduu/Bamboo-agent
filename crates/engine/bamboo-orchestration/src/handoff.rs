@@ -169,7 +169,7 @@ pub fn project(
     budget_bytes: usize,
 ) -> Result<Value> {
     if !(128..=65_536).contains(&budget_bytes) {
-        return Err(Error::InvalidTransition("inspect budget 128..65536".into()));
+        return Err(Error::invalid("inspect budget 128..65536"));
     }
     let facts_data = &facts.data;
     let assignment = &facts_data.assignment;
@@ -178,7 +178,7 @@ pub fn project(
     let path = source_path
         .map(|path| {
             relative_path(path, workspace)
-                .ok_or_else(|| Error::InvalidTransition("source_path must name a Work file".into()))
+                .ok_or_else(|| Error::invalid("source_path must name a Work file"))
         })
         .transpose()?;
     let terminal = session.and_then(|session| {

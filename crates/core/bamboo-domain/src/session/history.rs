@@ -13,9 +13,7 @@ pub const APPROVAL_HANDOFF_INSTRUCTION: &str = "supervisor_approval_handoff_v1";
 /// Internal runtime records still participate in the model's transcript.
 pub fn is_hidden_from_ui(message: &Message) -> bool {
     message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("hidden_from_ui"))
+        .metadata_value("hidden_from_ui")
         .and_then(|value| value.as_bool())
         .unwrap_or(false)
         || is_internal_handoff(message)
@@ -24,11 +22,7 @@ pub fn is_hidden_from_ui(message: &Message) -> bool {
 /// The canonical Inbox envelope identifies runtime notices, including old
 /// receipts. A human message that quotes the same text is still visible.
 pub fn is_internal_handoff(message: &Message) -> bool {
-    let Some(marker) = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("session_message"))
-    else {
+    let Some(marker) = message.metadata_value("session_message") else {
         return false;
     };
     message.role == Role::User

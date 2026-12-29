@@ -29,9 +29,7 @@ pub const WORK_HANDOFF_GUIDANCE: &str = concat!(
 
 pub fn validate_start(spec: &DispatchSpec) -> Result<()> {
     if spec.workspace.is_none() || !supports_contract(&spec.contract) {
-        return Err(Error::ScopeDenied(
-            "Managed Work requires an explicit worktree and Task, optionally Read and bounded Write".into(),
-        ));
+        return Err(Error::denied("Managed Work requires an explicit worktree and Task, optionally Read and bounded Write"));
     }
     Ok(())
 }
@@ -136,7 +134,7 @@ pub fn admit(
         .intents
         .get(key)
         .filter(|intent| &intent.immutable_spec == spec)
-        .ok_or_else(|| Error::ScopeDenied("managed Work intent changed".into()))?;
+        .ok_or_else(|| Error::denied("managed Work intent changed"))?;
     if !spec
         .managed_root
         .as_ref()
@@ -144,9 +142,7 @@ pub fn admit(
         || session.created_at != admission.target_created_at
         || session.id != admission.target_session_id
     {
-        return Err(Error::ScopeDenied(
-            "managed Work Session lifetime changed".into(),
-        ));
+        return Err(Error::denied("managed Work Session lifetime changed"));
     }
     let receipt = RuntimeReceipt {
         dispatch_key: key.into(),
@@ -207,7 +203,7 @@ pub fn confirm_unadmitted_stop(
         || intent.managed_admission.is_some()
         || assignment.runtime.is_some()
     {
-        return Err(Error::ScopeDenied("managed Work was admitted".into()));
+        return Err(Error::denied("managed Work was admitted"));
     }
     if assignment.process_stopped {
         return Ok(());
@@ -216,9 +212,7 @@ pub fn confirm_unadmitted_stop(
         assignment.state,
         AssignmentState::Cancelling | AssignmentState::OutcomeUnknown
     ) {
-        return Err(Error::ScopeDenied(
-            "managed Work stop was not requested".into(),
-        ));
+        return Err(Error::denied("managed Work stop was not requested"));
     }
     let authority = Authority::from_verified_host(snapshot.binding.clone(), Principal::Runtime);
     service.execute(
@@ -249,7 +243,7 @@ pub fn publish_stopped(
     let intent = snapshot
         .intents
         .get(&receipt.dispatch_key)
-        .ok_or_else(|| Error::ScopeDenied("completed Work intent missing".into()))?;
+        .ok_or_else(|| Error::denied("completed Work intent missing"))?;
     let reply = terminal_reply(intent, receipt, main)?;
     let runtime = Authority::from_verified_host(snapshot.binding, Principal::Runtime);
     execute_runtime_command(
@@ -278,7 +272,7 @@ pub fn reconcile_stopped_result(
     let intent = snapshot
         .intents
         .get(&receipt.dispatch_key)
-        .ok_or_else(|| Error::ScopeDenied("stopped Work intent missing".into()))?;
+        .ok_or_else(|| Error::denied("stopped Work intent missing"))?;
     let assignment = &snapshot.assignments[&intent.assignment_id];
     if !assignment.process_stopped
         || snapshot.receipts.contains_key(&format!(
@@ -362,7 +356,7 @@ pub fn terminal_reply<'a>(
                     .as_ref()
                     .is_some_and(|target| matches_root(target, spec, main))
         })
-        .ok_or_else(|| Error::ScopeDenied("completed managed Work lifetime changed".into()))?;
+        .ok_or_else(|| Error::denied("completed managed Work lifetime changed"))?;
     let (fact, _) = main
         .runtime_metadata
         .as_ref()
@@ -374,9 +368,7 @@ pub fn terminal_reply<'a>(
             })
         })
         .filter(|(fact, _)| fact.run_id == receipt.run_id)
-        .ok_or_else(|| {
-            Error::ScopeDenied("managed Work outcome lacks its exact admitted Run".into())
-        })?;
+        .ok_or_else(|| Error::denied("managed Work outcome lacks its exact admitted Run"))?;
     match fact.result {
         Some(SupervisedRootOutcomeResult::Completed) => {
             let reference = fact.verified_final_message(main);
@@ -392,8 +384,8 @@ pub fn terminal_reply<'a>(
             | SupervisedRootOutcomeResult::Cancelled
             | SupervisedRootOutcomeResult::Suspended,
         ) => Ok(None),
-        _ => Err(Error::AuthorityUnavailable(
-            "managed Work terminal outcome unconfirmed".into(),
+        _ => Err(Error::unavailable(
+            "managed Work terminal outcome unconfirmed",
         )),
     }
 }

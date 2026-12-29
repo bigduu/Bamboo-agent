@@ -312,12 +312,7 @@ async fn selected_gemini_completion_preserves_scoped_refusals_with_gemini_error_
     seed(&state, id).await;
     let input = chat(&state, id, "An owned input").await;
     let headers = completion_headers(&input, "gemini-scoped-caller", id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     let token = state
         .codex_run_tokens
         .issue("gemini-completion-worker")

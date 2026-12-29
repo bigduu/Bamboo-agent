@@ -68,15 +68,10 @@ impl Tool for CompactContextTool {
             .map(|i| format!(" with instructions: {i}"))
             .unwrap_or_default();
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: format!(
+        Ok(ToolOutcome::Completed(ToolResult::text(true, format!(
                 "Context compression requested{}. Continue the current work. A valid summary is applied at a safe request boundary.",
                 instructions_note
-            ),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+            )).with_display_preference("Collapsible")))
     }
 }
 

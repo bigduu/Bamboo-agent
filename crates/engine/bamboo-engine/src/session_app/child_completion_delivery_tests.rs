@@ -14,7 +14,7 @@ async fn goal_resume_rejects_withdrawal_during_ticket_recheck() {
             values: &mut [Observation],
             _: &mut std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>,
         ) {
-            let mut updated = self.0.load_session(&session.id).await.unwrap().unwrap();
+            let mut updated = self.0.expect_session(&session.id).await;
             updated.metadata.remove(GOAL_STATE_METADATA_KEY);
             updated.metadata.remove(GOLD_CONFIG_METADATA_KEY);
             updated.add_message(bamboo_domain::Message::user("Retire this Goal"));
@@ -33,16 +33,15 @@ async fn goal_resume_rejects_withdrawal_during_ticket_recheck() {
     let mut session = Session::new("goal-withdrawal", "test-model");
     session.set_last_run_status("completed");
     let now = Utc::now();
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "Acceptance".into(),
-        items: vec![TaskItem {
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "Acceptance".into(),
+        vec![TaskItem {
             id: "submit".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     let plan = serde_json::from_value(serde_json::json!({
         "delivery":true,"delivery_task":"submit","deadline_ms":5000,
         "delivery_v3":{"id":"acceptance","revision":1,
@@ -67,11 +66,11 @@ async fn goal_resume_rejects_withdrawal_during_ticket_recheck() {
     goal.status = GoalRuntimeStatus::Complete;
     write_goal_state(&mut session, goal);
     store.save_session(&session).await.unwrap();
-    let observed = store.load_session(&session.id).await.unwrap().unwrap();
+    let observed = store.expect_session(&session.id).await;
     let result = coordinator
         .resume_requested_goal(&observed, bamboo_domain::Message::user("stale resume"))
         .await;
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert!(read_goal_state(&saved).is_none());
     assert_eq!(saved.messages.last().unwrap().content, "Retire this Goal");
     let error = result.unwrap_err();
@@ -119,16 +118,15 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
     let now = Utc::now();
     let mut session = Session::new("delivery-restart", "model");
     session.set_last_run_status("completed");
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "Publish".into(),
-        items: vec![TaskItem {
+    session.task_list = Some(TaskList::at(
+        session.id.clone(),
+        "Publish".into(),
+        vec![TaskItem {
             id: "task".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     for n in 1..=3 {
         let request:ConditionWait=serde_json::from_value(serde_json::json!({
             "delivery":true,"delivery_task":"task","deadline_ms":30000,
@@ -139,9 +137,7 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
         targets::register(&mut session, &request, now).unwrap();
     }
     {
-        let store = bamboo_storage::SessionStoreV2::new(temp.path().to_owned())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         store.save_session(&session).await.unwrap();
         assert_eq!(
             store.delivery_watch_candidates().await.unwrap(),
@@ -168,7 +164,7 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
         .unwrap();
     assert_eq!(targets::pending(&current).len(), 3);
     coordinator.reconcile_orphans_at_boot().await;
-    tokio::time::timeout(Duration::from_secs(6), async {
+    within_secs(6, async {
         loop {
             current = store
                 .load_runtime_control_plane(&session.id)
@@ -185,8 +181,7 @@ async fn delivery_watch_reopens_two_independent_targets_and_never_waits_for_the_
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(!current.has_runtime_wait());
     for claim in inbox.claim(&session.id, 2).await.unwrap() {
         assert!(claim.envelope.to_provider_message().is_ok());
@@ -217,17 +212,16 @@ async fn delivery_host_command_wakes_the_owner_without_making_a_business_decisio
     use serde_json::json;
     let now = Utc::now();
     let mut session = Session::new("host-proof", "model");
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        title: "Export".into(),
-        items: vec![TaskItem {
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "Export".into(),
+        vec![TaskItem {
             id: "export".into(),
             completion_criteria: vec!["Human review".into()],
             ..Default::default()
         }],
-        created_at: now,
-        updated_at: now,
-    });
+        now,
+    ));
     let context = || {
         let mut c = ToolCtx::none("export-check");
         c.session_id = Some(Arc::from("host-proof"));
@@ -280,13 +274,12 @@ async fn delivery_host_command_wakes_the_owner_without_making_a_business_decisio
                 .is_none()
         );
         drop(hold);
-        tokio::time::timeout(Duration::from_secs(8), async {
+        within_secs(8, async {
             while inbox.inspect(&session.id).await.unwrap().pending == 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let rows = inbox.claim(&session.id, 2).await.unwrap();
         assert_eq!(rows.len(), 1);
         targets::accept_notice(&mut session, &rows[0].envelope);
@@ -412,7 +405,7 @@ async fn flapping_conditions_back_off_and_time_out_with_the_last_sample() {
 
     // The first two gaps are 2s and 4s. The original deadline cuts the
     // next 8s gap short, even though the last sample changed again.
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     let probes = checks.0.lock().unwrap();
     assert_eq!(probes.len(), 3, "{probes:?}");
     assert!(probes[1] - probes[0] >= Duration::from_secs(2));

@@ -1,6 +1,7 @@
 //! Regression fixtures own every process, profile and HTTP endpoint they use.
 
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 
 #[cfg(unix)]
 #[tokio::test]
@@ -262,13 +263,12 @@ async fn unconfirmed_profile_close_blocks_replay_and_discards_queued_writes() {
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(1), async {
+    within_secs(1, async {
         while session.pending.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     tokio::time::timeout(Duration::from_secs(8), async {
         assert!(manager.close("chat").await.is_err());
     })
@@ -500,9 +500,7 @@ async fn prepare_immediate_logout() -> (
         .unwrap()
         .join(".bamboo-session-cookies-v1.json");
     site.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), site.observed.notified())
-        .await
-        .unwrap();
+    within_secs(3, site.observed.notified()).await;
     assert!(
         site.logout_cookie_absent.load(Ordering::Acquire),
         "site must first observe the cookie was actually cleared"
@@ -672,13 +670,12 @@ async fn interrupted_logout_is_not_replayed(cancel: bool) {
             let manager = manager.clone();
             tokio::spawn(async move { manager.eval("logout-chat", args).await })
         };
-        tokio::time::timeout(Duration::from_secs(1), async {
+        within_secs(1, async {
             while manager.shared.test_pending().await == 0 {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
         // Removing the last scope precedes physical EOF, checkpoint and reap.

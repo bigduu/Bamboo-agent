@@ -33,21 +33,13 @@ fn read_receipt<T: DeserializeOwned>(
 ) -> io::Result<Option<T>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid usage receipt file",
-            ))
-        }
+        Ok(_) => return Err(crate::invalid_data("invalid usage receipt file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
     let receipt = serde_json::from_slice(&std::fs::read(path)?)?;
     if schema_version(&receipt) != SCHEMA_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported usage receipt schema",
-        ));
+        return Err(crate::invalid_data("unsupported usage receipt schema"));
     }
     Ok(Some(receipt))
 }
@@ -209,10 +201,7 @@ impl SessionStoreV2 {
             if receipt.as_ref().is_some_and(|receipt| {
                 receipt.root_session_id != root_session_id || receipt.call.call_id != call_id
             }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "usage receipt identity mismatch",
-                ));
+                return Err(crate::invalid_data("usage receipt identity mismatch"));
             }
             Ok(receipt)
         })
@@ -249,10 +238,7 @@ impl SessionStoreV2 {
                     if receipt.root_session_id != root_session_id
                         || name != root_receipt_filename(receipt.call.call_id)
                     {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "usage receipt identity mismatch",
-                        ));
+                        return Err(crate::invalid_data("usage receipt identity mismatch"));
                     }
                     Ok((receipt.session_created_at == session_created_at
                         && receipt.run_id == run_id)
@@ -324,10 +310,7 @@ impl SessionStoreV2 {
                     || receipt.child_session_id != child_session_id
                     || receipt.call.call_id != call_id
             }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "usage receipt identity mismatch",
-                ));
+                return Err(crate::invalid_data("usage receipt identity mismatch"));
             }
             Ok(receipt)
         })
@@ -369,10 +352,7 @@ impl SessionStoreV2 {
                         || receipt.child_session_id != child_session_id
                         || name != child_receipt_filename(receipt.call.call_id)
                     {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "usage receipt identity mismatch",
-                        ));
+                        return Err(crate::invalid_data("usage receipt identity mismatch"));
                     }
                     Ok((receipt.session_created_at == session_created_at
                         && receipt.run_id == run_id)
@@ -405,15 +385,13 @@ mod tests {
     ) -> RootActorRuntimeWrite {
         let now = Utc::now();
         let owner = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: session.id.clone(),
-                run_id: run_id.into(),
-                lease_owner: format!("worker-{run_id}"),
-                lease_expires_at: now + chrono::TimeDelta::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                session.id.clone(),
+                run_id.into(),
+                format!("worker-{run_id}"),
                 now,
-            })
+                chrono::TimeDelta::minutes(1),
+            ))
             .await
             .unwrap();
         let fence = owner.fence();
@@ -428,7 +406,7 @@ mod tests {
     #[tokio::test]
     async fn observation_usage_is_atomic_replayable_and_fenced() {
         let data = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let store = SessionStoreV2::for_test(data.path()).await;
         let root = Session::new("usage-observation", "synthetic-model");
         store.save_session(&root).await.unwrap();
         let owner = start(&store, &root, "observation-run").await;
@@ -443,7 +421,7 @@ mod tests {
             .publish_root_observation_usage(&owner, call.clone())
             .await
             .unwrap();
-        let peer = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let peer = SessionStoreV2::for_test(data.path()).await;
         let found = peer
             .load_root_model_call_usage(&root.id, call.call_id)
             .await
@@ -480,11 +458,11 @@ mod tests {
     #[tokio::test]
     async fn root_model_call_usage_replays_once_across_writers_and_restart() {
         let data = tempfile::tempdir().unwrap();
-        let first = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let first = SessionStoreV2::for_test(data.path()).await;
         let root = Session::new("usage-root", "synthetic-model");
         first.save_session(&root).await.unwrap();
         let owner = start(&first, &root, "original-run").await;
-        let second = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let second = SessionStoreV2::for_test(data.path()).await;
         let call = ProviderModelCallUsage {
             call_id: Uuid::new_v4(),
             provider_id: Some("synthetic-provider".into()),
@@ -507,7 +485,7 @@ mod tests {
         drop(first);
         drop(second);
 
-        let reopened = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(data.path()).await;
         reopened
             .commit_root_model_call_usage(&owner, call.clone())
             .await

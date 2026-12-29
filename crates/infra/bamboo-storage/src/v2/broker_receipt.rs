@@ -182,18 +182,15 @@ pub struct BrokerTerminalReceipt {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct ReceiptLedger {
-    #[serde(default)]
     receipts: Vec<BrokerTerminalReceipt>,
     /// Latest ACKed transcript prefix. Ordinary writers may append but may
     /// never erase an answer whose broker Outcome has already been deleted.
-    #[serde(default)]
     acknowledged_anchor: Option<BrokerTerminalReceipt>,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
+use crate::invalid_data as invalid;
 
 fn digest_messages(messages: &[Message]) -> io::Result<String> {
     // Convert through Value so object keys (including message metadata) have
@@ -316,11 +313,8 @@ pub(super) fn reject_replaying_published_source(
     let published: PendingCompletionIdentity = serde_json::from_value(current)
         .map_err(|_| invalid("invalid published terminal source phase"))?;
     if published.activation_run_id == pending.pending_confirmation.activation_run_id {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "published terminal source cannot return to pending confirmation".into(),
-            ),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "published terminal source cannot return to pending confirmation",
         ));
     }
     Ok(())
@@ -1332,9 +1326,7 @@ impl SessionStoreV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{
-        FunctionCall, PendingQuestionSource, Storage, ToolCall, PARENT_QUESTION_RESOLUTION_KEY,
-    };
+    use bamboo_domain::{PendingQuestionSource, Storage, ToolCall, PARENT_QUESTION_RESOLUTION_KEY};
 
     const TEST_PARENT_MAILBOX: &str = "p-broker-receipt-child";
 
@@ -1452,15 +1444,13 @@ mod tests {
                 let child = store.load_session(&child.id).await?.unwrap();
                 let now = Utc::now();
                 let activation = store
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: child.id.clone(),
-                        run_id: "strict-run".into(),
-                        lease_owner: "receipt-owner".into(),
-                        lease_expires_at: now + chrono::Duration::minutes(5),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        child.id.clone(),
+                        "strict-run".into(),
+                        "receipt-owner".into(),
                         now,
-                    })
+                        chrono::Duration::minutes(5),
+                    ))
                     .await
                     .map_err(io::Error::other)?;
                 store
@@ -2483,18 +2473,15 @@ mod tests {
     #[tokio::test]
     async fn tool_yield_receipt_requires_host_proof_and_retains_exact_cold_anchor() -> io::Result<()>
     {
-        use bamboo_domain::{FunctionCall, ToolCall};
+        use bamboo_domain::ToolCall;
         let (home, store, mut child) = fixture().await?;
         child.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "question-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Task".into(),
-                    arguments: "{\"question\":{\"prompt\":\"own question\"}}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "question-call",
+                "Task",
+                "{\"question\":{\"prompt\":\"own question\"}}",
+            )]),
         ));
         child.add_message(Message::tool_result_with_status(
             "question-call",
@@ -2706,14 +2693,11 @@ mod tests {
             .expect("parent exists");
         child.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "question-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AskUserQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "question-call",
+                "AskUserQuestion",
+                "{}",
+            )]),
         ));
         child.add_message(Message::tool_result_with_status(
             "question-call",

@@ -19,7 +19,7 @@ use bamboo_memory::memory_store::{
 use bamboo_memory::memory_store::{MemoryStore, ProjectMemoryRead};
 use bamboo_server::AppState;
 use bamboo_tickets::{
-    canonical_bytes, Contract, Error, Operation, Principal, ProjectContextSnapshot, TicketKind,
+    canonical_bytes, Contract, Error, Operation, Principal, ProjectContextSnapshot,
 };
 use serde_json::{json, Value};
 use std::{
@@ -95,11 +95,7 @@ async fn codex_work_handoff_requires_local_owner_and_one_explicit_claim() {
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: cwd.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(cwd.clone()),
         )
         .unwrap();
     let contract = Contract {
@@ -115,13 +111,7 @@ async fn codex_work_handoff_requires_local_owner_and_one_explicit_claim() {
             &owner,
             "codex-fixture",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -745,15 +735,13 @@ async fn adopted_native_source_needs_current_project_and_never_mutates_tickets()
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: workspace
+            WorkspaceBinding::path_only(
+                workspace
                     .canonicalize()
                     .unwrap()
                     .to_string_lossy()
                     .into_owned(),
-                label: None,
-                git_common_dir: None,
-            },
+            ),
         )
         .unwrap();
     let project_memory = memory.for_project(&project.id);
@@ -786,13 +774,7 @@ async fn adopted_native_source_needs_current_project_and_never_mutates_tickets()
             &owner,
             "source-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -908,10 +890,8 @@ async fn adopted_native_source_needs_current_project_and_never_mutates_tickets()
     assert!(!data_root.join("jiandu").exists());
     let mut supervisor = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     supervisor.set_root_orchestration_only(false).unwrap();
     state.storage.save_session(&supervisor).await.unwrap();
     // Thinking mode does not revoke the canonical Supervisor role. The

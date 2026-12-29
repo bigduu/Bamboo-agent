@@ -19,18 +19,8 @@ const TOKEN: &str = "deploy-e2e";
 
 fn ctx() -> ToolExecutionContext<'static> {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some("root"),
-        root_session_id: None,
-        tool_call_id: "tc",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tc")
     }
 }
 
@@ -75,10 +65,7 @@ async fn agent_deploys_a_worker_then_asks_lists_and_stops_it() {
     // 2. The just-deployed worker is reachable over the broker.
     let answer = ask_agent(
         &endpoint,
-        AgentRef {
-            session_id: "root".into(),
-            role: None,
-        },
+        AgentRef::session("root"),
         TOKEN,
         "w1",
         "hi there",
@@ -125,7 +112,7 @@ async fn host_bound_deploy_fails_before_publishing_actor_or_worker() {
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("host");
-    let store = Arc::new(SessionStoreV2::new(home.clone()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.clone()).await;
     store
         .save_session(&Session::new("root", "echo-model"))
         .await
@@ -175,6 +162,6 @@ async fn host_bound_deploy_fails_before_publishing_actor_or_worker() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not a live deployment"));
-    let reopened = SessionStoreV2::new(home).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home).await;
     assert_eq!(reopened.list_index_entries().await.len(), 1);
 }

@@ -46,12 +46,7 @@ fn assert_service_cap_rejection(result: &ToolResult, cap: u32) {
 }
 
 async fn assert_service_cap_durable(h: &Harness, expected: &LoopState) {
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert_eq!(
         counted_loop::read_loop_state(&durable).unwrap().as_ref(),
         Some(expected)

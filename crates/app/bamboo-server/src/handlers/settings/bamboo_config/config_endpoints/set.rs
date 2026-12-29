@@ -42,8 +42,8 @@ pub async fn set_bamboo_config(
         patch_obj.remove("connect");
     }
     if patch_obj.remove("expected_revision").is_some() {
-        return Err(AppError::BadRequest(
-            "expected_revision is only valid for a dedicated revisioned config domain".to_string(),
+        return Err(AppError::bad_request(
+            "expected_revision is only valid for a dedicated revisioned config domain",
         ));
     }
     let current = app_state.config.read().await.clone();
@@ -55,10 +55,7 @@ pub async fn set_bamboo_config(
         if current.as_ref() == model_limits_patch.as_ref() {
             model_limits_patch = None;
         } else {
-            return Err(AppError::BadRequest(
-                "model_limits changes cannot be combined with another config section; split the request"
-                    .to_string(),
-            ));
+            return Err(AppError::bad_request("model_limits changes cannot be combined with another config section; split the request"));
         }
     }
     let api_key_intents = config_manager::provider_api_key_intents(&patch_obj);
@@ -187,9 +184,8 @@ pub(super) fn remove_unchanged_access_control_echo(
 }
 
 fn access_control_patch_error() -> AppError {
-    AppError::BadRequest(
-        "access_control must be changed through the dedicated password, pairing, and device APIs"
-            .to_string(),
+    AppError::bad_request(
+        "access_control must be changed through the dedicated password, pairing, and device APIs",
     )
 }
 
@@ -243,8 +239,8 @@ fn cluster_fabric_without_runtime_state(cluster: &Value) -> Value {
 }
 
 fn cluster_fabric_patch_error() -> AppError {
-    AppError::BadRequest(
-        "cluster_fabric must be changed through the dedicated revisioned cluster API".to_string(),
+    AppError::bad_request(
+        "cluster_fabric must be changed through the dedicated revisioned cluster API",
     )
 }
 
@@ -265,10 +261,7 @@ async fn notification_payload_is_unchanged(
             .and_then(Value::as_str)
             .is_some_and(bamboo_config::patch::is_masked_api_key)
         {
-            return Err(AppError::BadRequest(
-                "notification credential value must not be a mask; omit it to keep the existing value"
-                    .to_string(),
-            ));
+            return Err(AppError::bad_request("notification credential value must not be a mask; omit it to keep the existing value"));
         }
     }
     let current = app_state.config.read().await.clone();
@@ -291,20 +284,17 @@ async fn set_notification_config(
 ) -> Result<HttpResponse, AppError> {
     let expected_revision = match patch_obj.remove("expected_revision") {
         Some(value) => value.as_u64().ok_or_else(|| {
-            AppError::BadRequest(
-                "notification expected_revision must be an unsigned integer".to_string(),
-            )
+            AppError::bad_request("notification expected_revision must be an unsigned integer")
         })?,
         None => {
-            return Err(AppError::BadRequest(
-                "notification expected_revision is required".to_string(),
+            return Err(AppError::bad_request(
+                "notification expected_revision is required",
             ))
         }
     };
     if patch_obj.len() != 1 {
-        return Err(AppError::BadRequest(
-            "notification updates cannot be combined with other config domains; split the request"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "notification updates cannot be combined with other config domains; split the request",
         ));
     }
     let reset_domain = patch_obj.get("notifications").is_some_and(Value::is_null);
@@ -317,9 +307,7 @@ async fn set_notification_config(
         let notifications = patch_obj
             .get("notifications")
             .and_then(Value::as_object)
-            .ok_or_else(|| {
-                AppError::BadRequest("notifications must be an object or null".to_string())
-            })?;
+            .ok_or_else(|| AppError::bad_request("notifications must be an object or null"))?;
         for (channel, secret_field, encrypted_field) in [
             ("ntfy", "token", "token_encrypted"),
             ("bark", "device_key", "device_key_encrypted"),
@@ -329,8 +317,8 @@ async fn set_notification_config(
             };
             for forbidden in [encrypted_field, "credential_ref", "configured"] {
                 if channel_patch.contains_key(forbidden) {
-                    return Err(AppError::BadRequest(
-                        "notification credential metadata is server-managed".to_string(),
+                    return Err(AppError::bad_request(
+                        "notification credential metadata is server-managed",
                     ));
                 }
             }
@@ -340,15 +328,12 @@ async fn set_notification_config(
                     Value::Null => {}
                     Value::String(value) => {
                         if bamboo_config::patch::is_masked_api_key(value) {
-                            return Err(AppError::BadRequest(
-                                "notification credential value must not be a mask; omit it to keep the existing value"
-                                    .to_string(),
-                            ));
+                            return Err(AppError::bad_request("notification credential value must not be a mask; omit it to keep the existing value"));
                         }
                     }
                     _ => {
-                        return Err(AppError::BadRequest(
-                            "notification credential value must be a string or null".to_string(),
+                        return Err(AppError::bad_request(
+                            "notification credential value must be a string or null",
                         ));
                     }
                 }
@@ -432,9 +417,8 @@ async fn connect_payload_is_unchanged(
             })
         })
     {
-        return Err(AppError::BadRequest(
-            "connect credential value must not be a mask; omit it to keep the existing value"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "connect credential value must not be a mask; omit it to keep the existing value",
         ));
     }
     let current = app_state.config.read().await.clone();
@@ -457,20 +441,17 @@ async fn set_connect_config(
 ) -> Result<HttpResponse, AppError> {
     let expected_revision = match patch_obj.remove("expected_revision") {
         Some(value) => value.as_u64().ok_or_else(|| {
-            AppError::BadRequest(
-                "connect expected_revision must be an unsigned integer".to_string(),
-            )
+            AppError::bad_request("connect expected_revision must be an unsigned integer")
         })?,
         None => {
-            return Err(AppError::BadRequest(
-                "connect expected_revision is required".to_string(),
+            return Err(AppError::bad_request(
+                "connect expected_revision is required",
             ))
         }
     };
     if patch_obj.len() != 1 {
-        return Err(AppError::BadRequest(
-            "connect updates cannot be combined with other config domains; split the request"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "connect updates cannot be combined with other config domains; split the request",
         ));
     }
     let reset_domain = patch_obj.get("connect").is_some_and(Value::is_null);
@@ -479,17 +460,15 @@ async fn set_connect_config(
         let connect = patch_obj
             .get("connect")
             .and_then(Value::as_object)
-            .ok_or_else(|| AppError::BadRequest("connect must be an object or null".to_string()))?;
+            .ok_or_else(|| AppError::bad_request("connect must be an object or null"))?;
         let platforms = connect
             .get("platforms")
             .and_then(Value::as_array)
-            .ok_or_else(|| {
-                AppError::BadRequest("connect.platforms must be an array".to_string())
-            })?;
+            .ok_or_else(|| AppError::bad_request("connect.platforms must be an array"))?;
         for (index, platform) in platforms.iter().enumerate() {
-            let platform = platform.as_object().ok_or_else(|| {
-                AppError::BadRequest("connect platform must be an object".to_string())
-            })?;
+            let platform = platform
+                .as_object()
+                .ok_or_else(|| AppError::bad_request("connect platform must be an object"))?;
             for forbidden in [
                 "token_encrypted",
                 "token_credential_ref",
@@ -499,8 +478,8 @@ async fn set_connect_config(
                 "app_secret_configured",
             ] {
                 if platform.contains_key(forbidden) {
-                    return Err(AppError::BadRequest(
-                        "connect credential metadata is server-managed".to_string(),
+                    return Err(AppError::bad_request(
+                        "connect credential metadata is server-managed",
                     ));
                 }
             }
@@ -517,16 +496,13 @@ async fn set_connect_config(
                     }
                     Value::String(value) => {
                         if bamboo_config::patch::is_masked_api_key(value) {
-                            return Err(AppError::BadRequest(
-                                "connect credential value must not be a mask; omit it to keep the existing value"
-                                    .to_string(),
-                            ));
+                            return Err(AppError::bad_request("connect credential value must not be a mask; omit it to keep the existing value"));
                         }
                         intents.insert(index);
                     }
                     _ => {
-                        return Err(AppError::BadRequest(
-                            "connect credential value must be a string or null".to_string(),
+                        return Err(AppError::bad_request(
+                            "connect credential value must be a string or null",
                         ));
                     }
                 }
@@ -608,33 +584,31 @@ fn preserve_connect_runtime_authority(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, App};
+
+    fn patch_routes(cfg: &mut actix_web::web::ServiceConfig) {
+        cfg.route("/config", web::post().to(set_bamboo_config))
+            .route(
+                "/config/validate",
+                web::post().to(crate::handlers::settings::validate_bamboo_config_patch),
+            );
+    }
 
     #[actix_web::test]
     async fn root_patch_rejects_env_vars_instead_of_silently_dropping_them() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .route("/config", web::post().to(set_bamboo_config))
-                .route(
-                    "/config/validate",
-                    web::post().to(crate::handlers::settings::validate_bamboo_config_patch),
-                ),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state, patch_routes).await;
         for uri in ["/config", "/config/validate"] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(uri)
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    uri,
+                    serde_json::json!({
                         "env_vars": [{"name": "TOKEN", "value": "secret", "secret": true}]
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
             let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
             assert!(body.contains("revisioned env-vars API"));
@@ -644,29 +618,18 @@ mod tests {
     #[actix_web::test]
     async fn root_patch_and_validation_reject_core_proxy_bypass() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let core_before = std::fs::read(dir.path().join("core.json")).unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .route("/config", web::post().to(set_bamboo_config))
-                .route(
-                    "/config/validate",
-                    web::post().to(crate::handlers::settings::validate_bamboo_config_patch),
-                ),
-        )
-        .await;
+        let app = crate::test_http::app(state, patch_routes).await;
         for uri in ["/config", "/config/validate"] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(uri)
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    uri,
+                    serde_json::json!({
                         "http_proxy": "http://unrevisioned-proxy.test:8080"
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
             let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
             assert!(body.contains("revisioned Core"), "{body}");
@@ -680,7 +643,7 @@ mod tests {
     #[actix_web::test]
     async fn stale_root_proxy_echo_cannot_rebase_an_unrelated_core_edit_over_exact_winner() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state.stop_config_watcher_for_test();
         let state = web::Data::new(state);
 
@@ -721,17 +684,15 @@ mod tests {
                 .route("/config", web::post().to(set_bamboo_config)),
         )
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/config")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/config",
+                serde_json::json!({
                     "http_proxy": "",
                     "server": {"port": 22_226}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             std::fs::read(dir.path().join("core.json")).unwrap(),
@@ -760,25 +721,15 @@ mod tests {
     #[actix_web::test]
     async fn root_patch_and_validation_reject_cluster_fabric_bypass() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let cluster_path = dir.path().join("cluster-fabric.json");
         let before = std::fs::read(&cluster_path).unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .route("/config", web::post().to(set_bamboo_config))
-                .route(
-                    "/config/validate",
-                    web::post().to(crate::handlers::settings::validate_bamboo_config_patch),
-                ),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), patch_routes).await;
         for uri in ["/config", "/config/validate"] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(uri)
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    uri,
+                    serde_json::json!({
                         "cluster_fabric": {
                             "nodes": [{
                                 "id": "bypass",
@@ -786,10 +737,9 @@ mod tests {
                                 "placement": {"type": "local"}
                             }]
                         }
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
             let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
             assert!(body.contains("revisioned cluster API"));
@@ -802,7 +752,7 @@ mod tests {
     async fn legacy_root_get_post_accepts_only_an_unchanged_redacted_cluster_echo() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x65; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let reference = bamboo_config::cluster_password_credential_ref("echo-node").unwrap();
         state
             .update_cluster_fabric_credentials(
@@ -818,24 +768,23 @@ mod tests {
                     },
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "echo-node".to_string(),
-                        label: "echo-node".to_string(),
-                        placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
-                            host: "echo.example".to_string(),
-                            port: 22,
-                            username: "deploy".to_string(),
-                            auth: bamboo_config::SshAuth::Password {
-                                password: String::new(),
-                                password_encrypted: None,
-                            },
-                            host_key_fingerprint: None,
-                        }),
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "echo-node".to_string(),
+                            "echo-node".to_string(),
+                            bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                                host: "echo.example".to_string(),
+                                port: 22,
+                                username: "deploy".to_string(),
+                                auth: bamboo_config::SshAuth::Password {
+                                    password: String::new(),
+                                    password_encrypted: None,
+                                },
+                                host_key_fingerprint: None,
+                            }),
+                        ));
                     Ok(())
                 },
             )
@@ -863,25 +812,14 @@ mod tests {
         )
         .await;
 
-        let mut full_config: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/config").to_request(),
-        )
-        .await;
+        let mut full_config: Value = app.get_json("/config").await;
         let cluster_echo = full_config["cluster_fabric"].clone();
         assert!(cluster_echo.get("credential_refs").is_none());
         assert!(!cluster_echo.to_string().contains(reference.as_str()));
         assert!(!cluster_echo.to_string().contains("echo-secret"));
 
         full_config["server"]["port"] = serde_json::json!(19_999);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/config")
-                .set_json(&full_config)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/config", &full_config).await;
         assert_eq!(response.status(), StatusCode::OK);
         let response: Value = test::read_body_json(response).await;
         assert_eq!(response["cluster_fabric"], cluster_echo);
@@ -902,11 +840,7 @@ mod tests {
                     ..Default::default()
                 });
         }
-        let mut heartbeat_echo: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/config").to_request(),
-        )
-        .await;
+        let mut heartbeat_echo: Value = app.get_json("/config").await;
         assert_eq!(
             heartbeat_echo["cluster_fabric"]["nodes"][0]["state"]["last_health"],
             "runtime-only-heartbeat"
@@ -923,14 +857,7 @@ mod tests {
             .unwrap()
             .last_health = Some("newer-runtime-only-heartbeat".to_string());
         heartbeat_echo["server"]["port"] = serde_json::json!(20_000);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/config")
-                .set_json(&heartbeat_echo)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/config", &heartbeat_echo).await;
         assert_eq!(response.status(), StatusCode::OK);
         let response: Value = test::read_body_json(response).await;
         assert_eq!(response["server"]["port"], 20_000);
@@ -973,7 +900,7 @@ mod tests {
     async fn notification_patch_is_revisioned_redacted_and_supports_keep_clear_replace() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xb1; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -985,16 +912,16 @@ mod tests {
         )
         .await;
 
-        let set = test::TestRequest::post()
-            .uri("/config")
-            .set_json(serde_json::json!({
+        let set = crate::test_http::post_json(
+            "/config",
+            serde_json::json!({
                 "expected_revision": 0,
                 "notifications": {
                     "ntfy": {"enabled": true, "topic": "alerts", "token": "ntfy-api-secret"},
                     "bark": {"enabled": true, "device_key": "bark-api-secret"}
                 }
-            }))
-            .to_request();
+            }),
+        );
         let response = test::call_service(&app, set).await;
         assert!(response.status().is_success());
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
@@ -1010,29 +937,21 @@ mod tests {
         assert!(!credentials.contains("ntfy-api-secret"));
         assert!(!credentials.contains("bark-api-secret"));
 
-        let metadata: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/notifications").to_request(),
-        )
-        .await;
+        let metadata: serde_json::Value = app.get_json("/notifications").await;
         assert_eq!(metadata["revision"], 1);
         assert_eq!(metadata["data"]["ntfy"]["credential"]["configured"], true);
         assert_eq!(metadata["data"]["bark"]["credential"]["configured"], true);
         assert!(!metadata.to_string().contains("api-secret"));
 
-        let keep = test::TestRequest::post()
-            .uri("/config")
-            .set_json(serde_json::json!({
+        let keep = crate::test_http::post_json(
+            "/config",
+            serde_json::json!({
                 "expected_revision": 1,
                 "notifications": {"ntfy": {"topic": "renamed"}}
-            }))
-            .to_request();
+            }),
+        );
         assert!(test::call_service(&app, keep).await.status().is_success());
-        let metadata: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/notifications").to_request(),
-        )
-        .await;
+        let metadata: serde_json::Value = app.get_json("/notifications").await;
         assert_eq!(metadata["revision"], 2);
         assert_eq!(metadata["data"]["ntfy"]["topic"], "renamed");
         assert_eq!(
@@ -1047,13 +966,13 @@ mod tests {
             Some("ntfy-api-secret")
         );
 
-        let stale = test::TestRequest::post()
-            .uri("/config")
-            .set_json(serde_json::json!({
+        let stale = crate::test_http::post_json(
+            "/config",
+            serde_json::json!({
                 "expected_revision": 1,
                 "notifications": {"ntfy": {"token": "stale-secret"}}
-            }))
-            .to_request();
+            }),
+        );
         let stale = test::call_service(&app, stale).await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         assert!(!String::from_utf8(test::read_body(stale).await.to_vec())
@@ -1065,33 +984,27 @@ mod tests {
             serde_json::json!({"bark": {"credential_ref": "attacker.ref"}}),
             serde_json::json!({"ntfy": {"token_encrypted": "attacker-cipher"}}),
         ] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/config")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/config",
+                    serde_json::json!({
                         "expected_revision": 2,
                         "notifications": notifications
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
 
-        let clear = test::TestRequest::post()
-            .uri("/config")
-            .set_json(serde_json::json!({
+        let clear = crate::test_http::post_json(
+            "/config",
+            serde_json::json!({
                 "expected_revision": 2,
                 "notifications": {"ntfy": {"token": null}}
-            }))
-            .to_request();
+            }),
+        );
         assert!(test::call_service(&app, clear).await.status().is_success());
-        let metadata: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/notifications").to_request(),
-        )
-        .await;
+        let metadata: serde_json::Value = app.get_json("/notifications").await;
         assert_eq!(metadata["revision"], 3);
         assert_eq!(metadata["data"]["ntfy"]["credential"]["configured"], false);
         assert!(state.config.read().await.notifications.ntfy.token.is_none());
@@ -1101,7 +1014,7 @@ mod tests {
     async fn notification_null_reset_clears_both_credentials_and_restores_defaults() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xb2; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -1112,26 +1025,26 @@ mod tests {
                 ),
         )
         .await;
-        let set = test::TestRequest::post()
-            .uri("/config")
-            .set_json(serde_json::json!({
+        let set = crate::test_http::post_json(
+            "/config",
+            serde_json::json!({
                 "expected_revision": 0,
                 "notifications": {
                     "desktop": {"enabled": true},
                     "ntfy": {"enabled": true, "topic": "alerts", "token": "reset-ntfy-secret"},
                     "bark": {"enabled": true, "device_key": "reset-bark-secret"}
                 }
-            }))
-            .to_request();
+            }),
+        );
         assert!(test::call_service(&app, set).await.status().is_success());
 
-        let reset = test::TestRequest::post()
-            .uri("/config")
-            .set_json(serde_json::json!({
+        let reset = crate::test_http::post_json(
+            "/config",
+            serde_json::json!({
                 "expected_revision": 1,
                 "notifications": null
-            }))
-            .to_request();
+            }),
+        );
         let reset = test::call_service(&app, reset).await;
         let reset_status = reset.status();
         let reset_body = String::from_utf8(test::read_body(reset).await.to_vec()).unwrap();
@@ -1140,11 +1053,7 @@ mod tests {
             "reset failed with {reset_status}: {reset_body}"
         );
 
-        let metadata: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/notifications").to_request(),
-        )
-        .await;
+        let metadata: serde_json::Value = app.get_json("/notifications").await;
         assert_eq!(metadata["revision"], 2);
         assert_eq!(metadata["data"]["desktop"]["enabled"], Value::Null);
         assert_eq!(metadata["data"]["ntfy"]["enabled"], false);

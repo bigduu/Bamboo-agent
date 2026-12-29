@@ -204,11 +204,7 @@ pub(super) async fn apply(
                 session = committed;
                 changes
             }),
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-            {
+            Err(error) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) => {
                 return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
                     "error": crate::error::error_value(error.to_string()),
                     "session_id": session_id,

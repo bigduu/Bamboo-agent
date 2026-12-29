@@ -296,9 +296,7 @@ fn project_context_from_session(session: &Session) -> Option<String> {
         .metadata
         .get(crate::project_context::PROJECT_CONTEXT_RENDERED_KEY)
         .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+        .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 fn instruction_context_from_session(session: &Session) -> Option<String> {
@@ -807,8 +805,7 @@ fn derive_enhancement_prompt(
     ]
     .into_iter()
     .flatten()
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
+    .filter_map(bamboo_domain::trim_nonempty)
     {
         stripped = stripped.replace(section, "");
     }

@@ -8,20 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 fn spec(assignment: &str, messages: Vec<serde_json::Value>) -> RunSpec {
     RunSpec {
-        assignment: assignment.to_string(),
-        logical_session: None,
-        project_id: None,
-        reasoning_effort: None,
-        permission_policy: None,
         messages,
-        activation_run_id: None,
-        execution_epoch: 0,
-        forwarded_idle_drafts: false,
-        forwarded_parent_work: false,
-        session_peer_discovery: false,
-        session_peer_send: false,
-        initial_session_messages: Vec::new(),
-        secrets: Default::default(),
+        ..RunSpec::new(assignment.to_string())
     }
 }
 

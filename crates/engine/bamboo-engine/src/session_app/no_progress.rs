@@ -115,10 +115,7 @@ pub(crate) fn resume_after_user_message(
             {
                 return false;
             }
-            let Some(marker) = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
+            let Some(marker) = message.metadata_value("session_message")
             else {
                 return true;
             };

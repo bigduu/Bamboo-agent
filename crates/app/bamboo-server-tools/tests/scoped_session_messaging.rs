@@ -13,7 +13,7 @@ use bamboo_agent_core::tools::{
     ExecutingSupervisorObservation, Tool, ToolClass, ToolCtx, ToolExecutionContext, ToolExecutor,
     ToolOutcome,
 };
-use bamboo_agent_core::{FunctionCall, Session, Storage, ToolCall};
+use bamboo_agent_core::{Session, Storage, ToolCall};
 use bamboo_domain::{
     SessionActivationDisposition, SessionActivationError, SessionActivationPort,
     SessionCallerReference, SessionInboxLimits, SessionInboxPort, SessionMessageDeliveryIntent,
@@ -70,7 +70,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = Session::new("same-tree-root", "model");
         root.set_project_id_meta("project-a");
         let mut sender = Session::new_child_of("same-tree-sender", &root, "model", "sender");
@@ -168,11 +168,7 @@ impl Fixture {
                 .await
                 .unwrap();
         }
-        self.store
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.store.expect_session(&receipt.session_id).await
     }
 }
 
@@ -608,14 +604,7 @@ async fn scoped_send_remains_mutating_permission_gated_and_plan_refused() {
         )),
         tool.clone(),
     );
-    let call = ToolCall {
-        id: "denied-send".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_message".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function("denied-send", "session_message", args.to_string());
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(&fixture.sender.id);
     assert!(overlay.execute_with_context(&call, ctx).await.is_err());
@@ -686,14 +675,7 @@ async fn unknown_outcome_and_invalid_request_do_not_mint_admission_or_a_new_oper
 }
 
 fn send_call(id: &str, args: &Value) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_message".into(),
-            arguments: args.to_string(),
-        },
-    }
+    ToolCall::function(id, "session_message", args.to_string())
 }
 
 #[tokio::test]

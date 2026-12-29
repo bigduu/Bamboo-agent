@@ -209,11 +209,7 @@ async fn serial_oracle_preserves_replay_ownership_aggregate_positions_and_raw_sq
             },
             forward_done(None, None),
             forward_done(
-                Some(TokenUsage {
-                    prompt_tokens: 2,
-                    completion_tokens: 3,
-                    total_tokens: 5,
-                }),
+                Some(TokenUsage::from_counts(2, 3)),
                 Some(ForwardTokenDetails {
                     cache_read_input_tokens: Some(7),
                     ..Default::default()

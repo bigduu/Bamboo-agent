@@ -248,7 +248,7 @@ mod background_message_summary_tests {
         assert!(!summaries.0.lock().contains_key(&extra.id));
 
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        bamboo_infrastructure::test_support::within_secs(5, async {
             while !summaries.0.lock()[&first.id]
                 .pending
                 .as_ref()
@@ -259,8 +259,7 @@ mod background_message_summary_tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
 
         summaries.start(&extra, None, std::future::pending());
         let entries = summaries.0.lock();

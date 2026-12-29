@@ -1,4 +1,3 @@
-use chrono::Utc;
 use tokio::sync::mpsc;
 
 use super::finalize_session;
@@ -17,20 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn completed_task_list(session_id: &str) -> TaskList {
-    TaskList {
-        session_id: session_id.to_string(),
-        title: "Done".to_string(),
-        items: vec![TaskItem {
-            id: "done-1".to_string(),
-            description: "Completed task".to_string(),
-            status: TaskItemStatus::Completed,
-            depends_on: Vec::new(),
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    }
+    TaskList::for_test(
+        session_id.to_string(),
+        "Done".to_string(),
+        vec![TaskItem::new(
+            "done-1".to_string(),
+            "Completed task".to_string(),
+            TaskItemStatus::Completed,
+        )],
+    )
 }
 
 struct FailTaskCommit {
@@ -167,7 +161,7 @@ async fn finalize_session_syncs_task_context_and_emits_task_completed() {
 #[tokio::test]
 async fn ordinary_root_commits_progress_with_a_save_only_embedding() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(directory.path()).await;
     let root = "task-commit-save-only";
     let mut session = Session::new(root, "model");
     let mut list = completed_task_list(root);
@@ -194,7 +188,7 @@ async fn ordinary_root_commits_progress_with_a_save_only_embedding() {
     )
     .await;
 
-    let durable = store.load_session(root).await.unwrap().unwrap();
+    let durable = store.expect_session(root).await;
     assert_eq!(
         durable.task_list.as_ref().unwrap().items[0].status,
         TaskItemStatus::Completed,
@@ -217,7 +211,7 @@ async fn ordinary_root_commits_progress_with_a_save_only_embedding() {
 #[tokio::test]
 async fn ordinary_root_normalizes_a_legacy_task_version_before_completion() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(directory.path()).await;
     let repository = Arc::new(crate::SessionRepository::new(
         Default::default(),
         store.clone(),
@@ -264,7 +258,7 @@ async fn ordinary_root_normalizes_a_legacy_task_version_before_completion() {
         }
     ));
     let cached = repository.load(root).await.unwrap();
-    let durable = store.load_session(root).await.unwrap().unwrap();
+    let durable = store.expect_session(root).await;
     for snapshot in [session, cached, durable] {
         assert_eq!(snapshot.task_list_version_meta().as_deref(), Some("7"));
         assert_eq!(
@@ -277,7 +271,7 @@ async fn ordinary_root_normalizes_a_legacy_task_version_before_completion() {
 #[tokio::test]
 async fn ordinary_root_does_not_publish_completion_when_task_commit_fails() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(directory.path()).await;
     let failing_store = Arc::new(FailTaskCommit {
         store: store.clone(),
         attempted: AtomicBool::new(false),
@@ -316,7 +310,7 @@ async fn ordinary_root_does_not_publish_completion_when_task_commit_fails() {
     assert!(failing_store.attempted.load(Ordering::SeqCst));
     assert!(rx.try_recv().is_err());
     let cached = repository.load(root).await.unwrap();
-    let durable = store.load_session(root).await.unwrap().unwrap();
+    let durable = store.expect_session(root).await;
     for snapshot in [session, cached, durable] {
         assert_eq!(snapshot.task_list_version_meta(), None);
         assert_eq!(
@@ -330,7 +324,7 @@ async fn ordinary_root_does_not_publish_completion_when_task_commit_fails() {
 #[tokio::test]
 async fn ordinary_root_does_not_finalize_a_replaced_task_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(directory.path()).await;
     let repository = Arc::new(crate::SessionRepository::new(
         Default::default(),
         store.clone(),
@@ -375,7 +369,7 @@ async fn ordinary_root_does_not_finalize_a_replaced_task_plan() {
 
     assert!(rx.try_recv().is_err());
     let cached = repository.load(root).await.unwrap();
-    let durable = store.load_session(root).await.unwrap().unwrap();
+    let durable = store.expect_session(root).await;
     for snapshot in [session, cached, durable] {
         assert_eq!(snapshot.task_list_version_meta().as_deref(), Some("2"));
         let list = snapshot.task_list.unwrap();
@@ -397,10 +391,9 @@ async fn finalize_releases_completed_activation_but_retains_suspended_activation
     )
     .await
     .expect("skill");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("initialize");
     let ids = vec!["finalize-demo".to_string()];
     for session_id in ["completed-pin", "suspended-pin"] {

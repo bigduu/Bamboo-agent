@@ -187,13 +187,7 @@ fn members_before_input<'a>(
 // suggest a previously privileged worker after the parent switched modes.
 fn compatible_posture(parent: &Session, child: &Session) -> bool {
     use bamboo_domain::{PermissionAuditSnapshot, PermissionMode};
-    let mode = |session: &Session| {
-        session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default()
-    };
+    let mode = |session: &Session| session.runtime_permission_mode();
     if mode(parent) != mode(child) {
         return false;
     }
@@ -392,11 +386,7 @@ fn before_checkpoint<'a>(
     assistant: &Message,
     tool_call_id: &str,
 ) -> Option<&'a [Message]> {
-    let Some(bound) = assistant
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("invalid_tool_notice_id"))
-    else {
+    let Some(bound) = assistant.metadata_value("invalid_tool_notice_id") else {
         return Some(prefix);
     };
     let (notice, earlier) = prefix.split_last()?;
@@ -675,14 +665,11 @@ mod tests {
     }
 
     fn call(id: &str, target: &str) -> bamboo_domain::ToolCall {
-        bamboo_domain::ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"intent":"chat", "message":"next","target":target}).to_string(),
-            },
-        }
+        bamboo_domain::ToolCall::function(
+            id,
+            "SubAgent",
+            json!({"intent":"chat", "message":"next","target":target}).to_string(),
+        )
     }
 
     fn plan(parent: &mut Session) {
@@ -696,18 +683,17 @@ mod tests {
         parent.add_message(Message::assistant("", Some(vec![task])));
         parent.add_message(Message::tool_result("plan", "plan recorded"));
         let now = chrono::Utc::now();
-        parent.set_task_list(bamboo_domain::TaskList {
-            session_id: parent.id.clone(),
-            title: "audit".into(),
-            items: ["a", "b"]
+        parent.set_task_list(bamboo_domain::TaskList::at(
+            parent.id.clone(),
+            "audit".into(),
+            ["a", "b"]
                 .map(|id| bamboo_domain::TaskItem {
                     id: id.into(),
                     ..Default::default()
                 })
                 .to_vec(),
-            created_at: now,
-            updated_at: now,
-        });
+            now,
+        ));
     }
 
     #[tokio::test]

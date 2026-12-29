@@ -64,12 +64,10 @@ impl Tool for MockTool {
         if self.should_fail {
             Err(ToolError::Execution("Mock failure".to_string()))
         } else {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: self.result_value.clone(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                self.result_value.clone(),
+            )))
         }
     }
 }
@@ -84,12 +82,7 @@ impl Composition for ConstantComposition {
     async fn execute(&self, ctx: ExecutionContext) -> Result<CompositionResult, ToolError> {
         Ok(CompositionResult {
             success: true,
-            result: ToolResult {
-                success: true,
-                result: self.value.clone(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            result: ToolResult::text(true, self.value.clone()),
             context: ctx,
         })
     }
@@ -103,12 +96,7 @@ impl Composition for FailingComposition {
     async fn execute(&self, ctx: ExecutionContext) -> Result<CompositionResult, ToolError> {
         Ok(CompositionResult {
             success: false,
-            result: ToolResult {
-                success: false,
-                result: "Failed".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            result: ToolResult::text(false, "Failed"),
             context: ctx,
         })
     }
@@ -325,11 +313,8 @@ mod map_tests {
 
     #[tokio::test]
     async fn test_map_failure_preservation() {
-        let map = Map::new(FailingComposition, |result| ToolResult {
-            success: result.success,
-            result: format!("mapped: {}", result.result),
-            display_preference: None,
-            images: Vec::new(),
+        let map = Map::new(FailingComposition, |result| {
+            ToolResult::text(result.success, format!("mapped: {}", result.result))
         });
 
         let result = map.execute(ExecutionContext::new()).await.unwrap();
@@ -365,12 +350,7 @@ mod variable_binding_tests {
 
     #[tokio::test]
     async fn test_last_result_tracking() {
-        let ctx = ExecutionContext::new().with_last_result(ToolResult {
-            success: true,
-            result: "previous".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        });
+        let ctx = ExecutionContext::new().with_last_result(ToolResult::text(true, "previous"));
 
         assert!(ctx.last_result.is_some());
         assert_eq!(ctx.last_result.unwrap().result, "previous");

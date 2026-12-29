@@ -1,6 +1,7 @@
 //! Known retry identities survive loss or rollback of the entries subtree.
 //! These tests use the real file adapter and actually try to reacquire credit.
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_orchestration::{ready_recovery::VersionedReadyRetry, ReadyBlockKind};
 use std::{
     collections::BTreeMap,
@@ -561,10 +562,7 @@ async fn cancelled_membership_writer_retains_the_lock_until_the_original_charge_
     );
     let task =
         tokio::spawn(async move { store.compare_exchange(&write_key, None, reserved()).await });
-    tokio::time::timeout(Duration::from_secs(5), receive)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, receive).await.unwrap();
     assert!(protected_membership(root.path(), &known).is_file());
     assert!(!leaf_state(root.path(), &known).exists());
     task.abort();
@@ -579,7 +577,7 @@ async fn cancelled_membership_writer_retains_the_lock_until_the_original_charge_
         Err(Error::ResourceBlocked(_))
     ));
     release_on_drop.0.take().unwrap().send(()).unwrap();
-    let persisted = tokio::time::timeout(Duration::from_secs(5), async {
+    let persisted = within_secs(5, async {
         loop {
             match reader.load(&known).await {
                 Ok(Some(value)) => break value,
@@ -589,8 +587,7 @@ async fn cancelled_membership_writer_retains_the_lock_until_the_original_charge_
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(persisted.revision, 1);
     assert_eq!(persisted.record, reserved());
     assert!(matches!(

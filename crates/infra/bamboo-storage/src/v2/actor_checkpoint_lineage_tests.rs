@@ -139,7 +139,7 @@ async fn fixture(home: &Path, port: Port) -> Arc<Fixture> {
         .unwrap();
     let fence = activation.fence();
     store.start_activation(&fence, Utc::now()).await.unwrap();
-    let current = store.load_session(ID).await.unwrap().unwrap();
+    let current = store.expect_session(ID).await;
     // Open the independent Store before parking a started job; no constructor
     // recovery is hidden behind a publication barrier.
     let other = Arc::new(SessionStoreV2::new(home.into()).await.unwrap());
@@ -280,7 +280,7 @@ async fn checkpoint_lineage_deleted_middle_project_birth_rollback_and_gap_reject
                     assert!(f.other.load_session("middle").await.unwrap().is_none());
                 }
                 1 | 4 => {
-                    let mut root = f.other.load_session("root").await.unwrap().unwrap();
+                    let mut root = f.other.expect_session("root").await;
                     for _ in 0..if change == 4 { 2 } else { 1 } {
                         if change == 1 {
                             root.set_project_id_meta("project-b");
@@ -342,7 +342,7 @@ async fn checkpoint_lineage_real_before_replace_detects_legal_parent_write_and_a
             if change == 0 {
                 // Real independent canonical writer; exact parent Session lock,
                 // shared L/Task, no target lock reacquisition or fake hook writer.
-                let mut middle = f.other.load_session("middle").await.unwrap().unwrap();
+                let mut middle = f.other.expect_session("middle").await;
                 middle.metadata_version += 1;
                 middle.title = "lawful newer parent".into();
                 f.other.save_session(&middle).await.unwrap();
@@ -433,7 +433,7 @@ async fn checkpoint_lineage_already_same_request_survives_legal_parent_save_with
     let f = fixture(home.path(), Port::InputAlready).await;
     let request = f.input(&f.current);
     let before = files(&f.target());
-    let mut middle = f.other.load_session("middle").await.unwrap().unwrap();
+    let mut middle = f.other.expect_session("middle").await;
     middle.title = "settled ordinary parent turn".into();
     middle.metadata_version += 1;
     f.other.save_session(&middle).await.unwrap();
@@ -479,8 +479,8 @@ async fn checkpoint_lineage_input_unconfirmed_reload_already_rejects_deleted_par
         original
     );
     assert!(f.other.delete_session("middle").await.unwrap());
-    let cold = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-    let current = cold.load_session(ID).await.unwrap().unwrap();
+    let cold = SessionStoreV2::shared_for_test(home.path()).await;
+    let current = cold.expect_session(ID).await;
     let request = f.input(&current);
     let inbox = crate::FileSessionInbox::new(cold, SessionInboxLimits::default());
     let before = files(&home.path().join("sessions"));

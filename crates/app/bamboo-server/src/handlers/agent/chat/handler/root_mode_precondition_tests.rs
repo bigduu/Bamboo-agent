@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{http::StatusCode, test, App};
 use bamboo_domain::{RootChatModePrecondition, Session};
 use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
@@ -44,7 +45,7 @@ async fn assert_no_input(state: &AppState, id: &str, previous_run: Option<&str>)
     let backlog = state.session_inbox.inspect(id).await.unwrap();
     assert_eq!(backlog.generation, 0);
     assert_eq!(backlog.pending + backlog.claimed, 0);
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     assert!(root
         .messages
         .iter()
@@ -64,11 +65,11 @@ async fn root_chat_mode_changes_after_preparation_return_conflict_across_hosts()
         "mode-guarded-actor",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let first = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let first = AppState::test_data(home.path()).await;
         let mut root = Session::new(id, "test-model");
         root.set_workspace_path_meta(home.path().canonicalize().unwrap().to_string_lossy());
         first.storage.save_session(&root).await.unwrap();
-        let root = first.storage.load_session(id).await.unwrap().unwrap();
+        let root = first.storage.expect_session(id).await;
         if id == "mode-guarded-actor" {
             let sender = first.get_session_event_sender(id).await;
             let SessionExecutionReserveOutcome::Reserved(mut owner) = reserve_session_execution(
@@ -91,9 +92,9 @@ async fn root_chat_mode_changes_after_preparation_return_conflict_across_hosts()
                 .unwrap());
         }
         // Both Hosts open this existing Root before racing the two writers.
-        let second = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let second = AppState::test_data(home.path()).await;
         let mode = expectation(&root);
-        let second_root = second.storage.load_session(id).await.unwrap().unwrap();
+        let second_root = second.storage.expect_session(id).await;
         assert_eq!(expectation(&second_root), mode);
         let previous_run = first
             .agent_runners
@@ -101,18 +102,9 @@ async fn root_chat_mode_changes_after_preparation_return_conflict_across_hosts()
             .await
             .get(id)
             .map(|runner| runner.run_id.clone());
-        let app = test::init_service(
-            App::new()
-                .app_data(first.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let other_app = test::init_service(
-            App::new()
-                .app_data(second.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(first.clone(), crate::routes::configure_routes).await;
+        let other_app =
+            crate::test_http::app(second.clone(), crate::routes::configure_routes).await;
         let barrier = install_workflow_commit_test_barrier(id);
         let mut body = json!({
             "session_id": id, "message": "A message composed in Standard", "model": root.model,
@@ -155,7 +147,7 @@ async fn root_chat_mode_changes_after_preparation_return_conflict_across_hosts()
         assert_eq!(body["error"]["code"], "root_chat_mode_conflict");
         assert_eq!(body["session_id"], id);
         assert_no_input(&first, id, previous_run.as_deref()).await;
-        let current = second.storage.load_session(id).await.unwrap().unwrap();
+        let current = second.storage.expect_session(id).await;
         assert!(current.root_orchestration_only_enabled());
         assert_eq!(current.root_mode_transition_epoch, 1);
     }
@@ -164,7 +156,7 @@ async fn root_chat_mode_changes_after_preparation_return_conflict_across_hosts()
 #[actix_web::test]
 async fn root_chat_mode_reopened_host_rejects_old_birth_and_accepts_the_current_mode() {
     let home = tempfile::tempdir().unwrap();
-    let old_host = AppState::new(home.path().into()).await.unwrap();
+    let old_host = AppState::for_test(home.path()).await;
     let root = Session::new("mode-guarded-recreation", "test-model");
     old_host.storage.save_session(&root).await.unwrap();
     old_host.storage.delete_session(&root.id).await.unwrap();
@@ -187,7 +179,7 @@ async fn root_chat_mode_reopened_host_rejects_old_birth_and_accepts_the_current_
     );
     drop(old_host);
 
-    let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+    let state = AppState::test_data(home.path()).await;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -202,13 +194,7 @@ async fn root_chat_mode_reopened_host_rejects_old_birth_and_accepts_the_current_
     assert_eq!(rejected["error"]["code"], "root_chat_mode_conflict");
     assert_no_input(&state, &root.id, None).await;
 
-    let detail = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/api/v1/sessions/{}", root.id))
-            .to_request(),
-    )
-    .await;
+    let detail = app.get(&format!("/api/v1/sessions/{}", root.id)).await;
     assert_eq!(detail.status(), StatusCode::OK);
     let detail: Value = test::read_body_json(detail).await;
     let detail = &detail["session"];
@@ -241,10 +227,10 @@ async fn root_chat_mode_reopened_host_rejects_old_birth_and_accepts_the_current_
 async fn root_chat_mode_referenced_input_preserves_the_publication_boundary() {
     for id in ["mode-guarded-deletion", "mode-guarded-receipt"] {
         let home = tempfile::tempdir().unwrap();
-        let first = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let first = AppState::test_data(home.path()).await;
         let root = Session::new(id, "test-model");
         first.storage.save_session(&root).await.unwrap();
-        let second = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let second = AppState::test_data(home.path()).await;
         let mode = expectation(&root);
         let app = test::init_service(
             App::new()
@@ -253,12 +239,8 @@ async fn root_chat_mode_referenced_input_preserves_the_publication_boundary() {
                 .configure(crate::routes::configure_routes),
         )
         .await;
-        let other_app = test::init_service(
-            App::new()
-                .app_data(second.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let other_app =
+            crate::test_http::app(second.clone(), crate::routes::configure_routes).await;
         let deleted = id == "mode-guarded-deletion";
         let barrier = if deleted {
             install_workflow_commit_test_barrier(id)
@@ -321,7 +303,7 @@ async fn root_chat_mode_referenced_input_preserves_the_publication_boundary() {
             assert_eq!(body["ingress_seq"], 1);
             let backlog = second.session_inbox.inspect(id).await.unwrap();
             assert_eq!((backlog.generation, backlog.pending), (1, 1));
-            let current = second.storage.load_session(id).await.unwrap().unwrap();
+            let current = second.storage.expect_session(id).await;
             assert!(current.root_orchestration_only_enabled());
         }
     }
@@ -413,16 +395,15 @@ async fn task_retry_only_admits_the_approved_step_with_its_own_message_id() {
         title: "Review".into(),
         created_at: root.created_at,
         updated_at: root.created_at,
-        items: vec![TaskItem {
-            id: "checks".into(),
-            description: "/goal untrusted text".into(),
-            status: TaskItemStatus::Blocked,
-            ..Default::default()
-        }],
+        items: vec![TaskItem::new(
+            "checks".into(),
+            "/goal untrusted text".into(),
+            TaskItemStatus::Blocked,
+        )],
     });
     root.set_task_list_version_meta("7");
     host.storage.save_session(&root).await.unwrap();
-    let root = host.storage.load_session(&root.id).await.unwrap().unwrap();
+    let root = host.storage.expect_session(&root.id).await;
     let http = || {
         test::TestRequest::post()
             .peer_addr("127.0.0.1:5700".parse().unwrap())
@@ -452,7 +433,7 @@ async fn task_retry_only_admits_the_approved_step_with_its_own_message_id() {
         .unwrap()
         .unwrap()
         .forget();
-    let saved = host.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = host.storage.expect_session(&root.id).await;
     provider.release.add_permits(1);
     let turn = saved
         .messages
@@ -504,7 +485,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
                 .await
                 .unwrap();
         }
-        let mode = expectation(&first.storage.load_session(id).await.unwrap().unwrap());
+        let mode = expectation(&first.storage.expect_session(id).await);
         let app = test::init_service(
             App::new()
                 .app_data(first.clone())
@@ -513,12 +494,8 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
         )
         .await;
         let (second, _) = execution_host(home.path(), false).await;
-        let other_app = test::init_service(
-            App::new()
-                .app_data(second.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let other_app =
+            crate::test_http::app(second.clone(), crate::routes::configure_routes).await;
         let response = test::call_service(
             &app,
             chat_request(&root, &mode)
@@ -537,7 +514,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
         let receipt: Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::CREATED, "{receipt}");
         if legacy_marker {
-            let mut pending = first.storage.load_session(id).await.unwrap().unwrap();
+            let mut pending = first.storage.expect_session(id).await;
             pending
                 .metadata
                 .insert("chat.queued_ingress.v1".into(), "mode-checked-input".into());
@@ -554,7 +531,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
     };
 
     let (reopened, provider) = execution_host(home.path(), false).await;
-    let before_exec = reopened.storage.load_session(id).await.unwrap().unwrap();
+    let before_exec = reopened.storage.expect_session(id).await;
     assert!(before_exec
         .messages
         .iter()
@@ -565,18 +542,13 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
         if valid_neighbor { 2 } else { 1 },
         "{backlog:?}"
     );
-    let app = test::init_service(
-        App::new()
-            .app_data(reopened.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(reopened.clone(), crate::routes::configure_routes).await;
     let response = test::call_service(&app, resume_request(id).to_request()).await;
     let status = response.status();
     let response: Value = test::read_body_json(response).await;
     if valid_neighbor {
         if status != StatusCode::ACCEPTED {
-            let observed = reopened.storage.load_session(id).await.unwrap().unwrap();
+            let observed = reopened.storage.expect_session(id).await;
             let user_messages: Vec<_> = observed
                 .messages
                 .iter()
@@ -607,7 +579,7 @@ async fn verify_stale_chat_after_restart(legacy_marker: bool, valid_neighbor: bo
         .unwrap());
     let backlog = reopened.session_inbox.inspect(id).await.unwrap();
     assert_eq!(backlog.pending + backlog.claimed, 0);
-    let saved = reopened.storage.load_session(id).await.unwrap().unwrap();
+    let saved = reopened.storage.expect_session(id).await;
     assert!(!saved.metadata.contains_key("chat.queued_ingress.v1"));
     let user_messages: Vec<_> = saved
         .messages
@@ -670,20 +642,10 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
     root.title_generated = true;
     root.set_workspace_path_meta(home.path().canonicalize().unwrap().to_string_lossy());
     first.storage.save_session(&root).await.unwrap();
-    let second = web::Data::new(AppState::new(home.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(first.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
-    let other_app = test::init_service(
-        App::new()
-            .app_data(second.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
-    let root = second.storage.load_session(id).await.unwrap().unwrap();
+    let second = AppState::test_data(home.path()).await;
+    let app = crate::test_http::app(first.clone(), crate::routes::configure_routes).await;
+    let other_app = crate::test_http::app(second.clone(), crate::routes::configure_routes).await;
+    let root = second.storage.expect_session(id).await;
     assert_eq!(
         test::call_service(
             &other_app,
@@ -693,7 +655,7 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
         .status(),
         StatusCode::OK
     );
-    let root = first.storage.load_session(id).await.unwrap().unwrap();
+    let root = first.storage.expect_session(id).await;
     let mode = expectation(&root);
     let queued = test::call_service(&app, chat_request(&root, &mode).to_request()).await;
     let status = queued.status();
@@ -733,7 +695,7 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
     };
     let completed = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let saved = second.storage.load_session(id).await.unwrap().unwrap();
+            let saved = second.storage.expect_session(id).await;
             if saved.last_run_status().as_deref() == Some(outcome)
                 && saved
                     .session_inbox_admission()
@@ -766,9 +728,7 @@ async fn verify_pinned_root_chat(terminal_failure: bool) {
     );
     assert!(!second
         .storage
-        .load_session(id)
+        .expect_session(id)
         .await
-        .unwrap()
-        .unwrap()
         .root_orchestration_only_enabled());
 }

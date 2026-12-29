@@ -37,10 +37,7 @@ fn completion_source_run(session: &Session) -> io::Result<Option<String>> {
 }
 
 fn conflict(message: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        bamboo_domain::SessionAuthorityConflict(message.into()),
-    )
+    bamboo_domain::SessionAuthorityConflict::would_block(message)
 }
 
 pub(super) fn terminal_status(status: ActorActivationStatus) -> Option<&'static str> {

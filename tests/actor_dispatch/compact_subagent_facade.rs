@@ -295,8 +295,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
         let parent_id = probe.grandchild_parent.lock().unwrap().clone().unwrap();
         let suspended = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-                let parent = disk.load_session(&parent_id).await.unwrap().unwrap();
+                let disk = SessionStoreV2::for_test(probe.data.clone()).await;
+                let parent = disk.expect_session(&parent_id).await;
                 let wait_registered = parent
                     .agent_runtime_state
                     .as_ref()
@@ -313,8 +313,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
         })
         .await;
         if suspended.is_err() {
-            let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-            let parent = disk.load_session(&parent_id).await.unwrap().unwrap();
+            let disk = SessionStoreV2::for_test(probe.data.clone()).await;
+            let parent = disk.expect_session(&parent_id).await;
             let grandchildren = disk
                 .list_index_entries()
                 .await
@@ -386,13 +386,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 let nodes = page["nodes"].as_array().unwrap();
                 assert!(nodes.iter().any(|node| node["actor_id"] == actor_id));
                 assert!(!nodes.iter().any(|node| node["actor_id"] == "foreign-child"));
-                let canonical = SessionStoreV2::new(probe.data.clone())
+                let canonical = SessionStoreV2::for_test(probe.data.clone())
                     .await
-                    .unwrap()
-                    .load_session(actor_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(actor_id)
+                    .await;
                 assert_eq!(canonical.parent_session_id.as_deref(), Some("compact-root"));
                 call(
                     "grandchild-create",
@@ -410,13 +407,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 let page: Value =
                     serde_json::from_str(&tool_content(&body, "compact-tree")).unwrap();
                 let parent_id = page["actor_id"].as_str().unwrap();
-                let canonical = SessionStoreV2::new(probe.data.clone())
+                let canonical = SessionStoreV2::for_test(probe.data.clone())
                     .await
-                    .unwrap()
-                    .load_session(&grandchild_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&grandchild_id)
+                    .await;
                 assert_eq!(canonical.parent_session_id.as_deref(), Some(parent_id));
                 assert_eq!(canonical.root_session_id, "compact-root");
                 call(
@@ -430,13 +424,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             (None, 3) => {
                 let grandchild_id = logical_grandchild(&body);
-                let canonical = SessionStoreV2::new(probe.data.clone())
+                let canonical = SessionStoreV2::for_test(probe.data.clone())
                     .await
-                    .unwrap()
-                    .load_session(&grandchild_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&grandchild_id)
+                    .await;
                 assert!(canonical.messages.iter().any(|message| message
                     .content
                     .contains("Correct this bounded draft in place")));
@@ -463,13 +454,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             (None, 5) => {
                 let grandchild_id = logical_grandchild(&body);
-                let canonical = SessionStoreV2::new(probe.data.clone())
+                let canonical = SessionStoreV2::for_test(probe.data.clone())
                     .await
-                    .unwrap()
-                    .load_session(&grandchild_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&grandchild_id)
+                    .await;
                 assert_eq!(canonical.last_run_status().as_deref(), Some("cancelled"));
                 discover_glob()
             }
@@ -626,13 +614,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     serde_json::from_str(&tool_content(&body, "compact-result")).unwrap();
                 if result["text"] != "COMPACT_CHILD_EVIDENCE" {
                     let child_id = logical_child(&body);
-                    let child = SessionStoreV2::new(probe.data.clone())
+                    let child = SessionStoreV2::for_test(probe.data.clone())
                         .await
-                        .unwrap()
-                        .load_session(&child_id)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                        .expect_session(&child_id)
+                        .await;
                     eprintln!(
                         "root inspect mismatch: status={:?}, messages={:?}",
                         child.last_run_status(),
@@ -791,7 +776,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         "real native tool evidence",
     )
     .unwrap();
-    let disk = SessionStoreV2::new(data.clone()).await.unwrap();
+    let disk = SessionStoreV2::for_test(data.clone()).await;
     let foreign = Session::new("foreign-root", "compact-root");
     disk.save_session(&foreign).await.unwrap();
     let foreign_child =
@@ -924,7 +909,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
             if probe.child_events.lock().unwrap().failure.is_some() {
                 return false;
             }
-            let disk = SessionStoreV2::new(data.clone()).await.unwrap();
+            let disk = SessionStoreV2::for_test(data.clone()).await;
             let parent = disk.load_session("compact-root").await.unwrap();
             if let Some(wait) = parent
                 .and_then(|session| session.agent_runtime_state)
@@ -947,7 +932,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
                         probe.child_events.lock().unwrap().child_id.as_ref(),
                         Some(child_id)
                     );
-                    let child = disk.load_session(child_id).await.unwrap().unwrap();
+                    let child = disk.expect_session(child_id).await;
                     assert_eq!(child.parent_session_id.as_deref(), Some("compact-root"));
                     assert!(!child.messages.iter().any(|message| {
                         message.role == Role::Assistant
@@ -971,15 +956,15 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         assert!(events.completed);
     }
     probe.release_followup.send_replace(true);
-    let parent = tokio::time::timeout(Duration::from_secs(90), async {
+    let parent = bamboo_infrastructure::test_support::within_secs(90, async {
         loop {
             assert!(
                 host.0.try_wait().unwrap().is_none(),
                 "{}",
                 std::fs::read_to_string(data.join("host.log")).unwrap()
             );
-            let disk = SessionStoreV2::new(data.clone()).await.unwrap();
-            let parent = disk.load_session("compact-root").await.unwrap().unwrap();
+            let disk = SessionStoreV2::for_test(data.clone()).await;
+            let parent = disk.expect_session("compact-root").await;
             if parent
                 .messages
                 .iter()
@@ -996,9 +981,8 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
-    let cold = SessionStoreV2::new(data.clone()).await.unwrap();
+    .await;
+    let cold = SessionStoreV2::for_test(data.clone()).await;
     let entries: Vec<_> = cold
         .list_index_entries()
         .await
@@ -1008,7 +992,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
     assert_eq!(entries.len(), 1);
     let corrected = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let child = cold.load_session(&entries[0].id).await.unwrap().unwrap();
+            let child = cold.expect_session(&entries[0].id).await;
             if child.messages.iter().any(|message| {
                 message.role == Role::Assistant && message.content == "COMPACT_CORRECTION_DONE"
             }) {
@@ -1027,7 +1011,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
     let child = if let Ok(child) = corrected {
         child
     } else {
-        let child = cold.load_session(&entries[0].id).await.unwrap().unwrap();
+        let child = cold.expect_session(&entries[0].id).await;
         panic!("Child correction did not finish: role={role:?}, fast={fast_grandchild}, status={:?}, error={:?}, messages={:?}",
             child.last_run_status(), child.last_run_error(),
             child.messages.iter().rev().take(5).map(|message|
@@ -1061,7 +1045,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         .any(|m| m.role == Role::Assistant && m.content == "COMPACT_CORRECTION_DONE"));
     assert_eq!(child.last_run_status().as_deref(), Some("completed"));
     let inbox = FileSessionInbox::new(
-        std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap()),
+        SessionStoreV2::shared_for_test(data.clone()).await,
         SessionInboxLimits::default(),
     );
     let inbox_state = inbox.inspect(&child.id).await.unwrap();

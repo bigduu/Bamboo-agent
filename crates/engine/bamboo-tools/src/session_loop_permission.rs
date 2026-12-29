@@ -39,8 +39,8 @@ where
     if execution_contract != Some(SESSION_LOOP_EXECUTION_CONTRACT)
         || !is_session_loop_mutation(args)
     {
-        return Err(ToolError::Execution(
-            "Current-session loop permission owner unavailable".into(),
+        return Err(ToolError::execution(
+            "Current-session loop permission owner unavailable",
         ));
     }
     SELECTED_LOOP
@@ -53,8 +53,8 @@ where
             async {
                 let result = check.await?;
                 if !SELECTED_LOOP.with(|selection| selection.evaluated.load(Ordering::SeqCst)) {
-                    return Err(ToolError::Execution(
-                        "Current-session loop requires the Host permission policy".into(),
+                    return Err(ToolError::execution(
+                        "Current-session loop requires the Host permission policy",
                     ));
                 }
                 Ok(result)
@@ -85,20 +85,13 @@ pub(crate) fn record_framework_session_loop_evaluation(call: &ToolCall, args: &V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::FunctionCall;
+
     use serde_json::json;
 
     #[tokio::test]
     async fn session_loop_permission_requires_the_exact_owner_call_and_checker() {
         let args = json!({"action":"start","prompt":"private task"});
-        let call = ToolCall {
-            id: "loop-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_loop".into(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function("loop-call", "session_loop", args.to_string());
         let unauthenticated =
             with_framework_session_loop_permission(&call, &args, None, async { Ok(()) }).await;
         assert!(unauthenticated.is_err());

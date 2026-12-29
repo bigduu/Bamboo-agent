@@ -11,11 +11,7 @@ fn map_completion_stream_chunk_includes_stop_reason_mapping() {
         model: Some("gpt-4.1".to_string()),
         choices: vec![StreamChoice {
             index: 0,
-            delta: StreamDelta {
-                role: None,
-                content: None,
-                tool_calls: None,
-            },
+            delta: StreamDelta::default(),
             finish_reason: Some("stop".to_string()),
         }],
         usage: None,
@@ -48,9 +44,8 @@ fn anthropic_stream_state_starts_message_and_text_block() {
         choices: vec![StreamChoice {
             index: 0,
             delta: StreamDelta {
-                role: None,
                 content: Some("hello".to_string()),
-                tool_calls: None,
+                ..Default::default()
             },
             finish_reason: None,
         }],

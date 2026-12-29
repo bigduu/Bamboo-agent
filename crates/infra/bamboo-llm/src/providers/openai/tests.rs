@@ -8,8 +8,8 @@ use bamboo_config::{
 };
 use bamboo_domain::Message;
 use bamboo_domain::{
-    FunctionSchema, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor,
-    ProviderTranscriptItem, ProviderTranscriptOrigin, ToolSchema,
+    ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
+    ProviderTranscriptOrigin, ToolSchema,
 };
 
 use futures::StreamExt;
@@ -47,17 +47,14 @@ async fn explicit_wire_fixture_provider(
 }
 
 fn footprint_schema(name: &str) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: name.to_string(),
-            description: format!("Use {name}"),
-            parameters: json!({
-                "type": "object",
-                "properties": {"value": {"type": "string"}}
-            }),
-        },
-    }
+    ToolSchema::function(
+        name.to_string(),
+        format!("Use {name}"),
+        json!({
+            "type": "object",
+            "properties": {"value": {"type": "string"}}
+        }),
+    )
 }
 
 fn ir_with_openai_loaded_history() -> PromptIR {
@@ -119,14 +116,11 @@ fn ir_with_openai_loaded_history() -> PromptIR {
 }
 
 fn load_skill_tool() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "load_skill".to_string(),
-            description: "Load one skill".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-        },
-    }
+    ToolSchema::function(
+        "load_skill",
+        "Load one skill",
+        serde_json::json!({"type": "object"}),
+    )
 }
 
 fn require_load_skill_options() -> LLMRequestOptions {

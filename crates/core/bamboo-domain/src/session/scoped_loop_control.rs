@@ -167,8 +167,8 @@ impl ScopedLoopControlInput {
 
     pub fn envelope(&self) -> Result<SessionMessageEnvelope, String> {
         self.validate()?;
-        Ok(SessionMessageEnvelope {
-            id: SessionMessageId::stable(
+        Ok(SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(
                 "supervisor_loop_control",
                 &serde_json::json!({
                     "supervisor": self.binding.supervisor,
@@ -179,23 +179,17 @@ impl ScopedLoopControlInput {
                     "operation_id": self.operation_id(),
                 }),
             ),
-            source: SessionMessageSource::Runtime {
-                subsystem: SCOPED_LOOP_SUBSYSTEM.into(),
-            },
-            target_session_id: self.binding.target_session_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            SCOPED_LOOP_SUBSYSTEM.into(),
+            self.binding.target_session_id.clone(),
+            SessionRuntimeInstruction {
                 instruction: SCOPED_LOOP_INSTRUCTION.into(),
                 content: None,
                 data: Some(serde_json::to_value(self).map_err(|e| e.to_string())?),
                 provider_message: None,
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: Some(self.operation_id().into()),
-        })
+            },
+            Utc::now(),
+            Some(self.operation_id().into()),
+        ))
     }
 }
 

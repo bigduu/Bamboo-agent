@@ -138,13 +138,7 @@ async fn stopped_native_child_shutdown_drop_reopens_the_same_writer_and_preserve
     let original_submissions = canonical_bytes(&before.submissions).unwrap();
     let child_id = runtime.session_id.clone();
     let original_dispatch = {
-        let child = host
-            .state()
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = host.state().storage.expect_session(&child_id).await;
         canonical_bytes(
             &bamboo_engine::ticket_runtime::read_dispatch(&child)
                 .unwrap()
@@ -334,13 +328,7 @@ async fn stopped_native_child_shutdown_drop_reopens_the_same_writer_and_preserve
     );
     assert_eq!(physical_writer.save(None, &cp), Err(PortError::Conflict));
     drop(physical_writer);
-    let child = reopened
-        .state()
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = reopened.state().storage.expect_session(&child_id).await;
     assert_eq!(
         canonical_bytes(
             &bamboo_engine::ticket_runtime::read_dispatch(&child)

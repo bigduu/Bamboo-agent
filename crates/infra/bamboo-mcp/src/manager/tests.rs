@@ -5,7 +5,7 @@ use crate::error::ToolRegistrationError;
 use crate::executor::McpToolExecutor;
 use crate::manager::generation::FenceState;
 use crate::protocol::models::JsonRpcNotification;
-use bamboo_agent_core::{FunctionCall, ToolCall, ToolExecutor};
+use bamboo_agent_core::{ToolCall, ToolExecutor};
 use bamboo_domain::ClassifiedToolIdentity;
 use std::collections::{BTreeSet, HashMap};
 use std::future::pending;
@@ -1525,14 +1525,7 @@ async fn canonical_identity_is_exact_from_listing_through_execution() {
     assert!(manager.snapshot().contains_exact_alias(&alias));
 
     let result = executor
-        .execute(&ToolCall {
-            id: "call-exact-mcp-alias".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: alias,
-                arguments: "{}".to_string(),
-            },
-        })
+        .execute(&ToolCall::function("call-exact-mcp-alias", alias, "{}"))
         .await
         .unwrap();
     assert!(result.success);
@@ -2500,14 +2493,7 @@ async fn legacy_initialize_and_facade_are_generation_coherent() {
     assert_eq!(attached.list_tools().len(), 2);
     let detached = McpToolExecutor::new(manager.clone(), Arc::new(ToolIndex::new()));
     assert!(detached.list_tools().is_empty());
-    let call = ToolCall {
-        id: "detached".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: snapshot.aliases()[0].alias.clone(),
-            arguments: "{}".to_string(),
-        },
-    };
+    let call = ToolCall::function("detached", snapshot.aliases()[0].alias.clone(), "{}");
     assert!(matches!(
         detached.execute(&call).await,
         Err(bamboo_agent_core::ToolError::NotFound(_))

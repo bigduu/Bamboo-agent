@@ -1,6 +1,7 @@
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 use super::super::api_types::{to_api_config, McpServerApiRecord, ServerListResponse};
 
@@ -48,9 +49,10 @@ pub async fn get_server(state: web::Data<AppState>, path: web::Path<String>) -> 
         .iter()
         .find(|server| server.id == server_id)
     else {
-        return HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value(format!("Server '{}' not found", server_id))
-        }));
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Server '{}' not found", server_id),
+        );
     };
 
     let snapshot = state.mcp_manager.snapshot();
@@ -72,7 +74,8 @@ pub async fn get_server(state: web::Data<AppState>, path: web::Path<String>) -> 
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -86,25 +89,10 @@ mod tests {
     async fn get_server_not_found_uses_canonical_error_envelope() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let state = AppState::test_data(temp_dir.path()).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/mcp/servers/does-not-exist")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/mcp/servers/does-not-exist").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let body: Value = test::read_body_json(resp).await;

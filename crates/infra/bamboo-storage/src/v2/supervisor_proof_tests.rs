@@ -9,9 +9,7 @@ use bamboo_domain::{
 
 async fn fixture() -> (tempfile::TempDir, SessionStoreV2, SupervisorReference) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let reference = (&store
         .get_or_create_default_supervisor("model")
         .await
@@ -58,9 +56,7 @@ async fn management_publication_fails_closed_at_each_crash_boundary() {
                 .unwrap(),
             main
         );
-        let restarted = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let restarted = SessionStoreV2::for_test(home.path()).await;
         if fault == supervisor_proof::SupervisorProofFault::Committed {
             let scope = restarted
                 .inspect_supervisor_scope(&reference)
@@ -94,9 +90,7 @@ async fn legacy_side_ahead_of_main_upgrades_once_but_later_proof_loss_does_not()
         .join(supervisor_proof::SUPERVISOR_PROOF_MIGRATION_MARKER);
     fs::remove_file(&proof).await.unwrap();
     fs::remove_file(&marker).await.unwrap();
-    let upgraded = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let upgraded = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(
         upgraded
             .inspect_supervisor_scope(&reference)
@@ -108,9 +102,7 @@ async fn legacy_side_ahead_of_main_upgrades_once_but_later_proof_loss_does_not()
     assert!(proof.exists());
     assert!(marker.exists());
     fs::remove_file(&proof).await.unwrap();
-    let restarted = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
     assert!(restarted
         .inspect_supervisor_scope(&reference)
         .await
@@ -142,9 +134,7 @@ async fn migration_does_not_certify_a_divergent_legacy_management_pair() {
         .unwrap();
     fs::remove_file(&proof).await.unwrap();
     fs::remove_file(&marker).await.unwrap();
-    let restarted = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
     assert!(marker.exists());
     assert!(!proof.exists());
     assert!(restarted
@@ -237,11 +227,7 @@ async fn large_transcript_scope_omits_history_and_corrupt_history_blocks_managem
         .await
         .unwrap())
         .into();
-    let mut supervisor = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut supervisor = store.expect_session(&reference.session_id).await;
     supervisor.add_message(Message::user("x".repeat(4 * 1024 * 1024)));
     store.save_session(&supervisor).await.unwrap();
     let dir = directory(&store);
@@ -259,11 +245,7 @@ async fn large_transcript_scope_omits_history_and_corrupt_history_blocks_managem
             .len()
             < 1024
     );
-    let control = store
-        .load_root_authority(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let control = store.expect_root_authority(&reference.session_id).await;
     assert!(control.messages.is_empty());
     set_scope(&store, &reference).await.unwrap();
     // The large main file can become unreadable as a full Session without
@@ -342,23 +324,13 @@ async fn full_save_tool_selection_coordinates_both_proofs() {
         supervisor_proof::SupervisorProofFault::Committed,
     ] {
         let (home, store, reference) = fixture().await;
-        let mut supervisor = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut supervisor = store.expect_session(&reference.session_id).await;
         supervisor.set_root_orchestration_only(true).unwrap();
         *store.supervisor_proof_fault.lock().unwrap() = Some(fault);
         assert!(store.save_session(&supervisor).await.is_err(), "{fault:?}");
-        let restarted = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let restarted = SessionStoreV2::for_test(home.path()).await;
         if fault == supervisor_proof::SupervisorProofFault::Committed {
-            let current = restarted
-                .load_root_authority(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let current = restarted.expect_root_authority(&reference.session_id).await;
             assert!(current.root_orchestration_only);
             assert_eq!(current.root_tool_authority_revision, 1);
         } else {
@@ -377,11 +349,7 @@ async fn full_save_tool_selection_coordinates_both_proofs() {
 async fn paired_task_recovery_keeps_supervisor_proof_and_management_scope() {
     let (home, store, reference) = fixture().await;
     set_scope(&store, &reference).await.unwrap();
-    let mut supervisor = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut supervisor = store.expect_session(&reference.session_id).await;
     let task = TaskList {
         session_id: reference.session_id.clone(),
         title: "original".into(),
@@ -437,9 +405,7 @@ async fn paired_task_recovery_keeps_supervisor_proof_and_management_scope() {
     .await
     .unwrap();
 
-    let restarted = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
     assert!(restarted
         .runtime_task_journal_paths()
         .await
@@ -469,11 +435,7 @@ async fn full_save_rejects_main_management_ahead_or_invalid_without_republishing
     for damage in ["ahead", "invalid"] {
         let (_home, store, reference) = fixture().await;
         set_scope(&store, &reference).await.unwrap();
-        let candidate = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let candidate = store.expect_session(&reference.session_id).await;
         let main_path = directory(&store).join("session.json");
         let mut main: serde_json::Value =
             serde_json::from_slice(&fs::read(&main_path).await.unwrap()).unwrap();

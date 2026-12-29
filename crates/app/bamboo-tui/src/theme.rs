@@ -8,7 +8,8 @@ use std::cell::Cell;
 use std::fmt;
 use std::str::FromStr;
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::widgets::{Block, Borders};
 
 /// The terminal colour strategy used by the TUI.
 ///
@@ -226,6 +227,14 @@ pub const fn resolve_initial_palette(
 /// Resolve a semantic colour using the current process-wide palette.
 pub fn color(role: ColorRole) -> Color {
     active_palette().color(role)
+}
+
+pub(crate) fn bold(color: Color) -> Style {
+    Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
+
+pub(crate) fn bordered<'a>(color: Color) -> Block<'a> {
+    Block::default().borders(Borders::ALL).border_style(color)
 }
 
 pub mod colors {

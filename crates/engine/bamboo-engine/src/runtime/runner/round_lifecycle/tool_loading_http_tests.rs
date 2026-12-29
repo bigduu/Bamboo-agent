@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{Message, Session};
 use bamboo_config::RequestOverridesConfig;
 use bamboo_domain::{DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, SESSION_COORDINATION_TOOL_NAME};
@@ -19,31 +19,25 @@ const CHILD_GUIDANCE_TITLE: &str = "Child Tool Availability";
 const COORDINATION_GUIDANCE_TITLE: &str = "On-demand Session coordination";
 
 fn schema(name: &str) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: name.into(),
-            description: if name == "load_skill" {
-                DENIED_SCHEMA_MARKER.into()
-            } else {
-                format!("Use {name}")
-            },
-            parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
+    ToolSchema::function(
+        name,
+        if name == "load_skill" {
+            DENIED_SCHEMA_MARKER.into()
+        } else {
+            format!("Use {name}")
         },
-    }
+        json!({"type":"object","properties":{},"additionalProperties":false}),
+    )
 }
 
 fn record_discovery(session: &mut Session, definitions: &[ToolSchema]) {
     let mut assistant = Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "discovery".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.into(),
-                arguments: r#"{"query":"files"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "discovery",
+            DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+            r#"{"query":"files"}"#,
+        )]),
     );
     assistant.never_compress = true;
     assistant.metadata = Some(json!({
@@ -267,16 +261,12 @@ async fn gemini_replays_signed_parallel_tool_turn_after_session_reload() {
         session.add_message(Message::tool_result(&call.id, "looked up"));
     }
     let data_dir = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(data_dir.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(data_dir.path()).await;
     store.save_session(&session).await.unwrap();
     drop(store);
-    let restarted = SessionStoreV2::new(data_dir.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(data_dir.path()).await;
     for key in ["original-key", "different-key"] {
-        let mut restored = restarted.load_session(&session.id).await.unwrap().unwrap();
+        let mut restored = restarted.expect_session(&session.id).await;
         assert_eq!(
             run_round_for_model(
                 &mut restored,
@@ -372,14 +362,7 @@ async fn messages_round_continues_after_a_tool_without_catalog_output_limits() {
         session.add_message(Message::user("Read the file."));
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "read_1".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("read_1", "Read", "{}")]),
         ));
         session.add_message(Message::tool_result_with_status(
             "read_1",
@@ -1268,15 +1251,9 @@ async fn run_supervisor_discovery_wire(
     let monitor = schema("supervisor_log_monitor");
 
     let data_dir = tempfile::tempdir().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(data_dir.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(data_dir.path()).await;
     let identity = store.get_or_create_default_supervisor(MODEL).await.unwrap();
-    let mut session = store
-        .load_session(&identity.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = store.expect_session(&identity.session_id).await;
     session.model = MODEL.into();
     session.set_root_orchestration_only(true).unwrap();
     session
@@ -1309,16 +1286,8 @@ async fn run_supervisor_discovery_wire(
     store.save_session(&session).await.unwrap();
     drop(store);
 
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(data_dir.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
-    let mut session = store
-        .load_session(&identity.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(data_dir.path()).await;
+    let mut session = store.expect_session(&identity.session_id).await;
     assert_eq!(
         session.supervisor_incarnation_id(),
         Some(identity.incarnation_id)
@@ -1984,14 +1953,7 @@ async fn check_task_prefix(responses: bool) {
             let id = format!("plan-{round}");
             session.add_message(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: id.clone(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Task".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(id.clone(), "Task", "{}")]),
             ));
             session.add_message(Message::tool_result_with_status(
                 id,
@@ -1999,24 +1961,24 @@ async fn check_task_prefix(responses: bool) {
                 true,
             ));
             let now = chrono::Utc::now();
-            session.set_task_list(TaskList {
-                session_id: session.id.clone(),
-                title: "Checks".into(),
-                created_at: now,
-                updated_at: now,
-                items: (1..=2)
-                    .map(|step| TaskItem {
-                        id: format!("step-{step}"),
-                        description: format!("check {step}"),
-                        status: if step < round {
-                            TaskItemStatus::Completed
-                        } else {
-                            TaskItemStatus::Pending
-                        },
-                        ..Default::default()
+            session.set_task_list(TaskList::at(
+                session.id.clone(),
+                "Checks".into(),
+                (1..=2)
+                    .map(|step| {
+                        TaskItem::new(
+                            format!("step-{step}"),
+                            format!("check {step}"),
+                            if step < round {
+                                TaskItemStatus::Completed
+                            } else {
+                                TaskItemStatus::Pending
+                            },
+                        )
                     })
                     .collect(),
-            });
+                now,
+            ));
             session.set_task_list_version_meta(round.to_string());
         } else if round == 4 {
             session.add_message(Message::assistant("Complete", None));
@@ -2147,14 +2109,7 @@ async fn check_team_followup_prefix(responses: bool) {
     let append_pair = |s: &mut Session, name: &str| {
         s.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: name.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(name, name, "{}")]),
         ));
         s.add_message(Message::tool_result_with_status(name, "ok", true));
     };

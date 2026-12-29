@@ -94,7 +94,7 @@ async fn host_local_deploy_uses_durable_child_actor_and_canonical_inbox() {
     let actor_id = created["id"].as_str().unwrap();
     assert!(actor_id.starts_with("actor-"));
     assert_eq!(created["status"], "cold");
-    let child = store.load_session(actor_id).await.unwrap().unwrap();
+    let child = store.expect_session(actor_id).await;
     let actor = store.inspect_actor(actor_id).await.unwrap().actor;
     assert_eq!(actor.actor_id, child.id);
     assert_eq!(
@@ -310,10 +310,8 @@ async fn ask_parent_requires_host_bound_child_and_returns_agentic_clarification(
     ));
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     child.set_subagent_type("planner");
     harness.storage.save_session(&child).await.unwrap();
     assert!(
@@ -599,19 +597,11 @@ struct TestHarness {
 
 impl TestHarness {
     async fn parent(&self) -> Session {
-        self.storage
-            .load_session(&self.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.storage.expect_session(&self.parent_session_id).await
     }
 
     async fn child(&self) -> Session {
-        self.storage
-            .load_session(&self.child_session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.storage.expect_session(&self.child_session_id).await
     }
 
     fn steering_args(&self, message: &str, auto_run: bool) -> serde_json::Value {
@@ -731,7 +721,7 @@ async fn assemble_test_harness(
     tokio::fs::create_dir_all(&workspace_path).await.unwrap();
     let workspace_path = tokio::fs::canonicalize(workspace_path).await.unwrap();
 
-    let session_store = Arc::new(SessionStoreV2::new(bamboo_home.clone()).await.unwrap());
+    let session_store = SessionStoreV2::shared_for_test(bamboo_home.clone()).await;
     let project_store =
         Arc::new(bamboo_projects::ProjectStore::open(&bamboo_home).expect("Project store"));
     let storage: Arc<dyn Storage> = if use_v2_storage {
@@ -1457,7 +1447,7 @@ fn synchronous_launch_args(action: &str, child_id: &str, workspace: &str) -> ser
 
 #[tokio::test]
 async fn disabled_suspension_blocks_normalized_subagent_launch_and_wait_before_parent_lookup() {
-    use bamboo_agent_core::tools::{with_suspension_disabled, FunctionCall};
+    use bamboo_agent_core::tools::with_suspension_disabled;
     let harness = build_test_harness_with_storage(None, None, true).await;
     let port = Arc::new(WaitOrderPort::new(
         harness.adapter.clone(),
@@ -1480,14 +1470,7 @@ async fn disabled_suspension_blocks_normalized_subagent_launch_and_wait_before_p
     ];
     for name in ["SubAgent", "default::SubAgent", "sub_session_manager"] {
         for args in &cases {
-            let call = ToolCall {
-                id: "suspension-child-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function("suspension-child-call", name, args.to_string());
             let ctx = ctx_for(&harness.parent_session_id, "suspension-child-call");
             let result =
                 with_suspension_disabled(tools.execute_with_context_outcome(&call, ctx)).await;
@@ -1594,10 +1577,8 @@ async fn fast_synchronous_child_completion_clears_wait_and_queues_resume() {
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -1697,10 +1678,8 @@ async fn concurrent_same_child_run_failure_cannot_rollback_successor_wait() {
     );
     let durable = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(durable
         .agent_runtime_state
         .as_ref()
@@ -1737,10 +1716,8 @@ async fn run_rechecks_terminal_child_after_already_running_race() {
     );
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -1787,10 +1764,8 @@ async fn run_terminal_recheck_preserves_an_existing_wait_for_the_same_child() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let wait = parent
         .agent_runtime_state
         .as_ref()
@@ -1848,10 +1823,8 @@ async fn run_does_not_rearm_wait_cleared_after_parent_snapshot() {
     );
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -1946,10 +1919,8 @@ async fn cancelled_synchronous_launch_still_compensates_a_rejected_enqueue() {
             loop {
                 let parent = harness
                     .storage
-                    .load_session(&harness.parent_session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&harness.parent_session_id)
+                    .await;
                 let wait_cleared = parent
                     .agent_runtime_state
                     .as_ref()
@@ -2001,10 +1972,8 @@ async fn cancelled_run_clears_wait_without_releasing_precommit_scheduler_block()
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             let wait_cleared = parent
                 .agent_runtime_state
                 .as_ref()
@@ -2086,10 +2055,8 @@ async fn assert_chat_cancellation_before_admission(compact: bool) {
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -2149,12 +2116,7 @@ async fn cancelled_background_create_cannot_admit_a_late_child_job() {
     port.release_first_enqueue.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let child = harness
-                .storage
-                .load_session(&child_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let child = harness.storage.expect_session(&child_id).await;
             if child.last_run_status().as_deref() == Some("error") {
                 break;
             }
@@ -2170,10 +2132,8 @@ async fn cancelled_background_create_cannot_admit_a_late_child_job() {
         .is_empty());
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -2227,10 +2187,8 @@ async fn cancelled_before_delivery_rolls_back_wait_without_sending() {
             loop {
                 let parent = harness
                     .storage
-                    .load_session(&harness.parent_session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&harness.parent_session_id)
+                    .await;
                 let wait_cleared = parent
                     .agent_runtime_state
                     .as_ref()
@@ -2252,12 +2210,7 @@ async fn cancelled_before_delivery_rolls_back_wait_without_sending() {
             .is_empty());
         if action != "send_message" {
             let child_id = port.last_wait_child_id.read().unwrap().clone().unwrap();
-            let child = harness
-                .storage
-                .load_session(&child_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let child = harness.storage.expect_session(&child_id).await;
             assert_eq!(
                 child.last_run_status().as_deref(),
                 Some("error"),
@@ -2309,19 +2262,12 @@ async fn failed_parent_wait_acknowledgement_marks_prepared_child_terminal() {
         .await
         .is_empty());
     let child_id = port.last_wait_child_id.read().unwrap().clone().unwrap();
-    let child = harness
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&child_id).await;
     assert_eq!(child.last_run_status().as_deref(), Some("error"));
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -2370,10 +2316,8 @@ async fn cancelled_send_message_finishes_activation_failure_after_inbox_admissio
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -2541,10 +2485,8 @@ async fn child_workspace_rejects_missing_invalid_and_foreign_paths() {
         );
         assert!(!harness
             .storage
-            .load_session(&parent.id)
+            .expect_session(&parent.id)
             .await
-            .unwrap()
-            .unwrap()
             .agent_runtime_state
             .as_ref()
             .is_some_and(|runtime| runtime.waiting_for_children.is_some()));
@@ -2652,11 +2594,7 @@ async fn supervisor_common_child_constructor_keeps_ordinary_identity_for_all_rol
         .get_or_create_default_supervisor("test-model")
         .await
         .unwrap();
-    let root = store
-        .load_session(&receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = store.expect_session(&receipt.session_id).await;
     let mut nested_parent: Option<Session> = None;
     // This matrix exercises common child construction, including cosmetic role
     // labels; it does not invoke the separate GuardianSpawner entry point.
@@ -2701,12 +2639,7 @@ async fn supervisor_common_child_constructor_keeps_ordinary_identity_for_all_rol
         )
         .await
         .unwrap();
-        let child = harness
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = harness.storage.expect_session(&child_id).await;
         assert!(child.authority_identity.is_ordinary(), "{role}");
         assert_eq!(child.root_session_id, receipt.session_id);
         assert_eq!(child.project_id_meta(), root.project_id_meta());
@@ -2716,10 +2649,8 @@ async fn supervisor_common_child_constructor_keeps_ordinary_identity_for_all_rol
     }
     assert_eq!(
         store
-            .load_root_authority(&receipt.session_id)
+            .expect_root_authority(&receipt.session_id)
             .await
-            .unwrap()
-            .unwrap()
             .authority_identity,
         root.authority_identity
     );
@@ -2738,11 +2669,9 @@ async fn child_resident_and_guardian_reject_cross_project_workspace_without_side
         .create_with_bindings(
             "Workspace Owner",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                workspace.path().to_string_lossy().into_owned(),
+            )],
         )
         .expect("Workspace Owner");
     let mut parent = harness
@@ -2826,11 +2755,9 @@ async fn unassigned_child_rejects_stale_bound_workspace_without_persistence() {
         .create_with_bindings(
             "Former Workspace Owner",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: stale_path.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                stale_path.to_string_lossy().into_owned(),
+            )],
         )
         .expect("bind workspace while it exists");
     stale_workspace.close().expect("remove bound workspace");
@@ -2924,12 +2851,7 @@ async fn concurrent_parent_wait_registrations_all_land_in_wait_set() {
 
     // Every child must be durably present in the parent's wait set, with no
     // duplicates — regardless of how the concurrent calls coalesced.
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     let wait = parent
         .agent_runtime_state
         .expect("runtime state persisted")
@@ -2963,12 +2885,7 @@ async fn repeated_registration_of_same_child_is_idempotent() {
             .unwrap();
     }
 
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     let wait = parent
         .agent_runtime_state
         .unwrap()
@@ -2997,12 +2914,7 @@ async fn failed_launch_rollback_removes_only_its_child_from_the_parent_wait() {
         .await
         .expect("rollback should preserve the live sibling");
 
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     let wait = parent
         .agent_runtime_state
         .expect("runtime state")
@@ -3021,12 +2933,7 @@ async fn failed_launch_rollback_removes_only_its_child_from_the_parent_wait() {
         .rollback_parent_wait_for_child(&parent_id, "live-sibling")
         .await
         .expect("last-child rollback should clear the wait");
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     assert!(parent
         .agent_runtime_state
         .and_then(|state| state.waiting_for_children)
@@ -3086,18 +2993,8 @@ async fn parent_wait_slots_drain_after_concurrent_registrations() {
 
 fn ctx_for<'a>(session_id: &'a str, tool_call_id: &'a str) -> ToolExecutionContext<'a> {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none(tool_call_id)
     }
 }
 
@@ -3166,10 +3063,8 @@ async fn create_allowed_just_below_max_spawn_depth() {
 async fn nested_parent_at_depth(harness: &TestHarness, depth: u32) -> Session {
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     for level in 1..=depth {
         let child = Session::new_child_of(
             format!("depth-{level}"),
@@ -3216,10 +3111,8 @@ async fn new_subagent_starts_with_its_own_empty_task_plan() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.task_list = Some(
         bamboo_tools::TaskTool::task_list_from_args(
             &json!({"tasks":[{"content":"Root work", "status":"pending"}]}),
@@ -3238,10 +3131,8 @@ async fn new_subagent_starts_with_its_own_empty_task_plan() {
     .unwrap();
     let child = harness
         .storage
-        .load_session(&created.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&created.child_session_id)
+        .await;
     assert!(child.task_list.is_none());
     assert!(child.task_list_version_meta().is_none());
 }
@@ -3255,12 +3146,7 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
         .await
         .subagents_mut()
         .max_spawn_depth = Some(0);
-    let parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = h.storage.expect_session(&h.parent_session_id).await;
     let before = h.adapter.session_store.list_index_entries().await.len();
     for (index, args) in [
         json!({"action":"create","title":"Child","responsibility":"Inspect","prompt":"Inspect","workspace":h.workspace_path,"auto_run":false}),
@@ -3303,12 +3189,7 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
 #[tokio::test]
 async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_effects() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     let before = h.adapter.session_store.list_index_entries().await.len();
 
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -3372,12 +3253,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
     )
     .await
     .unwrap();
-    let child = h
-        .storage
-        .load_session(&first.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = h.storage.expect_session(&first.child_session_id).await;
     assert_eq!(child.spawn_depth, 2);
     assert_eq!(child.parent_session_id.as_deref(), Some(parent.id.as_str()));
     assert_eq!(child.root_session_id, h.parent_session_id);
@@ -3413,7 +3289,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
         before
     );
     assert_eq!(
-        serde_json::to_value(h.storage.load_session(&child.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(h.storage.expect_session(&child.id).await).unwrap(),
         saved
     );
     // A lower creation cap cannot invalidate the existing child's visibility.
@@ -3442,10 +3318,8 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
     let payload: serde_json::Value = serde_json::from_str(&second.result).unwrap();
     let grandchild = h
         .storage
-        .load_session(payload["actor_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(payload["actor_id"].as_str().unwrap())
+        .await;
     assert_eq!(grandchild.spawn_depth, 3);
     assert_eq!(
         grandchild.parent_session_id.as_deref(),
@@ -3568,10 +3442,8 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let wait = parent
         .agent_runtime_state
         .expect("runtime state")
@@ -3627,7 +3499,7 @@ async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it(
     let output: serde_json::Value = serde_json::from_str(&pulled.result).unwrap();
     assert_eq!(output["output"], "still here");
     assert_eq!(output["exit_code"], 0);
-    let parent = harness.storage.load_session(owner).await.unwrap().unwrap();
+    let parent = harness.storage.expect_session(owner).await;
     assert!(parent.agent_runtime_state.as_ref().is_none_or(|runtime| {
         runtime.waiting_for_children.is_none() && !runtime.has_background_wait()
     }));
@@ -3670,10 +3542,8 @@ async fn wait_action_with_explicit_children_suspends_and_registers() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let mut stale_runner = parent.clone();
     let wait = parent
         .agent_runtime_state
@@ -3704,10 +3574,8 @@ async fn wait_action_with_explicit_children_suspends_and_registers() {
         .unwrap();
     let finalized = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(finalized
         .agent_runtime_state
         .as_ref()
@@ -3740,10 +3608,8 @@ async fn wait_action_is_noop_when_no_active_children() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .and_then(|s| s.waiting_for_children)
@@ -3999,10 +3865,8 @@ async fn runtime_model_admission_rejects_create_before_save_and_allows_custom_id
     let result: serde_json::Value = serde_json::from_str(&result.result).unwrap();
     let child = harness
         .storage
-        .load_session(result["child_session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(result["child_session_id"].as_str().unwrap())
+        .await;
     assert_eq!(child.model, "private/custom-child");
     assert_eq!(child.model_ref.unwrap().provider, "relay");
     assert_eq!(harness.activation.calls.load(Ordering::SeqCst), 0);
@@ -4036,10 +3900,8 @@ async fn runtime_model_admission_rejects_bare_child_override_under_parent_model_
     configure_test_runtime_models(&harness, &["gpt-5"]).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.model_ref = Some(bamboo_domain::ProviderModelRef::new("relay", "gpt-5"));
     parent.set_provider_name("relay");
     harness.storage.save_session(&parent).await.unwrap();
@@ -4139,19 +4001,15 @@ async fn runtime_model_admission_rejects_update_run_and_send_without_mutation_or
     let before_child = serde_json::to_value(
         harness
             .storage
-            .load_session(&harness.child_session_id)
-            .await
-            .unwrap()
-            .unwrap(),
+            .expect_session(&harness.child_session_id)
+            .await,
     )
     .unwrap();
     let before_parent = serde_json::to_value(
         harness
             .storage
-            .load_session(&harness.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap(),
+            .expect_session(&harness.parent_session_id)
+            .await,
     )
     .unwrap();
     let error = invoke_completed(
@@ -4183,10 +4041,8 @@ async fn runtime_model_admission_rejects_update_run_and_send_without_mutation_or
         serde_json::to_value(
             harness
                 .storage
-                .load_session(&harness.child_session_id)
+                .expect_session(&harness.child_session_id)
                 .await
-                .unwrap()
-                .unwrap()
         )
         .unwrap(),
         before_child
@@ -4195,10 +4051,8 @@ async fn runtime_model_admission_rejects_update_run_and_send_without_mutation_or
         serde_json::to_value(
             harness
                 .storage
-                .load_session(&harness.parent_session_id)
+                .expect_session(&harness.parent_session_id)
                 .await
-                .unwrap()
-                .unwrap()
         )
         .unwrap(),
         before_parent
@@ -4219,10 +4073,8 @@ async fn runtime_model_admission_rejects_revoked_resident_before_reuse_side_effe
     let harness = build_test_harness_with_storage(None, None, true).await;
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     child.metadata.insert("lifecycle".into(), "resident".into());
     child
         .metadata
@@ -4246,10 +4098,8 @@ async fn runtime_model_admission_rejects_revoked_resident_before_reuse_side_effe
             serde_json::to_value(
                 harness
                     .storage
-                    .load_session(&harness.child_session_id)
+                    .expect_session(&harness.child_session_id)
                     .await
-                    .unwrap()
-                    .unwrap()
             )
             .unwrap(),
             before
@@ -4274,10 +4124,8 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
     assert_eq!(
         harness
             .storage
-            .load_session(&receipt.session_id)
+            .expect_session(&receipt.session_id)
             .await
-            .unwrap()
-            .unwrap()
             .authority_identity,
         expected_identity
     );
@@ -4321,7 +4169,7 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
         }
         // No manual index mirroring: the production V2 save must make the
         // resident discoverable by the next real SubAgent invocation.
-        let child = harness.storage.load_session(&id).await.unwrap().unwrap();
+        let child = harness.storage.expect_session(&id).await;
         assert!(child.authority_identity.is_ordinary(), "step {step}");
         assert_eq!(
             child.parent_session_id.as_deref(),
@@ -4348,10 +4196,8 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
         assert_eq!(
             harness
                 .storage
-                .load_root_authority(&receipt.session_id)
+                .expect_root_authority(&receipt.session_id)
                 .await
-                .unwrap()
-                .unwrap()
                 .authority_identity,
             expected_identity,
             "resident provisioning must preserve the parent incarnation"
@@ -4670,12 +4516,7 @@ async fn resident_reuse_caller_cancel_after_stop_still_queues_replacement_task()
     })
     .await
     .expect("replacement resident task must be queued after caller abort");
-    let child = harness
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&child_id).await;
     assert_eq!(
         child.metadata.get("assignment_prompt").map(String::as_str),
         Some("Replacement task after stop")
@@ -4895,11 +4736,7 @@ async fn index_resident(harness: &TestHarness, resident_id: &str) -> Session {
 }
 
 fn workspace_binding(workspace: &tempfile::TempDir) -> bamboo_domain::WorkspaceBinding {
-    bamboo_domain::WorkspaceBinding {
-        path: workspace.path().to_string_lossy().into_owned(),
-        label: None,
-        git_common_dir: None,
-    }
+    bamboo_domain::WorkspaceBinding::path_only(workspace.path().to_string_lossy().into_owned())
 }
 
 #[tokio::test]
@@ -5019,10 +4856,8 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
         .expect("Project B");
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.set_project_id_meta(project_a.id.to_string());
     parent.set_workspace_path_meta(workspace_a.path().to_string_lossy().into_owned());
     parent.workspace = Some(workspace_a.path().to_string_lossy().into_owned());
@@ -5069,12 +4904,7 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     assert!(
         matches!(error, ToolError::InvalidArguments(ref message) if message.contains("resident_project_scope_conflict"))
     );
-    let after = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = harness.storage.expect_session(&resident_id).await;
     assert_eq!(
         serde_json::to_value(&after).unwrap(),
         serde_json::to_value(&before).unwrap()
@@ -5103,10 +4933,8 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
         .expect("Project");
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.set_project_id_meta(project.id.to_string());
     parent.set_workspace_path_meta(workspace_a.path().to_string_lossy().into_owned());
     parent.workspace = Some(workspace_a.path().to_string_lossy().into_owned());
@@ -5148,12 +4976,7 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
     assert_eq!(reused["child_session_id"], resident_id);
     assert_eq!(reused["reused"], true);
 
-    let child = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&resident_id).await;
     let workspace_b = workspace_b.path().canonicalize().unwrap();
     let workspace_b_display = bamboo_config::paths::path_to_display_string(&workspace_b);
     assert_eq!(
@@ -5233,12 +5056,7 @@ async fn resident_reuse_publication_uses_the_validating_instance_workspace_root(
     let canonical_workspace_b = workspace_b.path().canonicalize().unwrap();
     let expected = resolver.preview_workspace_path(canonical_workspace_b);
     let expected_display = bamboo_config::paths::path_to_display_string(&expected);
-    let child = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&resident_id).await;
     assert!(expected.starts_with(&canonical_instance_root));
     assert!(
         expected.is_dir(),
@@ -5407,10 +5225,8 @@ async fn update_rejects_active_assignment_but_allows_transcript_safe_title() {
     let harness = build_test_harness().await;
     let mut active = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     active.set_last_run_status("running");
     harness.storage.save_session(&active).await.unwrap();
     let original_messages = serde_json::to_value(&active.messages).unwrap();
@@ -5453,10 +5269,8 @@ async fn update_rejects_active_assignment_but_allows_transcript_safe_title() {
     .expect("title-only update is safe while running");
     let saved = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     assert_eq!(saved.title, "Current analysis");
     assert_eq!(saved.title_version, active.title_version + 1);
     assert_eq!(saved.metadata_version, active.metadata_version + 1);
@@ -5472,10 +5286,8 @@ async fn title_update_and_draft_append_preserve_both_changes() {
     let harness = build_test_harness().await;
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
 
     let update = child_session::update_child_action(
         harness.adapter.as_ref(),
@@ -5506,10 +5318,8 @@ async fn title_update_and_draft_append_preserve_both_changes() {
 
     let saved = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     assert_eq!(saved.title, "Renamed draft");
     assert!(saved
         .messages
@@ -5523,10 +5333,8 @@ async fn queued_child_update_waits_for_launch_fence_and_rejects_assignment_chang
     let harness = build_test_harness().await;
     let mut queued = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     queued.set_last_run_status("pending");
     assert_eq!(queued.advance_child_launch_generation(), Some(1));
     queued.mark_child_auto_run_launch_intent();
@@ -5580,10 +5388,8 @@ async fn queued_child_update_waits_for_launch_fence_and_rejects_assignment_chang
     .expect("title-only metadata edit must remain available");
     let saved = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     assert_eq!(saved.title, "Queued analysis");
     assert_eq!(saved.recoverable_child_launch_generation(), Some(1));
     assert_eq!(
@@ -5923,15 +5729,13 @@ async fn install_interruptible_child_with_actor(
     let fence = if native {
         let now = chrono::Utc::now();
         let activation = actor_store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: runner.run_id.clone(),
-                lease_owner: "test-child-owner".into(),
-                lease_expires_at: now + chrono::Duration::minutes(2),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                runner.run_id.clone(),
+                "test-child-owner".into(),
                 now,
-            })
+                chrono::Duration::minutes(2),
+            ))
             .await
             .unwrap();
         let fence = activation.fence();
@@ -5952,7 +5756,7 @@ async fn install_interruptible_child_with_actor(
     let child_id = harness.child_session_id.clone();
     tokio::spawn(async move {
         cancel.cancelled().await;
-        let mut child = store.load_session(&child_id).await.unwrap().unwrap();
+        let mut child = store.expect_session(&child_id).await;
         child.set_last_run_status("cancelled");
         store.save_session(&child).await.unwrap();
         if let Some(fence) = fence {
@@ -6309,9 +6113,7 @@ async fn child_steering_draft_cannot_overwrite_an_independent_host_save() {
     stop.await.unwrap();
 
     let store = &harness.adapter.session_store;
-    let independent = SessionStoreV2::new(store.bamboo_home_dir().to_path_buf())
-        .await
-        .unwrap();
+    let independent = SessionStoreV2::for_test(store.bamboo_home_dir().to_path_buf()).await;
     let mut successor = harness.child().await;
     successor.add_message(Message::user("newer Host draft"));
     successor.set_last_run_status("pending");
@@ -6408,18 +6210,11 @@ async fn child_steering_cannot_publish_to_a_successor_generation() {
 
 #[tokio::test]
 async fn child_steering_distinguishes_reused_provider_call_ids() {
-    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall};
+    use bamboo_agent_core::tools::context::AssistantToolCallBatch;
 
     let harness = build_running_child_harness().await;
     let args = harness.steering_args("same draft text in two calls", false);
-    let call = ToolCall {
-        id: "gemini_0".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function("gemini_0", "SubAgent", args.to_string());
     let mut operation_ids = Vec::new();
     for _ in 0..2 {
         let stop = install_interruptible_child(&harness).await;
@@ -6595,10 +6390,8 @@ async fn send_message_same_tool_call_retries_activation_without_duplicate_delive
     assert!(first_payload.get("parent_wait_cleanup").is_none());
     let parent_after_pending = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(
         parent_after_pending
             .agent_runtime_state
@@ -6977,10 +6770,8 @@ async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
     assert!(!port.fail_wait_rollback.load(Ordering::SeqCst));
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert_eq!(
         parent
             .agent_runtime_state
@@ -7132,10 +6923,8 @@ async fn send_message_coalesced_retry_preserves_prior_child_wait() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let wait = parent
         .agent_runtime_state
         .as_ref()
@@ -7419,10 +7208,8 @@ async fn cancel_stops_running_child() {
     {
         let mut child = harness
             .storage
-            .load_session(&harness.child_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&harness.child_session_id)
+            .await;
         child.set_last_run_status("running");
         harness.storage.save_session(&child).await.unwrap();
     }
@@ -7486,10 +7273,8 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     let harness = build_test_harness_with_hook(None, None, true, Some(hook), false).await;
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
 
     for id in ["queued-target", "queue-sentinel", "race-target"] {
         let mut child = Session::new_child(id, parent.id.clone(), "gpt-5", id);
@@ -7499,12 +7284,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         assert_eq!(child.advance_child_launch_generation(), Some(1));
         harness.storage.save_session(&child).await.unwrap();
     }
-    let target = harness
-        .storage
-        .load_session("queued-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let target = harness.storage.expect_session("queued-target").await;
     // Duplicate delivery of one generation must never create a second run.
     harness
         .adapter
@@ -7526,24 +7306,14 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     .expect("cancel queued generation");
     let cancelled: serde_json::Value = serde_json::from_str(&cancelled.result).unwrap();
     assert_eq!(cancelled["status"], "cancelled");
-    let durable = harness
-        .storage
-        .load_session("queued-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = harness.storage.expect_session("queued-target").await;
     assert_eq!(durable.child_launch_generation(), 1);
     assert!(durable.is_child_launch_cancelled(1));
     assert_eq!(durable.last_run_status().as_deref(), Some("cancelled"));
 
     // A later sentinel completing proves both stale queue copies were
     // dequeued. Neither copy may reserve the target's runner.
-    let sentinel = harness
-        .storage
-        .load_session("queue-sentinel")
-        .await
-        .unwrap()
-        .unwrap();
+    let sentinel = harness.storage.expect_session("queue-sentinel").await;
     harness
         .adapter
         .enqueue_child_run(&parent, &sentinel)
@@ -7554,10 +7324,8 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         loop {
             if harness
                 .storage
-                .load_session("queue-sentinel")
+                .expect_session("queue-sentinel")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -7586,12 +7354,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     )
     .await
     .expect("prepare explicit retry");
-    let retry = harness
-        .storage
-        .load_session("queued-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let retry = harness.storage.expect_session("queued-target").await;
     assert_eq!(retry.child_launch_generation(), 2);
     assert!(!retry.is_child_launch_cancelled(2));
     harness
@@ -7603,10 +7366,8 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         loop {
             if harness
                 .storage
-                .load_session("queued-target")
+                .expect_session("queued-target")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -7622,12 +7383,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     // The dequeue hook now stops a second generation after eligibility was
     // checked while the launch guard is held. Cancellation must wait for the
     // reservation handoff, then stop the runner or retain its real terminal.
-    let racing = harness
-        .storage
-        .load_session("race-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let racing = harness.storage.expect_session("race-target").await;
     harness
         .adapter
         .enqueue_child_run(&parent, &racing)
@@ -7648,12 +7404,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         .expect("racing cancellation must finish")
         .unwrap()
         .unwrap();
-    let racing = harness
-        .storage
-        .load_session("race-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let racing = harness.storage.expect_session("race-target").await;
     assert!(matches!(
         racing.last_run_status().as_deref(),
         Some("cancelled" | "completed")
@@ -7665,10 +7416,8 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     // Durable snapshots model a crash at the save-before-enqueue boundary.
     // A draft beside the accepted auto-run must remain inert.
     for (id, auto_run) in [("recover-saved", true), ("recover-draft", false)] {
@@ -7702,26 +7451,14 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         }
         harness.storage.save_session(&child).await.unwrap();
     }
-    let saved = harness
-        .storage
-        .load_session("recover-saved")
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = harness.storage.expect_session("recover-saved").await;
     assert_eq!(saved.recoverable_child_launch_generation(), Some(1));
-    let draft = harness
-        .storage
-        .load_session("recover-draft")
-        .await
-        .unwrap()
-        .unwrap();
+    let draft = harness.storage.expect_session("recover-draft").await;
     assert_eq!(draft.recoverable_child_launch_generation(), None);
 
-    let reopened_store = Arc::new(
-        SessionStoreV2::new(harness.workspace_path.parent().unwrap().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let reopened_store =
+        SessionStoreV2::shared_for_test(harness.workspace_path.parent().unwrap().to_path_buf())
+            .await;
     let reopened_storage: Arc<dyn Storage> = reopened_store.clone();
     let reopened_adapter = ChildSessionAdapter::new(
         reopened_store,
@@ -7746,10 +7483,8 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         loop {
             if harness
                 .storage
-                .load_session("recover-saved")
+                .expect_session("recover-saved")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -7778,10 +7513,8 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         assert_eq!(
             harness
                 .storage
-                .load_session(id)
+                .expect_session(id)
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref(),
             Some(status),
@@ -7820,10 +7553,8 @@ async fn repeated_reconcile_during_queued_launch_admits_one_recovery() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     // The admission boundary itself must persist the launch promise before
     // acknowledging a queue entry (Plan promotes a draft this way).
     harness
@@ -7834,10 +7565,8 @@ async fn repeated_reconcile_during_queued_launch_admits_one_recovery() {
     assert_eq!(
         harness
             .storage
-            .load_session("recover-queued")
+            .expect_session("recover-queued")
             .await
-            .unwrap()
-            .unwrap()
             .recoverable_child_launch_generation(),
         Some(1)
     );
@@ -7880,10 +7609,8 @@ async fn repeated_reconcile_during_queued_launch_admits_one_recovery() {
         loop {
             if harness
                 .storage
-                .load_session("recover-queued")
+                .expect_session("recover-queued")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -8107,10 +7834,8 @@ async fn child_inspection_pages_long_utf8_result_after_storage_restart() {
     let answer = "汉字🙂résumé\n".repeat(1600);
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     child.add_message(Message::assistant(answer.clone(), None));
     child
         .metadata
@@ -8173,7 +7898,7 @@ async fn child_inspection_pages_long_utf8_result_after_storage_restart() {
     // Re-open the durable V2 store with a fresh adapter/tool, as a server
     // restart would. The old in-memory cache cannot supply any next slice.
     let bamboo_home = harness.workspace_path.parent().unwrap().to_path_buf();
-    let reopened_store = Arc::new(SessionStoreV2::new(bamboo_home).await.unwrap());
+    let reopened_store = SessionStoreV2::shared_for_test(bamboo_home).await;
     let reopened_storage: Arc<dyn Storage> = reopened_store.clone();
     let reopened_adapter = Arc::new(ChildSessionAdapter {
         browser: None,
@@ -8234,10 +7959,8 @@ async fn child_inspection_allows_verified_ancestors_but_not_other_roots() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let root = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let nested_parent = Session::new_child_of("nested-parent", &root, "gpt-5", "Nested parent");
     let mut grandchild = Session::new_child_of("grandchild", &nested_parent, "gpt-5", "Grandchild");
     grandchild.add_message(Message::assistant("nested answer", None));
@@ -8698,12 +8421,7 @@ fn child_report_fixture() -> serde_json::Value {
 async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
     let h = build_test_harness_with_storage(None, None, true).await;
     configure_test_runtime_models(&h, &["gpt-5", "private/custom-child"]).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     let workspace = h.workspace_path.to_string_lossy().into_owned();
     parent.workspace = None;
     parent.set_workspace_path_meta(workspace);
@@ -8755,7 +8473,7 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
             port.last_admit_child_id.read().unwrap().as_deref(),
             Some(child_id)
         );
-        let child = h.storage.load_session(child_id).await.unwrap().unwrap();
+        let child = h.storage.expect_session(child_id).await;
         assert_eq!(
             child.metadata.get(bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS).map(String::as_str),
             (index == 1).then_some("45"),
@@ -8898,12 +8616,7 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
 #[tokio::test]
 async fn compact_named_child_preserves_a_large_assignment_without_counting_it_twice() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.workspace = None;
     parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
     parent.metadata_version += 1;
@@ -8931,10 +8644,8 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
     let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
     let child = h
         .storage
-        .load_session(payload["actor_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(payload["actor_id"].as_str().unwrap())
+        .await;
     assert_eq!(child.metadata["assignment_prompt"], message);
     let binding = bamboo_domain::ChildContextBinding::from_session(&child)
         .expect("the protected assignment remains valid")
@@ -8953,12 +8664,7 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
 #[tokio::test]
 async fn compact_named_child_reports_a_real_budget_overflow_without_creating_a_child() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.workspace = None;
     parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
     parent.metadata_version += 1;
@@ -9112,12 +8818,7 @@ async fn compact_inspection_redacts_both_missing_and_foreign_children() {
 #[tokio::test]
 async fn compact_owned_inspection_correction_and_control_keep_one_logical_child() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     child.metadata.insert(
         "external.agent_id".into(),
         "physical-worker-sentinel".into(),
@@ -9182,12 +8883,7 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
     )
     .await
     .is_err());
-    let before = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = h.storage.expect_session(&h.child_session_id).await;
     let rejection = invoke_completed(
         &h.tool,
         json!({"intent":"control", "target":h.child_session_id, "message":"cancel"}),
@@ -9201,12 +8897,7 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
         "{rejection}"
     );
     assert!(!rejection.contains(&h.child_session_id));
-    let after = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = h.storage.expect_session(&h.child_session_id).await;
     assert_eq!(
         serde_json::to_value(&after).unwrap(),
         serde_json::to_value(&before).unwrap()
@@ -9267,10 +8958,8 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
     assert_eq!(h.adapter.list_children(&h.parent_session_id).await.len(), 1);
     assert_eq!(
         h.storage
-            .load_session(&h.child_session_id)
+            .expect_session(&h.child_session_id)
             .await
-            .unwrap()
-            .unwrap()
             .created_at,
         child.created_at
     );
@@ -9279,12 +8968,7 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
 #[tokio::test]
 async fn compact_result_adapts_page_size_and_keeps_cursor_snapshot_checks() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     let ordinary = "界".repeat(888);
     assert_eq!(ordinary.len(), 2664);
     child.add_message(Message::assistant(ordinary.clone(), None));
@@ -9400,12 +9084,7 @@ async fn compact_result_adapts_page_size_and_keeps_cursor_snapshot_checks() {
 async fn compact_messages_pack_snapshot_pages_within_wire_and_token_limits() {
     use bamboo_compression::TokenCounter;
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     for _ in 0..18 {
         child.add_message(Message::assistant("\\".repeat(600), None));
     }
@@ -9480,12 +9159,7 @@ async fn compact_result_respects_dispatch_output_budget_without_losing_content()
     use bamboo_compression::TokenCounter;
 
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     let text = "界🦀".repeat(400);
     child.add_message(Message::assistant(text.clone(), None));
     child.set_last_run_status("completed");
@@ -9590,12 +9264,7 @@ async fn compact_tree_bounds_owned_observations_without_physical_identity() {
 #[tokio::test]
 async fn compact_child_tree_reads_only_its_durable_owned_subtree() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = h.storage.expect_session(&h.child_session_id).await;
     let sibling = Session::new_child("tree-sibling", &h.parent_session_id, "gpt-5", "Sibling");
     let grandchild = Session::new_child_of("tree-grandchild", &child, "gpt-5", "Grandchild");
     let great_grandchild = Session::new_child_of(
@@ -9718,12 +9387,7 @@ async fn compact_child_tree_rejects_project_and_root_spoofing() {
 #[tokio::test]
 async fn compact_child_tree_cursor_rejects_recreated_descendant() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = h.storage.expect_session(&h.child_session_id).await;
     let mut descendants = Vec::new();
     for index in 0..35 {
         let grandchild = Session::new_child_of(
@@ -9768,10 +9432,8 @@ async fn required_result_harness() -> (
     let harness = build_test_harness_with_storage(None, None, true).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let mut user = Message::user("Do not expand scope");
     user.id = "required-source".into();
     let mut background = Message::assistant("optional facts", None);
@@ -9791,10 +9453,8 @@ async fn required_result_harness() -> (
     };
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     let resolved = packet.resolve(&parent, "Produce report").unwrap();
     let binding = bamboo_domain::ChildContextBinding::new(
         &parent,
@@ -10016,14 +9676,9 @@ async fn typed_child_result_rejects_latest_nonfinal_without_older_winner() {
             }
             _ => {
                 changed.messages.last_mut().unwrap().tool_calls =
-                    Some(vec![bamboo_agent_core::tools::ToolCall {
-                        id: "call".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: "Read".into(),
-                            arguments: "{}".into(),
-                        },
-                    }])
+                    Some(vec![bamboo_agent_core::tools::ToolCall::function(
+                        "call", "Read", "{}",
+                    )])
             }
         }
         h.storage.save_session(&changed).await.unwrap();
@@ -10370,12 +10025,8 @@ async fn typed_child_result_enforces_actual_double_escaped_tool_budget() {
                 candidate.to_string().len() <= 8192,
                 "first compact JSON layer fits"
             );
-            let unbounded = ToolResult {
-                success: true,
-                result: candidate.to_string(),
-                display_preference: Some("Collapsible".into()),
-                images: vec![],
-            };
+            let unbounded = ToolResult::text(true, candidate.to_string())
+                .with_display_preference("Collapsible");
             assert!(serde_json::to_vec(&unbounded).unwrap().len() > 8192);
             double_escaped_rejected = true;
             break;

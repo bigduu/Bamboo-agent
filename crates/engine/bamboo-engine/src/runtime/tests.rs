@@ -66,14 +66,7 @@ pub(crate) fn isolate_prompt_safe_env_cache_blocking() -> MutexGuard<'static, ()
 }
 
 fn make_tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
 }
 
 #[test]
@@ -220,16 +213,14 @@ async fn need_clarification_sends_event() {
     let tools: Arc<dyn ToolExecutor> = Arc::new(BuiltinToolExecutor::new());
     let mut session = Session::new("s1", "test-model");
     let tool_call = make_tool_call("call_parent", "smart_tool", "{}");
-    let result = ToolResult {
-        success: true,
-        result: serde_json::to_string(&AgenticToolResult::NeedClarification {
+    let result = ToolResult::text(
+        true,
+        serde_json::to_string(&AgenticToolResult::NeedClarification {
             question: "Which file should I inspect?".to_string(),
             options: Some(vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]),
         })
         .unwrap(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    );
 
     let outcome = handle_tool_result_with_agentic_support(
         &result,
@@ -301,16 +292,14 @@ async fn need_more_actions_executes_sub_actions() {
         .to_string(),
     );
     let parent_call = make_tool_call("call_parent", "smart_tool", "{}");
-    let result = ToolResult {
-        success: true,
-        result: serde_json::to_string(&AgenticToolResult::NeedMoreActions {
+    let result = ToolResult::text(
+        true,
+        serde_json::to_string(&AgenticToolResult::NeedMoreActions {
             actions: vec![sub_action.clone()],
             reason: "Need workspace context".to_string(),
         })
         .unwrap(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    );
 
     let outcome = handle_tool_result_with_agentic_support(
         &result,
@@ -746,23 +735,15 @@ struct SuccessfulReuseTraceToolExecutor;
 impl ToolExecutor for SuccessfulReadToolExecutor {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
         assert_eq!(call.id, "mid-loop-call");
-        Ok(ToolResult {
-            success: true,
-            result: "mid-loop tool result".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(true, "mid-loop tool result"))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
-        vec![ToolSchema {
-            schema_type: "function".to_string(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: "Read".to_string(),
-                description: "test read".to_string(),
-                parameters: serde_json::json!({"type": "object"}),
-            },
-        }]
+        vec![ToolSchema::function(
+            "Read",
+            "test read",
+            serde_json::json!({"type": "object"}),
+        )]
     }
 }
 
@@ -770,24 +751,21 @@ impl ToolExecutor for SuccessfulReadToolExecutor {
 impl ToolExecutor for SuccessfulReuseTraceToolExecutor {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
         assert!(matches!(call.function.name.as_str(), "Read" | "Grep"));
-        Ok(ToolResult {
-            success: true,
-            result: format!("{} completed", call.function.name),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(
+            true,
+            format!("{} completed", call.function.name),
+        ))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
         ["Read", "Grep"]
             .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: name.to_string(),
-                    description: format!("test {name}"),
-                    parameters: serde_json::json!({"type": "object"}),
-                },
+            .map(|name| {
+                ToolSchema::function(
+                    name.to_string(),
+                    format!("test {name}"),
+                    serde_json::json!({"type": "object"}),
+                )
             })
             .collect()
     }
@@ -899,11 +877,8 @@ async fn build_direct_execute_agent_with_router(
     router: Option<Arc<crate::session_activation::SessionActivationRouter>>,
 ) -> (tempfile::TempDir, crate::runtime::Agent, Arc<dyn Storage>) {
     let temp = tempfile::tempdir().expect("tempdir");
-    let session_store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(temp.path().join("sessions"))
-            .await
-            .expect("session store"),
-    );
+    let session_store =
+        bamboo_storage::SessionStoreV2::shared_for_test(temp.path().join("sessions")).await;
     let storage: Arc<dyn Storage> = session_store.clone();
     let persistence = persistence_override.unwrap_or_else(|| {
         Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()))
@@ -1108,11 +1083,8 @@ async fn hosted_model_limit_snapshot_update_reaches_the_next_round_of_one_execut
         section: section.clone(),
         output_limits: Mutex::new(Vec::new()),
     });
-    let session_store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let session_store =
+        bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
     let storage: Arc<dyn Storage> = session_store.clone();
     let metrics = bamboo_metrics::MetricsCollector::spawn(
         Arc::new(bamboo_metrics::SqliteMetricsStorage::new(
@@ -1235,11 +1207,7 @@ async fn direct_execute_observes_normal_completed_tool_trace_after_checkpoint() 
     let draft_temp = tempfile::tempdir().expect("draft tempdir");
     let skills_dir = draft_temp.path().join("skills");
     let skill_manager = Arc::new(bamboo_skills::SkillManager::with_config_and_reuse_drafts(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir,
-            project_dir: None,
-            active_mode: None,
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(skills_dir),
         bamboo_skills::ReuseDraftConfig {
             repetition_threshold: 1,
             ..Default::default()
@@ -1298,11 +1266,7 @@ async fn direct_execute_does_not_observe_tool_trace_when_final_checkpoint_fails(
     let draft_temp = tempfile::tempdir().expect("draft tempdir");
     let skills_dir = draft_temp.path().join("skills");
     let skill_manager = Arc::new(bamboo_skills::SkillManager::with_config_and_reuse_drafts(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir,
-            project_dir: None,
-            active_mode: None,
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(skills_dir),
         bamboo_skills::ReuseDraftConfig {
             repetition_threshold: 1,
             ..Default::default()

@@ -11,7 +11,7 @@ use serde_json::Value;
 /// An absent URL means the provider's built-in endpoint. Do not equate two
 /// opaque or malformed URLs just because neither exposes a host.
 pub(crate) fn provider_origin(url: Option<&str>) -> String {
-    let Some(url) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(url) = url.and_then(bamboo_domain::trim_nonempty) else {
         return String::new();
     };
     url::Url::parse(url)
@@ -601,17 +601,11 @@ mod tests {
         );
         config.providers.openai = Some(crate::config::OpenAIConfig {
             api_key: "sk-test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
             base_url: Some("https://api.openai.com/v1".to_string()),
             model: Some("gpt-4o".to_string()),
             fast_model: Some("gpt-4o-mini".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
             extra,
-            api_key_from_env: false,
+            ..Default::default()
         });
         // Clear any other legacy providers to isolate this test.
         config.providers.anthropic = None;
@@ -638,17 +632,9 @@ mod tests {
         let mut config = clean_test_config();
         config.providers.openai = Some(crate::config::OpenAIConfig {
             api_key: "sk-test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
             model: Some("gpt-4o".to_string()),
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
             extra: Default::default(),
-            api_key_from_env: false,
+            ..Default::default()
         });
         // Clear other providers to isolate.
         config.providers.anthropic = None;

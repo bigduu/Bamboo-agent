@@ -117,8 +117,8 @@ impl WorkflowWorkspaceScopeGuard {
 impl bamboo_server_tools::project_tools::WorkspaceScopeGuard for WorkflowWorkspaceScopeGuard {
     fn scope_change_is_blocked(&self, session_id: &str) -> Result<bool, ToolError> {
         let unavailable = || {
-            ToolError::Execution(
-                "Workflow scope authority is unavailable; Workspace change refused".to_string(),
+            ToolError::execution(
+                "Workflow scope authority is unavailable; Workspace change refused",
             )
         };
         let sources = self.sources.get().ok_or_else(unavailable)?;
@@ -178,11 +178,7 @@ impl WorkflowSessionPermissionPort for ServerWorkflowSessionPermissions {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("workflow session '{session_id}' does not exist"))?;
-        let configured = if session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
-        {
+        let configured = if session.has_plan_overlay() {
             bamboo_domain::PermissionMode::Plan
         } else {
             self.permission_config.mode()
@@ -1680,11 +1676,11 @@ impl Tool for WorkflowRunTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let input: WorkflowToolInput = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::InvalidArguments("workflow_run requires a session".to_string())
-        })?;
+        let input: WorkflowToolInput =
+            serde_json::from_value(args).map_err(ToolError::invalid_arguments)?;
+        let session_id = ctx
+            .session_id()
+            .ok_or_else(|| ToolError::invalid_arguments("workflow_run requires a session"))?;
         let result = match input {
             WorkflowToolInput::Start {
                 workflow_id,
@@ -1743,11 +1739,10 @@ impl Tool for WorkflowRunTool {
                 ))
             }
         }
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
+        .map_err(ToolError::execution)?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
-            serde_json::to_string(&result)
-                .map_err(|error| ToolError::Execution(error.to_string()))?,
+            serde_json::to_string(&result).map_err(ToolError::execution)?,
         )))
     }
 }
@@ -1755,22 +1750,22 @@ impl Tool for WorkflowRunTool {
 fn workflow_tool_error(error: WorkflowRunError) -> ToolError {
     match error {
         WorkflowRunError::InvalidInput(_) => {
-            ToolError::InvalidArguments("workflow input is invalid".to_string())
+            ToolError::invalid_arguments("workflow input is invalid")
         }
         WorkflowRunError::Compile(_) => {
-            ToolError::InvalidArguments("workflow definition is invalid".to_string())
+            ToolError::invalid_arguments("workflow definition is invalid")
         }
-        WorkflowRunError::UnsupportedMonetaryBudget => ToolError::InvalidArguments("workflow_monetary_budget_unsupported: named agents without monetary measurement do not support a finite monetary budget".into()),
+        WorkflowRunError::UnsupportedMonetaryBudget => ToolError::invalid_arguments("workflow_monetary_budget_unsupported: named agents without monetary measurement do not support a finite monetary budget"),
         WorkflowRunError::Preflight(_) => {
-            ToolError::InvalidArguments("workflow preflight failed".to_string())
+            ToolError::invalid_arguments("workflow preflight failed")
         }
         WorkflowRunError::Storage(details) => {
             tracing::error!(%details, "workflow tool storage unavailable");
-            ToolError::Execution("workflow storage unavailable".to_string())
+            ToolError::execution("workflow storage unavailable")
         }
-        WorkflowRunError::NotFound => ToolError::Execution("workflow run not found".to_string()),
+        WorkflowRunError::NotFound => ToolError::execution("workflow run not found"),
         WorkflowRunError::Terminal => {
-            ToolError::Execution("workflow run is already terminal".to_string())
+            ToolError::execution("workflow run is already terminal")
         }
         WorkflowRunError::UpdateInProgress => ToolError::Execution(error.to_string()),
     }
@@ -1780,11 +1775,10 @@ fn workflow_tool_error(error: WorkflowRunError) -> ToolError {
 mod tests {
     use super::*;
     use bamboo_agent_core::storage::Storage;
-    use bamboo_agent_core::tools::{
-        FunctionSchema, ToolCall, ToolExecutor, ToolResult, ToolSchema,
-    };
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutor, ToolResult, ToolSchema};
     use bamboo_agent_core::Session;
     use bamboo_engine::WorkflowRunRepository;
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_llm::protocol::{gemini::GeminiTool, ToProvider};
     use std::collections::HashMap;
     use tokio::sync::{RwLock, Semaphore};
@@ -1837,14 +1831,11 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "Read".to_string(),
-                    description: "read".to_string(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "Read",
+                "read",
+                serde_json::json!({"type":"object"}),
+            )]
         }
     }
 
@@ -1907,10 +1898,9 @@ mod tests {
             "workflow_schema: 1\nid: review-flow\nrevision: 42\ninvocation_policy: {explicit: true, automatic: true}\ninput_schema:\n  type: object\n  additionalProperties: true\nsteps:\n  - id: inspect\n    type: tool\n    tool: Read\n    args: {}\n    capabilities: [read]\n    output_schema:\n      type: object\n      additionalProperties: true\nplan:\n  type: step\n  step: inspect\nbudgets:\n  max_concurrency: 2\n  max_agents: 1\n  max_steps: 4\n  max_retries: 2\n  max_nesting_depth: 2\n  wall_time_ms: 10000\n  max_tokens: 1000\n  max_cost_micros: 1000\n",
         )
         .expect("workflow");
-        let skills = Arc::new(SkillManager::with_config(bamboo_skills::SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        }));
+        let skills = Arc::new(SkillManager::with_config(
+            bamboo_skills::SkillStoreConfig::for_directory(skills_dir),
+        ));
         skills.initialize().await.expect("skills initialize");
         let storage = Arc::new(WorkflowTestStorage::default());
         let storage_port: Arc<dyn Storage> = storage.clone();
@@ -1975,7 +1965,7 @@ mod tests {
 
     #[actix_web::test]
     async fn workflow_active_run_rejects_project_and_workspace_patch_until_drained() {
-        use actix_web::{http::header, test, web, App};
+        use actix_web::{http::header, test, web};
 
         let directory = tempfile::tempdir().unwrap();
         let workspace_a = tempfile::tempdir().unwrap();
@@ -1988,9 +1978,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(bundle.join("workflow.yaml"), "workflow_schema: 1\nid: scope-fence\nrevision: 1\nsteps:\n  - id: inspect\n    type: tool\n    tool: Read\n    args: {}\n    capabilities: [read]\nplan: {type: step, step: inspect}\n").unwrap();
-        let mut state = crate::app_state::AppState::new(directory.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut state = crate::app_state::AppState::for_test(directory.path()).await;
         let project_a = state
             .project_store
             .create_with_project_path(
@@ -2031,28 +2019,15 @@ mod tests {
             state.workspace_resolver.clone(),
         );
         let state = web::Data::new(state);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let started = state
             .workflow_runs
             .start(&session.id, "scope-fence", 1, json!({}), None)
             .await
             .unwrap();
-        let _entered = tokio::time::timeout(std::time::Duration::from_secs(5), entered.acquire())
-            .await
-            .unwrap()
-            .unwrap();
+        let _entered = within_secs(5, entered.acquire()).await.unwrap();
         assert!(state.workflow_runs.scope_change_is_blocked(&session.id));
-        let before = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = state.storage.expect_session(&session.id).await;
         for body in [
             json!({"project_id":project_b.id, "workspace_path":workspace_b.path()}),
             json!({"workspace_path":workspace_b.path()}),
@@ -2070,12 +2045,7 @@ mod tests {
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["error"]["code"], "session_project_running_conflict");
         }
-        let unchanged = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let unchanged = state.storage.expect_session(&session.id).await;
         assert_eq!(unchanged.project_id_meta(), before.project_id_meta());
         assert_eq!(
             unchanged.workspace_path_meta(),
@@ -2117,12 +2087,7 @@ mod tests {
         })
         .await
         .expect("scope remains fenced until worker cleanup finishes");
-        let current = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let current = state.storage.expect_session(&session.id).await;
         let response = test::call_service(
             &app,
             test::TestRequest::patch()
@@ -2143,12 +2108,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
-        let changed = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let changed = state.storage.expect_session(&session.id).await;
         assert_eq!(
             changed.project_id_meta().as_deref(),
             Some(project_b.id.as_str())
@@ -3723,19 +3683,16 @@ mod tests {
         session.add_message(bamboo_agent_core::Message::system("system"));
         session.add_message(bamboo_agent_core::Message::user("run review workflow"));
         repo.save(&mut session).await.expect("seed session");
-        let call = ToolCall {
-            id: "call-workflow-run".to_string(),
-            tool_type: "function".to_string(),
-            function: bamboo_agent_core::tools::FunctionCall {
-                name: "workflow_run".to_string(),
-                arguments: json!({
-                    "action":"start",
-                    "workflow_id":"review-flow",
-                    "revision":42
-                })
-                .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "call-workflow-run",
+            "workflow_run",
+            json!({
+                "action":"start",
+                "workflow_id":"review-flow",
+                "revision":42
+            })
+            .to_string(),
+        );
         let provider = Arc::new(QueueProvider {
             queue: Mutex::new(vec![
                 vec![Ok(LLMChunk::ToolCalls(vec![call])), Ok(LLMChunk::Done)],
@@ -4130,7 +4087,7 @@ mod tests {
     #[actix_web::test]
     async fn completed_prefix_file_interruption_reconstructs_and_continues_through_same_session_http(
     ) {
-        use actix_web::{http::StatusCode, test, web, App};
+        use actix_web::{http::StatusCode, test, web};
         let tools = Arc::new(PrefixContinuationTools::default());
         let (access, sessions, directory) = workflow_test_access_with_tools(tools.clone()).await;
         let session_id = "completed-prefix-http-owner";
@@ -4232,12 +4189,7 @@ mod tests {
                     .await
             })
         };
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            interrupted_repository.committed.notified(),
-        )
-        .await
-        .unwrap();
+        within_secs(3, interrupted_repository.committed.notified()).await;
         let checkpoint = interrupted_repository
             .checkpoint
             .lock()
@@ -4256,12 +4208,7 @@ mod tests {
         // transition() shields the durable commit in an owned task. Drain that
         // already-committed task before a new repository owner is constructed.
         interrupted_repository.release.notify_one();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            interrupted_repository.drained.notified(),
-        )
-        .await
-        .unwrap();
+        within_secs(3, interrupted_repository.drained.notified()).await;
         assert!(!original_engine.is_run_active(&checkpoint.run_id));
         drop(original_engine);
         drop(interrupted_repository);
@@ -4283,16 +4230,11 @@ mod tests {
         assert_eq!(recovered.snapshot.usage, checkpoint.usage);
         assert!(public_workflow_snapshot(recovered.snapshot.clone()).can_resume_completed_prefix);
         let before = recovered.snapshot;
-        let mut state = crate::app_state::AppState::new(directory.path().join("http-server-state"))
-            .await
-            .unwrap();
+        let mut state =
+            crate::app_state::AppState::for_test(directory.path().join("http-server-state")).await;
         state.workflow_runs = reopened.clone();
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(state))
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app =
+            crate::test_http::app(web::Data::new(state), crate::routes::configure_routes).await;
         let repository =
             FileWorkflowRunRepository::new(directory.path().join("workflow-runs")).unwrap();
         for label in [

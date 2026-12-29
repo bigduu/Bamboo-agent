@@ -306,16 +306,15 @@ mod tests {
         let mut owner = Session::new("owner", "local");
         owner.set_workspace_path_meta(root.to_string_lossy().into_owned());
         owner.set_last_run_status("completed");
-        owner.task_list = Some(TaskList {
-            session_id: owner.id.clone(),
-            created_at: now,
-            updated_at: now,
-            title: "Ship".into(),
-            items: vec![TaskItem {
+        owner.task_list = Some(TaskList::at(
+            owner.id.clone(),
+            "Ship".into(),
+            vec![TaskItem {
                 id: "ship".into(),
                 ..Default::default()
             }],
-        });
+            now,
+        ));
         for number in 1..=5 {
             let folder = format!("pr-{number}");
             let repo = if number <= 3 {

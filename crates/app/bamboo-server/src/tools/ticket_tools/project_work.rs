@@ -32,17 +32,15 @@ impl ProjectWorkTool {
         let caller = ctx
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))
-            .ok_or_else(|| Error::ScopeDenied("Verified Project Session required".into()))?;
+            .ok_or_else(|| Error::denied("Verified Project Session required"))?;
         let app = self
             .app
             .upgrade()
-            .ok_or_else(|| Error::AuthorityUnavailable("Ticket Host unavailable".into()))?;
+            .ok_or_else(|| Error::unavailable("Ticket Host unavailable"))?;
         // Serde can decode a tagged enum from a positional sequence. The
         // permission gate selects the operation only by its named action.
         if args.get("action").and_then(Value::as_str).is_none() {
-            return Err(Error::InvalidTransition(
-                "Expected an object with a named action".into(),
-            ));
+            return Err(Error::invalid("Expected an object with a named action"));
         }
         if ctx.plan_read_only
             && matches!(
@@ -59,7 +57,7 @@ impl ProjectWorkTool {
                 )
             )
         {
-            return Err(Error::ScopeDenied("Plan mode is read-only".into()));
+            return Err(Error::denied("Plan mode is read-only"));
         }
         if self.name == CONTACT {
             app.supervisor_project_manager(caller, decode::<SupervisorProjectRequest>(args)?)

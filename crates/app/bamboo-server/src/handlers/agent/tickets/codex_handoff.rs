@@ -48,9 +48,7 @@ pub(super) fn require_local(req: &HttpRequest) -> Result<(), TicketHttpError> {
             .peer_addr()
             .is_some_and(|peer| peer.ip().to_canonical().is_loopback())
     {
-        return Err(
-            Error::ScopeDenied("Codex Work handoffs require a local connection".into()).into(),
-        );
+        return Err(Error::denied("Codex Work handoffs require a local connection").into());
     }
     Ok(())
 }

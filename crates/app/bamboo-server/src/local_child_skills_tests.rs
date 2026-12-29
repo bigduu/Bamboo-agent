@@ -1,7 +1,7 @@
 use super::*;
 use crate::skill_runtime::tests::{provider, write_skill, SkillsProvider};
 use crate::{AgentStatus, AppState};
-use bamboo_agent_core::tools::{FunctionCall, ToolSchema};
+use bamboo_agent_core::tools::ToolSchema;
 use bamboo_agent_core::{Message, Role};
 use bamboo_domain::{SessionActivationPolicy, SessionMessageEnvelope};
 use bamboo_engine::execution::SpawnJob;
@@ -104,12 +104,7 @@ async fn admit(state: &AppState, child: &Session, explicit: bool) -> String {
         .admit_with_activation_intent(envelope, SessionActivationPolicy::RespectSpecificWait, None)
         .await
         .unwrap();
-    let before = state
-        .storage
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = state.storage.expect_session(&child.id).await;
     assert!(!before.messages.iter().any(|m| m.id == id));
     id
 }
@@ -147,14 +142,7 @@ async fn done(state: &AppState, id: &str) -> AgentStatus {
     .expect("real same-process Child must terminate")
 }
 fn call(name: &str) -> ToolCall {
-    ToolCall {
-        id: "retained-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: "{}".into(),
-        },
-    }
+    ToolCall::function("retained-call", name, "{}")
 }
 
 #[actix_web::test]
@@ -189,12 +177,7 @@ async fn ordinary_local_child_actual_user_reads_eof_reference_then_allowed_task(
             .all(|m| !m.content.contains("STALE_SKILL_BODY_NEVER_INJECT")
                 && !m.content.contains("Required skill activation")));
     }
-    let stored = state
-        .storage
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = state.storage.expect_session(&child.id).await;
     assert_eq!(
         stored
             .messages
@@ -400,12 +383,7 @@ async fn ordinary_local_child_warm_reader_rechecks_source_disabled_policy_and_ca
                 assert_eq!(trace.main_pages, 1);
             }
         }
-        let stored = state
-            .storage
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = state.storage.expect_session(&child.id).await;
         let warm_pages = stored
             .messages
             .iter()
@@ -453,14 +431,11 @@ impl LLMProvider for DisabledReaderProvider {
         )));
         let chunks = if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
             vec![
-                bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall {
-                    id: "disabled-reader-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "skills_read".into(),
-                        arguments: json!({"package":"unavailable"}).to_string(),
-                    },
-                }]),
+                bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall::function(
+                    "disabled-reader-call",
+                    "skills_read",
+                    json!({"package":"unavailable"}).to_string(),
+                )]),
                 bamboo_llm::LLMChunk::Done,
             ]
         } else {
@@ -495,12 +470,7 @@ async fn ordinary_local_child_actual_disabled_reader_schema_and_dispatch_agree()
     let terminal = done(&state, &child.id).await;
     assert!(matches!(terminal, AgentStatus::Completed), "{terminal:?}");
     assert!(model.denied.load(Ordering::Acquire));
-    let stored = state
-        .storage
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = state.storage.expect_session(&child.id).await;
     assert!(stored
         .messages
         .iter()

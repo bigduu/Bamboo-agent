@@ -12,9 +12,7 @@ mod tests {
     #[tokio::test]
     async fn prefers_storage_when_memory_lacks_pending_question() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let state = web::Data::new(state);
 
         let session_id = "session-stale-memory";

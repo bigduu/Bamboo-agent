@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use actix_web::{http::header, test as http_test, App};
+use actix_web::{http::header, test as http_test};
 use bamboo_agent_core::ToolSchema;
 use bamboo_config::AccessControlConfig;
 use bamboo_domain::{
@@ -251,12 +251,7 @@ async fn suggestions_use_exact_project_inventory_and_keep_creation_separate() {
     let before = journal::read_since(state.account_sink.events_dir(), 0)
         .unwrap()
         .len();
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let selected = http_test::call_service(
         &app,
         suggestion(&populated.id, "  Review the draft  ").to_request(),
@@ -360,12 +355,7 @@ async fn invalid_outputs_and_provider_failures_abstain_with_bounded_outcomes() {
     let request_state = state.clone();
 
     with_parked_maintenance(move || async move {
-        let app = http_test::init_service(
-            App::new()
-                .app_data(request_state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(request_state.clone(), configure_routes).await;
         for (_, outcome) in cases {
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -400,12 +390,7 @@ async fn project_and_input_validation_precedes_the_model_call() {
         .project_store
         .archive(&archived.id, archived.revision)
         .unwrap();
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     for (project, text, status) in [
         (target.id.clone(), "  ".to_string(), StatusCode::BAD_REQUEST),
         (
@@ -483,12 +468,7 @@ async fn unavailable_project_returns_an_error_without_repairs() {
 }
 
 async fn check_unavailable_project(state: web::Data<AppState>, target: ProjectId) {
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -547,12 +527,7 @@ async fn check_managed_transport(state: web::Data<AppState>, target: ProjectMani
         .await;
     }
 
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
 
     let message =
         |id, text| json!({"type":"message","id":id,"content":[{"type":"output_text","text":text}]});
@@ -760,17 +735,10 @@ async fn suggestions_keep_existing_api_authentication() {
             "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".into(),
         ),
         password_salt: Some("01010101010101010101010101010101".into()),
-        password_credential_ref: None,
         password_configured: false,
-        updated_at: None,
-        devices: Vec::new(),
+        ..Default::default()
     });
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let request = suggestion(&target.id, "Review a draft")
         .peer_addr("203.0.113.7:5700".parse().unwrap())
         .insert_header((header::HOST, "bamboo.example.com"))

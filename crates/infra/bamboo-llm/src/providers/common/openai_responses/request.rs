@@ -28,8 +28,7 @@ pub struct ResponsesInputSelection<'a> {
 fn instructions(options: Option<&ResponsesRequestOptions>) -> Option<&str> {
     options
         .and_then(|opts| opts.instructions.as_deref())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
 }
 
 pub fn select_responses_input_messages<'a>(
@@ -200,8 +199,7 @@ impl<'a> ResponsesRequest<'a> {
 
         if let Some(previous_response_id) = responses_options
             .and_then(|opts| opts.previous_response_id.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         {
             body["previous_response_id"] = json!(previous_response_id);
         }
@@ -230,8 +228,7 @@ impl<'a> ResponsesRequest<'a> {
 
         let reasoning_summary = responses_options
             .and_then(|opts| opts.reasoning_summary.as_deref())
-            .map(str::trim)
-            .filter(|summary| !summary.is_empty());
+            .and_then(bamboo_domain::trim_nonempty);
         if reasoning_effort.is_some() || reasoning_summary.is_some() {
             let mut reasoning = serde_json::Map::new();
             if let Some(effort) = reasoning_effort {
@@ -252,16 +249,14 @@ impl<'a> ResponsesRequest<'a> {
 
         if let Some(truncation) = responses_options
             .and_then(|opts| opts.truncation.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         {
             body["truncation"] = json!(truncation);
         }
 
         if let Some(text_verbosity) = responses_options
             .and_then(|opts| opts.text_verbosity.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         {
             body["text"] = json!({ "verbosity": text_verbosity });
         }
@@ -274,8 +269,7 @@ impl<'a> ResponsesRequest<'a> {
         if explicit_cache_supported {
             if let Some(prompt_cache_key) = responses_options
                 .and_then(|opts| opts.prompt_cache_key.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
             {
                 body["prompt_cache_key"] = json!(prompt_cache_key);
             }

@@ -24,7 +24,7 @@ impl SprintId {
     pub fn parse(value: impl Into<String>) -> Result<Self> {
         ProjectId::parse(value)
             .map(Self)
-            .map_err(|e| invalid(&e.to_string()))
+            .map_err(|e| Error::invalid(&e.to_string()))
     }
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -231,10 +231,6 @@ pub struct SprintView {
     pub current_counts: SprintCounts,
 }
 
-fn invalid(message: &str) -> Error {
-    Error::InvalidTransition(message.into())
-}
-
 fn definition_valid(definition: &SprintDefinition) -> Result<()> {
     if definition.name.trim().is_empty()
         || definition.name.len() > 256
@@ -242,7 +238,7 @@ fn definition_valid(definition: &SprintDefinition) -> Result<()> {
         || definition.goal.len() > 4096
         || matches!((definition.starts_at, definition.ends_at), (Some(a), Some(b)) if b < a)
     {
-        return Err(invalid("invalid Sprint name, goal or dates"));
+        return Err(Error::invalid("invalid Sprint name, goal or dates"));
     }
     Ok(())
 }
@@ -251,11 +247,9 @@ fn work<'a>(snapshot: &'a Snapshot, project: &ProjectId, id: &str) -> Result<&'a
     let work = snapshot
         .tickets
         .get(id)
-        .ok_or_else(|| invalid("Work not found"))?;
+        .ok_or_else(|| Error::invalid("Work not found"))?;
     if work.kind != TicketKind::Work || snapshot.project.links.get(id) != Some(project) {
-        return Err(Error::ScopeDenied(
-            "Sprint requires a Work in the same Project".into(),
-        ));
+        return Err(Error::denied("Sprint requires a Work in the same Project"));
     }
     Ok(work)
 }
@@ -265,9 +259,9 @@ fn sprint<'a>(snapshot: &'a Snapshot, project: &ProjectId, id: &SprintId) -> Res
         .sprint
         .sprints
         .get(id)
-        .ok_or_else(|| invalid("Sprint not found"))?;
+        .ok_or_else(|| Error::invalid("Sprint not found"))?;
     if &sprint.project_id != project {
-        return Err(Error::ScopeDenied("Sprint Project mismatch".into()));
+        return Err(Error::denied("Sprint Project mismatch"));
     }
     Ok(sprint)
 }
@@ -277,7 +271,7 @@ fn open_revision(sprint: &Sprint, expected: u64) -> Result<()> {
         return Err(Error::RevisionConflict);
     }
     if sprint.status == SprintStatus::Closed {
-        return Err(invalid("closed Sprint is immutable"));
+        return Err(Error::invalid("closed Sprint is immutable"));
     }
     Ok(())
 }
@@ -346,7 +340,7 @@ fn touch(sprint: &mut Sprint, seq: u64) -> Result<()> {
     sprint.revision = sprint
         .revision
         .checked_add(1)
-        .ok_or_else(|| invalid("Sprint revision overflow"))?;
+        .ok_or_else(|| Error::invalid("Sprint revision overflow"))?;
     sprint.updated_seq = seq;
     Ok(())
 }
@@ -360,21 +354,20 @@ impl TicketService {
         command: &SprintCommand,
     ) -> Result<SprintReceipt> {
         let mut store = self.inner.lock().expect("store mutex");
-        let (commit, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (commit, snapshot) = store.require_published("no verified snapshot")?;
         validate_authority(authority, snapshot)?;
         authority.supervisor()?;
         if command.binding != snapshot.binding {
-            return Err(Error::ScopeDenied("command scope".into()));
+            return Err(Error::denied("command scope"));
         }
         if command.operation_id.is_empty()
             || command.operation_id.len() > 256
             || command.source.trim().is_empty()
             || command.source.len() > 512
         {
-            return Err(invalid("invalid Sprint operation identity or source"));
+            return Err(Error::invalid(
+                "invalid Sprint operation identity or source",
+            ));
         }
         // Domain tag and the shared receipt map fence collisions with Work/file/migration commands.
         let bytes = canonical_bytes(&("sprint", command))?;
@@ -384,7 +377,7 @@ impl TicketService {
         let hash = content_hash(&bytes);
         if let Some(receipt) = snapshot.receipts.get(&command.operation_id) {
             if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("receipt subject".into()));
+                return Err(Error::denied("receipt subject"));
             }
             if receipt.request_hash != hash {
                 return Err(Error::IdempotencyConflict);
@@ -400,23 +393,14 @@ impl TicketService {
                 },
             });
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
-        }
-        if command.expected_seq != snapshot.seq
-            || command.expected_epoch != snapshot.authority_epoch
-        {
-            return Err(Error::RevisionConflict);
-        }
+        store.check_write_revision(snapshot, command.expected_seq, command.expected_epoch)?;
         if !snapshot
             .project
             .links
             .values()
             .any(|p| p == &command.project_id)
         {
-            return Err(Error::ScopeDenied(
-                "Project has no verified link in this scope".into(),
-            ));
+            return Err(Error::denied("Project has no verified link in this scope"));
         }
         let mut next = snapshot.clone();
         next.seq = next.seq.checked_add(1).ok_or(Error::RevisionConflict)?;
@@ -449,10 +433,7 @@ impl TicketService {
         request: &SprintInspectRequest,
     ) -> Result<ReadEnvelope<SprintView>> {
         let store = self.inner.lock().expect("store mutex");
-        let (current_commit, current) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (current_commit, current) = store.require_published("no verified snapshot")?;
         validate_authority(authority, current)?;
         authority.supervisor()?;
         let commit = request.fixed_commit.as_ref().unwrap_or(current_commit);
@@ -511,7 +492,7 @@ fn apply(
         SprintAction::Create { definition } => {
             definition_valid(definition)?;
             if snapshot.sprint.sprints.contains_key(id) {
-                return Err(invalid("Sprint already exists"));
+                return Err(Error::invalid("Sprint already exists"));
             }
             snapshot.sprint.sprints.insert(
                 id.clone(),
@@ -543,7 +524,7 @@ fn apply(
             let s = sprint(snapshot, project, id)?;
             open_revision(s, *expected_revision)?;
             if s.status != SprintStatus::Planned {
-                return Err(invalid("only planned Sprint can start"));
+                return Err(Error::invalid("only planned Sprint can start"));
             }
             if snapshot
                 .sprint
@@ -551,7 +532,7 @@ fn apply(
                 .values()
                 .any(|s| &s.project_id == project && s.status == SprintStatus::Active)
             {
-                return Err(invalid("Project already has an active Sprint"));
+                return Err(Error::invalid("Project already has an active Sprint"));
             }
             let s = snapshot.sprint.sprints.get_mut(id).expect("checked");
             s.status = SprintStatus::Active;
@@ -575,7 +556,7 @@ fn apply(
             let adding = matches!(command.action, SprintAction::Add { .. });
             if adding {
                 if w.archived {
-                    return Err(invalid("archived Work cannot join a Sprint"));
+                    return Err(Error::invalid("archived Work cannot join a Sprint"));
                 }
                 if s.members.len() >= SPRINT_MEMBER_LIMIT {
                     return Err(Error::ContextBudgetExceeded);
@@ -586,10 +567,10 @@ fn apply(
                     .values()
                     .any(|s| s.status != SprintStatus::Closed && s.members.contains(work_id))
                 {
-                    return Err(invalid("Work already belongs to an open Sprint"));
+                    return Err(Error::invalid("Work already belongs to an open Sprint"));
                 }
             } else if !s.members.contains(work_id) {
-                return Err(invalid("Work is not a member"));
+                return Err(Error::invalid("Work is not a member"));
             }
             let event = event(
                 command,
@@ -619,7 +600,7 @@ fn apply(
             let source = sprint(snapshot, project, id)?.clone();
             open_revision(&source, *expected_revision)?;
             if source.status != SprintStatus::Active {
-                return Err(invalid("only active Sprint can close"));
+                return Err(Error::invalid("only active Sprint can close"));
             }
             let versions = source
                 .members
@@ -632,7 +613,7 @@ fn apply(
                 .map(|(id, _)| id.clone())
                 .collect();
             if dispositions.keys().cloned().collect::<BTreeSet<_>>() != unfinished {
-                return Err(invalid(
+                return Err(Error::invalid(
                     "every unfinished Work needs exactly one explicit disposition",
                 ));
             }
@@ -645,13 +626,13 @@ fn apply(
             if targets.keys().collect::<BTreeSet<_>>()
                 != target_revisions.keys().collect::<BTreeSet<_>>()
             {
-                return Err(invalid(
+                return Err(Error::invalid(
                     "carry-over target revisions must match exact destinations",
                 ));
             }
             for (target, incoming) in &targets {
                 if target == id {
-                    return Err(invalid("cannot carry Work into closing Sprint"));
+                    return Err(Error::invalid("cannot carry Work into closing Sprint"));
                 }
                 let s = sprint(snapshot, project, target)?;
                 open_revision(s, target_revisions[target])?;
@@ -675,7 +656,7 @@ fn apply(
                     };
                     let w = work(snapshot, project, &work_id)?;
                     if to.is_some() && w.archived {
-                        return Err(invalid("archived Work cannot join a Sprint"));
+                        return Err(Error::invalid("archived Work cannot join a Sprint"));
                     }
                     outgoing.push(event(
                         command,
@@ -735,7 +716,7 @@ fn apply(
 
 pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
     if !snapshot.sprint.is_empty() && snapshot.schema < 6 {
-        return Err(invalid("Sprint planning requires schema 6"));
+        return Err(Error::invalid("Sprint planning requires schema 6"));
     }
     let mut active = BTreeSet::new();
     let mut membership = BTreeSet::new();
@@ -749,15 +730,17 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
             || s.members.len() > SPRINT_MEMBER_LIMIT
             || s.history.len() > HISTORY_LIMIT
         {
-            return Err(invalid("invalid Sprint identity, revision or bounds"));
+            return Err(Error::invalid(
+                "invalid Sprint identity, revision or bounds",
+            ));
         }
         if s.status == SprintStatus::Active && !active.insert(&s.project_id) {
-            return Err(invalid("multiple active Sprints in Project"));
+            return Err(Error::invalid("multiple active Sprints in Project"));
         }
         for id in &s.members {
             work(snapshot, &s.project_id, id)?;
             if s.status != SprintStatus::Closed && !membership.insert(id) {
-                return Err(invalid("multiple open Sprint memberships"));
+                return Err(Error::invalid("multiple open Sprint memberships"));
             }
         }
         let mut historical = BTreeSet::new();
@@ -775,7 +758,7 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                     .get(&e.operation_id)
                     .is_some_and(|r| r.principal == e.principal && r.committed_seq == e.seq)
             {
-                return Err(invalid("invalid Sprint membership provenance"));
+                return Err(Error::invalid("invalid Sprint membership provenance"));
             }
             previous_seq = e.seq;
             let valid = match &e.change {
@@ -816,11 +799,11 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                 }
             };
             if !valid {
-                return Err(invalid("invalid Sprint membership history"));
+                return Err(Error::invalid("invalid Sprint membership history"));
             }
         }
         if historical != s.members {
-            return Err(invalid("Sprint members differ from history"));
+            return Err(Error::invalid("Sprint members differ from history"));
         }
         match (&s.closure, s.status) {
             (None, SprintStatus::Planned | SprintStatus::Active) => {}
@@ -835,7 +818,7 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                     || c.members.keys().cloned().collect::<BTreeSet<_>>() != s.members
                     || counts(c.members.values().map(|m| &m.version)) != c.counts
                 {
-                    return Err(invalid("invalid frozen Sprint closure"));
+                    return Err(Error::invalid("invalid frozen Sprint closure"));
                 }
                 for (work_id, m) in &c.members {
                     let valid = match &m.disposition {
@@ -862,11 +845,11 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                         }
                     };
                     if !valid {
-                        return Err(invalid("invalid Sprint closing disposition"));
+                        return Err(Error::invalid("invalid Sprint closing disposition"));
                     }
                 }
             }
-            _ => return Err(invalid("Sprint status and closure mismatch")),
+            _ => return Err(Error::invalid("Sprint status and closure mismatch")),
         }
     }
     Ok(())

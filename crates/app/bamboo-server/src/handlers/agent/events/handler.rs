@@ -163,7 +163,8 @@ pub async fn handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{test, App, Responder};
+    use crate::test_http::TestApp as _;
+    use actix_web::{test, Responder};
     use bamboo_agent_core::{AgentEvent, Message, Session};
     use bamboo_domain::{AgentRuntimeState, AgentStatusState, LlmRequestDiagnostic, Storage};
     use serde_json::Value;
@@ -237,12 +238,7 @@ mod tests {
 
         let state = web::Data::new(sse_app_state(home.path(), provider.clone()).await);
         assert!(state.agent_runners.read().await.get(&session.id).is_none());
-        let saved = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&session.id).await;
         assert_eq!(saved.last_run_status().as_deref(), Some("error"));
         assert_eq!(saved.last_run_error(), session.last_run_error());
         assert_eq!(saved.last_run_diagnostic(), diagnostic);
@@ -251,27 +247,11 @@ mod tests {
             session.agent_runtime_state.as_ref().unwrap().status,
         );
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/events/{}", session.id))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.get(&format!("/api/v1/events/{}", session.id)).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
         let body = read_sse_body(response.into_body()).await;
-        let after = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let after = state.storage.expect_session(&session.id).await;
         state.shutdown().await;
 
         assert_eq!(provider.0.load(Ordering::SeqCst), 0);
@@ -353,19 +333,8 @@ mod tests {
             .activation_pending());
 
         let sender = state.get_session_event_sender(id).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/events/{id}"))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.get(&format!("/api/v1/events/{id}")).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
         let token = AgentEvent::Token {
             content: "live subscriber observed newer turn".into(),
@@ -453,22 +422,13 @@ mod tests {
         app_state.storage = barrier.clone();
         let state = web::Data::new(app_state);
         let sender = state.get_session_event_sender(id).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let request = test::TestRequest::get().uri(&format!("/api/v1/events/{id}"));
         let token = AgentEvent::Token {
             content: "exact same-Root progress".into(),
         };
         let terminal = AgentEvent::Complete {
-            usage: bamboo_agent_core::agent::events::TokenUsage {
-                prompt_tokens: 3,
-                completion_tokens: 2,
-                total_tokens: 5,
-            },
+            usage: bamboo_agent_core::agent::events::TokenUsage::from_counts(3, 2),
         };
         let completed_during_read = matches!(status, AgentStatus::Completed);
         let install_runner = async {
@@ -516,7 +476,7 @@ mod tests {
     #[actix_web::test]
     async fn descendant_starting_during_main_read_keeps_sse_receiver_live() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut app = AppState::for_test(dir.path()).await;
         let root_id = "sse-child-admission-root";
         let child_id = "sse-child-admission-child";
         let mut root = Session::new(root_id, "test-model");
@@ -599,11 +559,7 @@ mod tests {
     #[actix_web::test]
     async fn expired_startup_admission_waits_for_locked_live_reconcile() {
         let dir = tempfile::tempdir().expect("temporary app data");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "sse-admission-startup-race";
         let mut session = Session::new(session_id, "test-model");
         session.add_message(Message::user("slow startup"));

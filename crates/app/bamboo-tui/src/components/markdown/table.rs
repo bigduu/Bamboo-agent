@@ -61,7 +61,7 @@ pub(super) fn render_if_table<'a>(
     if clipped || lines_clipped {
         lines.push(Line::styled(
             clip_cells(CLIPPED_LABEL, width),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         ));
     }
     Some(lines)
@@ -209,7 +209,7 @@ fn render_aligned(
         .map(|&width| "─".repeat(width))
         .collect::<Vec<_>>()
         .join(COLUMN_GAP);
-    lines.push(Line::styled(rule, Style::default().fg(colors::inactive())));
+    lines.push(Line::styled(rule, colors::inactive()));
     for row in &rows[1..] {
         if render_row(&mut lines, row, widths, alignments, false) {
             return (lines, true);

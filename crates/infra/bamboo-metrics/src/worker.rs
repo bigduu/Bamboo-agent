@@ -348,11 +348,7 @@ mod tests {
             round_id: "test-round".to_string(),
             session_id: "test-session".to_string(),
             status: RoundStatus::Success,
-            usage: TokenUsage {
-                prompt_tokens: 10,
-                completion_tokens: 20,
-                total_tokens: 30,
-            },
+            usage: TokenUsage::from_counts(10, 20),
             latency_ms: 1000,
             error: None,
         }));
@@ -402,11 +398,7 @@ mod tests {
             request_id: "req-123".to_string(),
             status_code: 200,
             status: ForwardStatus::Success,
-            usage: Some(TokenUsage {
-                prompt_tokens: 50,
-                completion_tokens: 100,
-                total_tokens: 150,
-            }),
+            usage: Some(TokenUsage::from_counts(50, 100)),
             latency_ms: 500,
             error: None,
         }));

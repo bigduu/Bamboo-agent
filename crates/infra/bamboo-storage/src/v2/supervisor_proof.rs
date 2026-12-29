@@ -65,13 +65,10 @@ impl SupervisorAuthorityProof {
 }
 
 fn conflict(message: impl Into<String>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!(
-            "Supervisor authority changed or unavailable: {}",
-            message.into()
-        )),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Supervisor authority changed or unavailable: {}",
+        message.into()
+    ))
 }
 
 impl SessionStoreV2 {

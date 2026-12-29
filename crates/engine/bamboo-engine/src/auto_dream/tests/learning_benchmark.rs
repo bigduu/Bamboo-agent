@@ -109,7 +109,7 @@ async fn dream(
 ) -> DreamCost {
     let start = Instant::now();
     let project = ProjectId::parse(PROJECT).unwrap();
-    let store = Arc::new(SessionStoreV2::new(root.to_owned()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(root.to_owned()).await;
     session.conversation_summary =
         Some(bamboo_agent_core::ConversationSummary::new(feedback, 2, 32));
     store.save_session(session).await.unwrap();

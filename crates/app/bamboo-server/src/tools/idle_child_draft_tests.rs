@@ -3,7 +3,8 @@ use super::{
     SessionStoreV2, Storage, SubAgentTool, TestHarness, ToolCtx, ToolError, ToolOutcome,
 };
 use bamboo_agent_core::tools::{context::AssistantToolCallBatch, SharedTool, ToolRegistry};
-use bamboo_domain::{FunctionCall, IdleChildDraftCall, ToolCall};
+use bamboo_domain::{IdleChildDraftCall, ToolCall};
+use bamboo_infrastructure::test_support::within_secs;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -42,20 +43,8 @@ impl DraftInvocation {
         arguments: String,
     ) -> (Self, String) {
         let id = "gemini_0";
-        let mut parent = harness
-            .storage
-            .load_session(parent_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let calls = vec![ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments,
-            },
-        }];
+        let mut parent = harness.storage.expect_session(parent_id).await;
+        let calls = vec![ToolCall::function(id, name, arguments)];
         let assistant = Message::assistant("", Some(calls.clone()));
         let assistant_id = assistant.id.clone();
         let call = IdleChildDraftCall::new(&parent, &assistant_id, id, args).unwrap();
@@ -76,7 +65,7 @@ impl DraftInvocation {
     }
 
     async fn from_disk(store: &SessionStoreV2, parent_id: &str, assistant_id: &str) -> Self {
-        let mut parent = store.load_session(parent_id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(parent_id).await;
         let index = parent
             .messages
             .iter()
@@ -133,10 +122,8 @@ impl DraftFixture {
         let parent = fixture
             .harness
             .storage
-            .load_session(fixture.ctx.ctx.session_id().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(fixture.ctx.ctx.session_id().unwrap())
+            .await;
         fixture.ctx = fixture.ctx.with_forwarded_args(&parent, &fixture.args);
         fixture
     }
@@ -145,12 +132,7 @@ impl DraftFixture {
         let harness = build_test_harness_with_storage(None, None, true).await;
         let root_id = &harness.parent_session_id;
         let parent_id = if nested {
-            let root = harness
-                .storage
-                .load_session(root_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let root = harness.storage.expect_session(root_id).await;
             let parent =
                 Session::new_child_of("draft-parent", &root, &root.model, "Delegate an idle draft");
             harness.storage.save_session(&parent).await.unwrap();
@@ -215,7 +197,7 @@ impl DraftFixture {
 
     async fn reopen(&self) -> (SharedTool, Arc<SessionStoreV2>) {
         let home = self.harness.adapter.session_store.bamboo_home_dir();
-        let store = Arc::new(SessionStoreV2::new(home.to_path_buf()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.to_path_buf()).await;
         let mut adapter: ChildSessionAdapter = (*self.harness.adapter).clone();
         adapter.storage = store.clone();
         adapter.session_store = store.clone();
@@ -254,13 +236,7 @@ impl DraftFixture {
 
     async fn assert_parent_did_not_wait(&self) {
         let parent_id = self.ctx.ctx.session_id().unwrap();
-        let parent = self
-            .harness
-            .storage
-            .load_session(parent_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = self.harness.storage.expect_session(parent_id).await;
         assert!(parent
             .agent_runtime_state
             .as_ref()
@@ -315,10 +291,8 @@ async fn forwarded_idle_child_draft_changed_arguments_conflict_with_durable_rece
 
     let (tool, store) = fixture.reopen().await;
     let parent = store
-        .load_session(fixture.ctx.ctx.session_id().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(fixture.ctx.ctx.session_id().unwrap())
+        .await;
     let mut changed = fixture.args.clone();
     changed["prompt"] = json!("Replace the published draft");
     // The Host reconstructs the batch from this forwarded payload. The
@@ -346,11 +320,7 @@ async fn assert_idle_child_draft_exact_retry(fixture: DraftFixture) {
         assert_eq!(receipt["status"], "created");
         assert_eq!(receipt["child_session_id"], fixture.child_id);
     }
-    let initial = other_store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let initial = other_store.expect_session(&fixture.child_id).await;
     assert_eq!(
         initial.parent_session_id.as_deref(),
         fixture.ctx.ctx.session_id()
@@ -367,11 +337,7 @@ async fn assert_idle_child_draft_exact_retry(fixture: DraftFixture) {
         .await
         .unwrap();
     assert_eq!(receipt["child_session_id"], fixture.child_id);
-    let restored = reopened
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let restored = reopened.expect_session(&fixture.child_id).await;
     assert_eq!(restored.created_at, initial.created_at);
     assert_eq!(restored.messages.len(), initial.messages.len());
 
@@ -417,7 +383,7 @@ async fn resident_idle_child_draft_replay_preserves_the_later_assignment() {
     assert_eq!(later["reused"], true);
 
     let (cold_tool, store) = fixture.reopen().await;
-    let before = store.load_session(child_id).await.unwrap().unwrap();
+    let before = store.expect_session(child_id).await;
     assert_eq!(
         before.metadata.get("assignment_prompt").map(String::as_str),
         Some("Inspect the latest revision")
@@ -427,7 +393,7 @@ async fn resident_idle_child_draft_replay_preserves_the_later_assignment() {
     let replay = DraftInvocation::from_disk(&store, root_id, &first_call.assistant_id).await;
     let recovered = invoke(cold_tool, first_args, replay).await.unwrap();
     assert_eq!(recovered["child_session_id"], child_id);
-    let after = store.load_session(child_id).await.unwrap().unwrap();
+    let after = store.expect_session(child_id).await;
     assert_eq!(
         after.metadata.get("assignment_prompt"),
         before.metadata.get("assignment_prompt"),
@@ -465,16 +431,10 @@ async fn resident_idle_reassignment_commits_workspace_and_task_together() {
     let (_, reader) = fixture.reopen().await;
     let (reached, release) = writer.pause_full_save_at_main_for_test(&fixture.child_id, true);
     let caller = tokio::spawn(invoke(tool, next, call));
-    tokio::time::timeout(Duration::from_secs(15), reached.wait())
-        .await
-        .unwrap();
+    within_secs(15, reached.wait()).await;
     let published = fixture.published_main();
-    let (durable, control) = tokio::time::timeout(Duration::from_secs(15), async {
-        let durable = reader
-            .load_session(&fixture.child_id)
-            .await
-            .unwrap()
-            .unwrap();
+    let (durable, control) = within_secs(15, async {
+        let durable = reader.expect_session(&fixture.child_id).await;
         let control = reader
             .load_runtime_control_plane(&fixture.child_id)
             .await
@@ -482,13 +442,10 @@ async fn resident_idle_reassignment_commits_workspace_and_task_together() {
             .unwrap();
         (durable, control)
     })
-    .await
-    .unwrap();
+    .await;
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(15), release.wait())
-        .await
-        .unwrap();
+    within_secs(15, release.wait()).await;
     assert_eq!(published.workspace.as_deref(), workspace.to_str());
     assert_eq!(
         published
@@ -519,11 +476,7 @@ async fn resident_idle_reassignment_cancel_before_main_preserves_previous_task()
         .await
         .unwrap();
     let (_, reader) = fixture.reopen().await;
-    let before = reader
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = reader.expect_session(&fixture.child_id).await;
     let workspace = fixture.harness.workspace_path.join("cancelled-assignment");
     tokio::fs::create_dir(&workspace).await.unwrap();
     let mut next = fixture.args.clone();
@@ -534,14 +487,10 @@ async fn resident_idle_reassignment_cancel_before_main_preserves_previous_task()
     let writer = &fixture.harness.adapter.session_store;
     let (reached, release) = writer.pause_full_save_at_main_for_test(&fixture.child_id, false);
     let caller = tokio::spawn(invoke(tool, next, call));
-    tokio::time::timeout(Duration::from_secs(15), reached.wait())
-        .await
-        .unwrap();
+    within_secs(15, reached.wait()).await;
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(15), release.wait())
-        .await
-        .unwrap();
+    within_secs(15, release.wait()).await;
     // The assignment owner holds this lock through any durable projection.
     drop(
         fixture
@@ -552,11 +501,7 @@ async fn resident_idle_reassignment_cancel_before_main_preserves_previous_task()
             .await,
     );
 
-    let after = reader
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = reader.expect_session(&fixture.child_id).await;
     assert_eq!(after.workspace, before.workspace);
     assert_eq!(
         after.metadata.get("assignment_prompt"),
@@ -580,10 +525,8 @@ async fn resident_idle_reassignment_recovers_on_either_side_of_main() {
         let previous = fixture
             .harness
             .storage
-            .load_session(&fixture.child_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&fixture.child_id)
+            .await;
         let mut next = fixture.args.clone();
         next["context"] = json!("accumulate");
         next["prompt"] = json!("Make a single durable assignment");
@@ -599,11 +542,7 @@ async fn resident_idle_reassignment_recovers_on_either_side_of_main() {
         );
 
         let (cold_tool, store) = fixture.reopen().await;
-        let cold = store
-            .load_session(&fixture.child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let cold = store.expect_session(&fixture.child_id).await;
         let control = store
             .load_runtime_control_plane(&fixture.child_id)
             .await
@@ -618,11 +557,7 @@ async fn resident_idle_reassignment_recovers_on_either_side_of_main() {
         assert_eq!(control.child_launch_generation(), generation);
         let result = invoke(cold_tool, next, call).await.unwrap();
         assert_eq!(result["child_session_id"], fixture.child_id);
-        let recovered = store
-            .load_session(&fixture.child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let recovered = store.expect_session(&fixture.child_id).await;
         assert_eq!(recovered.messages.len(), previous.messages.len() + 1);
         assert_eq!(
             recovered.child_launch_generation(),
@@ -653,11 +588,7 @@ async fn resident_idle_reassignment_cold_accumulate_retry_does_not_append_twice(
     assert_eq!(assigned["reused"], true);
 
     let (cold_tool, store) = fixture.reopen().await;
-    let before = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = store.expect_session(&fixture.child_id).await;
     let replay = DraftInvocation::from_disk(
         &store,
         &fixture.harness.parent_session_id,
@@ -668,11 +599,7 @@ async fn resident_idle_reassignment_cold_accumulate_retry_does_not_append_twice(
         .await
         .unwrap();
     assert_eq!(receipt["child_session_id"], fixture.child_id);
-    let after = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = store.expect_session(&fixture.child_id).await;
     assert_eq!(
         serde_json::to_value(&after.messages).unwrap(),
         serde_json::to_value(&before.messages).unwrap(),
@@ -688,11 +615,7 @@ async fn resident_idle_reassignment_cold_accumulate_retry_does_not_append_twice(
     let (later_call, _) = DraftInvocation::checkpoint(&fixture.harness, &later).await;
     invoke(cold_tool.clone(), later, later_call).await.unwrap();
     tokio::fs::remove_dir(&old_workspace).await.unwrap();
-    let latest = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let latest = store.expect_session(&fixture.child_id).await;
     let earlier = DraftInvocation::from_disk(
         &store,
         &fixture.harness.parent_session_id,
@@ -704,10 +627,8 @@ async fn resident_idle_reassignment_cold_accumulate_retry_does_not_append_twice(
         .unwrap();
     assert_eq!(receipt["child_session_id"], fixture.child_id);
     let parent = store
-        .load_session(&fixture.harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&fixture.harness.parent_session_id)
+        .await;
     let mut changed = next;
     changed["prompt"] = json!("Change an already published occurrence");
     let conflict = call.with_forwarded_args(&parent, &changed);
@@ -715,11 +636,7 @@ async fn resident_idle_reassignment_cold_accumulate_retry_does_not_append_twice(
     assert!(
         matches!(error, ToolError::InvalidArguments(message) if message.contains("resident assignment conflicts with different input"))
     );
-    let current = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = store.expect_session(&fixture.child_id).await;
     assert_eq!(
         current
             .metadata
@@ -781,13 +698,13 @@ async fn resident_idle_reassignment_retry_never_moves_to_a_replacement_resident(
     );
 
     let (cold_tool, reader) = fixture.reopen().await;
-    let before = reader.load_session(&replacement_id).await.unwrap().unwrap();
+    let before = reader.expect_session(&replacement_id).await;
     let replay = DraftInvocation::from_disk(&reader, root_id, &call.assistant_id).await;
     let error = invoke(cold_tool, next, replay).await.unwrap_err();
     assert!(
         matches!(error, ToolError::Execution(message) if message.contains("idle resident assignment Child changed"))
     );
-    let untouched = reader.load_session(&replacement_id).await.unwrap().unwrap();
+    let untouched = reader.expect_session(&replacement_id).await;
     assert_eq!(
         untouched.child_launch_generation(),
         before.child_launch_generation()
@@ -814,11 +731,7 @@ async fn resident_idle_reassignment_rejects_a_stale_same_generation_writer() {
         .await
         .unwrap();
     let (_, writer) = fixture.reopen().await;
-    let mut stale = writer
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut stale = writer.expect_session(&fixture.child_id).await;
     apply_child_draft_message(&mut stale, "A concurrent uncommitted append").unwrap();
 
     let mut next = fixture.args.clone();
@@ -826,11 +739,7 @@ async fn resident_idle_reassignment_rejects_a_stale_same_generation_writer() {
     next["prompt"] = json!("The published resident assignment");
     let (call, _) = DraftInvocation::checkpoint(&fixture.harness, &next).await;
     invoke(tool, next, call).await.unwrap();
-    let published = writer
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let published = writer.expect_session(&fixture.child_id).await;
     assert_eq!(
         stale.child_launch_generation(),
         published.child_launch_generation()
@@ -843,11 +752,7 @@ async fn resident_idle_reassignment_rejects_a_stale_same_generation_writer() {
         writer.save_runtime_state(&stale).await.unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    let saved = writer
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = writer.expect_session(&fixture.child_id).await;
     assert_eq!(
         serde_json::to_value(&saved.messages).unwrap(),
         serde_json::to_value(&published.messages).unwrap()
@@ -867,33 +772,23 @@ async fn resident_idle_reassignment_reuses_a_child_after_its_native_actor_finish
         .await
         .unwrap();
     let store = &fixture.harness.adapter.session_store;
-    let initial = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let initial = store.expect_session(&fixture.child_id).await;
     let run_id = "resident-first-native-run";
     let now = chrono::Utc::now();
     let activation = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: initial.id.clone(),
-            run_id: run_id.into(),
-            lease_owner: "resident-test-host".into(),
-            lease_expires_at: now + chrono::Duration::minutes(2),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            initial.id.clone(),
+            run_id.into(),
+            "resident-test-host".into(),
             now,
-        })
+            chrono::Duration::minutes(2),
+        ))
         .await
         .unwrap();
     let owner = ChildActorRuntimeWrite::from_session(activation.fence(), &initial).unwrap();
     store.start_activation(&owner.fence, now).await.unwrap();
     store.begin_host_run(&initial, run_id).await.unwrap();
-    let mut finished = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut finished = store.expect_session(&fixture.child_id).await;
     finished.add_message(Message::assistant("Completed the first assignment", None));
     finished.set_last_run_status("completed");
     store
@@ -926,11 +821,7 @@ async fn resident_idle_reassignment_reuses_a_child_after_its_native_actor_finish
     assert!(
         matches!(error, ToolError::Execution(message) if message.contains("injected full save interruption"))
     );
-    let draft = store
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let draft = store.expect_session(&fixture.child_id).await;
     assert_eq!(draft.last_run_status().as_deref(), Some("pending"));
     assert_eq!(
         draft.child_launch_generation(),
@@ -1050,9 +941,7 @@ async fn assert_idle_child_draft_cancel_before_publication(fixture: DraftFixture
         fixture.args.clone(),
         fixture.ctx.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(15), reached.wait())
-        .await
-        .unwrap();
+    within_secs(15, reached.wait()).await;
     fixture.assert_absent().await;
     for (field, replacement) in [("auto_run", json!(true)), ("prompt", json!("Changed work"))] {
         let mut changed = fixture.args.clone();
@@ -1124,9 +1013,7 @@ async fn assert_idle_child_draft_cancel_after_publication(fixture: DraftFixture)
         fixture.args.clone(),
         fixture.ctx.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(15), reached.wait())
-        .await
-        .unwrap();
+    within_secs(15, reached.wait()).await;
     let initial = fixture.published_main();
     assert_eq!(initial.id, fixture.child_id);
     caller.abort();
@@ -1147,12 +1034,7 @@ async fn assert_idle_child_draft_cancel_after_publication(fixture: DraftFixture)
         .unwrap();
     assert_eq!(receipt["child_session_id"], initial.id);
     assert_eq!(
-        reopened
-            .load_session(&initial.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at,
+        reopened.expect_session(&initial.id).await.created_at,
         initial.created_at
     );
     fixture.assert_parent_did_not_wait().await;
@@ -1214,7 +1096,7 @@ async fn resident_idle_child_draft_keeps_one_named_child_before_indexing() {
     assert!(peer_store.load_session(&later_id).await.unwrap().is_none());
 
     // The ordinary first-birth writer shares the same name constraint.
-    let root = peer_store.load_session(root_id).await.unwrap().unwrap();
+    let root = peer_store.expect_session(root_id).await;
     let mut other = Session::new_child_of("other-resident", &root, &root.model, "Another resident");
     other.metadata.insert("lifecycle".into(), "resident".into());
     other
@@ -1263,11 +1145,7 @@ async fn assert_idle_child_draft_write_interruption(fixture: DraftFixture) {
         .await
         .unwrap();
     assert_eq!(receipt["child_session_id"], fixture.child_id);
-    let restored = reopened
-        .load_session(&fixture.child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let restored = reopened.expect_session(&fixture.child_id).await;
     assert_eq!(restored.created_at, initial.created_at);
     assert!(reopened.get_index_entry(&fixture.child_id).await.is_some());
     fixture.assert_parent_did_not_wait().await;

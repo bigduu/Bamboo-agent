@@ -184,7 +184,7 @@ fn update_task_statuses(
 ) -> Result<TaskList, ToolError> {
     let mut list = existing
         .ok_or_else(|| {
-            ToolError::InvalidArguments("Create a Task list before updating its steps".into())
+            ToolError::invalid_arguments("Create a Task list before updating its steps")
         })?
         .clone();
     let mut updated_ids = HashSet::new();
@@ -350,8 +350,8 @@ impl TaskTool {
         existing: Option<&TaskList>,
     ) -> Result<TaskList, ToolError> {
         if args["updates"].is_array() {
-            return Err(ToolError::InvalidArguments(
-                "Private Work plans require the full `tasks` list".into(),
+            return Err(ToolError::invalid_arguments(
+                "Private Work plans require the full `tasks` list",
             ));
         }
         Self::parse_task_list(args, session_id, existing, None, None)
@@ -528,10 +528,7 @@ impl TaskTool {
             && generated_new_ids
             && used_existing_ids.len() < existing_items.len()
         {
-            return Err(ToolError::InvalidArguments(
-                "Ambiguous task ID assignment during full-list rewrite. Include stable `id`/`taskId` for retained tasks when adding/removing tasks in the same update."
-                    .to_string(),
-            ));
+            return Err(ToolError::invalid_arguments("Ambiguous task ID assignment during full-list rewrite. Include stable `id`/`taskId` for retained tasks when adding/removing tasks in the same update."));
         }
 
         // A full rewrite is still supported for ordinary plans. It must
@@ -683,12 +680,9 @@ impl Tool for TaskTool {
             TaskWrite::Replace(items) => format!("Task list updated with {} items", items.len()),
             TaskWrite::Update(items) => format!("Validated {} Task status updates", items.len()),
         };
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result,
-            display_preference: Some("Default".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, result).with_display_preference("Default"),
+        ))
     }
 }
 
@@ -1282,18 +1276,16 @@ mod tests {
             session_id: "session_9".to_string(),
             title: "Task List".to_string(),
             items: vec![
-                TaskItem {
-                    id: "task_30".to_string(),
-                    description: "Keep me".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
-                TaskItem {
-                    id: "task_31".to_string(),
-                    description: "Remove me".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
+                TaskItem::new(
+                    "task_30".to_string(),
+                    "Keep me".to_string(),
+                    TaskItemStatus::Pending,
+                ),
+                TaskItem::new(
+                    "task_31".to_string(),
+                    "Remove me".to_string(),
+                    TaskItemStatus::Pending,
+                ),
             ],
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -1323,18 +1315,16 @@ mod tests {
             session_id: "session_10".to_string(),
             title: "Task List".to_string(),
             items: vec![
-                TaskItem {
-                    id: "task_40".to_string(),
-                    description: "First".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
-                TaskItem {
-                    id: "task_41".to_string(),
-                    description: "Second".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
+                TaskItem::new(
+                    "task_40".to_string(),
+                    "First".to_string(),
+                    TaskItemStatus::Pending,
+                ),
+                TaskItem::new(
+                    "task_41".to_string(),
+                    "Second".to_string(),
+                    TaskItemStatus::Pending,
+                ),
             ],
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

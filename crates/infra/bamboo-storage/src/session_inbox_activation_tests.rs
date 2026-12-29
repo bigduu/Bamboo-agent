@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 async fn fixture() -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
     let temp = TempDir::new().unwrap();
-    let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(temp.path()).await;
     store
         .save_session(&Session::new("parent", "model"))
         .await
@@ -17,7 +17,7 @@ async fn fixture() -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
 }
 
 async fn reopen(temp: &TempDir) -> FileSessionInbox {
-    let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(temp.path()).await;
     FileSessionInbox::new(store, SessionInboxLimits::default())
 }
 
@@ -43,23 +43,22 @@ async fn task_retry_checks_snapshot_and_idle_inbox_under_the_root_writer() {
         TaskRequestGuard,
     };
     let (_temp, store, inbox) = fixture().await;
-    let mut root = store.load_session("parent").await.unwrap().unwrap();
+    let mut root = store.expect_session("parent").await;
     root.agent_runtime_state = Some(AgentRuntimeState::new("idle-run"));
     root.set_task_list(TaskList {
         session_id: root.id.clone(),
         title: "Plan".into(),
         created_at: root.created_at,
         updated_at: root.created_at,
-        items: vec![TaskItem {
-            id: "step".into(),
-            description: "Check".into(),
-            status: TaskItemStatus::Blocked,
-            ..Default::default()
-        }],
+        items: vec![TaskItem::new(
+            "step".into(),
+            "Check".into(),
+            TaskItemStatus::Blocked,
+        )],
     });
     root.set_task_list_version_meta("4");
     store.save_session(&root).await.unwrap();
-    let root = store.load_session("parent").await.unwrap().unwrap();
+    let root = store.expect_session("parent").await;
     let reviewed = TaskRequestGuard::capture(&root).unwrap();
     let input = SessionMessageEnvelope::user_input(&root.id, "retry step");
     let mut changed = root.clone();
@@ -73,7 +72,7 @@ async fn task_retry_checks_snapshot_and_idle_inbox_under_the_root_writer() {
         inbox.deliver_task_retry(&input, &reviewed).await,
         Err(SessionInboxError::RootChatModeConflict)
     ));
-    let current = store.load_session("parent").await.unwrap().unwrap();
+    let current = store.expect_session("parent").await;
     let newer = TaskRequestGuard::capture(&current).unwrap();
     assert_ne!(reviewed, newer);
     changed = current;
@@ -86,7 +85,7 @@ async fn task_retry_checks_snapshot_and_idle_inbox_under_the_root_writer() {
         Err(SessionInboxError::RootChatModeConflict)
     ));
     assert_eq!(inbox.inspect(&root.id).await.unwrap().generation, 0);
-    let current = store.load_session("parent").await.unwrap().unwrap();
+    let current = store.expect_session("parent").await;
     let latest = TaskRequestGuard::capture(&current).unwrap();
     let accepted = inbox.deliver_task_retry(&input, &latest).await.unwrap();
     assert_eq!(accepted.id, input.id);
@@ -101,7 +100,7 @@ async fn task_retry_checks_snapshot_and_idle_inbox_under_the_root_writer() {
 #[tokio::test]
 async fn root_chat_mode_receipt_replays_its_checked_version_after_reopen() {
     let (temp, store, inbox) = fixture().await;
-    let root = store.load_session("parent").await.unwrap().unwrap();
+    let root = store.expect_session("parent").await;
     let mode = root_chat_mode(&root);
     let policy = SessionActivationPolicy::RespectSpecificWait;
     let envelope = SessionMessageEnvelope::user_input(&root.id, "Mode checked input");
@@ -161,8 +160,8 @@ async fn root_chat_mode_excludes_an_independent_mode_writer_through_inbox_public
     use std::time::Duration;
 
     let (temp, store, inbox) = fixture().await;
-    let second = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
-    let root = store.load_session("parent").await.unwrap().unwrap();
+    let second = SessionStoreV2::shared_for_test(temp.path()).await;
+    let root = store.expect_session("parent").await;
     let mode = root_chat_mode(&root);
     let input = SessionMessageEnvelope::user_input(&root.id, "Already composed");
     let policy = SessionActivationPolicy::RespectSpecificWait;
@@ -238,7 +237,7 @@ fn peer_envelope(source: &str, target: &str) -> SessionMessageEnvelope {
 #[tokio::test]
 async fn peer_admission_preserves_legacy_lineage_precise_intent_and_ack_retry() {
     let (_temp, store, inbox) = fixture().await;
-    let parent = store.load_session("parent").await.unwrap().unwrap();
+    let parent = store.expect_session("parent").await;
     // Existing owned-tree membership accepts a legacy child without this witness.
     let child = Session::new_child("a-child", "parent", "model", "child");
     assert!(child.parent_created_at.is_none());
@@ -288,7 +287,7 @@ fn peer_admission_retains_authority_through_commit_with_lifecycle_writer_queued(
     let child = Session::new_child("a-child", "target", "model", "child");
     let (source, target) = fixture.runtime.block_on(async {
         fixture.store.save_session(&child).await.unwrap();
-        let parent = fixture.store.load_session("target").await.unwrap().unwrap();
+        let parent = fixture.store.expect_session("target").await;
         (
             bamboo_domain::ActorSession::from_session(&child).unwrap(),
             bamboo_domain::ActorSession::from_session(&parent).unwrap(),
@@ -345,7 +344,7 @@ async fn peer_reply_proof_fixture(
     SessionMessageEnvelope,
     SessionMessageEnvelope,
 ) {
-    let root = store.load_session(root_id).await.unwrap().unwrap();
+    let root = store.expect_session(root_id).await;
     let mut source = Session::new_child("a-child", root_id, "model", "reply source");
     let original = peer_envelope(root_id, &source.id);
     source.add_message(original.to_provider_message().unwrap());
@@ -570,12 +569,12 @@ fn staged_bash() -> SessionMessageEnvelope {
         subsystem: "bash".into(),
     };
     envelope.kind = SessionMessageKind::RuntimeInstruction;
-    envelope.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-        instruction: "bash_completion".into(),
-        content: Some(SessionMessageContent::text("bash result")),
-        data: None,
-        provider_message: None,
-    });
+    envelope.body =
+        SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+            "bash_completion".into(),
+            SessionMessageContent::text("bash result"),
+            None,
+        ));
     envelope
 }
 
@@ -1534,7 +1533,7 @@ async fn explicit_peer_fixture() -> (
     bamboo_domain::ActorSession,
 ) {
     let (temp, store, inbox) = fixture().await;
-    let parent = store.load_session("parent").await.unwrap().unwrap();
+    let parent = store.expect_session("parent").await;
     let child = Session::new_child_of("sender", &parent, "model", "task");
     store.save_session(&child).await.unwrap();
     let source = bamboo_domain::ActorSession::from_session(&child).unwrap();
@@ -1852,7 +1851,7 @@ async fn acknowledged_trigger_left_in_cur_cannot_wake_queue_only_backlog() {
         .unwrap();
     assert_eq!(claims.len(), 2);
     assert_eq!(claims[1].claim.envelope, trigger);
-    let mut saved = store.load_session("parent").await.unwrap().unwrap();
+    let mut saved = store.expect_session("parent").await;
     saved.add_message(trigger.to_provider_message().unwrap());
     saved
         .session_inbox_admission_mut()
@@ -2177,8 +2176,8 @@ async fn finite_scope_exact_run_peer_respects_native_project_boundary_and_never_
 #[tokio::test]
 async fn same_tree_delivery_rechecks_ticket_binding_before_writing_or_notifying() {
     let (_temp, store, inbox, child, root) = explicit_peer_fixture().await;
-    let sender = store.load_session(&child.actor_id).await.unwrap().unwrap();
-    let mut peer = store.load_session(&root.actor_id).await.unwrap().unwrap();
+    let sender = store.expect_session(&child.actor_id).await;
+    let mut peer = store.expect_session(&root.actor_id).await;
     let caller = bamboo_domain::SessionCallerReference::from(&sender);
     let envelope = super::host_scope_tests::message(&sender, &peer);
     let run = SteerRunPort::new(Some("peer-run"));
@@ -2208,8 +2207,8 @@ async fn observed_same_tree_exact_run_peer_preserves_root_and_child_directions()
 
     let (_temp, store, inbox, child, root) = explicit_peer_fixture().await;
     for (source, target) in [(&root, &child), (&child, &root)] {
-        let sender = store.load_session(&source.actor_id).await.unwrap().unwrap();
-        let peer = store.load_session(&target.actor_id).await.unwrap().unwrap();
+        let sender = store.expect_session(&source.actor_id).await;
+        let peer = store.expect_session(&target.actor_id).await;
         let caller = bamboo_domain::SessionCallerReference::from(&sender);
         let mut stale = caller.clone();
         stale.created_at += chrono::Duration::seconds(1);
@@ -2287,7 +2286,7 @@ async fn peer_steer_replays_exact_receipt_after_replacement_and_ack_without_reta
         .await
         .unwrap()
         .remove(0);
-    let mut checkpoint = store.load_session("parent").await.unwrap().unwrap();
+    let mut checkpoint = store.expect_session("parent").await;
     checkpoint.add_message(envelope.to_provider_message().unwrap());
     checkpoint
         .session_inbox_admission_mut()
@@ -2307,7 +2306,7 @@ async fn peer_steer_replays_exact_receipt_after_replacement_and_ack_without_reta
 
     // Once the acknowledged Root is ticket-bound, the old Run receipt
     // still replays without any notification or successor activation.
-    let mut bound = store.load_session("parent").await.unwrap().unwrap();
+    let mut bound = store.expect_session("parent").await;
     bound.metadata.insert(
         bamboo_domain::session::inbox::TICKET_DISPATCH_KEY.into(),
         "pending".into(),
@@ -2390,8 +2389,7 @@ async fn peer_steer_publication_error_releases_guard_without_notification_or_del
     use std::sync::atomic::Ordering::SeqCst;
     let (_temp, store, mut inbox, source, target) = explicit_peer_fixture().await;
     let envelope = peer_envelope("sender", "parent");
-    let original =
-        serde_json::to_value(store.load_session("parent").await.unwrap().unwrap()).unwrap();
+    let original = serde_json::to_value(store.expect_session("parent").await).unwrap();
     let run = SteerRunPort::new(Some("run-a"));
     let observed = run.clone();
     inbox.owned_fs_hook = Some(Arc::new(move |phase, _| {
@@ -2419,7 +2417,7 @@ async fn peer_steer_publication_error_releases_guard_without_notification_or_del
     assert!(!backlog.activation_pending());
     assert!(!inbox.was_admitted("parent", &envelope.id).await.unwrap());
     assert_eq!(
-        serde_json::to_value(store.load_session("parent").await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(store.expect_session("parent").await).unwrap(),
         original
     );
     inbox.owned_fs_hook = None;
@@ -2456,7 +2454,7 @@ async fn peer_steer_rejects_impossible_replayed_generations_without_owner_check_
                     .await
                     .unwrap()
                     .remove(0);
-                let mut checkpoint = store.load_session("parent").await.unwrap().unwrap();
+                let mut checkpoint = store.expect_session("parent").await;
                 checkpoint.add_message(envelope.to_provider_message().unwrap());
                 checkpoint
                     .session_inbox_admission_mut()
@@ -2501,7 +2499,7 @@ fn peer_steer_final_publication_job_retains_run_and_peer_authority_after_shutdow
     use std::sync::atomic::Ordering::SeqCst;
     let fixture = Fixture::new();
     let (source, target) = fixture.runtime.block_on(async {
-        let root = fixture.store.load_session("target").await.unwrap().unwrap();
+        let root = fixture.store.expect_session("target").await;
         let child = Session::new_child_of("sender", &root, "model", "task");
         fixture.store.save_session(&child).await.unwrap();
         (

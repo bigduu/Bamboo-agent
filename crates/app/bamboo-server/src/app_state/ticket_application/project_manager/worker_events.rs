@@ -4,8 +4,7 @@ use super::*;
 use crate::app_state::supervised_root_create::ProjectManagerRootProof;
 use bamboo_domain::{
     ProjectManagerRootProof as _, ProjectWorkerFollowupProof, SessionActivationPort,
-    SessionInboxPort, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
-    SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
+    SessionInboxPort, SessionMessageContent, SessionMessageEnvelope, SessionRuntimeInstruction,
 };
 use bamboo_orchestration::managed_session::project_worker::{
     self,
@@ -31,10 +30,7 @@ fn available(manager: &Session) -> bool {
         && manager.last_run_status().as_deref() == Some("completed")
         && !manager.has_runtime_wait()
         && progress::pending_input(manager).is_none()
-        && !manager
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|s| s.plan_mode.is_some())
+        && !manager.has_plan_overlay()
 }
 
 pub(super) fn owns(caller: &SessionCallerReference, worker: &Session, watch: &Watch) -> bool {
@@ -144,16 +140,11 @@ impl TicketApplication {
         } else {
             "Route the pending decision to its authorized user"
         };
-        let envelope = SessionMessageEnvelope {
-            id:id.clone(), source:SessionMessageSource::Runtime{subsystem:"project_worker".into()},
-            target_session_id:manager.id.clone(), kind:SessionMessageKind::RuntimeInstruction,
-            body:SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction{
-                instruction:watch::NOTICE.into(),
-                content:Some(SessionMessageContent::text(format!("Project Worker {} changed. {hint}. Inspect current Worker state and continue independent work.",worker.id))),
-                data:Some(json!({"session_id":worker.id,"action":action.as_str(),"input":watch.input})), provider_message:None,
-            }),
-            created_at:watch.issued, thread_id:None,in_reply_to:None,attempt:None,correlation_id:None,
-        };
+        let envelope = SessionMessageEnvelope::runtime_instruction(id.clone(), "project_worker".into(), manager.id.clone(), SessionRuntimeInstruction::with_content(
+watch::NOTICE.into(),
+SessionMessageContent::text(format!("Project Worker {} changed. {hint}. Inspect current Worker state and continue independent work.",worker.id)),
+Some(json!({"session_id":worker.id,"action":action.as_str(),"input":watch.input})),
+), watch.issued, None);
         let receipt = host
             .inbox
             .deliver_project_notice(&caller, &worker.id, &proof, &envelope)

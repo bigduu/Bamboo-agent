@@ -58,7 +58,7 @@ pub(super) fn scoped_native_transport_disposition(
         CurrentActivationTerminal, CurrentLeaseExpired, OwnerRunSuperseded,
         PipelineExecutionSuperseded,
     };
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let invalid = |message| crate::invalid_data(message);
     binding
         .validate()
         .map_err(|_| invalid("invalid scoped transport selector"))?;

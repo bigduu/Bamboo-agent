@@ -278,7 +278,7 @@ mod tests {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let state = AppState::test_data(home.clone()).await;
         let root = Session::new("public-root", "model");
         let child = Session::new_child_of("public-child", &root, "model", "Child");
         state.session_store.save_session(&root).await.unwrap();
@@ -288,12 +288,7 @@ mod tests {
         let _live_actor = state.actor_event_hub.subscribe(&child.id, None).unwrap();
         let source_path = home.join("sessions/public-root/session.json");
         let source_before = tokio::fs::read(&source_path).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         let uri = "/api/v1/actors/public-root/snapshot?subtree_id=public-child";
         let local = test::TestRequest::get()
             .uri(uri)
@@ -432,7 +427,7 @@ mod tests {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let state = AppState::test_data(home.clone()).await;
         let mut root = Session::new("sidecar-boundary-root", "model");
         let child = Session::new_child_of("small-child", &root, "model", "Child");
         state.session_store.save_session(&root).await.unwrap();
@@ -441,15 +436,13 @@ mod tests {
             let now = chrono::Utc::now();
             let activation = state
                 .session_store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: id.clone(),
-                    run_id: format!("private-fixture-run-{id}"),
-                    lease_owner: "private-fixture-host".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(5),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                .claim_activation(&ActorActivationClaim::local_for(
+                    id.clone(),
+                    format!("private-fixture-run-{id}"),
+                    "private-fixture-host".into(),
                     now,
-                })
+                    chrono::Duration::minutes(5),
+                ))
                 .await
                 .unwrap();
             state
@@ -466,12 +459,7 @@ mod tests {
             .join("runtime.json");
         let child_before = std::fs::read(&child_runtime).unwrap();
         assert!(child_before.len() < 64 * 1024);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         let limits = ActorSnapshotLimits::default();
         for (private_bytes, oversized) in [
             (limits.file_bytes - 64 * 1024, false),
@@ -648,13 +636,8 @@ mod tests {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let state = AppState::test_data(home.clone()).await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         for (actor_id, bytes, expected_status) in [
             ("large-runtime", 768 * 1024, StatusCode::OK),
             (
@@ -724,28 +707,17 @@ mod tests {
         let bootstrap = tempfile::tempdir().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let mut state = AppState::new(bootstrap.path().canonicalize().unwrap())
-            .await
-            .unwrap();
+        let mut state = AppState::for_test(bootstrap.path().canonicalize().unwrap()).await;
         // Startup FTS maintenance retains its original empty store. Give the
         // real gateway a separate real store so it cannot race this witness.
-        let store = std::sync::Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.clone())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.clone()).await;
         state.storage = store.clone();
         state.session_store = store;
         let state = web::Data::new(state);
         let root = Session::new("private-error-root", "PRIVATE-MODEL");
         state.session_store.save_session(&root).await.unwrap();
         state.session_store.flush_search_index().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         let request = || {
             test::TestRequest::get()
                 .uri("/api/v1/actors/private-error-root/snapshot")
@@ -806,11 +778,7 @@ mod tests {
     async fn only_explicit_preferred_inspector_ranges_admit_large_host_snapshots() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let state = AppState::test_data(temp.path().canonicalize().unwrap()).await;
         let root = Session::new("inspector", "model");
         state.session_store.save_session(&root).await.unwrap();
         for n in 0..256 {
@@ -867,11 +835,7 @@ mod tests {
         };
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let temp = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let state = AppState::test_data(temp.path().canonicalize().unwrap()).await;
         let root = Session::new("negotiation-root", "PRIVATE-MODEL");
         let mut child =
             Session::new_child_of("negotiation-child", &root, "PRIVATE-MODEL", "Native Child");
@@ -892,15 +856,13 @@ mod tests {
         let now = chrono::Utc::now();
         let activation = state
             .session_store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: "PRIVATE-RUN".into(),
-                lease_owner: "PRIVATE-HOST".into(),
-                lease_expires_at: now + chrono::Duration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                "PRIVATE-RUN".into(),
+                "PRIVATE-HOST".into(),
                 now,
-            })
+                chrono::Duration::minutes(5),
+            ))
             .await
             .unwrap();
         state

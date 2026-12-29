@@ -39,9 +39,7 @@ impl VerifiedUserIngress {
             .flatten()
             .any(|s| s.is_empty() || s.len() > 128)
         {
-            return Err(Error::InvalidTransition(
-                "invalid canonical Human ingress bounds".into(),
-            ));
+            return Err(Error::invalid("invalid canonical Human ingress bounds"));
         }
         Ok(Self { message_id, record })
     }

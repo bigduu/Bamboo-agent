@@ -150,12 +150,7 @@ impl Sequence {
 #[async_trait]
 impl Composition for Sequence {
     async fn execute(&self, mut ctx: ExecutionContext) -> Result<CompositionResult, ToolError> {
-        let mut last_result = ToolResult {
-            success: true,
-            result: String::new(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        let mut last_result = ToolResult::text(true, String::new());
 
         for step in &self.steps {
             let result = step.execute(ctx.clone()).await?;
@@ -268,12 +263,10 @@ impl Composition for Parallel {
 
         Ok(CompositionResult {
             success: all_success,
-            result: ToolResult {
-                success: all_success,
-                result: serde_json::to_string(&combined_results).unwrap_or_default(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            result: ToolResult::text(
+                all_success,
+                serde_json::to_string(&combined_results).unwrap_or_default(),
+            ),
             context: ctx,
         })
     }
@@ -370,12 +363,7 @@ impl Composition for Choice {
         } else {
             Ok(CompositionResult {
                 success: true,
-                result: ToolResult {
-                    success: true,
-                    result: "Condition was false, no else branch".to_string(),
-                    display_preference: None,
-                    images: Vec::new(),
-                },
+                result: ToolResult::text(true, "Condition was false, no else branch"),
                 context: ctx,
             })
         }
@@ -453,7 +441,7 @@ impl Composition for Retry {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| ToolError::Execution("Max retries exceeded".to_string())))
+        Err(last_error.unwrap_or_else(|| ToolError::execution("Max retries exceeded")))
     }
 }
 

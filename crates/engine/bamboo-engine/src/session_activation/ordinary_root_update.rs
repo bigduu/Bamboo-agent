@@ -246,7 +246,6 @@ impl Drop for OrdinaryRootUpdateResources {
 mod tests {
     use super::*;
     use bamboo_domain::ActorActivationFence;
-    use std::time::Duration;
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -294,7 +293,7 @@ mod tests {
 
         complete.send(()).unwrap();
         finished.await.unwrap();
-        let proof = tokio::time::timeout(Duration::from_secs(5), async {
+        let proof = bamboo_infrastructure::test_support::within_secs(5, async {
             loop {
                 if let Some(resources) = update.try_hold_ordinary_root_resources().await.unwrap() {
                     break resources;
@@ -302,8 +301,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let refused = update
             .commit_parked_roots_with_resources(&proof, |_| Err(io::Error::other("disk failure")))
             .await;

@@ -136,7 +136,7 @@ async fn counted_repeat_checkpoint_failure_stages_input_and_fences_ambiguous_wri
                 .is_err(),
             fail_terminal
         );
-        let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&session.id).await;
         assert_eq!(
             durable
                 .messages
@@ -186,7 +186,7 @@ async fn counted_repeat_checkpoint_failure_stages_input_and_fences_ambiguous_wri
             .checkpoint_runtime_session(&mut session)
             .await
             .unwrap();
-        let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&session.id).await;
         assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
         assert_eq!(
             durable.agent_runtime_state.as_ref().unwrap().status,
@@ -226,8 +226,7 @@ async fn counted_pending_repeat_requires_canonical_external_input() {
         );
         assert_eq!(serde_json::to_value(&rejected).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(storage.load_session(&canonical.id).await.unwrap().unwrap())
-                .unwrap(),
+            serde_json::to_value(storage.expect_session(&canonical.id).await).unwrap(),
             serde_json::to_value(&canonical).unwrap()
         );
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
@@ -238,7 +237,7 @@ async fn counted_pending_repeat_requires_canonical_external_input() {
             "new explicit request after the failed repeat",
         ));
         storage.save_session(&canonical).await.unwrap();
-        let mut reloaded = storage.load_session(&canonical.id).await.unwrap().unwrap();
+        let mut reloaded = storage.expect_session(&canonical.id).await;
         agent
             .check_direct_execution_admission(&mut reloaded, &lease)
             .await
@@ -365,10 +364,7 @@ async fn counted_admission_bypasses_stale_repository_cache_without_publishing() 
             }
             _ => unreachable!(),
         }
-        cache.insert(
-            old.id.clone(),
-            Arc::new(crate::SessionSnapshot::new(old.clone())),
-        );
+        cache.publish(old.clone());
         storage.save_session(&canonical).await.unwrap();
         let repository = crate::SessionRepository::new(
             cache.clone(),

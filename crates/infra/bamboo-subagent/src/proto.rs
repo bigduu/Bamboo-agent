@@ -90,6 +90,28 @@ pub struct RunSpec {
     pub secrets: RunSecrets,
 }
 
+impl RunSpec {
+    /// A standalone assignment without forwarded work, credentials, or peer permissions.
+    pub fn new(assignment: impl Into<String>) -> Self {
+        Self {
+            assignment: assignment.into(),
+            logical_session: None,
+            project_id: None,
+            reasoning_effort: None,
+            permission_policy: None,
+            messages: Vec::new(),
+            activation_run_id: None,
+            execution_epoch: 0,
+            forwarded_idle_drafts: false,
+            forwarded_parent_work: false,
+            session_peer_discovery: false,
+            session_peer_send: false,
+            initial_session_messages: Vec::new(),
+            secrets: RunSecrets::default(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemotePeerSendRequest {
@@ -1361,22 +1383,7 @@ mod tests {
     #[test]
     fn parent_frames_round_trip() {
         for f in [
-            ParentFrame::Run(RunSpec {
-                assignment: "do x".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }),
+            ParentFrame::Run(RunSpec::new("do x")),
             ParentFrame::Cancel,
             ParentFrame::Message { text: "hi".into() },
         ] {
@@ -1480,20 +1487,8 @@ mod tests {
     #[test]
     fn run_frame_tag_is_stable() {
         let f = ParentFrame::Run(RunSpec {
-            assignment: "a".into(),
-            logical_session: None,
-            project_id: None,
             reasoning_effort: Some("high".into()),
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("a")
         });
         let v: serde_json::Value = serde_json::from_str(&f.to_text()).unwrap();
         assert_eq!(v["kind"], "run");
@@ -1514,22 +1509,10 @@ mod tests {
         .contains("secret-570"));
 
         let frame = ParentFrame::Run(RunSpec {
-            assignment: "a".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
             secrets: RunSecrets {
                 codex_provider_token: Some(secret),
             },
+            ..RunSpec::new("a")
         });
         let decoded = ParentFrame::from_text(&frame.to_text()).unwrap();
         assert_eq!(decoded, frame);
@@ -1550,20 +1533,8 @@ mod tests {
             policy: serde_json::json!({"enabled":true,"durable_rules":[]}),
         };
         let frame = ParentFrame::Run(RunSpec {
-            assignment: "work".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
             permission_policy: Some(context.clone()),
-            messages: Vec::new(),
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("work")
         });
         let decoded = ParentFrame::from_text(&frame.to_text()).unwrap();
         assert_eq!(decoded, frame);
@@ -1640,20 +1611,8 @@ mod tests {
     #[test]
     fn run_frame_round_trips_typed_project_identity() {
         let frame = ParentFrame::Run(RunSpec {
-            assignment: "work".into(),
-            logical_session: None,
             project_id: Some(ProjectId::parse("project-1").unwrap()),
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("work")
         });
 
         let decoded = ParentFrame::from_text(&frame.to_text()).unwrap();
@@ -1672,25 +1631,15 @@ mod tests {
     #[test]
     fn actor_event_batcher_sequences_and_separates_qos() {
         let spec = RunSpec {
-            assignment: "work".into(),
             logical_session: Some(LogicalSessionIdentity {
                 creation: None,
                 session_id: "child".into(),
                 parent_session_id: Some("parent".into()),
                 root_session_id: "root".into(),
             }),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
             activation_run_id: Some("activation-1".into()),
             execution_epoch: 4,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("work")
         };
         let mut batcher =
             ActorEventBatcher::for_run(&spec, Some("node-a".into()), Some("actor-a".into()));

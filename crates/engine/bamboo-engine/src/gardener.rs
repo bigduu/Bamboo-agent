@@ -24,7 +24,7 @@ use futures::StreamExt;
 
 use bamboo_agent_core::Message;
 use bamboo_domain::reasoning::ReasoningEffort;
-use bamboo_llm::{Config, LLMChunk, LLMProvider, LLMRequestOptions};
+use bamboo_llm::{LLMChunk, LLMProvider, LLMRequestOptions};
 use bamboo_memory::auto_dream::{
     build_blob_split_prompt, build_dedup_prompt, parse_dedup_decision, parse_split_pieces,
 };
@@ -82,11 +82,8 @@ pub(crate) async fn collect_model_json(
     let options = LLMRequestOptions {
         session_id: Some(GARDENER_RUNTIME_SESSION_ID.to_string()),
         reasoning_effort: Some(ReasoningEffort::High),
-        parallel_tool_calls: None,
-        required_tool: None,
-        responses: None,
         request_purpose: Some("memory_gardener".to_string()),
-        cache: None,
+        ..Default::default()
     };
 
     let mut stream = provider
@@ -113,12 +110,7 @@ pub(crate) async fn collect_model_json(
 
 /// Resolve the shared background role, including its fast/chat fallback and
 /// optional role-level reasoning effort.
-pub(crate) fn resolve_background_model(
-    ctx: &AutoDreamContext,
-    config_snapshot: &Config,
-) -> Result<Option<(Arc<dyn LLMProvider>, String)>, String> {
-    crate::auto_dream::resolve_background_target(ctx, config_snapshot)
-}
+pub(crate) use crate::auto_dream::resolve_background_target as resolve_background_model;
 
 pub async fn run_gardener_once(
     ctx: &AutoDreamContext,
@@ -815,6 +807,7 @@ fn spawn_gardener_task_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_llm::Config;
 
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -866,7 +859,7 @@ mod tests {
         use crate::app_context::model_routing_test_support::RoutingContext;
 
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let observed = Arc::downgrade(&store);
         // Only the volume baseline needs a Project enumeration in this fixture.
         let config = config_with_memory(bamboo_config::MemoryConfig {
@@ -925,7 +918,7 @@ mod tests {
                 memory.dedup_gardener_min_score = 0.3;
             }
             *state.providers["memory-c"].failure.lock().unwrap() = Some(Failure::Auth);
-            let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(temp.path()).await;
             let memory = MemoryStore::new(temp.path().join("jiandu"));
             if dedup {
                 for (title, body) in [
@@ -1088,11 +1081,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![
             "{\"pieces\":[{\"title\":\"Fact one\",\"type\":\"user\",\"content\":\"Fact one body.\",\"tags\":[]},{\"title\":\"Fact two\",\"type\":\"reference\",\"content\":\"Fact two body.\",\"tags\":[]}]}".to_string(),
@@ -1162,11 +1151,7 @@ mod tests {
     async fn gardener_is_noop_when_disabled() {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![]));
         // Gardener is ON by default (L4), so disable it explicitly to test the
@@ -1249,11 +1234,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider = Arc::new(CannedProvider::new(vec![
             serde_json::json!({
@@ -1406,11 +1387,7 @@ mod tests {
     async fn dedup_gardener_is_noop_when_disabled() {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![]));
         // Dedup gardener is ON by default (L4); disable it explicitly here.
@@ -1444,11 +1421,7 @@ mod tests {
     async fn capacity_gardener_off_until_capacity_set_then_archives_overflow() {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![]));
 
@@ -1541,11 +1514,7 @@ mod tests {
     async fn freshness_gardener_is_noop_when_disabled() {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![]));
         let config = Arc::new(RwLock::new(config_with_memory(
@@ -1583,11 +1552,7 @@ mod tests {
     async fn freshness_gardener_runs_when_enabled_and_scans_every_scope() {
         let temp = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(CannedProvider::new(vec![]));
 

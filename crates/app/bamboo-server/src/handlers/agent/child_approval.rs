@@ -108,6 +108,7 @@ pub async fn handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, App};
     use bamboo_subagent::proto::ParentFrame;
 
@@ -135,11 +136,7 @@ mod tests {
     #[actix_web::test]
     async fn http_handler_conflicts_on_parent_or_version_mismatch_without_consuming() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let child_id = "child-http-cas";
         let request_id = "request-http-cas";
         let (wire_tx, mut wire_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -169,66 +166,58 @@ mod tests {
         ))
         .await;
 
-        let missing_identity = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/child-approval/{child_id}"))
-                .set_json(serde_json::json!({
+        let missing_identity = app
+            .post_json(
+                &format!("/api/v1/child-approval/{child_id}"),
+                serde_json::json!({
                     "request_id": request_id,
                     "approved": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(missing_identity.status(), StatusCode::BAD_REQUEST);
 
-        let wrong_parent = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/child-approval/{child_id}"))
-                .set_json(serde_json::json!({
+        let wrong_parent = app
+            .post_json(
+                &format!("/api/v1/child-approval/{child_id}"),
+                serde_json::json!({
                     "parent_session_id": "parent-stale",
                     "child_attempt": 4,
                     "request_id": request_id,
                     "expected_version": version,
                     "approved": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(wrong_parent.status(), StatusCode::CONFLICT);
 
-        let wrong_version = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/child-approval/{child_id}"))
-                .set_json(serde_json::json!({
+        let wrong_version = app
+            .post_json(
+                &format!("/api/v1/child-approval/{child_id}"),
+                serde_json::json!({
                     "parent_session_id": "parent-http-cas",
                     "child_attempt": 4,
                     "request_id": request_id,
                     "expected_version": version.saturating_add(1),
                     "approved": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(wrong_version.status(), StatusCode::CONFLICT);
         assert!(wire_rx.try_recv().is_err());
 
-        let accepted = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/child-approval/{child_id}"))
-                .set_json(serde_json::json!({
+        let accepted = app
+            .post_json(
+                &format!("/api/v1/child-approval/{child_id}"),
+                serde_json::json!({
                     "parent_session_id": "parent-http-cas",
                     "child_attempt": 4,
                     "request_id": request_id,
                     "expected_version": version,
                     "approved": false
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(accepted.status(), StatusCode::OK);
         assert!(matches!(
             wire_rx.try_recv(),

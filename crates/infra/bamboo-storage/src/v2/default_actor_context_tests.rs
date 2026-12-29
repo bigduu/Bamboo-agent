@@ -51,15 +51,13 @@ async fn failed_child_main_does_not_publish_or_leak_staged_metadata() -> io::Res
 
 fn claim(id: &str) -> ActorActivationClaim {
     let now = Utc::now();
-    ActorActivationClaim {
-        actor_id: id.into(),
-        run_id: "run".into(),
-        lease_owner: "owner".into(),
-        lease_expires_at: now + ChronoDuration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    ActorActivationClaim::local_for(
+        id.into(),
+        "run".into(),
+        "owner".into(),
         now,
-    }
+        ChronoDuration::minutes(5),
+    )
 }
 
 fn native(session: &mut Session, text: &str) {
@@ -198,7 +196,7 @@ fn rejected(error: io::Error) {
 async fn activated_finished_failed_cancelled_retired_protect_all_published_context() {
     for status in ["running", "finished", "failed", "cancelled", "retired"] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let base = context();
         store.save_session(&base).await.unwrap();
         let activation = store.claim_activation(&claim(ID)).await.unwrap();
@@ -299,7 +297,7 @@ async fn activated_finished_failed_cancelled_retired_protect_all_published_conte
             .unwrap()
             .session_inbox_admission = None;
         store.save_runtime_state(&ignored).await.unwrap();
-        let loaded = store.load_session(ID).await.unwrap().unwrap();
+        let loaded = store.expect_session(ID).await;
         assert_eq!(loaded.messages[0].content, "original");
         assert_eq!(loaded.provider_transcript, base.provider_transcript);
         assert!(loaded
@@ -311,10 +309,7 @@ async fn activated_finished_failed_cancelled_retired_protect_all_published_conte
         control.title = "changed title".into();
         control.metadata_version += 1;
         store.save_session(&control).await.unwrap();
-        assert_eq!(
-            store.load_session(ID).await.unwrap().unwrap().title,
-            "changed title"
-        );
+        assert_eq!(store.expect_session(ID).await.title, "changed title");
         let attachment = directory.join("attachments/sentinel");
         std::fs::write(&attachment, b"keep").unwrap();
         let before_clear = snapshot(&directory);
@@ -328,7 +323,7 @@ async fn activated_finished_failed_cancelled_retired_protect_all_published_conte
 async fn legacy_and_matching_inert_cold_allow_full_runtime_and_clear() {
     for cold in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let mut session = context();
         store.save_session(&session).await.unwrap();
         if cold {
@@ -342,13 +337,7 @@ async fn legacy_and_matching_inert_cold_allow_full_runtime_and_clear() {
         std::fs::write(directory.join("attachments/sentinel"), b"remove").unwrap();
         assert!(store.clear_session(ID).await.unwrap());
         assert!(!directory.join("attachments/sentinel").exists());
-        assert!(store
-            .load_session(ID)
-            .await
-            .unwrap()
-            .unwrap()
-            .messages
-            .is_empty());
+        assert!(store.expect_session(ID).await.messages.is_empty());
     }
 }
 
@@ -367,7 +356,7 @@ async fn unknown_and_attempt_zero_retired_do_not_repair_or_authorize_context_del
         "retired-zero",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let base = context();
         store.save_session(&base).await.unwrap();
         store.ensure_actor(ID).await.unwrap();
@@ -425,10 +414,10 @@ async fn unknown_and_attempt_zero_retired_do_not_repair_or_authorize_context_del
 #[tokio::test]
 async fn stale_index_child_fallback_and_missing_runtime_cannot_reconstruct_activated_context() {
     let home = tempfile::tempdir().unwrap();
-    let first = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let first = SessionStoreV2::for_test(home.path()).await;
     let parent = Session::new("parent", "model");
     first.save_session(&parent).await.unwrap();
-    let stale = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let stale = SessionStoreV2::for_test(home.path()).await;
     let mut child = Session::new_child_of(ID, &parent, "model", "child");
     child.add_message(Message::user("durable"));
     first.save_session(&child).await.unwrap();
@@ -438,7 +427,7 @@ async fn stale_index_child_fallback_and_missing_runtime_cannot_reconstruct_activ
     child.messages[0].content = "fallback must reject".into();
     rejected(stale.save_runtime_state(&child).await.unwrap_err());
     assert_eq!(snapshot(&dir), before);
-    let mut current = first.load_session(ID).await.unwrap().unwrap();
+    let mut current = first.expect_session(ID).await;
     std::fs::remove_file(dir.join(RUNTIME_SIDECAR_FILE)).unwrap();
     let before = snapshot(&dir);
     current.title = "unchanged context, unavailable runtime".into();
@@ -615,7 +604,7 @@ async fn caller_abort_keeps_started_default_jobs_locked_until_successor_claim() 
         assert_eq!(activation.attempt, 1);
         let dir = home.path().join("sessions").join(ID);
         let after = snapshot(&dir);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         assert_eq!(
             reopened.inspect_actor(ID).await.unwrap().activation,
             Some(activation)
@@ -679,7 +668,7 @@ fn runtime_shutdown_keeps_each_started_default_job_physically_locked() {
             .build()
             .unwrap();
         rt.block_on(async {
-            let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let reopened = SessionStoreV2::for_test(home.path()).await;
             assert_eq!(
                 reopened.inspect_actor(ID).await.unwrap().activation,
                 Some(activation)
@@ -783,7 +772,7 @@ async fn owned_root_full_and_runtime_publish_canonical_cache_under_physical_guar
             )
             .await
             .unwrap();
-        let loaded = second.load_session(ID).await.unwrap().unwrap();
+        let loaded = second.expect_session(ID).await;
         let published = seen.lock().unwrap().clone().unwrap();
         assert_eq!(
             serde_json::to_value(&published).unwrap(),

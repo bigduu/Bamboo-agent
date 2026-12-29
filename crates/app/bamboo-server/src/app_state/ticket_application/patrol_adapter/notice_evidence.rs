@@ -9,9 +9,7 @@ use std::collections::BTreeSet;
 
 pub(super) const MAX_EVIDENCE_BYTES: usize = 4096;
 
-fn hash(bytes: &[u8]) -> String {
-    bamboo_tickets::content_hash(bytes)
-}
+use bamboo_tickets::content_hash as hash;
 
 fn bounded(value: &Value) -> Result<Vec<u8>, PortError> {
     let bytes = bamboo_tickets::canonical_bytes(value).map_err(|_| PortError::Unavailable)?;

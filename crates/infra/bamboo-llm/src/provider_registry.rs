@@ -617,8 +617,7 @@ impl ProviderRegistry {
                 .memory()
                 .as_ref()
                 .and_then(|memory| memory.background_model.as_deref())
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
                 != Some(target.model.as_str())
         {
             return Ok(None);
@@ -2821,17 +2820,8 @@ mod tests {
     fn test_openai_config() -> OpenAIConfig {
         OpenAIConfig {
             api_key: "sk-test".to_string(),
-            api_key_from_env: false,
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: None,
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
             extra: Default::default(),
+            ..Default::default()
         }
     }
 

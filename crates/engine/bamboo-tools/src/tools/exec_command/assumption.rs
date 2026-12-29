@@ -36,7 +36,7 @@ impl Prediction {
                     || s.chars().any(char::is_control)
             })
         {
-            return Err(ToolError::InvalidArguments("assumption requires a noninteractive foreground command and two distinct lines of 1..128 bytes without padding or controls".into()));
+            return Err(ToolError::invalid_arguments("assumption requires a noninteractive foreground command and two distinct lines of 1..128 bytes without padding or controls"));
         }
         Ok(())
     }

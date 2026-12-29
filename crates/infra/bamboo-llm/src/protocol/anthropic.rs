@@ -6,7 +6,7 @@ use crate::protocol::{
 use crate::providers::anthropic::api_types::*;
 use crate::providers::common::log_identity;
 use crate::providers::common::tool_schema::sanitize_anthropic_tool_input_schema;
-use bamboo_domain::{FunctionSchema, ToolSchema};
+use bamboo_domain::ToolSchema;
 use bamboo_domain::{Message, Role};
 use serde_json::Value;
 
@@ -26,38 +26,23 @@ impl FromProvider<AnthropicMessage> for Message {
             AnthropicContent::Blocks(blocks) => extract_text_from_anthropic_blocks(blocks)?,
         };
 
-        Ok(Message {
-            id: String::new(),
+        // Anthropic messages don't have tool_calls at this level.
+        Ok(Message::plain(
+            String::new(),
             role,
             content,
-            reasoning: None,
-            reasoning_signature: None,
-            content_parts: None,
-            image_ocr: None,
-            phase: None,
-            tool_calls: None, // Anthropic messages don't have tool_calls at this level
-            tool_call_id: None,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: chrono::Utc::now(),
-            metadata: None,
-        })
+            chrono::Utc::now(),
+        ))
     }
 }
 
 impl FromProvider<AnthropicTool> for ToolSchema {
     fn from_provider(tool: AnthropicTool) -> ProtocolResult<Self> {
-        Ok(ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: tool.name,
-                description: tool.description.unwrap_or_default(),
-                parameters: tool.input_schema,
-            },
-        })
+        Ok(ToolSchema::function(
+            tool.name,
+            tool.description.unwrap_or_default(),
+            tool.input_schema,
+        ))
     }
 }
 
@@ -287,7 +272,7 @@ fn content_part_to_anthropic_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
 
     #[test]
     fn test_anthropic_to_internal_text_message() {
@@ -333,14 +318,7 @@ mod tests {
 
     #[test]
     fn test_internal_to_anthropic_with_tool_call() {
-        let tool_call = ToolCall {
-            id: "toolu_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"q":"test"}"#.to_string(),
-            },
-        };
+        let tool_call = ToolCall::function("toolu_1", "search", r#"{"q":"test"}"#);
 
         let internal = Message::assistant("Let me search", Some(vec![tool_call]));
 

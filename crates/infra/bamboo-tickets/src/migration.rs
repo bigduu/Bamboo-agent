@@ -1,6 +1,7 @@
 //! Versioned offline authority transfer. The source HEAD is retired before a
 //! copy exists; destination publication stays read-only until the source HEAD
 //! durably consumes that exact activation. No runtime or network under locks.
+use bamboo_domain::is_lowercase_hex_64;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -68,22 +69,13 @@ impl StoppedScopeProof {
     }
 }
 
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
     let files = snapshot
         .assignments
         .values()
         .any(|a| a.effects.values().any(|e| e.artifact.is_some()));
     if files && !(3..=crate::submission_verification::OUTPUT_SCHEMA).contains(&snapshot.schema) {
-        return Err(Error::AuthorityUnavailable(
-            "unsupported file effect ledger schema".into(),
-        ));
+        return Err(Error::unavailable("unsupported file effect ledger schema"));
     }
     match (&snapshot.migration, snapshot.schema) {
         (None, 1)
@@ -114,10 +106,10 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
             let activation_seq = r
                 .retired_seq
                 .checked_add(1)
-                .ok_or_else(|| Error::AuthorityUnavailable("migration sequence overflow".into()))?;
+                .ok_or_else(|| Error::unavailable("migration sequence overflow"))?;
             if r.request.binding != snapshot.binding
                 || r.principal.is_empty()
-                || !valid_hash(&r.request.expected_commit)
+                || !is_lowercase_hex_64(&r.request.expected_commit)
                 || r.request.operation_id.is_empty()
                 || r.request.operation_id.len() > 256
                 || r.request_hash != content_hash(&canonical_bytes(&r.request)?)
@@ -132,26 +124,18 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
                 || r.supervisor_snapshot.as_ref().map(|a| &a.sha256)
                     != r.request.supervisor_snapshot_hash.as_ref()
             {
-                return Err(Error::AuthorityUnavailable(
-                    "invalid migration receipt".into(),
-                ));
+                return Err(Error::unavailable("invalid migration receipt"));
             }
             let receipt = snapshot
                 .receipts
                 .get(&r.request.operation_id)
-                .ok_or_else(|| {
-                    Error::AuthorityUnavailable(
-                        "migration lacks immutable operation receipt".into(),
-                    )
-                })?;
+                .ok_or_else(|| Error::unavailable("migration lacks immutable operation receipt"))?;
             if receipt.principal != r.principal
                 || receipt.request_hash != r.request_hash
                 || receipt.committed_seq != r.retired_seq
                 || receipt.canonical_request.as_bytes() != canonical_bytes(&r.request)?
             {
-                return Err(Error::AuthorityUnavailable(
-                    "migration operation receipt mismatch".into(),
-                ));
+                return Err(Error::unavailable("migration operation receipt mismatch"));
             }
             match r.stage {
                 MigrationStage::SourceRetired
@@ -163,25 +147,27 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
                 MigrationStage::SourceTransferred
                     if snapshot.seq == activation_seq
                         && snapshot.authority_epoch == r.request.expected_epoch
-                        && r.source_retired_commit.as_deref().is_some_and(valid_hash)
-                        && r.activation_commit.as_deref().is_some_and(valid_hash)
+                        && r.source_retired_commit
+                            .as_deref()
+                            .is_some_and(is_lowercase_hex_64)
+                        && r.activation_commit
+                            .as_deref()
+                            .is_some_and(is_lowercase_hex_64)
                         && r.activated_seq == Some(activation_seq) => {}
                 MigrationStage::DestinationActivated
                     if snapshot.seq >= activation_seq
                         && snapshot.authority_epoch > r.request.expected_epoch
-                        && r.source_retired_commit.as_deref().is_some_and(valid_hash)
+                        && r.source_retired_commit
+                            .as_deref()
+                            .is_some_and(is_lowercase_hex_64)
                         && r.activation_commit.is_none()
                         && r.activated_seq == Some(activation_seq) => {}
-                _ => {
-                    return Err(Error::AuthorityUnavailable(
-                        "migration stage/header mismatch".into(),
-                    ))
-                }
+                _ => return Err(Error::unavailable("migration stage/header mismatch")),
             }
         }
         _ => {
-            return Err(Error::AuthorityUnavailable(
-                "unsupported or incomplete snapshot schema".into(),
+            return Err(Error::unavailable(
+                "unsupported or incomplete snapshot schema",
             ))
         }
     }
@@ -192,7 +178,7 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
         .chain(snapshot.legacy_attachment.iter())
     {
         if let Some(a) = &source.artifact {
-            if !valid_hash(&source.snapshot_hash)
+            if !is_lowercase_hex_64(&source.snapshot_hash)
                 || a.sha256 != source.snapshot_hash
                 || a.uri
                     != format!(
@@ -201,9 +187,7 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
                         hash = source.snapshot_hash
                     )
             {
-                return Err(Error::AuthorityUnavailable(
-                    "legacy source Artifact/hash mismatch".into(),
-                ));
+                return Err(Error::unavailable("legacy source Artifact/hash mismatch"));
             }
         }
     }
@@ -212,12 +196,10 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
         .as_ref()
         .and_then(|r| r.supervisor_snapshot.as_ref())
     {
-        if !valid_hash(&a.sha256)
+        if !is_lowercase_hex_64(&a.sha256)
             || a.uri != format!("{}{}", crate::store::MANAGED_ARTIFACT_PREFIX, a.sha256)
         {
-            return Err(Error::AuthorityUnavailable(
-                "Supervisor snapshot Artifact invalid".into(),
-            ));
+            return Err(Error::unavailable("Supervisor snapshot Artifact invalid"));
         }
     }
     Ok(())
@@ -230,8 +212,8 @@ fn require_stopped(snapshot: &Snapshot) -> Result<()> {
                 .values()
                 .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown))
     }) {
-        return Err(Error::ResourceBlocked(
-            "owned executions or external effects are not confirmed stopped/reconciled".into(),
+        return Err(Error::blocked(
+            "owned executions or external effects are not confirmed stopped/reconciled",
         ));
     }
     Ok(())
@@ -244,9 +226,7 @@ fn require_subject(
 ) -> Result<()> {
     authority.user()?;
     if &authority.binding != binding || &proof.binding != binding {
-        return Err(Error::ScopeDenied(
-            "offline migration binding/subject".into(),
-        ));
+        return Err(Error::denied("offline migration binding/subject"));
     }
     Ok(())
 }
@@ -257,7 +237,7 @@ fn verify_receipt(
     request: &MigrationRequest,
 ) -> Result<()> {
     if r.principal != authority.identity() {
-        return Err(Error::ScopeDenied("migration receipt subject".into()));
+        return Err(Error::denied("migration receipt subject"));
     }
     if r.request != *request {
         return Err(Error::IdempotencyConflict);
@@ -270,12 +250,10 @@ fn verify_receipt(
 pub fn canonical_migration_destination(path: &Path) -> Result<String> {
     let name = path
         .file_name()
-        .ok_or_else(|| Error::InvalidTransition("destination needs a directory name".into()))?;
+        .ok_or_else(|| Error::invalid("destination needs a directory name"))?;
     if path.exists() {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(Error::ScopeDenied(
-                "migration destination is a symlink".into(),
-            ));
+            return Err(Error::denied("migration destination is a symlink"));
         }
         return Ok(path.canonicalize()?.to_string_lossy().into_owned());
     }
@@ -313,8 +291,8 @@ impl TicketService {
         preserve_supervisor_revision: bool,
     ) -> Result<Self> {
         if !root.join("HEAD").exists() {
-            return Err(Error::AuthorityUnavailable(
-                "offline inspection requires existing HEAD".into(),
+            return Err(Error::unavailable(
+                "offline inspection requires existing HEAD",
             ));
         }
         let mut store = if preserve_supervisor_revision {
@@ -322,10 +300,7 @@ impl TicketService {
         } else {
             FileStore::open(root, binding)?
         };
-        let (_, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified offline snapshot".into()))?;
+        let (_, snapshot) = store.require_published("no verified offline snapshot")?;
         validate_snapshot(snapshot)?;
         store.offline_original_writable = store.health == Health::Writable;
         store.health = Health::ReadOnly {
@@ -344,20 +319,17 @@ impl TicketService {
         proof: &StoppedScopeProof,
     ) -> Result<OperationReceipt> {
         let mut store = self.inner.lock().expect("store mutex");
-        let (commit, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no published snapshot".into()))?;
+        let (commit, snapshot) = store.require_published("no published snapshot")?;
         require_subject(authority, &snapshot.binding, proof)?;
         if request.binding != snapshot.binding
             || request.source_root != store.root().to_string_lossy()
         {
-            return Err(Error::ScopeDenied("migration source/binding".into()));
+            return Err(Error::denied("migration source/binding"));
         }
         let request_hash = content_hash(&canonical_bytes(request)?);
         if let Some(receipt) = snapshot.receipts.get(&request.operation_id) {
             if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("migration receipt subject".into()));
+                return Err(Error::denied("migration receipt subject"));
             }
             return if receipt.request_hash == request_hash {
                 Ok(receipt.clone())
@@ -370,13 +342,11 @@ impl TicketService {
             .as_ref()
             .is_some_and(|r| r.stage != MigrationStage::DestinationActivated)
         {
-            return Err(Error::AuthorityUnavailable(
-                "authority already retired".into(),
-            ));
+            return Err(Error::unavailable("authority already retired"));
         }
         if !store.offline_original_writable {
-            return Err(Error::AuthorityUnavailable(
-                "source is not a stopped writable original".into(),
+            return Err(Error::unavailable(
+                "source is not a stopped writable original",
             ));
         }
         if request.expected_commit != *commit
@@ -395,8 +365,8 @@ impl TicketService {
             || request.destination_root == request.source_root
             || Path::new(&request.destination_root).exists()
         {
-            return Err(Error::InvalidTransition(
-                "migration requires one new canonical destination".into(),
+            return Err(Error::invalid(
+                "migration requires one new canonical destination",
             ));
         }
         require_stopped(snapshot)?;
@@ -407,9 +377,7 @@ impl TicketService {
                 .map(|b| content_hash(b))
                 .as_ref()
         {
-            return Err(Error::ScopeDenied(
-                "Supervisor snapshot proof/hash mismatch".into(),
-            ));
+            return Err(Error::denied("Supervisor snapshot proof/hash mismatch"));
         }
         let mut next = snapshot.clone();
         next.seq = next.seq.checked_add(1).ok_or(Error::RevisionConflict)?;
@@ -462,21 +430,18 @@ impl TicketService {
         proof: &StoppedScopeProof,
     ) -> Result<String> {
         let store = self.inner.lock().expect("store mutex");
-        let (_, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no published snapshot".into()))?;
+        let (_, snapshot) = store.require_published("no published snapshot")?;
         require_subject(authority, &snapshot.binding, proof)?;
         let r = snapshot
             .migration
             .as_ref()
-            .ok_or_else(|| Error::InvalidTransition("source must be retired first".into()))?;
+            .ok_or_else(|| Error::invalid("source must be retired first"))?;
         verify_receipt(r, authority, request)?;
         if r.stage != MigrationStage::SourceRetired
             || request.source_root != store.root().to_string_lossy()
         {
-            return Err(Error::InvalidTransition(
-                "migration copy is already consumed or has wrong source".into(),
+            return Err(Error::invalid(
+                "migration copy is already consumed or has wrong source",
             ));
         }
         require_stopped(snapshot)?;
@@ -494,42 +459,38 @@ impl TicketService {
         proof: &StoppedScopeProof,
     ) -> Result<MigrationReceipt> {
         if Arc::ptr_eq(&self.inner, &source.inner) {
-            return Err(Error::ScopeDenied("source equals destination".into()));
+            return Err(Error::denied("source equals destination"));
         }
         let mut original = source.inner.lock().expect("source store mutex");
         let (source_commit, source_snapshot) = original
             .published
             .clone()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified original".into()))?;
+            .ok_or_else(|| Error::unavailable("no verified original"))?;
         require_subject(authority, &source_snapshot.binding, proof)?;
         let r = source_snapshot
             .migration
             .as_ref()
-            .ok_or_else(|| Error::InvalidTransition("original was not retired".into()))?;
+            .ok_or_else(|| Error::invalid("original was not retired"))?;
         verify_receipt(r, authority, request)?;
         if r.stage == MigrationStage::DestinationActivated
             || request.source_root != original.root().to_string_lossy()
         {
-            return Err(Error::ScopeDenied(
-                "original retirement proof required".into(),
-            ));
+            return Err(Error::denied("original retirement proof required"));
         }
         require_stopped(&source_snapshot)?;
         let mut destination = self.inner.lock().expect("destination store mutex");
         if request.destination_root != destination.root().to_string_lossy() {
-            return Err(Error::ScopeDenied(
-                "copy is not the bound destination".into(),
-            ));
+            return Err(Error::denied("copy is not the bound destination"));
         }
         let (mut commit, mut snapshot) = destination
             .published
             .clone()
-            .ok_or_else(|| Error::AuthorityUnavailable("copy incomplete".into()))?;
+            .ok_or_else(|| Error::unavailable("copy incomplete"))?;
         require_subject(authority, &snapshot.binding, proof)?;
         let copied = snapshot
             .migration
             .as_ref()
-            .ok_or_else(|| Error::InvalidTransition("ordinary backups remain read-only".into()))?;
+            .ok_or_else(|| Error::invalid("ordinary backups remain read-only"))?;
         verify_receipt(copied, authority, request)?;
         let retired_commit = r.source_retired_commit.clone().unwrap_or(source_commit);
         if copied.stage == MigrationStage::SourceRetired {
@@ -537,9 +498,7 @@ impl TicketService {
                 || commit != retired_commit
                 || !destination.root().join("BACKUP_READ_ONLY").exists()
             {
-                return Err(Error::ScopeDenied(
-                    "copy is not the full retired HEAD".into(),
-                ));
+                return Err(Error::denied("copy is not the full retired HEAD"));
             }
             require_stopped(&snapshot)?;
             snapshot.seq = snapshot.seq.checked_add(1).ok_or(Error::RevisionConflict)?;
@@ -565,21 +524,19 @@ impl TicketService {
         } else if copied.stage != MigrationStage::DestinationActivated
             || copied.source_retired_commit.as_ref() != Some(&retired_commit)
         {
-            return Err(Error::ScopeDenied("copy activation mismatch".into()));
+            return Err(Error::denied("copy activation mismatch"));
         }
         let activation_commit = if r.stage == MigrationStage::SourceTransferred {
             let frozen = r
                 .activation_commit
                 .as_ref()
-                .ok_or_else(|| Error::AuthorityUnavailable("missing frozen activation".into()))?;
+                .ok_or_else(|| Error::unavailable("missing frozen activation"))?;
             let mut ancestor = Some(commit.clone());
             while ancestor.as_ref().is_some_and(|c| c != frozen) {
                 ancestor = destination.parent_commit(ancestor.as_ref().expect("ancestor"))?;
             }
             if ancestor.is_none() {
-                return Err(Error::ScopeDenied(
-                    "activation is not original consumed lineage".into(),
-                ));
+                return Err(Error::denied("activation is not original consumed lineage"));
             }
             frozen.clone()
         } else {

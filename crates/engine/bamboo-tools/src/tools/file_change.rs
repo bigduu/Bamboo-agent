@@ -82,9 +82,7 @@ pub(crate) async fn atomic_write_text_with_expectation(
     expectation: AtomicWriteExpectation<'_>,
 ) -> Result<(), ToolError> {
     if !path.is_absolute() {
-        return Err(ToolError::InvalidArguments(
-            "file path must be absolute".to_string(),
-        ));
+        return Err(ToolError::invalid_arguments("file path must be absolute"));
     }
 
     let target = path.to_owned();
@@ -158,10 +156,7 @@ pub(crate) async fn atomic_write_text_with_expectation(
                 match tokio::fs::symlink_metadata(path).await {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Ok(_) => {
-                        return Err(ToolError::Execution(
-                            "Target file was created concurrently; call Read before Write"
-                                .to_string(),
-                        ));
+                        return Err(ToolError::execution("Target file was created concurrently; call Read before Write"));
                     }
                     Err(error) => {
                         return Err(ToolError::Execution(format!(
@@ -185,10 +180,7 @@ pub(crate) async fn atomic_write_text_with_expectation(
                     ))
                 })?;
                 if current != expected {
-                    return Err(ToolError::Execution(
-                        "Target file changed before atomic replacement; call Read again"
-                            .to_string(),
-                    ));
+                    return Err(ToolError::execution("Target file changed before atomic replacement; call Read again"));
                 }
             }
         }

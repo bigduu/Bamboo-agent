@@ -2,7 +2,7 @@
 mod worker_assignment;
 
 use super::*;
-use bamboo_agent_core::tools::FunctionSchema;
+
 use bamboo_domain::{PermissionMode, SessionPermissionMode, PROJECT_MANAGER_SESSION_HINT};
 use bamboo_orchestration::session_capabilities::{HostObservations, ManagerScope};
 
@@ -12,14 +12,11 @@ fn schema(name: &str, actions: &[&str]) -> ToolSchema {
     } else {
         "action"
     };
-    ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: name.into(),
-            description: "NOT_MODEL_GUIDANCE".repeat(2000),
-            parameters: json!({"type":"object", "properties":{key:{"enum":actions}}}),
-        },
-    }
+    ToolSchema::function(
+        name,
+        "NOT_MODEL_GUIDANCE".repeat(2000),
+        json!({"type":"object", "properties":{key:{"enum":actions}}}),
+    )
 }
 
 fn config(limit: u32) -> AgentLoopConfig {
@@ -1062,18 +1059,17 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
         )
     };
     assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
-    session.set_task_list(bamboo_domain::TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "PRIVATE".into(),
-        items: ["PRIVATE_A", "PRIVATE_B"]
+    session.set_task_list(bamboo_domain::TaskList::at(
+        session.id.clone(),
+        "PRIVATE".into(),
+        ["PRIVATE_A", "PRIVATE_B"]
             .map(|id| bamboo_domain::TaskItem {
                 id: id.into(),
                 ..Default::default()
             })
             .to_vec(),
-    });
+        now,
+    ));
     cfg.team_recheck = reconsider_team(&session, &mut schedule, &[]);
     let note = hint(&session, &cfg, &tools).expect("two ready leaves");
     assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
@@ -1117,13 +1113,12 @@ fn selected_root_splits_expensive_checks_only_when_an_independent_route_exists()
         ..Default::default()
     });
     tasks[1].depends_on = vec![tasks[0].id.clone(), tasks[2].id.clone()];
-    root.set_task_list(TaskList {
-        session_id: root.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "private".into(),
-        items: tasks.to_vec(),
-    });
+    root.set_task_list(TaskList::at(
+        root.id.clone(),
+        "private".into(),
+        tasks.to_vec(),
+        now,
+    ));
     let mut cfg = config(2);
     let mut tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
     tools[1].function.parameters["properties"]["message"] = json!({"type":"string"});
@@ -1166,32 +1161,24 @@ fn selected_root_splits_expensive_checks_only_when_an_independent_route_exists()
 
 #[test]
 fn successful_reads_do_not_prove_a_plan_has_no_remaining_work() {
-    use bamboo_agent_core::{FunctionCall, Message, ToolCall};
+    use bamboo_agent_core::{Message, ToolCall};
     use bamboo_domain::{TaskItem, TaskList};
     let now = chrono::Utc::now();
     let mut session = Session::new("parent", "test");
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "private".into(),
-        items: ["a", "b"]
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "private".into(),
+        ["a", "b"]
             .map(|id| TaskItem {
                 id: id.into(),
                 ..Default::default()
             })
             .to_vec(),
-    });
+        now,
+    ));
     let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
     let read = |file: &str| json!({"file_path":std::env::temp_dir().join(file)});
-    let call = |id: &str, name: &str, args: Value| ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = |id: &str, name: &str, args: Value| ToolCall::function(id, name, args.to_string());
     let receipt = |id: &str, name: &str, content: &str| {
         let mut result = Message::tool_result(id, content);
         result.metadata = Some(json!({"tool_name":name,"success":true}));
@@ -1250,16 +1237,15 @@ fn past_spawn_does_not_add_parallel_work_to_a_single_step() {
         .get_or_insert_default()
         .round
         .total_subagents_spawned = 1;
-    session.set_task_list(bamboo_domain::TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "private".into(),
-        items: vec![bamboo_domain::TaskItem {
+    session.set_task_list(bamboo_domain::TaskList::at(
+        session.id.clone(),
+        "private".into(),
+        vec![bamboo_domain::TaskItem {
             id: "only".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     let mut schedule = Default::default();
     assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
     session.set_root_orchestration_prompt_enabled(true);
@@ -1296,13 +1282,12 @@ fn active_and_pending_plan_recommends_only_the_independent_step() {
     });
     plan[0].status = TaskItemStatus::InProgress;
     plan[1].depends_on = vec![plan[0].id.clone(), plan[2].id.clone()];
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "PRIVATE".into(),
-        items: plan.to_vec(),
-    });
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "PRIVATE".into(),
+        plan.to_vec(),
+        now,
+    ));
     let mut cfg = config(2);
     let tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
     let mut schedule = Default::default();
@@ -1334,16 +1319,15 @@ fn active_and_pending_plan_recommends_only_the_independent_step() {
 fn task_replanning_does_not_advertise_managed_command_waits() {
     let now = chrono::Utc::now();
     let mut session = Session::new("PRIVATE_ROOT", "test");
-    session.set_task_list(bamboo_domain::TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "PRIVATE".into(),
-        items: vec![bamboo_domain::TaskItem {
+    session.set_task_list(bamboo_domain::TaskList::at(
+        session.id.clone(),
+        "PRIVATE".into(),
+        vec![bamboo_domain::TaskItem {
             id: "PRIVATE".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     session.set_task_list_version_meta("41");
     let delegation = [
         schema("Task", &[]),
@@ -1439,39 +1423,31 @@ fn prior_team_parent_with_plan() -> Session {
         .record(SessionMessageId::new(), 1);
     parent.add_message(Message::user("private"));
     let now = chrono::Utc::now();
-    parent.set_task_list(bamboo_domain::TaskList {
-        session_id: parent.id.clone(),
-        title: "private".into(),
-        items: ["a", "b"]
+    parent.set_task_list(bamboo_domain::TaskList::at(
+        parent.id.clone(),
+        "private".into(),
+        ["a", "b"]
             .map(|id| bamboo_domain::TaskItem {
                 id: id.into(),
                 ..Default::default()
             })
             .to_vec(),
-        created_at: now,
-        updated_at: now,
-    });
+        now,
+    ));
     parent
 }
 
 #[test]
 fn active_plan_targets_are_only_matches_at_the_exact_callable_receipt() {
-    use bamboo_domain::{FunctionCall, Message, TaskItemStatus, ToolCall};
+    use bamboo_domain::{Message, TaskItemStatus, ToolCall};
     use bamboo_orchestration::parent_work::{select_parent_work, TeamSchedule};
     let mut parent = prior_team_parent_with_plan();
     for item in &mut parent.task_list.as_mut().unwrap().items {
         item.status = TaskItemStatus::InProgress;
     }
-    parent.add_message(Message::assistant("", Some(vec![ToolCall {
-        id: "plan".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Task".into(),
-            arguments: json!({"tasks":[
+    parent.add_message(Message::assistant("", Some(vec![ToolCall::function("plan", "Task", json!({"tasks":[
                 {"content":"private","status":"in_progress"},{"content":"more","status":"in_progress"}
-            ]}).to_string(),
-        },
-    }])));
+            ]}).to_string())])));
     parent.add_message(Message::tool_result("plan", "recorded"));
     let mut cfg = config(2);
     let mut schedule = TeamSchedule::default();
@@ -1521,7 +1497,7 @@ fn active_plan_targets_are_only_matches_at_the_exact_callable_receipt() {
 
 #[test]
 fn prior_team_after_planning_fits_the_existing_advisory_budget() {
-    use bamboo_domain::{FunctionCall, Message, ToolCall};
+    use bamboo_domain::{Message, ToolCall};
     let mut parent = prior_team_parent_with_plan();
     let mut cfg = config(2);
     let mut schedule = Default::default();
@@ -1554,17 +1530,14 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
     parent.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "plan".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Task".into(),
-                arguments: json!({"tasks":[
-                    {"content":"private","status":"pending"},{"content":"more","status":"pending"}
-                ]})
-                .to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "plan",
+            "Task",
+            json!({"tasks":[
+                {"content":"private","status":"pending"},{"content":"more","status":"pending"}
+            ]})
+            .to_string(),
+        )]),
     ));
     parent.add_message(Message::tool_result("plan", "recorded"));
     // A status update can leave the same ready IDs, or a subset of them.

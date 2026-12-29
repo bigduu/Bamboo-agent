@@ -130,17 +130,15 @@ mod tests {
     use super::*;
     use crate::v2::{SessionArchiveOperation, SessionArchiveOutcome, SessionStoreV2};
     use bamboo_domain::{
-        AgentRuntimeState, ConversationSummary, FunctionCall, ImageOcrResult, ImageUrlRef, Session,
-        SessionKind, SessionPermissionMode, Storage, ToolCall,
+        AgentRuntimeState, ConversationSummary, ImageOcrResult, ImageUrlRef, Session, SessionKind,
+        SessionPermissionMode, Storage, ToolCall,
     };
     use chrono::{Duration, Utc};
 
     #[tokio::test]
     async fn session_fork_keeps_the_inclusive_archived_prefix_and_its_attachments() {
         let directory = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(directory.path().to_owned())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(directory.path()).await;
         let mut source = Session::new("source", "model");
         source.title = "Original".into();
         source.set_project_id_meta("project");
@@ -208,8 +206,7 @@ mod tests {
                 .unwrap(),
             Some(SessionArchiveOutcome::Archived { .. })
         ));
-        let source_before =
-            serde_json::to_value(store.load_session(&source.id).await.unwrap().unwrap()).unwrap();
+        let source_before = serde_json::to_value(store.expect_session(&source.id).await).unwrap();
 
         let (created, guard) = store
             .fork_session_with_projection_guard(&source.id, "fork", &assistant_id)
@@ -234,7 +231,7 @@ mod tests {
             SessionPermissionMode::Auto
         );
 
-        let loaded = store.load_session("fork").await.unwrap().unwrap();
+        let loaded = store.expect_session("fork").await;
         assert_eq!(
             loaded
                 .messages
@@ -290,7 +287,7 @@ mod tests {
             .unwrap()
             .is_some());
         assert_eq!(
-            serde_json::to_value(store.load_session(&source.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(store.expect_session(&source.id).await).unwrap(),
             source_before
         );
     }
@@ -298,9 +295,7 @@ mod tests {
     #[tokio::test]
     async fn session_fork_rejects_invalid_or_missing_anchors_without_publishing() {
         let directory = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(directory.path().to_owned())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(directory.path()).await;
         let mut source = Session::new("source", "model");
         let duplicate = Message::user("ambiguous original");
         let mut hidden = Message::user("resume signal");
@@ -356,9 +351,7 @@ mod tests {
     #[tokio::test]
     async fn session_fork_clears_lifecycle_state_from_a_child() {
         let directory = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(directory.path().to_owned())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(directory.path()).await;
         let parent = Session::new("root", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child("child", &parent.id, "model", "Child");
@@ -393,7 +386,7 @@ mod tests {
             SessionPermissionMode::Auto
         );
         assert_ne!(forked_state.run_id, legacy.run_id);
-        let stored = store.load_session(&child.id).await.unwrap().unwrap();
+        let stored = store.expect_session(&child.id).await;
         let runtime = stored.runtime_metadata.unwrap();
         assert_eq!(runtime.child_launch_generation, Some(1));
         assert_eq!(runtime.child_cancelled_generation, Some(1));
@@ -402,14 +395,7 @@ mod tests {
 
     #[test]
     fn session_fork_pairs_tool_calls_across_system_rows_only_within_the_same_batch() {
-        let call = |id: &str| ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "test".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let call = |id: &str| ToolCall::function(id, "test", "{}");
         let old = Message::assistant(
             "First round",
             Some(vec![

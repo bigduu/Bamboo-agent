@@ -2,11 +2,11 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{
     tools::{
-        observed_tool_output_cap, scope_tool_output_cap, FunctionSchema, Tool, ToolCall, ToolClass,
-        ToolCtx, ToolError, ToolExecutionContext, ToolExecutor, ToolMutability, ToolOutcome,
-        ToolResult, ToolSchema,
+        observed_tool_output_cap, scope_tool_output_cap, Tool, ToolCall, ToolClass, ToolCtx,
+        ToolError, ToolExecutionContext, ToolExecutor, ToolMutability, ToolOutcome, ToolResult,
+        ToolSchema,
     },
-    AgentEvent, FunctionCall, Message, Role, Session, Storage,
+    AgentEvent, Message, Role, Session, Storage,
 };
 use bamboo_engine::{AgentRuntimeBuilder, ExecuteRequestBuilder, SessionCache, SessionRepository};
 use bamboo_llm::{
@@ -165,14 +165,11 @@ impl ToolExecutor for Neighbor {
         Ok(ToolResult::text(true, "neighbor unchanged"))
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
-        vec![ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "neighbor".into(),
-                description: "Independent read-only neighbor".into(),
-                parameters: json!({"type":"object","properties":{}}),
-            },
-        }]
+        vec![ToolSchema::function(
+            "neighbor",
+            "Independent read-only neighbor",
+            json!({"type":"object","properties":{}}),
+        )]
     }
     fn tool_mutability(&self, _: &str) -> ToolMutability {
         ToolMutability::ReadOnly
@@ -223,32 +220,19 @@ impl LLMProvider for RecordingProvider {
             if let Some(cursor) = cursor {
                 args["cursor"] = json!(cursor);
             }
-            let mut calls = vec![ToolCall {
-                id: if generation > 0 {
+            let mut calls = vec![ToolCall::function(
+                if generation > 0 {
                     format!("actual-reader-call-r{generation}-{index}")
                 } else if index == 0 {
                     "actual-reader-call".into()
                 } else {
                     format!("actual-reader-call-{index}")
                 },
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "skills_read".into(),
-                    arguments: args.to_string(),
-                },
-            }];
+                "skills_read",
+                args.to_string(),
+            )];
             if self.parallel && index == 0 {
-                calls.insert(
-                    0,
-                    ToolCall {
-                        id: "neighbor-call".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "neighbor".into(),
-                            arguments: "{}".into(),
-                        },
-                    },
-                );
+                calls.insert(0, ToolCall::function("neighbor-call", "neighbor", "{}"));
             }
             vec![Ok(LLMChunk::ToolCalls(calls)), Ok(LLMChunk::Done)]
         } else {
@@ -314,16 +298,12 @@ async fn reader_round_with(
     std::fs::create_dir_all(bundle.join("references")).unwrap();
     let raw = "界🦀\r\n\0\"\\ <|endoftext|> <|endofprompt|>\t".repeat(if eof { 20 } else { 200 });
     std::fs::write(bundle.join("references").join("raw.txt"), &raw).unwrap();
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: skills,
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        skills,
+    )));
     manager.initialize().await.unwrap();
-    let storage = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let storage =
+        bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
     let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
     let repo = SessionRepository::new(
         SessionCache::default(),
@@ -418,14 +398,11 @@ async fn reader_round_with(
     // Exercise the real getter-consuming Reader, without fabricating a scope/Err.
     if repeat == Some(("unavailable", false)) {
         assert!(session.effective_token_budget().is_none());
-        let call = ToolCall {
-            id: "lower-reader-unavailable".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "skills_read".into(),
-                arguments: json!({"package":package,"resource":"references/raw.txt"}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "lower-reader-unavailable",
+            "skills_read",
+            json!({"package":package,"resource":"references/raw.txt"}).to_string(),
+        );
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&session.id);
         let owned = ctx.to_tool_ctx();
@@ -439,7 +416,7 @@ async fn reader_round_with(
         .await;
         assert!(result.is_err());
         assert_eq!(observed_tool_output_cap(&owned), None);
-        let persisted = storage.load_session(&session.id).await.unwrap().unwrap();
+        let persisted = storage.expect_session(&session.id).await;
         return Observation {
             requests: Vec::new(),
             pages: pages.lock().unwrap().clone(),
@@ -567,7 +544,7 @@ async fn reader_round_with(
         requests,
         pages,
         errors,
-        persisted: storage.load_session(&session.id).await.unwrap().unwrap(),
+        persisted: storage.expect_session(&session.id).await,
         raw,
         caps,
         actual_cap: session
@@ -1213,14 +1190,7 @@ async fn skill_output_scope_crosses_real_inline_wrappers_but_not_default_context
     let forwarded = ContextForwarder(overlay.clone());
     let opaque = OpaqueExecutor(overlay.clone());
     for name in ["builtin_probe", "secondary_probe", "overlay_probe"] {
-        let call = ToolCall {
-            id: "inline-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({"exact":"界"}).to_string(),
-            },
-        };
+        let call = ToolCall::function("inline-call", name, json!({"exact":"界"}).to_string());
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some("inline-session");
         scope_tool_output_cap("inline-session", &call.id, Some(37), async {
@@ -1313,14 +1283,11 @@ async fn skill_output_scope_does_not_cross_actual_mcp_http_dispatch() {
     })).unwrap()).await.unwrap();
     let executor = bamboo_mcp::McpToolExecutor::from_manager(manager.clone());
     let name = executor.list_tools()[0].function.name.clone();
-    let call = ToolCall {
-        id: "remote-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name,
-            arguments: json!({"value":"unchanged"}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "remote-call",
+        name,
+        json!({"value":"unchanged"}).to_string(),
+    );
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some("remote-session");
     for cap in [None, Some(0), Some(37)] {

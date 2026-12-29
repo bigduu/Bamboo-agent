@@ -22,14 +22,10 @@ async fn actual_one_human_multi_intent_commits_groups_dispatches_and_replays_aft
     post(&f.client, &f.base, "/tickets/update", &ask).await;
     let human = json!({"session_id":DEFAULT_SUPERVISOR_SESSION_ID,"message_id":"multi-human","thread_id":"ticket-resolution-e2e", "message":"TICKET_SUPERVISOR_E2E TICKET_MULTI_E2E；A使用绿色；B改为英文；新建并开始C；取消D", "model":"ticket-model","provider":"openai","model_ref":{"provider":"openai","model":"ticket-model"}});
     let admitted = post(&f.client, &f.base, "/chat", &human).await;
-    let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(f.data.clone()).await;
     tokio::time::timeout(Duration::from_secs(40), async {
         loop {
-            let root = store
-                .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
             assert_ne!(
                 root.last_run_status().as_deref(),
                 Some("error"),
@@ -61,11 +57,7 @@ async fn actual_one_human_multi_intent_commits_groups_dispatches_and_replays_aft
     assert_eq!(row("B")["ticket"]["contract_revision"], 2);
     assert_eq!(row("B")["ticket"]["contract"]["objective"], "英文报告B");
     assert_eq!(row("D")["ticket"]["state"], "cancelled");
-    let root = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     let tool = root
         .messages
         .iter()

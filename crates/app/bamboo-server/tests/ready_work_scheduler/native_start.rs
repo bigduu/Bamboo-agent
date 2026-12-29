@@ -58,14 +58,11 @@ fn file_call(request: Request, id: &str, tool: &str, arguments: serde_json::Valu
         .any(|schema| schema.function.name == tool));
     request
         .reply
-        .send(Reply::File(ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: tool.into(),
-                arguments: arguments.to_string(),
-            },
-        }))
+        .send(Reply::File(ToolCall::function(
+            id,
+            tool,
+            arguments.to_string(),
+        )))
         .unwrap();
 }
 

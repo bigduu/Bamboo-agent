@@ -63,6 +63,11 @@ pub enum ConfigStoreError {
 
 pub type ConfigStoreResult<T> = Result<T, ConfigStoreError>;
 
+/// Preserve validation diagnostics separately from I/O and JSON failures.
+pub(crate) fn invalid_config(reason: impl Into<String>) -> ConfigStoreError {
+    ConfigStoreError::Validation(reason.into())
+}
+
 fn read_diagnostic(error: &ConfigStoreError) -> String {
     if let ConfigStoreError::Json(json) = error {
         if json.line() > 0 {
@@ -813,9 +818,9 @@ where
         if stored.revision < current_revision
             || (stored.revision == current_revision && content_changed)
         {
-            let revision = current_revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("revision counter exhausted".to_string())
-            })?;
+            let revision = current_revision
+                .checked_add(1)
+                .ok_or_else(|| invalid_config("revision counter exhausted"))?;
             if self.editable {
                 tracing::warn!(file = ?self.path().file_name(), current_revision,
                     observed_revision = stored.revision, actor = std::process::id(),
@@ -1069,9 +1074,9 @@ where
         }
         .max(actual)
         .max(minimum_revision);
-        let revision = revision_floor.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("revision counter exhausted".to_string())
-        })?;
+        let revision = revision_floor
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("revision counter exhausted"))?;
         if self.editable {
             let mut output = candidate_data;
             if let (Some(old), Some(bytes)) = (
@@ -1086,9 +1091,7 @@ where
                 if serde_json::to_value(serde_json::from_value::<T>(output.clone())?)?
                     != serde_json::to_value(&candidate)?
                 {
-                    return Err(ConfigStoreError::Validation(
-                        "edit conflicts with a legacy field".into(),
-                    ));
+                    return Err(invalid_config("edit conflicts with a legacy field"));
                 }
                 if self.file.backup_generations != 0 {
                     let backup = serde_json::to_vec_pretty(&RevisionedDocument {
@@ -1146,20 +1149,16 @@ where
         let generation = (0..self.file.backup_generations)
             .find(|generation| self.file.backup_path(*generation) == stored.source_path)
             .ok_or_else(|| {
-                ConfigStoreError::Validation(
-                    "recovered configuration source is not a managed backup".to_string(),
-                )
+                invalid_config("recovered configuration source is not a managed backup")
             })?;
         let unusable_generations = u64::try_from(generation)
             .ok()
             .and_then(|generation| generation.checked_add(1))
-            .ok_or_else(|| {
-                ConfigStoreError::Validation("revision counter exhausted".to_string())
-            })?;
+            .ok_or_else(|| invalid_config("revision counter exhausted"))?;
         stored
             .revision
             .checked_add(unusable_generations)
-            .ok_or_else(|| ConfigStoreError::Validation("revision counter exhausted".to_string()))
+            .ok_or_else(|| invalid_config("revision counter exhausted"))
     }
 
     /// Return the greatest revision carried by a complete revision envelope in
@@ -1262,8 +1261,8 @@ where
         self.validate_raw_data(&document.data)
             .map_err(DocumentDecodeError::RawValidation)?;
         if document.schema_version > self.schema_version {
-            return Err(DocumentDecodeError::Store(ConfigStoreError::Validation(
-                "document schema is newer than this runtime".to_string(),
+            return Err(DocumentDecodeError::Store(invalid_config(
+                "document schema is newer than this runtime",
             )));
         }
         let data = serde_json::from_value(document.data)
@@ -1602,9 +1601,7 @@ where
                     .and_then(|value| value.get("schema_version").and_then(|v| v.as_u64()))
                     .is_some_and(|version| version > u64::from(self.store.schema_version))
                 {
-                    return Err(ConfigStoreError::Validation(
-                        "document schema is newer than this runtime".to_string(),
-                    ));
+                    return Err(invalid_config("document schema is newer than this runtime"));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1682,15 +1679,7 @@ where
             return Ok(None);
         }
         self.publish(
-            SectionSnapshot {
-                data: Arc::new(candidate),
-                revision,
-                loaded_at: Utc::now(),
-                source_path: self.store.path().to_path_buf(),
-                source_kind: SectionSourceKind::File,
-                status: SectionStatus::Healthy,
-                last_error: None,
-            },
+            self.committed_snapshot(candidate, revision),
             LiveRepairAuthority::None,
         );
         Ok(Some(
@@ -1729,7 +1718,7 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let current = self.snapshot();
         if current.revision > expected_revision {
-            return Err(ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "process-local {} revision {} is ahead of durable mutation base {expected_revision}",
                 self.name, current.revision
             )));
@@ -1740,24 +1729,7 @@ where
             candidate.clone(),
             |value| (self.validate)(value),
         )?;
-        let committed = SectionSnapshot {
-            data: Arc::new(candidate),
-            revision,
-            loaded_at: Utc::now(),
-            source_path: self.store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Healthy,
-            last_error: None,
-        };
-        let envelope = committed.envelope();
-        self.publish(committed, LiveRepairAuthority::None);
-        Ok((
-            ConfigSectionEvent::Changed {
-                section: self.name.clone(),
-                revision,
-            },
-            envelope,
-        ))
+        Ok(self.publish_with_envelope(candidate, revision))
     }
 
     /// Adopt a snapshot that was durably installed by a compound transaction
@@ -1787,31 +1759,15 @@ where
                 actual: current.revision,
             });
         }
-        let next_revision = expected_revision.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("section revision counter exhausted".to_string())
-        })?;
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("section revision counter exhausted"))?;
         if committed_revision != next_revision {
-            return Err(ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "committed section revision {committed_revision} does not follow expected revision {expected_revision}"
             )));
         }
-        (self.validate)(&candidate).map_err(ConfigStoreError::Validation)?;
-        self.publish(
-            SectionSnapshot {
-                data: Arc::new(candidate),
-                revision: committed_revision,
-                loaded_at: Utc::now(),
-                source_path: self.store.path().to_path_buf(),
-                source_kind: SectionSourceKind::File,
-                status: SectionStatus::Healthy,
-                last_error: None,
-            },
-            LiveRepairAuthority::None,
-        );
-        Ok(ConfigSectionEvent::Changed {
-            section: self.name.clone(),
-            revision: committed_revision,
-        })
+        self.publish_adoption(candidate, committed_revision)
     }
 
     /// Adopt a compound commit whose durable base revision was validated by
@@ -1833,11 +1789,11 @@ where
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let current = self.snapshot();
-        let next_revision = expected_revision.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("section revision counter exhausted".to_string())
-        })?;
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("section revision counter exhausted"))?;
         if committed_revision != next_revision {
-            return Err(ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "committed section revision {committed_revision} does not follow expected revision {expected_revision}"
             )));
         }
@@ -1847,23 +1803,7 @@ where
                 actual: current.revision,
             });
         }
-        (self.validate)(&candidate).map_err(ConfigStoreError::Validation)?;
-        self.publish(
-            SectionSnapshot {
-                data: Arc::new(candidate),
-                revision: committed_revision,
-                loaded_at: Utc::now(),
-                source_path: self.store.path().to_path_buf(),
-                source_kind: SectionSourceKind::File,
-                status: SectionStatus::Healthy,
-                last_error: None,
-            },
-            LiveRepairAuthority::None,
-        );
-        Ok(ConfigSectionEvent::Changed {
-            section: self.name.clone(),
-            revision: committed_revision,
-        })
+        self.publish_adoption(candidate, committed_revision)
     }
 
     fn commit_inner<F>(
@@ -1916,24 +1856,7 @@ where
             )?
         };
         before_publish();
-        let committed = SectionSnapshot {
-            data: Arc::new(candidate),
-            revision,
-            loaded_at: Utc::now(),
-            source_path: self.store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Healthy,
-            last_error: None,
-        };
-        let envelope = committed.envelope();
-        self.publish(committed, LiveRepairAuthority::None);
-        Ok((
-            ConfigSectionEvent::Changed {
-                section: self.name.clone(),
-                revision,
-            },
-            envelope,
-        ))
+        Ok(self.publish_with_envelope(candidate, revision))
     }
 
     pub fn reload(&self) -> ConfigSectionEvent {
@@ -2101,6 +2024,51 @@ where
             },
             repair_authority,
         );
+    }
+
+    fn committed_snapshot(&self, candidate: T, revision: u64) -> SectionSnapshot<T> {
+        SectionSnapshot {
+            data: Arc::new(candidate),
+            revision,
+            loaded_at: Utc::now(),
+            source_path: self.store.path().to_path_buf(),
+            source_kind: SectionSourceKind::File,
+            status: SectionStatus::Healthy,
+            last_error: None,
+        }
+    }
+
+    fn publish_with_envelope(
+        &self,
+        candidate: T,
+        revision: u64,
+    ) -> (ConfigSectionEvent, SectionEnvelope<T>) {
+        let committed = self.committed_snapshot(candidate, revision);
+        let envelope = committed.envelope();
+        self.publish(committed, LiveRepairAuthority::None);
+        (
+            ConfigSectionEvent::Changed {
+                section: self.name.clone(),
+                revision,
+            },
+            envelope,
+        )
+    }
+
+    fn publish_adoption(
+        &self,
+        candidate: T,
+        committed_revision: u64,
+    ) -> ConfigStoreResult<ConfigSectionEvent> {
+        (self.validate)(&candidate).map_err(ConfigStoreError::Validation)?;
+        self.publish(
+            self.committed_snapshot(candidate, committed_revision),
+            LiveRepairAuthority::None,
+        );
+        Ok(ConfigSectionEvent::Changed {
+            section: self.name.clone(),
+            revision: committed_revision,
+        })
     }
 
     fn publish(&self, snapshot: SectionSnapshot<T>, repair_authority: LiveRepairAuthority) {

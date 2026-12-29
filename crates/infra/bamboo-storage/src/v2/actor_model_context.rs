@@ -1,6 +1,7 @@
 //! Opt-in existing-ledger representation commit, not provider context authority.
 use super::actor_transcript::{object, publish_checkpoint, splice, CheckpointRead, Source};
 use super::*;
+use bamboo_domain::is_lowercase_hex_64;
 use bamboo_domain::session::provider_transcript::{
     ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
     ProviderTranscriptOrigin, ProviderTranscriptState,
@@ -61,11 +62,7 @@ impl From<ActorTranscriptAppendError> for ActorModelContextError {
 fn unsupported<T>() -> Result<T> {
     Err(Error::Unsupported)
 }
-fn hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+
 fn strict_fields(
     raw: &str,
     allowed: &[&str],
@@ -195,14 +192,20 @@ fn anchor(index: usize, hash: &str) -> Result<String> {
 fn validate_state(id: &str, state: &ModelContextState) -> Result<()> {
     if state.schema_version != 1
         || state.state_revision == 0
-        || !state.cache_scope_sha256.as_deref().is_some_and(hex64)
+        || !state
+            .cache_scope_sha256
+            .as_deref()
+            .is_some_and(is_lowercase_hex_64)
         || state.events.len() > MAX_MODEL_CONTEXT_EVENTS
         || state.next_sequence
             != u64::try_from(state.events.len()).map_err(|_| Error::Unsupported)?
-        || state.transcript_item_sha256.iter().any(|s| !hex64(s))
+        || state
+            .transcript_item_sha256
+            .iter()
+            .any(|s| !is_lowercase_hex_64(s))
         || state.tool_output_previews.len() > MAX_TOOL_OUTPUT_PREVIEWS
         || state.tool_output_previews.values().any(|preview| {
-            !hex64(&preview.source_sha256)
+            !is_lowercase_hex_64(&preview.source_sha256)
                 || preview.rendered_text.is_empty()
                 || preview.rendered_text.len() > MAX_TOOL_OUTPUT_PREVIEW_BYTES
         })
@@ -227,7 +230,7 @@ fn validate_state(id: &str, state: &ModelContextState) -> Result<()> {
             .ok_or(Error::Unsupported)?;
         if event.epoch != state.prefix_epoch
             || event.sequence != u64::try_from(i).map_err(|_| Error::Unsupported)?
-            || !hex64(&event.content_sha256)
+            || !is_lowercase_hex_64(&event.content_sha256)
             || !ids.insert(&event.id)
             || event.id
                 != deterministic_model_context_event_id(

@@ -22,8 +22,7 @@ impl ServerCredentials {
         target: &mut McpServerConfig,
         previous: Option<&McpServerConfig>,
     ) -> Result<(), AppError> {
-        let invalid =
-            || AppError::BadRequest("Invalid or incomplete MCP credential changes".into());
+        let invalid = || AppError::bad_request("Invalid or incomplete MCP credential changes");
         let old = previous.map(|p| &p.transport);
         let mut env = HashMap::new();
         let mut headers = HashMap::new();

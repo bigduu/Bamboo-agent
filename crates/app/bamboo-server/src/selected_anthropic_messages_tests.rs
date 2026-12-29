@@ -38,14 +38,11 @@ impl MessagesProvider {
 }
 
 fn tool_call(name: &str, arguments: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall {
-        id: TOOL_CALL_ID.into(),
-        tool_type: "function".into(),
-        function: bamboo_agent_core::tools::FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall::function(
+        TOOL_CALL_ID,
+        name,
+        arguments.to_string(),
+    )])
 }
 
 fn measured(input: u64, output: u64) -> LLMChunk {
@@ -369,12 +366,7 @@ async fn selected_anthropic_messages_reports_unknown_usage_and_rejects_request_o
         .await
         .unwrap());
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     let token = state
         .codex_run_tokens
         .issue("anthropic-selected-worker")
@@ -530,7 +522,7 @@ async fn selected_anthropic_messages_keeps_native_approval_outside_the_vendor_to
         request_headers(&state, MESSAGES, completion_body(false), &headers).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "selected_run_suspended");
-    let stored = state.storage.load_session(id).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(id).await;
     assert!(stored.has_runtime_wait());
     assert_eq!(stored.pending_question.unwrap().tool_name, "Write");
     assert!(!path.exists());

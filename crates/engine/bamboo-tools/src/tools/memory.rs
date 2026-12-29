@@ -100,9 +100,7 @@ impl Tool for SessionMemoryTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let Some(session_id) = ctx.session_id() else {
-            return Err(ToolError::Execution(
-                "missing session_id in tool context".to_string(),
-            ));
+            return Err(ToolError::execution("missing session_id in tool context"));
         };
 
         let action_raw = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -205,18 +203,8 @@ mod tests {
             .invoke(
                 json!({"action": "unknown"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-1")),
-                    tool_call_id: std::sync::Arc::from("tool_call_unknown"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_unknown")
                 },
             )
             .await;
@@ -229,18 +217,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_replace"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-1")),
-                    tool_call_id: std::sync::Arc::from("tool_call_replace"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_replace")
                 },
             )
             .await;
@@ -259,18 +237,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_append", "topic": "backend", "content": "API finalized"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-1")),
-                    tool_call_id: std::sync::Arc::from("tool_call_append"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_append")
                 },
             )
             .await
@@ -286,18 +254,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_read", "topic": "backend"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-1")),
-                    tool_call_id: std::sync::Arc::from("tool_call_read"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_read")
                 },
             )
             .await
@@ -315,18 +273,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_list_topics"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-1")),
-                    tool_call_id: std::sync::Arc::from("tool_call_list"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_list")
                 },
             )
             .await
@@ -342,18 +290,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_clear", "topic": "backend"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-1")),
-                    tool_call_id: std::sync::Arc::from("tool_call_clear"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_clear")
                 },
             )
             .await
@@ -375,18 +313,8 @@ mod tests {
         tool.invoke(
             json!({"action": "session_replace", "topic": "default", "content": long_content}),
             ToolCtx {
-                executing_caller: None,
-                executing_supervisor: None,
                 session_id: Some(std::sync::Arc::from("session-2")),
-                tool_call_id: std::sync::Arc::from("tool_call_replace_long"),
-                event_tx: None,
-                available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                async_completion_sink: None,
-                bash_completion_sink: None,
+                ..ToolCtx::none("tool_call_replace_long")
             },
         )
         .await
@@ -396,18 +324,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_read", "topic": "default"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-2")),
-                    tool_call_id: std::sync::Arc::from("tool_call_read_long"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_read_long")
                 },
             )
             .await
@@ -421,20 +339,7 @@ mod tests {
 
         tool.invoke(
             json!({"action": "session_replace", "topic": "limit", "content": "x".repeat(crate::tools::session_memory::MAX_SESSION_NOTE_CHARS - 1)}),
-            ToolCtx {
-                executing_caller: None,
-                executing_supervisor: None,
-                session_id: Some(std::sync::Arc::from("session-3")),
-                tool_call_id: std::sync::Arc::from("tool_call_replace_limit"),
-                event_tx: None,
-                available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                async_completion_sink: None,
-                bash_completion_sink: None,
-            },
+            ToolCtx {session_id: Some(std::sync::Arc::from("session-3")), ..ToolCtx::none("tool_call_replace_limit")},
         )
         .await
         .expect("replace near limit should succeed");
@@ -443,18 +348,8 @@ mod tests {
             .invoke(
                 json!({"action": "session_append", "topic": "limit", "content": "y"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session-3")),
-                    tool_call_id: std::sync::Arc::from("tool_call_append_limit"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("tool_call_append_limit")
                 },
             )
             .await

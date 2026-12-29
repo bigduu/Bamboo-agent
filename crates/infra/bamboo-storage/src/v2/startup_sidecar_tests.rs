@@ -29,15 +29,13 @@ fn pause(store: &SessionStoreV2) -> ScanPause {
 }
 fn claim() -> ActorActivationClaim {
     let now = Utc::now();
-    ActorActivationClaim {
-        actor_id: ID.into(),
-        run_id: "run".into(),
-        lease_owner: "owner".into(),
-        lease_expires_at: now + ChronoDuration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    ActorActivationClaim::local_for(
+        ID.into(),
+        "run".into(),
+        "owner".into(),
         now,
-    }
+        ChronoDuration::minutes(5),
+    )
 }
 fn directory(home: &Path) -> PathBuf {
     home.join("sessions/startup-root/children").join(ID)
@@ -97,7 +95,7 @@ async fn startup_sidecar_allows_legacy_and_inert_cold_without_changing_main_or_a
             serde_json::to_value(&child.conversation_summary).unwrap()
         );
         assert_eq!(
-            serde_json::to_value(first.load_session(ID).await.unwrap().unwrap().messages).unwrap(),
+            serde_json::to_value(first.expect_session(ID).await.messages).unwrap(),
             serde_json::to_value(&child.messages).unwrap()
         );
         assert_eq!(first.migrate_runtime_sidecars().await.unwrap(), 0);
@@ -361,7 +359,7 @@ async fn verify_after_successor(
         store.inspect_actor(ID).await.unwrap().activation,
         Some(activation)
     );
-    let loaded = store.load_session(ID).await.unwrap().unwrap();
+    let loaded = store.expect_session(ID).await;
     assert_eq!(loaded.created_at, expected.created_at);
     assert_eq!(
         serde_json::to_value(&loaded.conversation_summary).unwrap(),
@@ -481,7 +479,7 @@ async fn startup_sidecar_replace_errors_cleanup_and_partial_rerun_preserve_confi
     ] {
         let home = tempfile::tempdir().unwrap();
         let (first, second, child) = setup(home.path(), true).await;
-        let root = first.load_session("startup-root").await.unwrap().unwrap();
+        let root = first.expect_session("startup-root").await;
         let other = Session::new_child_of("other-startup-child", &root, "model", "other");
         first.save_session(&other).await.unwrap();
         remove_runtime(home.path());
@@ -514,10 +512,7 @@ async fn startup_sidecar_replace_errors_cleanup_and_partial_rerun_preserve_confi
         assert_eq!(first.migrate_runtime_sidecars().await.unwrap(), 2 - count);
         assert_eq!(first.migrate_runtime_sidecars().await.unwrap(), 0);
         assert_eq!(second.claim_activation(&claim()).await.unwrap().attempt, 1);
-        assert_eq!(
-            first.load_session(ID).await.unwrap().unwrap().created_at,
-            child.created_at
-        );
+        assert_eq!(first.expect_session(ID).await.created_at, child.created_at);
     }
 }
 

@@ -141,32 +141,26 @@ pub struct ScheduleWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ScheduleState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_fire_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_scheduled_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_started_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_finished_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_success_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_failure_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub queued_run_count: u32,
-    #[serde(default)]
     pub running_run_count: u32,
-    #[serde(default)]
     pub consecutive_failures: u32,
-    #[serde(default)]
     pub total_run_count: u64,
-    #[serde(default)]
     pub total_success_count: u64,
-    #[serde(default)]
     pub total_failure_count: u64,
-    #[serde(default)]
     pub total_missed_count: u64,
 }
 
@@ -261,40 +255,39 @@ pub struct ScheduledWorkflowTarget {
 
 /// Runtime configuration for schedule-executed sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ScheduleRunConfig {
     /// Stable Project membership inherited by every session created from this
     /// schedule. Unlike `workspace_path`, this does not change during a run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<crate::ProjectId>,
     /// Optional system prompt override for new sessions created by this schedule.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// Optional task message to add to the new session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub task_message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow_target: Option<ScheduledWorkflowTarget>,
     /// Model used when auto-executing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Optional reasoning effort override used when auto-executing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional workspace path context.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
     /// Optional enhancement prompt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enhance_prompt: Option<String>,
     /// If true, execute the task message or the explicitly configured Workflow target.
-    #[serde(default)]
     pub auto_execute: bool,
     /// Start each recurring chat in a separate conversation instead of
     /// appending the next task to this schedule's conversation.
-    #[serde(default)]
     pub isolated_context: bool,
     /// Stop recurrence when a successful final assistant reply equals this line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_marker: Option<String>,
 }
 

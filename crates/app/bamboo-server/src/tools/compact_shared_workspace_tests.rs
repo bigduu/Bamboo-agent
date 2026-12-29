@@ -65,7 +65,7 @@ async fn assert_no_creation(
     assert!(port.last_wait_child_id.read().unwrap().is_none());
     assert_eq!(h.activation.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        serde_json::to_value(h.storage.load_session(&parent.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(h.storage.expect_session(&parent.id).await).unwrap(),
         serde_json::to_value(parent).unwrap()
     );
 }
@@ -134,7 +134,7 @@ async fn compact_keeps_selected_native_worktree_after_project_default_changes() 
         let result = compact_create(&tool, &parent.id).await.unwrap();
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         let id = payload["actor_id"].as_str().unwrap();
-        let child = h.storage.load_session(id).await.unwrap().unwrap();
+        let child = h.storage.expect_session(id).await;
         assert_eq!(
             child.workspace.as_deref(),
             selected.to_str(),
@@ -145,19 +145,13 @@ async fn compact_keeps_selected_native_worktree_after_project_default_changes() 
         assert_eq!(child.parent_session_id.as_deref(), Some(parent.id.as_str()));
         assert_eq!(child.root_session_id, parent.id);
         assert!(child.authority_identity.is_ordinary());
-        let reopened = SessionStoreV2::new(h.workspace_path.parent().unwrap().to_path_buf())
-            .await
-            .unwrap();
+        let reopened =
+            SessionStoreV2::for_test(h.workspace_path.parent().unwrap().to_path_buf()).await;
         assert_eq!(
-            reopened
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .workspace_path_meta(),
+            reopened.expect_session(id).await.workspace_path_meta(),
             child.workspace_path_meta()
         );
-        let retained = reopened.load_session(&parent.id).await.unwrap().unwrap();
+        let retained = reopened.expect_session(&parent.id).await;
         assert_eq!(retained.session_version, version);
         assert_eq!(retained.workspace_path_meta().as_deref(), selected.to_str());
         assert_eq!(
@@ -196,12 +190,7 @@ async fn compact_does_not_replace_missing_or_foreign_parent_workspace_with_proje
             )
             .unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
-        let mut parent = h
-            .storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut parent = h.storage.expect_session(&h.parent_session_id).await;
         parent.workspace = None;
         parent.set_project_id_meta(project.id.to_string());
         parent.metadata.insert(
@@ -242,12 +231,7 @@ async fn compact_refuses_confinement_relocation_instead_of_creating_another_chec
         }
     });
     let h = build_test_harness_with_storage(None, Some(resolver), true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.set_workspace_path_meta(h.workspace_path.to_string_lossy());
     h.storage.save_session(&parent).await.unwrap();
     let before = h.adapter.session_store.list_index_entries().await.len();
@@ -278,12 +262,7 @@ async fn compact_workspace_preserves_supervisor_legacy_and_direct_child_boundari
                     .get_or_create_default_supervisor("gpt-5")
                     .await
                     .unwrap();
-                let current = h
-                    .storage
-                    .load_session(&receipt.session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let current = h.storage.expect_session(&receipt.session_id).await;
                 h.storage
                     .root_mode_operation(&bamboo_domain::RootModeOperationRequest {
                         session_id: current.id.clone(),
@@ -299,18 +278,9 @@ async fn compact_workspace_preserves_supervisor_legacy_and_direct_child_boundari
                     })
                     .await
                     .unwrap();
-                h.storage
-                    .load_session(&receipt.session_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
+                h.storage.expect_session(&receipt.session_id).await
             }
-            "child" => h
-                .storage
-                .load_session(&h.child_session_id)
-                .await
-                .unwrap()
-                .unwrap(),
+            "child" => h.storage.expect_session(&h.child_session_id).await,
             "legacy_root" => {
                 let mut session =
                     Session::new(format!("legacy-parent-{}", Uuid::new_v4()), "gpt-5");
@@ -347,10 +317,8 @@ async fn compact_workspace_preserves_supervisor_legacy_and_direct_child_boundari
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         let child = h
             .storage
-            .load_session(payload["actor_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(payload["actor_id"].as_str().unwrap())
+            .await;
         assert_eq!(
             child.workspace_path_meta().as_deref(),
             h.workspace_path.to_str(),
@@ -360,7 +328,7 @@ async fn compact_workspace_preserves_supervisor_legacy_and_direct_child_boundari
         assert_eq!(child.root_session_id, parent.root_session_id);
         assert_eq!(child.spawn_depth, parent.spawn_depth + 1);
         assert!(child.authority_identity.is_ordinary());
-        let retained = h.storage.load_session(&parent.id).await.unwrap().unwrap();
+        let retained = h.storage.expect_session(&parent.id).await;
         assert_eq!(retained.authority_identity, parent.authority_identity);
         assert_eq!(retained.session_version, parent.session_version);
         assert_eq!(
@@ -385,12 +353,7 @@ async fn compact_shared_workspace_rechecks_policy_before_child_publication() {
         }
     });
     let h = build_test_harness_with_storage(None, Some(resolver), true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.set_workspace_path_meta(h.workspace_path.to_string_lossy());
     h.storage.save_session(&parent).await.unwrap();
     let before = h.adapter.session_store.list_index_entries().await.len();
@@ -417,16 +380,11 @@ async fn compact_rejects_significant_parent_path_whitespace_redirection() {
     let selected = selected.canonicalize().unwrap();
     let trimmed = trimmed.canonicalize().unwrap();
     assert_ne!(selected, trimmed);
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.set_workspace_path_meta(selected.to_string_lossy());
     parent.metadata_version += 1;
     h.storage.save_session(&parent).await.unwrap();
-    let parent = h.storage.load_session(&parent.id).await.unwrap().unwrap();
+    let parent = h.storage.expect_session(&parent.id).await;
     assert_eq!(parent.workspace_path_meta().as_deref(), selected.to_str());
     let before = h.adapter.session_store.list_index_entries().await.len();
     let (tool, port) = recording_tool(&h);

@@ -44,7 +44,7 @@ fn result(outcome: ToolOutcome) -> Value {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let bootstrap = store
             .get_or_create_default_supervisor("model")
             .await
@@ -98,11 +98,7 @@ impl Fixture {
                 .await
                 .unwrap();
         }
-        let supervisor = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let supervisor = store.expect_session(&reference.session_id).await;
         Self {
             home,
             store,
@@ -278,7 +274,7 @@ async fn two_project_supervisor_views_are_bounded_immutable_and_survive_reopen()
                 assert!(!content.contains(private), "{private} leaked in {file}");
             }
         }
-        let reopened = Arc::new(SessionStoreV2::new(f.home.path().into()).await.unwrap());
+        let reopened = SessionStoreV2::shared_for_test(f.home.path()).await;
         let reader = SessionInspectorTool::host_routed(reopened.clone(), reopened.clone());
         assert_eq!(
             result(reader.invoke(next, ctx(&f.supervisor)).await.unwrap()),
@@ -353,7 +349,7 @@ async fn child_read_scope_does_not_inherit_supervisor_or_send_authority() {
         )
         .await
         .is_err());
-    let reopened = Arc::new(SessionStoreV2::new(f.home.path().into()).await.unwrap());
+    let reopened = SessionStoreV2::shared_for_test(f.home.path()).await;
     let reader = SessionInspectorTool::host_routed(reopened.clone(), reopened);
     assert!(
         reader
@@ -426,12 +422,7 @@ async fn supervisor_default_views_survive_legacy_acl_changes_but_not_another_inc
         .get_or_create_default_supervisor("replacement")
         .await
         .unwrap();
-    let replacement = f
-        .store
-        .load_session(&f.supervisor.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let replacement = f.store.expect_session(&f.supervisor.id).await;
     for caller in [&f.supervisor, &replacement] {
         assert!(
             f.tool()
@@ -540,12 +531,7 @@ async fn source_updates_keep_old_versions_readable_under_the_same_exact_link() {
     let f = Fixture::new().await;
     let old = f.export(&f.supervisor, 0).await;
     let old_bytes = std::fs::read(f.directory(&f.supervisor, &old).join("status.md")).unwrap();
-    let mut changed = f
-        .store
-        .load_session(&f.targets[0].id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut changed = f.store.expect_session(&f.targets[0].id).await;
     changed.title = "Updated public observation".into();
     f.store.save_session(&changed).await.unwrap();
     let current = f.export(&f.supervisor, 0).await;

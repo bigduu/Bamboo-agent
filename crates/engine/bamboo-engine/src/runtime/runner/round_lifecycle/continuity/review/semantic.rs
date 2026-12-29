@@ -133,8 +133,7 @@ impl SummaryReview {
                 for clause in line
                     .split(['。', '；', ';', '！', '!', '，', ','])
                     .flat_map(|s| s.split(". "))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter_map(bamboo_domain::trim_nonempty)
                 {
                     if clause.ends_with(['?', '？']) {
                         continue;

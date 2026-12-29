@@ -5,9 +5,9 @@ use crate::handlers::agent::worktrees::dispatch_worktrees;
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
     ProjectId, ProjectManagerBinding, ProjectManifest, ProviderModelRef, Role, Session,
-    SessionActivationPolicy, SessionActivationPort, SessionInboxPort, SessionMessageBody,
-    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource, SessionRuntimeInstruction, TokenUsage,
+    SessionActivationPolicy, SessionActivationPort, SessionInboxPort, SessionMessageContent,
+    SessionMessageEnvelope, SessionMessageId, SessionMessageSource, SessionRuntimeInstruction,
+    TokenUsage,
 };
 use bamboo_llm::work_text::{self, WorkTextClient, WorkTextReply};
 use bamboo_orchestration::{project_scan as policy, scheduling};
@@ -200,9 +200,7 @@ impl TicketApplication {
             let mut managers = BTreeMap::new();
             // ProjectStore::list skips unavailable manifests. A missing proof
             // must not make a previous Manager look like a new Project.
-            let index = projects
-                .index()
-                .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+            let index = projects.index().map_err(Error::unavailable)?;
             for id in index.projects.into_keys() {
                 let gate = match projects.get_read_only(&id) {
                     Ok(project)
@@ -589,11 +587,7 @@ impl Entry {
             (_, Action::Enable) | (Mode::Enabled | Mode::Paused, Action::Resume) => Mode::Enabled,
             (Mode::Enabled | Mode::Paused, Action::Pause) => Mode::Paused,
             (_, Action::Disable) => Mode::Off,
-            _ => {
-                return Err(Error::InvalidTransition(
-                    "Project scan is not in that state".into(),
-                ))
-            }
+            _ => return Err(Error::invalid("Project scan is not in that state")),
         };
         if self.mode != mode {
             self.mode = mode;
@@ -730,9 +724,7 @@ impl Saved {
             Err(error) => return Err(error.into()),
         };
         if saved.version != 1 {
-            return Err(Error::AuthorityUnavailable(
-                "Unknown Project scan state version".into(),
-            ));
+            return Err(Error::unavailable("Unknown Project scan state version"));
         }
         Ok(saved)
     }
@@ -934,8 +926,8 @@ pub(super) async fn scan_workspaces(
     project: ProjectManifest,
 ) -> Result<Workspaces> {
     tokio::task::spawn_blocking(move || {
-        let candidates = dispatch_worktrees(&projects, &project, None)
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+        let candidates =
+            dispatch_worktrees(&projects, &project, None).map_err(Error::unavailable)?;
         Ok(Workspaces {
             incomplete: candidates.incomplete,
             checkouts: candidates
@@ -947,7 +939,7 @@ pub(super) async fn scan_workspaces(
         })
     })
     .await
-    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
+    .map_err(Error::unavailable)?
 }
 
 pub(super) async fn scan_workspace(
@@ -1006,7 +998,7 @@ pub(super) async fn scan_workspace(
         })
     })
     .await
-    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))
+    .map_err(Error::unavailable)
 }
 
 fn required_files(work: &Ticket) -> BTreeSet<String> {
@@ -1037,16 +1029,14 @@ pub(super) async fn verify_required_inputs(
         return Ok(());
     }
     if !work.contract.allowed_tools.contains("Read") {
-        return Err(Error::ScopeDenied(
-            "Required inputs need a Read contract".into(),
-        ));
+        return Err(Error::denied("Required inputs need a Read contract"));
     }
     let service = service.clone();
     let workspace = workspace.clone();
     let missing =
         tokio::task::spawn_blocking(move || first_missing_file(&service, &workspace, &files))
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
     if let Some(path) = missing {
         return Err(Error::ResourceBlocked(format!(
             "Required worktree file is unavailable: {path}"
@@ -1070,8 +1060,8 @@ pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
         .pointer("/body/instruction")
         .and_then(Value::as_str);
     if instruction == Some(REPORT_INSTRUCTION) {
-        return Err(Error::ScopeDenied(
-            "A Project dispatch report does not authorize another Start".into(),
+        return Err(Error::denied(
+            "A Project dispatch report does not authorize another Start",
         ));
     }
     if instruction != Some(INSTRUCTION) {
@@ -1079,9 +1069,7 @@ pub(super) fn latest_permit(session: &Session) -> Result<Option<Permit>> {
     }
     let source = serde_json::from_value::<SessionMessageSource>(metadata["source"].clone())?;
     if !matches!(source, SessionMessageSource::Runtime { subsystem } if subsystem == SUBSYSTEM) {
-        return Err(Error::ScopeDenied(
-            "Project scan requires a Host notice".into(),
-        ));
+        return Err(Error::denied("Project scan requires a Host notice"));
     }
     Ok(Some(serde_json::from_value(
         metadata["body"]["data"].clone(),
@@ -1108,9 +1096,7 @@ impl Permit {
             || self.record_revision != work.record_revision
             || !policy::eligible(snapshot, project, work)
         {
-            return Err(Error::ScopeDenied(
-                "Project scan Work or card revision changed".into(),
-            ));
+            return Err(Error::denied("Project scan Work or card revision changed"));
         }
         Ok(())
     }
@@ -1179,16 +1165,14 @@ impl TicketApplication {
         drop(config);
         if action.is_some_and(|action| matches!(action, Action::Enable | Action::Resume)) {
             if !enabled {
-                return Err(Error::ResourceBlocked("Enable Work dispatch".into()));
+                return Err(Error::blocked("Enable Work dispatch"));
             }
             if Saved::load(&ScanFile::path(&self.root))?
                 .projects
                 .get(project_id)
                 .is_some_and(|entry| entry.activity_paused)
             {
-                return Err(Error::ResourceBlocked(
-                    "Resume Project activity first".into(),
-                ));
+                return Err(Error::blocked("Resume Project activity first"));
             }
             self.inspect_project_manager(project_id, None).await;
             project_manager::ensure_manager(
@@ -1210,9 +1194,7 @@ impl TicketApplication {
             let mut file = ScanFile::open(&self.root)?;
             let entry = file.saved.projects.entry(project_id.clone()).or_default();
             if entry.activity_paused && matches!(action, Action::Enable | Action::Resume) {
-                return Err(Error::ResourceBlocked(
-                    "Resume Project activity first".into(),
-                ));
+                return Err(Error::blocked("Resume Project activity first"));
             }
             entry.controls(action)?;
             file.save()?;
@@ -1263,8 +1245,8 @@ impl TicketApplication {
                     && entry.allows_start(start, Utc::now())
             })
         {
-            return Err(Error::ScopeDenied(
-                "Project scan is paused, off, expired, or superseded".into(),
+            return Err(Error::denied(
+                "Project scan is paused, off, expired, or superseded",
             ));
         }
         // The caller holds the tuple intact. Drop the file lock before
@@ -1620,7 +1602,7 @@ impl TicketApplication {
                 .load_root_authority(&selection.notice.manager_id)
                 .await?
                 .filter(|manager| manager.created_at == selection.notice.manager_created_at)
-                .ok_or_else(|| Error::ResourceBlocked("Project Manager lifetime changed".into()))?;
+                .ok_or_else(|| Error::blocked("Project Manager lifetime changed"))?;
             self.start_scanned_project_work(
                 &bamboo_domain::SessionCallerReference::from(&manager),
                 selection,
@@ -1887,37 +1869,30 @@ impl TicketApplication {
             "Project scan dispatched Work {} to Worker Session {} (Assignment {}).",
             dispatch.work_id, dispatch.worker_session_id, dispatch.assignment_id,
         );
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::stable(
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(
                 REPORT_INSTRUCTION,
                 &json!([notice.permit, notice.manager_id, notice.manager_created_at]),
             ),
-            source: SessionMessageSource::Runtime {
-                subsystem: SUBSYSTEM.into(),
-            },
-            target_session_id: notice.manager_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: REPORT_INSTRUCTION.into(),
-                content: Some(SessionMessageContent::text(content)),
-                data: Some(serde_json::to_value(dispatch)?),
-                provider_message: None,
-            }),
-            created_at: report.created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            SUBSYSTEM.into(),
+            notice.manager_id.clone(),
+            SessionRuntimeInstruction::with_content(
+                REPORT_INSTRUCTION.into(),
+                SessionMessageContent::text(content),
+                Some(serde_json::to_value(dispatch)?),
+            ),
+            report.created_at,
+            None,
+        );
         let messenger = &host.creator.messenger;
         let admission = messenger
             .admit_runtime_for_target(envelope, notice.manager_created_at)
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         messenger
             .prepare_message_activation(&admission, SessionActivationPolicy::RespectSpecificWait)
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         self.forget_dispatch_report(notice).await?;
         if let Err(error) = messenger.activate_prepared(&admission).await {
             tracing::warn!(%error, "Project dispatch report committed; activation will be reconciled");
@@ -2017,40 +1992,33 @@ impl TicketApplication {
             "Project scan selected Work {}. Ready with accepted dependencies, an allowed tool contract, and a prepared worktree. Inspect the Work, choose its Section by content, and call project_manager_work to start it.",
             notice.permit.work_id,
         );
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::stable(
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable(
                 INSTRUCTION,
                 &json!({
                     "permit": notice.permit, "manager_id": notice.manager_id,
                     "manager_created_at": notice.manager_created_at,
                 }),
             ),
-            source: SessionMessageSource::Runtime {
-                subsystem: SUBSYSTEM.into(),
-            },
-            target_session_id: notice.manager_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: INSTRUCTION.into(),
-                content: Some(SessionMessageContent::text(content)),
-                data: Some(serde_json::to_value(&notice.permit)?),
-                provider_message: None,
-            }),
-            created_at: notice.created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            SUBSYSTEM.into(),
+            notice.manager_id.clone(),
+            SessionRuntimeInstruction::with_content(
+                INSTRUCTION.into(),
+                SessionMessageContent::text(content),
+                Some(serde_json::to_value(&notice.permit)?),
+            ),
+            notice.created_at,
+            None,
+        );
         let messenger = &host.creator.messenger;
         let admission = messenger
             .admit_runtime_for_target(envelope, notice.manager_created_at)
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         messenger
             .prepare_message_activation(&admission, SessionActivationPolicy::RespectSpecificWait)
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         entry.handoff = Some(Handoff::Notified {
             notice,
             expires_at: Utc::now() + START_WINDOW,
@@ -2295,12 +2263,7 @@ mod tests {
             .unwrap()
             .session_id
             .to_string();
-        let manager = state
-            .storage
-            .load_session(&previous)
-            .await
-            .unwrap()
-            .unwrap();
+        let manager = state.storage.expect_session(&previous).await;
         let held = app.project_admission.hold(&manager).unwrap();
 
         // An owner action has already validated the displayed revision, but
@@ -2379,7 +2342,7 @@ mod tests {
             .session_id
             .to_string();
         state.shutdown().await;
-        let mut manager = state.storage.load_session(&id).await.unwrap().unwrap();
+        let mut manager = state.storage.expect_session(&id).await;
         let mut resume = bamboo_agent_core::Message::user("Child result ready");
         resume.metadata = Some(serde_json::json!({
             "hidden_from_ui": true,
@@ -2484,11 +2447,8 @@ mod tests {
 
     async fn scheduled_project() -> (tempfile::TempDir, TicketApplication, ProjectId) {
         let root = tempfile::tempdir().unwrap();
-        let storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(root.path().join("host"))
-                .await
-                .unwrap(),
-        );
+        let storage =
+            bamboo_storage::SessionStoreV2::shared_for_test(root.path().join("host")).await;
         let app = TicketApplication::open(root.path(), storage, Arc::default()).await;
         let project = ProjectId::parse(Uuid::new_v4().to_string()).unwrap();
         let mut file = ScanFile::open(root.path()).unwrap();

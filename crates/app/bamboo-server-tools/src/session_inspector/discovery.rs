@@ -281,8 +281,7 @@ impl SessionDiscoveryPort for SupervisorSessionDiscovery {
         let query = request
             .query
             .as_deref()
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(str::to_lowercase);
         let limit = request.limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
         let after = request
@@ -517,9 +516,8 @@ pub(super) fn arguments(message: impl std::fmt::Display) -> ToolError {
     ToolError::InvalidArguments(format!("session_discovery_invalid_request: {message}"))
 }
 pub(super) fn authority_required() -> ToolError {
-    ToolError::Execution(
-        "session_discovery_authority_required: original authorized caller identity is required"
-            .into(),
+    ToolError::execution(
+        "session_discovery_authority_required: original authorized caller identity is required",
     )
 }
 pub(super) fn authority_unavailable(message: impl std::fmt::Display) -> ToolError {

@@ -20,21 +20,19 @@ struct Fixture {
 impl Fixture {
     async fn new(lease: chrono::Duration) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let mut original = Session::new(ROOT, "mock-model");
         original.add_message(Message::user("original message"));
         store.save_session(&original).await.unwrap();
         let now = Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "live-run".into(),
-                lease_owner: "fixture".into(),
-                lease_expires_at: now + lease,
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "live-run".into(),
+                "fixture".into(),
                 now,
-            })
+                lease,
+            ))
             .await
             .unwrap();
         store
@@ -50,7 +48,7 @@ impl Fixture {
             store.clone(),
             SessionInboxLimits::default(),
         ));
-        let mut staged = store.load_session(ROOT).await.unwrap().unwrap();
+        let mut staged = store.expect_session(ROOT).await;
         staged.add_message(Message::tool_result("test-tool-call", "already executed"));
         Self {
             store,
@@ -108,7 +106,7 @@ async fn capture_persists_tool_result_and_binds_the_exact_gate() {
     let proof = f.capture(gate.clone()).await.unwrap();
     assert!(proof.matches_gate(&gate));
     assert!(!proof.matches_gate(&AdmissionGate::default()));
-    let durable = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.store.expect_session(ROOT).await;
     assert!(durable
         .metadata
         .contains_key("runtime.root_writer_observation_v1"));
@@ -126,7 +124,7 @@ async fn capture_persists_tool_result_and_binds_the_exact_gate() {
 async fn changed_canonical_session_and_pending_inbox_refuse() {
     let f = Fixture::new(chrono::Duration::seconds(30)).await;
     let proof = f.capture(AdmissionGate::default()).await.unwrap();
-    let mut changed = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let mut changed = f.store.expect_session(ROOT).await;
     changed.add_message(Message::user("arrived later"));
     f.store
         .save_root_actor_runtime(&f.owner, &changed, false, Fixture::publish())
@@ -150,7 +148,7 @@ async fn cancellation_before_capture_or_confirmation_never_invokes_callback() {
     let cancelled = AdmissionGate::default();
     cancelled.cancel_if_pending();
     assert!(f.capture(cancelled).await.is_err());
-    let durable = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.store.expect_session(ROOT).await;
     assert!(!durable
         .messages
         .iter()
@@ -252,14 +250,14 @@ async fn receiver_of_failed_callback_cannot_observe_committed_gate() {
 #[tokio::test]
 async fn stale_prepared_session_is_rejected_before_tool_result_write() {
     let f = Fixture::new(chrono::Duration::seconds(30)).await;
-    let mut changed = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let mut changed = f.store.expect_session(ROOT).await;
     changed.add_message(Message::user("new durable input"));
     f.store
         .save_root_actor_runtime(&f.owner, &changed, false, Fixture::publish())
         .await
         .unwrap();
     assert!(f.capture(AdmissionGate::default()).await.is_err());
-    let durable = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.store.expect_session(ROOT).await;
     assert!(durable
         .messages
         .iter()
@@ -274,7 +272,7 @@ async fn stale_prepared_session_is_rejected_before_tool_result_write() {
 async fn newer_durable_summary_is_never_overwritten_by_stale_capture() {
     let f = Fixture::new(chrono::Duration::seconds(30)).await;
     assert!(f.staged.conversation_summary.is_none());
-    let mut newer = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let mut newer = f.store.expect_session(ROOT).await;
     newer.conversation_summary = Some(bamboo_domain::ConversationSummary::new(
         "newer canonical summary",
         1,
@@ -286,7 +284,7 @@ async fn newer_durable_summary_is_never_overwritten_by_stale_capture() {
         .unwrap();
 
     assert!(f.capture(AdmissionGate::default()).await.is_err());
-    let durable = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.store.expect_session(ROOT).await;
     assert_eq!(
         durable.conversation_summary.unwrap().content,
         "newer canonical summary"
@@ -313,7 +311,7 @@ async fn new_user_message_is_not_an_allowed_uncommitted_tool_suffix() {
         )
         .await
         .is_err());
-    let durable = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.store.expect_session(ROOT).await;
     assert!(!durable
         .messages
         .iter()
@@ -367,7 +365,7 @@ async fn oversized_recovery_snapshot_refuses_before_persisting() {
         )
         .await
         .is_err());
-    let durable = f.store.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.store.expect_session(ROOT).await;
     assert!(!durable
         .messages
         .iter()
@@ -475,7 +473,7 @@ async fn dropped_confirmation_waiter_cancels_the_original_gate() {
 #[tokio::test]
 async fn independent_inbox_adapter_cannot_deliver_through_held_physical_lock() {
     let f = Fixture::new(chrono::Duration::seconds(30)).await;
-    let second_store = Arc::new(SessionStoreV2::new(f._temp.path().into()).await.unwrap());
+    let second_store = SessionStoreV2::shared_for_test(f._temp.path()).await;
     let independent = Arc::new(crate::FileSessionInbox::new(
         second_store,
         SessionInboxLimits::default(),

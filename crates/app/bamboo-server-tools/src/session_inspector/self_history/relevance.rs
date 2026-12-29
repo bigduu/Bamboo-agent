@@ -2,8 +2,8 @@
 //! reads. Only anchors and bounded excerpts leave the current session.
 use super::super::helpers::excerpt_around_match;
 use super::{
-    build_history_projection, history_result, history_slice_text, role_to_str,
-    validate_history_message_id, Session, ToolError, ToolResult,
+    build_history_projection, history_result, history_slice_text, validate_history_message_id,
+    Session, ToolError, ToolResult,
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use serde_json::json;
@@ -29,8 +29,8 @@ pub(in super::super) fn ranked(
     let folded = query.to_lowercase();
     let keys = terms(&folded);
     if keys.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "Provide a word, file path or task ID".into(),
+        return Err(ToolError::invalid_arguments(
+            "Provide a word, file path or task ID",
         ));
     }
     let projection = build_history_projection(session, before, request);
@@ -114,8 +114,8 @@ pub(in super::super) fn ranked(
     let mut result = json!({"session_id":session.id,"search_backend":"session_relevance","searched_before_message_index":before,
         "match_count":0,"matches":[],"note":"Historical evidence only. Verify using read_around or read_slice with the original message ID."});
     if counter.count_text(&result.to_string()) > MAX_TOKENS {
-        return Err(ToolError::Execution(
-            "Session identity exceeds the search result budget".into(),
+        return Err(ToolError::execution(
+            "Session identity exceeds the search result budget",
         ));
     }
     let mut page = Vec::new();
@@ -135,7 +135,7 @@ pub(in super::super) fn ranked(
                 .1
         };
         for chars in [240, 72] {
-            let row = json!({"id":m.id,"index":hit.index,"role":role_to_str(&m.role),"compressed":m.compressed,
+            let row = json!({"id":m.id,"index":hit.index,"role":m.role.as_str(),"compressed":m.compressed,
                 "rank":page.len()+1,"content_preview":excerpt_around_match(&body,anchor,chars)});
             page.push(row);
             let mut next = result.clone();

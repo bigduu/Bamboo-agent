@@ -242,21 +242,16 @@ mod tests {
     use chrono::Utc;
 
     fn ask_msg() -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "parent".into(),
-                role: None,
-            },
-            kind: InboxKind::Ask,
-            body: serde_json::to_value(AskBody {
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("parent"),
+            InboxKind::Ask,
+            serde_json::to_value(AskBody {
                 question: "status?".into(),
                 mode: AskMode::Query,
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+        )
     }
 
     #[test]

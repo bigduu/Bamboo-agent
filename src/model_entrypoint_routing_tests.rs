@@ -1,4 +1,5 @@
 //! Real SDK entrypoints, synthetic clients and loopback pixels only.
+use bamboo_infrastructure::test_support::within_secs;
 use std::sync::{Arc, Mutex};
 
 use bamboo_agent_core::{AgentEvent, Message, Session, ToolSchema};
@@ -137,11 +138,7 @@ async fn config_derived_agent(
     main: Arc<Capture>,
     dir: &std::path::Path,
 ) -> (bamboo_engine::Agent, Arc<RwLock<Config>>) {
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.join("sessions")).await;
     let storage: Arc<dyn bamboo_agent_core::storage::Storage> = store.clone();
     let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
     let metrics = bamboo_metrics::MetricsCollector::spawn(
@@ -165,11 +162,7 @@ async fn config_derived_agent(
         .persistence(persistence)
         .attachment_reader(store)
         .skill_manager(Arc::new(bamboo_skills::SkillManager::with_config(
-            bamboo_skills::SkillStoreConfig {
-                skills_dir: dir.join("skills"),
-                project_dir: None,
-                active_mode: None,
-            },
+            bamboo_skills::SkillStoreConfig::for_directory(dir.join("skills")),
         )))
         .metrics_collector(metrics)
         .config(config.clone())
@@ -338,13 +331,9 @@ async fn entrypoint_routing_sdk_default_constructor_keeps_chat_role_account_and_
             .unwrap();
         let mut session = agent.new_session("synthetic-default-sdk").unwrap();
         session.add_message(Message::user("Synthetic constructor routing witness"));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            agent.run_session(&mut session),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        within_secs(5, agent.run_session(&mut session))
+            .await
+            .unwrap();
         let (selected, inactive, expected) = if flag {
             (&b, &a, "main-b")
         } else {
@@ -1311,13 +1300,9 @@ async fn entrypoint_routing_sdk_native_reasoning_tracks_provider_source() {
     let mut first = Session::new("synthetic-native-origin-first", "main-a");
     first.model_ref = Some(bamboo_domain::ProviderModelRef::new("openai", "main-a"));
     first.add_message(Message::user("Synthetic native origin witness"));
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        agent.run_session(&mut first),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    within_secs(10, agent.run_session(&mut first))
+        .await
+        .unwrap();
     let first_requests = server.received_requests().await.unwrap();
     let completions: Vec<_> = chat_completion_requests(&first_requests).collect();
     assert_eq!(completions.len(), 1);
@@ -1336,13 +1321,9 @@ async fn entrypoint_routing_sdk_native_reasoning_tracks_provider_source() {
     let mut second = Session::new("synthetic-native-origin-second", "main-a");
     second.model_ref = Some(bamboo_domain::ProviderModelRef::new("openai", "main-a"));
     second.add_message(Message::user("Synthetic changed origin witness"));
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        agent.run_session(&mut second),
-    )
-    .await
-    .unwrap()
-    .expect_err("changed source cannot use the old native client");
+    let error = within_secs(10, agent.run_session(&mut second))
+        .await
+        .expect_err("changed source cannot use the old native client");
     assert!(
         error.to_string().contains("sdk_provider_binding:"),
         "{error}"
@@ -2001,13 +1982,9 @@ async fn entrypoint_routing_sdk_native_overlay_keeps_selected_client_in_both_bui
         let mut session = Session::new("synthetic-native-overlay", "main-a");
         session.model_ref = Some(bamboo_domain::ProviderModelRef::new("openai", "main-a"));
         session.add_message(Message::user("Synthetic overlay control"));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            agent.run_session(&mut session),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        within_secs(10, agent.run_session(&mut session))
+            .await
+            .unwrap();
         let calls = server.received_requests().await.unwrap();
         let requests: Vec<_> = chat_completion_requests(&calls).collect();
         assert_eq!(
@@ -2095,13 +2072,9 @@ async fn entrypoint_routing_sdk_named_provider_new_session_is_independent_of_bui
             let mut session = agent.new_session("synthetic-provider-order").unwrap();
             assert_eq!(session.model, expected);
             session.add_message(Message::user("Synthetic model selection"));
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                agent.run_session(&mut session),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            within_secs(10, agent.run_session(&mut session))
+                .await
+                .unwrap();
             let calls = a.received_requests().await.unwrap();
             let requests: Vec<_> = chat_completion_requests(&calls).collect();
             assert_eq!(requests.len(), 1);

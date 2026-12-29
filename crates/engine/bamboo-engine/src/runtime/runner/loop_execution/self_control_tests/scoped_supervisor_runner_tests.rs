@@ -307,11 +307,8 @@ impl ScopedPublicFixture {
                 && !flags.project_first_dream
                 && !flags.ledger_agenda
         );
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let store =
+            bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
         let storage: Arc<dyn Storage> = transform(store.clone());
         let repository = SessionRepository::new(
             Arc::new(Default::default()),
@@ -350,11 +347,7 @@ impl ScopedPublicFixture {
             .unwrap()
             .link_revision
             .unwrap();
-        let source = storage
-            .load_session(&supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let source = storage.expect_session(&supervisor.session_id).await;
         let supervisor_messages = serde_json::to_value(&source.messages).unwrap();
         let grant = SupervisorLoopControlGrant::new(
             supervisor.clone(),
@@ -952,12 +945,7 @@ async fn assert_scoped_public_start_update_stop(
         .messages
         .iter()
         .any(|message| message.role == Role::Assistant && message.content == ORIGINAL_FACT));
-    let source = f
-        .storage
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let source = f.storage.expect_session(&f.supervisor.session_id).await;
     assert_eq!(
         serde_json::to_value(&source.messages).unwrap(),
         f.supervisor_messages

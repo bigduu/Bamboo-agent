@@ -222,8 +222,7 @@ pub fn get_default_model_for_provider(
         if let Some(model) = instance
             .model
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         {
             return Ok(model.to_string());
         }
@@ -326,9 +325,7 @@ pub fn get_fast_model_for_provider(config: &Config, provider_name: &str) -> Opti
         return instance
             .fast_model
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .map(ToString::to_string)
+            .and_then(bamboo_domain::trim_nonempty_owned)
             .or_else(|| get_default_model_for_provider(config, provider_name).ok());
     }
 
@@ -665,8 +662,7 @@ pub fn try_resolve_background_model(
         .memory()
         .as_ref()
         .and_then(|memory| memory.background_model.as_deref())
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
     let result = try_resolve_legacy_role(
         config,
         provider_name,
@@ -872,9 +868,7 @@ pub fn resolve_vision_model(
         instance
             .vision_model
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .map(ToString::to_string)
+            .and_then(bamboo_domain::trim_nonempty_owned)
             .or_else(|| get_fast_model_for_provider(config, provider_name))?
     } else {
         config.get_vision_model()?
@@ -993,14 +987,12 @@ pub fn resolve_subagent_model_ref(
         instance
             .fast_model
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .or_else(|| {
                 instance
                     .model
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
+                    .and_then(bamboo_domain::trim_nonempty)
             })
             .map(ToString::to_string)
     } else {
@@ -1114,26 +1106,6 @@ mod tests {
     use bamboo_domain::ProviderModelRef;
     use bamboo_llm::{LLMProvider, LLMStream};
     use std::collections::HashMap;
-
-    macro_rules! test_config {
-        (@assign $config:ident, providers, $value:expr) => {
-            *$config.providers_mut() = $value;
-        };
-        (@assign $config:ident, memory, $value:expr) => {
-            *$config.memory_mut() = $value;
-        };
-        (@assign $config:ident, subagents, $value:expr) => {
-            *$config.subagents_mut() = $value;
-        };
-        (@assign $config:ident, $field:ident, $value:expr) => {
-            $config.$field = $value;
-        };
-        ($($field:ident: $value:expr),* $(,)?) => {{
-            let mut config = Config::default();
-            $(test_config!(@assign config, $field, $value);)*
-            config
-        }};
-    }
 
     struct NoopProvider;
 
@@ -1461,25 +1433,16 @@ mod tests {
 
     #[test]
     fn test_get_model_from_openai_config() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: None,
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                extra: Default::default(),
+                ..Default::default()
+            }),
+            ..ProviderConfigs::default()
         };
 
         let result = get_default_model_from_config(&config);
@@ -1515,18 +1478,17 @@ mod tests {
 
     #[test]
     fn instance_models_are_authoritative_over_stale_legacy_slot() {
-        let mut config = test_config! {
-            provider: "openai".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "legacy".to_string(),
-                    model: Some("gpt-stale".to_string()),
-                    fast_model: Some("gpt-stale-fast".to_string()),
-                    vision_model: Some("gpt-stale-vision".to_string()),
-                    ..OpenAIConfig::default()
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "legacy".to_string(),
+                model: Some("gpt-stale".to_string()),
+                fast_model: Some("gpt-stale-fast".to_string()),
+                vision_model: Some("gpt-stale-vision".to_string()),
+                ..OpenAIConfig::default()
+            }),
+            ..ProviderConfigs::default()
         };
         config.provider_instances.insert(
             "work".to_string(),
@@ -1561,15 +1523,14 @@ mod tests {
 
     #[test]
     fn disabled_instance_model_does_not_fall_back_to_legacy_provider() {
-        let mut config = test_config! {
-            provider: "openai".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    model: Some("gpt-stale".to_string()),
-                    ..OpenAIConfig::default()
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                model: Some("gpt-stale".to_string()),
+                ..OpenAIConfig::default()
+            }),
+            ..ProviderConfigs::default()
         };
         config.provider_instances.insert(
             "work".to_string(),
@@ -1591,25 +1552,24 @@ mod tests {
 
     #[test]
     fn test_error_when_model_not_configured() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: None, // No model configured
-                    fast_model: None,
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                api_key_from_env: false,
+                api_key_encrypted: None,
+                credential_ref: None,
+                base_url: None,
+                model: None, // No model configured
+                fast_model: None,
+                vision_model: None,
+                reasoning_effort: None,
+                responses_only_models: vec![],
+                request_overrides: None,
+                extra: Default::default(),
+            }),
+            ..ProviderConfigs::default()
         };
 
         let result = get_default_model_from_config(&config);
@@ -1622,25 +1582,18 @@ mod tests {
 
     #[test]
     fn test_get_default_model_for_specific_provider() {
-        let config = test_config! {
-            provider: "anthropic".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: Some("gpt-4o-mini".to_string()),
-                    vision_model: None,
-                    reasoning_effort: Some(ReasoningEffort::Medium),
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "anthropic".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                fast_model: Some("gpt-4o-mini".to_string()),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                extra: Default::default(),
+                ..Default::default()
+            }),
+            ..ProviderConfigs::default()
         };
 
         let result = get_default_model_for_provider(&config, "openai").expect("openai config");
@@ -1649,25 +1602,18 @@ mod tests {
 
     #[test]
     fn test_get_fast_model_for_specific_provider() {
-        let config = test_config! {
-            provider: "anthropic".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: Some("gpt-4o-mini".to_string()),
-                    vision_model: None,
-                    reasoning_effort: Some(ReasoningEffort::Medium),
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "anthropic".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                fast_model: Some("gpt-4o-mini".to_string()),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                extra: Default::default(),
+                ..Default::default()
+            }),
+            ..ProviderConfigs::default()
         };
 
         assert_eq!(
@@ -1678,30 +1624,22 @@ mod tests {
 
     #[test]
     fn test_get_schedule_model_from_config_prefers_fast_model() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            defaults: None,
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: false,
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.defaults = None;
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: false,
+            ..Default::default()
+        };
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                fast_model: Some("gpt-4o-mini".to_string()),
+                extra: Default::default(),
                 ..Default::default()
-            },
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: Some("gpt-4o-mini".to_string()),
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+            }),
+            ..ProviderConfigs::default()
         };
 
         let result = get_schedule_model_from_config(&config);
@@ -1711,30 +1649,21 @@ mod tests {
 
     #[test]
     fn test_get_schedule_model_from_config_falls_back_to_default_model() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            defaults: None,
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: false,
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.defaults = None;
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: false,
+            ..Default::default()
+        };
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                extra: Default::default(),
                 ..Default::default()
-            },
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: None,
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+            }),
+            ..ProviderConfigs::default()
         };
 
         let result = get_schedule_model_from_config(&config);
@@ -1778,26 +1707,16 @@ mod tests {
 
     #[test]
     fn test_get_schedule_model_from_config_prefers_defaults_fast_over_chat() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            defaults: Some(DefaultsConfig {
-                chat: ProviderModelRef::new("openai", "gpt-chat"),
-                fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
-                task_summary: None,
-                vision: None,
-                memory_background: None,
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: None,
-                subagent_models: HashMap::new(),
-            }),
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
         };
+        config.defaults = Some(DefaultsConfig {
+            fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
+            ..DefaultsConfig::for_chat(ProviderModelRef::new("openai", "gpt-chat"))
+        });
 
         let result = get_schedule_model_from_config(&config);
         assert!(result.is_ok());
@@ -1806,25 +1725,18 @@ mod tests {
 
     #[test]
     fn test_get_reasoning_effort_for_specific_provider() {
-        let config = test_config! {
-            provider: "anthropic".to_string(),
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: Some("gpt-4o-mini".to_string()),
-                    vision_model: None,
-                    reasoning_effort: Some(ReasoningEffort::Medium),
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+        let mut config = Config::default();
+        config.provider = "anthropic".to_string();
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                fast_model: Some("gpt-4o-mini".to_string()),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                extra: Default::default(),
+                ..Default::default()
+            }),
+            ..ProviderConfigs::default()
         };
 
         assert_eq!(
@@ -1834,26 +1746,17 @@ mod tests {
     }
     #[test]
     fn resolve_subagent_model_ref_prefers_sub_agent_over_fast() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            defaults: Some(DefaultsConfig {
-                chat: ProviderModelRef::new("openai", "gpt-chat"),
-                fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
-                task_summary: None,
-                vision: None,
-                memory_background: None,
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: Some(ProviderModelRef::new("openai", "gpt-sub-agent")),
-                subagent_models: HashMap::new(),
-            }),
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
         };
+        config.defaults = Some(DefaultsConfig {
+            fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
+            sub_agent: Some(ProviderModelRef::new("openai", "gpt-sub-agent")),
+            ..DefaultsConfig::for_chat(ProviderModelRef::new("openai", "gpt-chat"))
+        });
 
         let resolved = resolve_subagent_model_ref(&config, "openai", &test_registry(), "coder")
             .expect("sub-agent model should resolve");
@@ -1863,26 +1766,16 @@ mod tests {
 
     #[test]
     fn resolve_subagent_model_ref_falls_back_to_fast_when_sub_agent_unset() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            defaults: Some(DefaultsConfig {
-                chat: ProviderModelRef::new("openai", "gpt-chat"),
-                fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
-                task_summary: None,
-                vision: None,
-                memory_background: None,
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: None,
-                subagent_models: HashMap::new(),
-            }),
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
         };
+        config.defaults = Some(DefaultsConfig {
+            fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
+            ..DefaultsConfig::for_chat(ProviderModelRef::new("openai", "gpt-chat"))
+        });
 
         let resolved = resolve_subagent_model_ref(&config, "openai", &test_registry(), "coder")
             .expect("fast model should resolve");
@@ -1892,26 +1785,16 @@ mod tests {
 
     #[test]
     fn every_unset_specialist_role_falls_back_to_fast_before_chat() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            defaults: Some(DefaultsConfig {
-                chat: ProviderModelRef::new("openai", "gpt-chat"),
-                fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
-                task_summary: None,
-                vision: None,
-                memory_background: None,
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: None,
-                subagent_models: HashMap::new(),
-            }),
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
         };
+        config.defaults = Some(DefaultsConfig {
+            fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
+            ..DefaultsConfig::for_chat(ProviderModelRef::new("openai", "gpt-chat"))
+        });
         let registry = test_registry();
 
         for resolved in [
@@ -1932,26 +1815,15 @@ mod tests {
 
     #[test]
     fn every_unset_specialist_role_falls_back_to_chat_when_fast_is_unset() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            defaults: Some(DefaultsConfig {
-                chat: ProviderModelRef::new("openai", "gpt-chat"),
-                fast: None,
-                task_summary: None,
-                vision: None,
-                memory_background: None,
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: None,
-                subagent_models: HashMap::new(),
-            }),
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
         };
+        config.defaults = Some(DefaultsConfig::for_chat(ProviderModelRef::new(
+            "openai", "gpt-chat",
+        )));
         let registry = test_registry();
 
         for resolved in [

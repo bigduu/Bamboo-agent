@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::{test as http, App};
+use actix_web::test as http;
 use bamboo_domain::{Session, Storage, WorkspaceBinding};
 use formats::{MAX_BINARY, MAX_TEXT};
 use serde_json::{json, Value};
@@ -37,7 +37,7 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
     let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+    let state = AppState::test_data(home.clone()).await;
     let root = home.join("workspaces").join("original tree");
     let other = home.join("workspaces").join("other");
     for (dir, contents) in [(&root, "# 进度"), (&other, "wrong worktree")] {
@@ -67,12 +67,7 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
     let source = home.join("sessions/preview-chat/session.json");
     let before = fs::read(&source).unwrap();
 
-    let app = http::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
     let request = json!({"expected_created_at":session.created_at,"expected_workspace":workspace,
         "path":"./reports/本周 note.md"});
     let response = http::call_service(&app, local(&request).to_request()).await;
@@ -219,11 +214,7 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
             "Reports",
             None,
             path_to_display_string(&other),
-            vec![WorkspaceBinding {
-                path: workspace.clone(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(workspace.clone())],
         )
         .unwrap();
     assert_eq!(

@@ -114,9 +114,7 @@ impl std::fmt::Debug for Corrections {
     }
 }
 
-fn user(message: &bamboo_domain::Message) -> bool {
-    bamboo_domain::is_new_user_request(message)
-}
+use bamboo_domain::is_new_user_request as user;
 
 const MAX_PENDING: usize = 512;
 

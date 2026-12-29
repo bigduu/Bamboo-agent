@@ -8,7 +8,7 @@ use bamboo_domain::{
     is_matching_session_message, ActorDirectoryPort, ActorLogicalState, AgentStatusState, Session,
     SessionInboxPort, SessionKind, SessionMessageEnvelope, SessionMessageId, Storage,
 };
-use bamboo_engine::{ChildCompletionCoordinator, SessionCache, SessionSnapshot};
+use bamboo_engine::{ChildCompletionCoordinator, SessionCache};
 use bamboo_storage::{LockedSessionStore, SessionStoreV2};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,7 @@ const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const SYSTEM_GUIDANCE: &str = "This turn was triggered by the user's fixed-interval Bamboo loop. Carry out one occurrence of the scheduled task now. Any timing language in the request is the cadence Bamboo already manages. Use relevant context from this session. Re-check the current state before repeating work with side effects. Use the normal tool and permission policy. If an action fails or requires input, briefly report what happened and what remains. Avoid repeatedly retrying an unavailable action within this turn. Finish the turn normally: Bamboo owns the timer and will attempt later iterations, including after errors. Do not wait for the next tick in this turn or create another schedule to continue this loop.";
 const ADAPTIVE_SYSTEM_GUIDANCE: &str = "This turn was triggered by the user's adaptive Bamboo loop. Carry out one occurrence of the scheduled task now. Use the normal tool and permission policy and re-check state before repeating work with side effects. Before finishing, call schedule_loop_wakeup if available, with a delay between 60 and 3600 seconds and a short reason based on what you observed. Choose a shorter wait for work actively changing and a longer wait when there is little to check. Report blockers and finish normally. Bamboo keeps the schedule after errors or missing wakeup suggestions. Do not sleep, wait for another occurrence, or create a second schedule.";
 
-pub(crate) fn has_mentioned_interval(text: &str) -> bool {
-    natural_request::has_mentioned_interval(text)
-}
+pub(crate) use natural_request::has_mentioned_interval;
 
 pub(crate) fn is_natural_loop_control(text: &str) -> bool {
     natural_request::stop(text.trim()) || natural_request::resume(text.trim())
@@ -453,10 +451,7 @@ impl PacedLoops {
                 PacedLoopError::Internal("Could not persist the session loop".into())
             }
         })?;
-        self.sessions.insert(
-            saved.id.clone(),
-            Arc::new(SessionSnapshot::new(saved.clone())),
-        );
+        self.sessions.publish(saved.clone());
         Ok(saved)
     }
 

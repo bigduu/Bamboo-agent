@@ -220,14 +220,11 @@ pub(super) struct Purge {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(default)]
 pub(super) struct MemoryActionOptions {
-    #[serde(default)]
     pub(super) limit: Option<usize>,
-    #[serde(default)]
     pub(super) max_chars: Option<usize>,
-    #[serde(default)]
     pub(super) cursor: Option<String>,
-    #[serde(default)]
     pub(super) include_related: Option<bool>,
 }
 

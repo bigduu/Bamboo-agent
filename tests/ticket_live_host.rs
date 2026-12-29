@@ -273,14 +273,10 @@ impl LiveHost {
             "model_ref":{"provider":"openai","model":self.bridge.model},
             "in_reply_to":"untrusted-optional-reference"});
         let admitted = post(&self.client, &self.base, "/chat", &request).await;
-        let store = SessionStoreV2::new(self.data.clone()).await.unwrap();
+        let store = SessionStoreV2::for_test(self.data.clone()).await;
         let waited = tokio::time::timeout(Duration::from_secs(240), async {
             loop {
-                let root = store
-                    .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
                 let status = root.last_run_status();
                 if status.as_deref() == Some("error") {
                     return Err("actual Supervisor run failed".to_owned());
@@ -303,11 +299,7 @@ impl LiveHost {
                     json!(self.bridge.requests()),
                     self.data.join("host.log").display()
                 );
-                let root = store
-                    .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
                 let diagnostic = serde_json::to_value(&root).unwrap();
                 (
                     request,

@@ -131,12 +131,10 @@ impl WorkflowAgentAdapter {
                 .await
                 .map_err(|_| "workflow Agent child readback unavailable")?;
             let status = current.last_run_status();
-            if status.as_deref().is_some_and(|s| {
-                matches!(
-                    s,
-                    "completed" | "error" | "timeout" | "cancelled" | "skipped"
-                )
-            }) && !child.is_child_running(&attempt.child_id).await
+            if status
+                .as_deref()
+                .is_some_and(bamboo_domain::is_terminal_child_status)
+                && !child.is_child_running(&attempt.child_id).await
             {
                 let (output, failure) = if status.as_deref() == Some("completed") {
                     let projected = bamboo_engine::session_app::child_session::inspect_child_report_action(
@@ -666,11 +664,9 @@ mod tests {
                 "Workflow workspace authority",
                 None,
                 current_workspace.to_string_lossy(),
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: old_workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    old_workspace.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         parent.set_project_id_meta(project.id.to_string());

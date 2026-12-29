@@ -983,7 +983,7 @@ mod tests {
         use chrono::{Duration, Utc};
         for child in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let first = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let first = SessionStoreV2::for_test(home.path()).await;
             let root = Session::new(if child { "parent" } else { "ledger-actor" }, "model");
             if child {
                 first.save_session(&root).await.unwrap();
@@ -1027,14 +1027,14 @@ mod tests {
                 .unwrap()
                 .fence();
             first.start_activation(&fence, Utc::now()).await.unwrap();
-            let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let second = SessionStoreV2::for_test(home.path()).await;
             for (blocks, witnesses) in [
                 (vec![workspace.clone(), block("v2")], vec![block("v2")]),
                 (vec![workspace.clone()], vec![]),
                 (vec![block("v3")], vec![block("v3")]), // Removal + resurrection in existing Ord.
                 (vec![block("v3")], vec![]), // No semantic change -> Already, no witnesses.
             ] {
-                let expected = second.load_session(&seed.id).await.unwrap().unwrap();
+                let expected = second.expect_session(&seed.id).await;
                 let mut generated = expected.clone();
                 let outcome = reconcile_model_context(
                     &mut generated,
@@ -1071,11 +1071,10 @@ mod tests {
                     serde_json::to_value(&expected.messages).unwrap()
                 );
                 assert_eq!(actual.provider_transcript, expected.provider_transcript);
-                let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+                let reopened = SessionStoreV2::for_test(home.path()).await;
                 assert_eq!(
                     serde_json::to_value(actual).unwrap(),
-                    serde_json::to_value(reopened.load_session(&seed.id).await.unwrap().unwrap())
-                        .unwrap()
+                    serde_json::to_value(reopened.expect_session(&seed.id).await).unwrap()
                 );
             }
         }

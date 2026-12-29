@@ -1334,10 +1334,7 @@ impl BrokerTerminalReceiptReconciler {
                     .bus
                     .as_ref()
                     .ok_or("local broker receipt bus unavailable")?;
-                let parent = bamboo_subagent::AgentRef {
-                    session_id: local_mailbox,
-                    role: None,
-                };
+                let parent = bamboo_subagent::AgentRef::session(local_mailbox);
                 let target =
                     bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref());
                 match target
@@ -2378,11 +2375,7 @@ impl ActorChildRunner {
         // is a bypassed parent and installs the off-loop model-reviewer for its
         // children's forced-ask actions (Phase 6, Part B). The child session
         // already carries the inherited flag (create_child_action seeds it).
-        let requested_permission_mode = session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
+        let requested_permission_mode = session.runtime_permission_mode();
         let configured_permission_mode = self
             .permission_config
             .as_ref()
@@ -2468,10 +2461,7 @@ impl ActorChildRunner {
                 _ => {}
             }
         }
-        let read_only_overlay = session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
+        let read_only_overlay = session.has_plan_overlay()
             || spec.capabilities.read_only_enforced()
             || executor_has_read_only_permission_profile(&spec.executor);
         let permission_resolution = bamboo_domain::resolve_permission_mode_with_read_only(
@@ -3377,21 +3367,14 @@ impl ExternalChildRunner for ActorChildRunner {
             ));
         }
         let project_id = project_id_for_actor_run(session)?;
-        let requested_permission_mode = session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
+        let requested_permission_mode = session.runtime_permission_mode();
         // Policy is captured per activation (not only when a worker is
         // provisioned), so reused local workers and resident remote/broker
         // workers observe the latest durable revision and bypass flag at the
         // next run boundary. Session grants are intentionally not inherited.
         let permission_policy = if let Some(config) = self.permission_config.as_ref() {
             ensure_no_active_scoped_session_denies(config, &session.id)?;
-            let read_only_overlay = session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|state| state.plan_mode.is_some())
+            let read_only_overlay = session.has_plan_overlay()
                 || spec.capabilities.read_only_enforced()
                 || executor_has_read_only_permission_profile(&spec.executor);
             let resolution = bamboo_domain::resolve_permission_mode_with_read_only(
@@ -3694,10 +3677,8 @@ impl ExternalChildRunner for ActorChildRunner {
                         )
                     })?;
                     let actor = self.acquire_bus_worker(&pool_key, &spec).await?;
-                    let parent = bamboo_subagent::AgentRef {
-                        session_id: format!("p-{}", job.child_session_id),
-                        role: None,
-                    };
+                    let parent =
+                        bamboo_subagent::AgentRef::session(format!("p-{}", job.child_session_id));
                     let link = bamboo_broker::BrokerChildLink::connect_on(
                         bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref()),
                         parent,
@@ -3793,20 +3774,26 @@ impl ExternalChildRunner for ActorChildRunner {
                 bound_activation_run_id.as_deref().unwrap_or("unbound"),
             );
             drop(delivery_tx);
-            let initial_pairs = match (
-                session_inbox_runtime.as_ref(),
-                bound_activation_run_id.as_deref(),
-            ) {
-                (Some(binding), Some(run_id)) if plain_actor_store.is_none() && !remote => {
+            let delivery_sink = session_inbox_runtime
+                .as_ref()
+                .zip(bound_activation_run_id.as_deref());
+            // Each exit must await detachment before it kills or reuses a worker.
+            let detach_delivery = async || {
+                if let Some((runtime, run_id)) = delivery_sink {
+                    runtime
+                        .router
+                        .detach_delivery_sink(&job.child_session_id, run_id)
+                        .await;
+                }
+            };
+            let initial_pairs = match delivery_sink {
+                Some((binding, run_id)) if plain_actor_store.is_none() && !remote => {
                     match claim_canonical_deliveries(binding, session, run_id, usize::MAX, None)
                         .await
                     {
                         Ok(deliveries) => deliveries,
                         Err(error) => {
-                            binding
-                                .router
-                                .detach_delivery_sink(&job.child_session_id, run_id)
-                                .await;
+                            detach_delivery().await;
                             if !remote {
                                 actor.worker.kill().await;
                             }
@@ -3858,15 +3845,7 @@ impl ExternalChildRunner for ActorChildRunner {
                         != bound_activation_run_id.as_deref()
                     || cancel_token.is_cancelled()
                 {
-                    if let (Some(binding), Some(run_id)) = (
-                        session_inbox_runtime.as_ref(),
-                        bound_activation_run_id.as_deref(),
-                    ) {
-                        binding
-                            .router
-                            .detach_delivery_sink(&job.child_session_id, run_id)
-                            .await;
-                    }
+                    detach_delivery().await;
                     return Err(if cancel_token.is_cancelled() {
                         AgentError::Cancelled
                     } else {
@@ -3879,15 +3858,7 @@ impl ExternalChildRunner for ActorChildRunner {
                     canonical_child_creation(session_inbox_runtime.as_ref().unwrap(), session, job)
                         .await;
                 if checked.as_ref().ok() != Some(expected) {
-                    if let (Some(binding), Some(run_id)) = (
-                        session_inbox_runtime.as_ref(),
-                        bound_activation_run_id.as_deref(),
-                    ) {
-                        binding
-                            .router
-                            .detach_delivery_sink(&job.child_session_id, run_id)
-                            .await;
-                    }
+                    detach_delivery().await;
                     actor.worker.kill().await;
                     return Err(AgentError::LLM(
                         "child creation identity changed before dispatch".into(),
@@ -3945,14 +3916,7 @@ impl ExternalChildRunner for ActorChildRunner {
                         plain_activation = Some(activation);
                     }
                     Err(error) => {
-                        if let Some(run_id) = bound_activation_run_id.as_deref() {
-                            session_inbox_runtime
-                                .as_ref()
-                                .unwrap()
-                                .router
-                                .detach_delivery_sink(&job.child_session_id, run_id)
-                                .await;
-                        }
+                        detach_delivery().await;
                         actor.worker.kill().await;
                         return Err(error);
                     }
@@ -3987,15 +3951,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 match prepared {
                     Ok(policy) => policy,
                     Err(error) => {
-                        if let (Some(binding), Some(run_id)) = (
-                            session_inbox_runtime.as_ref(),
-                            bound_activation_run_id.as_deref(),
-                        ) {
-                            binding
-                                .router
-                                .detach_delivery_sink(&job.child_session_id, run_id)
-                                .await;
-                        }
+                        detach_delivery().await;
                         return Err(error);
                     }
                 }
@@ -4022,15 +3978,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 }
                 .await;
                 if let Err(error) = admission {
-                    if let (Some(runtime), Some(run_id)) = (
-                        session_inbox_runtime.as_ref(),
-                        bound_activation_run_id.as_deref(),
-                    ) {
-                        runtime
-                            .router
-                            .detach_delivery_sink(&job.child_session_id, run_id)
-                            .await;
-                    }
+                    detach_delivery().await;
                     actor.worker.kill().await;
                     return Err(error);
                 }
@@ -4118,15 +4066,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 match reserve {
                     Ok(lease) => Some(lease),
                     Err(error) => {
-                        if let (Some(binding), Some(run_id)) = (
-                            session_inbox_runtime.as_ref(),
-                            bound_activation_run_id.as_deref(),
-                        ) {
-                            binding
-                                .router
-                                .detach_delivery_sink(&job.child_session_id, run_id)
-                                .await;
-                        }
+                        detach_delivery().await;
                         return Err(error);
                     }
                 }
@@ -4173,15 +4113,7 @@ impl ExternalChildRunner for ActorChildRunner {
                     if let Err(rollback_error) = lease.abort_before_dispatch().await {
                         tracing::warn!(stage = "claim_pre_dispatch_rollback", reason = %rollback_error, "remote claim rollback failed");
                     }
-                    if let (Some(binding), Some(run_id)) = (
-                        session_inbox_runtime.as_ref(),
-                        bound_activation_run_id.as_deref(),
-                    ) {
-                        binding
-                            .router
-                            .detach_delivery_sink(&job.child_session_id, run_id)
-                            .await;
-                    }
+                    detach_delivery().await;
                     return Err(error);
                 }
             }
@@ -4229,15 +4161,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 if remote {
                     tracing::warn!(stage = "run_dispatch", "remote placement admission failed");
                 }
-                if let (Some(binding), Some(run_id)) = (
-                    session_inbox_runtime.as_ref(),
-                    bound_activation_run_id.as_deref(),
-                ) {
-                    binding
-                        .router
-                        .detach_delivery_sink(&job.child_session_id, run_id)
-                        .await;
-                }
+                detach_delivery().await;
                 if !remote {
                     actor.worker.kill().await;
                 }
@@ -4422,15 +4346,7 @@ impl ExternalChildRunner for ActorChildRunner {
                         stage = "actor_complete",
                         "remote placement admission failed"
                     );
-                    if let (Some(binding), Some(run_id)) = (
-                        session_inbox_runtime.as_ref(),
-                        bound_activation_run_id.as_deref(),
-                    ) {
-                        binding
-                            .router
-                            .detach_delivery_sink(&job.child_session_id, run_id)
-                            .await;
-                    }
+                    detach_delivery().await;
                     drop(live_guard);
                     drop(client); // No Host checkpoint proof means no broker ACK.
                     drop(active_lease);
@@ -4438,15 +4354,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 }
             }
             drop(active_lease);
-            if let (Some(binding), Some(run_id)) = (
-                session_inbox_runtime.as_ref(),
-                bound_activation_run_id.as_deref(),
-            ) {
-                binding
-                    .router
-                    .detach_delivery_sink(&job.child_session_id, run_id)
-                    .await;
-            }
+            detach_delivery().await;
             // Unregister IMMEDIATELY: after drive returns nobody consumes live_rx,
             // so a send_message landing in the close/park window below must see
             // "not live" and take the durable-queue fallback instead of vanishing.
@@ -4778,11 +4686,7 @@ fn pre_ack_input(
     let Some(message) = session.messages.last() else {
         return Ok(None);
     };
-    let Some(proof) = message
-        .metadata
-        .as_ref()
-        .and_then(|v| v.get("_bamboo_owned_input_checkpoint"))
-    else {
+    let Some(proof) = message.metadata_value("_bamboo_owned_input_checkpoint") else {
         return Ok(None);
     };
     let id = bamboo_domain::SessionMessageId::parse(message.id.clone())
@@ -6986,6 +6890,60 @@ struct ActorDriveContext<'a> {
     first_frame_timeout: Option<Duration>,
 }
 
+#[cfg(test)]
+impl<'a> ActorDriveContext<'a> {
+    fn for_test(
+        client: &'a mut dyn bamboo_subagent::ChildLink,
+        parent_session_id: &'a str,
+        child_session_id: &'a str,
+        event_tx: &'a mpsc::Sender<AgentEvent>,
+        cancel_token: &'a CancellationToken,
+        live_rx: &'a mut mpsc::UnboundedReceiver<ParentFrame>,
+        delivery_rx: &'a mut mpsc::UnboundedReceiver<u64>,
+        logical_session: &'a mut Session,
+    ) -> Self {
+        Self {
+            client,
+            parent_session_id,
+            child_session_id,
+            child_attempt: 0,
+            approval_registry: None,
+            approval_decider: None,
+            approval_reviewer: None,
+            escalation_bridge: None,
+            event_tx,
+            cancel_token,
+            live_rx,
+            delivery_rx,
+            logical_session,
+            expected_permission_posture: None,
+            expected_creation: None,
+            session_inbox_runtime: None,
+            actor_directory_store: None,
+            canonical_subagent_tool: None,
+            ticket_service: None,
+            activation_run_id: None,
+            execution_epoch: 0,
+            expected_source_actor_id: child_session_id,
+            initial_inflight_claims: VecDeque::new(),
+            plain_actor: false,
+            remote_environment_lease: false,
+            session_peer_discovery: false,
+            peer_send_permission: None,
+            readonly_output: None,
+            local_history_tools: None,
+            local_history_read_only: false,
+            strict_history_output: None,
+            plain_input: None,
+            canonical_activation: None,
+            canonical_placement_ref: None,
+            actor_event_observer: None,
+            plain_run: None,
+            first_frame_timeout: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExpectedPermissionPosture {
     policy_revision: u64,
@@ -7051,11 +7009,7 @@ fn permission_posture_seed_from_event(
     if !resolution.is_consistent() {
         return Err("permission posture event has an inconsistent mode pair".to_string());
     }
-    let current_requested = session
-        .agent_runtime_state
-        .as_ref()
-        .map(|state| state.effective_permission_mode())
-        .unwrap_or_default();
+    let current_requested = session.runtime_permission_mode();
     if current_requested != requested {
         return Err("permission posture event is stale for the host typed mode".to_string());
     }
@@ -7409,10 +7363,7 @@ fn remote_peer_send_allowed(
     let resolution = bamboo_domain::resolve_permission_mode_with_read_only(
         posture.resolution.requested,
         configured_mode,
-        caller
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some()),
+        caller.has_plan_overlay(),
     );
     if permission.policy_revision() != posture.policy_revision
         || resolution != posture.resolution
@@ -7651,14 +7602,11 @@ async fn invoke_active_subagent(
         if !broad_wait {
             ctx.executing_caller = Some(Arc::new(caller.into()));
         }
-        let call = bamboo_domain::ToolCall {
-            id: tool_call_id.to_owned(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: tool.name().to_owned(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = bamboo_domain::ToolCall::function(
+            tool_call_id.to_owned(),
+            tool.name().to_owned(),
+            args.to_string(),
+        );
         let batch = AssistantToolCallBatch::from_forwarded_checkpoint(caller, message_id, call);
         match outcomes {
             Some(ids) if ids.is_empty() => None,
@@ -7789,14 +7737,9 @@ async fn ensure_active_nested_wait(
     creation: &bamboo_subagent::proto::ChildCreationIdentity,
     plain_input: Option<&PlainActorActivation>,
 ) -> Result<bool, AgentError> {
-    fn is_terminal_status(status: &str) -> bool {
-        matches!(
-            status,
-            "completed" | "error" | "timeout" | "cancelled" | "skipped"
-        )
-    }
     use bamboo_agent_core::storage::Storage;
     use bamboo_agent_core::tools::{ToolCtx, ToolOutcome};
+    use bamboo_domain::is_terminal_child_status as is_terminal_status;
 
     let caller = load_active_subagent_caller(
         store,
@@ -10466,11 +10409,7 @@ mod tests {
             "no-release",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let parent = Session::new("continuation-parent", "model");
             store.save_session(&parent).await.unwrap();
             let mut child =
@@ -10488,15 +10427,13 @@ mod tests {
             bind_local_control_plane(store.as_ref(), &child.id, policy.as_ref()).await;
             let now = chrono::Utc::now();
             let old = store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: child.id.clone(),
-                    run_id: "first-run".into(),
-                    lease_owner: "first-owner".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(1),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                .claim_activation(&ActorActivationClaim::local_for(
+                    child.id.clone(),
+                    "first-run".into(),
+                    "first-owner".into(),
                     now,
-                })
+                    chrono::Duration::minutes(1),
+                ))
                 .await
                 .unwrap();
             store.start_activation(&old.fence(), now).await.unwrap();
@@ -10572,7 +10509,7 @@ mod tests {
                     old.attempt
                 );
             }
-            let canonical = store.load_session(&child.id).await.unwrap().unwrap();
+            let canonical = store.expect_session(&child.id).await;
             assert_eq!(
                 canonical.parent_session_id.as_deref(),
                 Some(parent.id.as_str())
@@ -10587,9 +10524,7 @@ mod tests {
     #[tokio::test]
     async fn pre_dispatch_placement_failure_fails_only_claimed_activation() {
         let temp = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         let parent = Session::new("placement-parent", "model");
         let child = Session::new_child_of("placement-child", &parent, "model", "task");
         store.save_session(&parent).await.unwrap();
@@ -10671,26 +10606,20 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let parent = Session::new("dispatch-parent", "model");
         let child = Session::new_child_of("dispatch-child", &parent, "model", "task");
         store.save_session(&parent).await.unwrap();
         store.save_session(&child).await.unwrap();
         store.ensure_actor(&child.id).await.unwrap();
         let now = chrono::Utc::now();
-        let claim = ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: "dispatch-run".into(),
-            lease_owner: "dispatch-host".into(),
-            lease_expires_at: now + chrono::Duration::seconds(80),
-            inbox_generation: 0,
-            placement_ref: None,
+        let claim = ActorActivationClaim::local_for(
+            child.id.clone(),
+            "dispatch-run".into(),
+            "dispatch-host".into(),
             now,
-        };
+            chrono::Duration::seconds(80),
+        );
         let activation = store.claim_activation(&claim).await.unwrap();
         store
             .start_activation(&activation.fence(), chrono::Utc::now())
@@ -10699,20 +10628,9 @@ mod tests {
         let mut link = AcceptedWithoutReceipt { published: false };
         let mut send_invoked = false;
         let run = RunSpec {
-            assignment: "task".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
             activation_run_id: Some(claim.run_id.clone()),
             execution_epoch: 1,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("task")
         };
         assert!(send_actor_run(&mut link, run, &mut send_invoked)
             .await
@@ -10841,9 +10759,7 @@ mod tests {
     #[tokio::test]
     async fn remote_reply_is_fenced_before_terminal_status_save() {
         let temp = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         let parent = Session::new("remote-reply-parent", "model");
         let mut child = Session::new_child_of("remote-reply-child", &parent, "model", "task");
         child.add_message(bamboo_agent_core::Message::user("task"));
@@ -10891,7 +10807,7 @@ mod tests {
             .unwrap();
         child.set_last_run_status("completed");
         store.save_session(&child).await.unwrap();
-        let saved = store.load_session(&child.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&child.id).await;
         assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
         assert_eq!(saved.messages.len(), 2);
         assert_eq!(saved.messages.last().unwrap().content, "done");
@@ -10900,16 +10816,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(
-            store
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-                .len(),
-            2
-        );
+        assert_eq!(store.expect_session(&child.id).await.messages.len(), 2);
     }
 
     async fn start_bus() -> (String, tempfile::TempDir) {
@@ -11004,19 +10911,12 @@ mod tests {
     async fn broker_receipt_reconciler_repairs_only_the_proven_local_mailbox() {
         let (endpoint, broker_dir) = start_bus().await;
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("receipt-root", "model");
         store.save_session(&root).await.unwrap();
         let mut sender = bamboo_broker::BrokerClient::connect(
             &endpoint,
-            bamboo_subagent::AgentRef {
-                session_id: "receipt-worker".into(),
-                role: None,
-            },
+            bamboo_subagent::AgentRef::session("receipt-worker"),
             "t",
         )
         .await
@@ -11073,20 +10973,14 @@ mod tests {
             sender
                 .deliver(
                     &format!("p-{id}"),
-                    bamboo_subagent::InboxMessage {
-                        id: message_id.clone(),
-                        from: bamboo_subagent::AgentRef {
-                            session_id: "receipt-worker".into(),
-                            role: None,
-                        },
-                        kind: bamboo_subagent::InboxKind::Outcome,
-                        body: serde_json::to_value(bamboo_subagent::ChildOutcome::completed(
-                            "done",
-                        ))
-                        .unwrap(),
-                        created_at: chrono::Utc::now(),
-                        correlation_id: Some(bamboo_subagent::MsgId::new()),
-                    },
+                    bamboo_subagent::InboxMessage::new(
+                        message_id.clone(),
+                        bamboo_subagent::AgentRef::session("receipt-worker"),
+                        bamboo_subagent::InboxKind::Outcome,
+                        serde_json::to_value(bamboo_subagent::ChildOutcome::completed("done"))
+                            .unwrap(),
+                    )
+                    .with_correlation_id(bamboo_subagent::MsgId::new()),
                 )
                 .await
                 .unwrap();
@@ -11170,16 +11064,8 @@ mod tests {
             });
         // Recover on an independently reopened Store, with no Actor executor or
         // provider available. Only the committed Host proof can authorize ACK.
-        let cold_store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
-        let before = cold_store
-            .load_session("receipt-good")
-            .await
-            .unwrap()
-            .unwrap();
+        let cold_store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
+        let before = cold_store.expect_session("receipt-good").await;
         assert!(crate::execution::ChildCompletionSource::has_source_record(
             &before
         ));
@@ -11190,11 +11076,7 @@ mod tests {
         assert_eq!(report.candidates, 5);
         assert_eq!(report.repaired, 2);
         assert_eq!(report.blocked, 3);
-        let after = cold_store
-            .load_session("receipt-good")
-            .await
-            .unwrap()
-            .unwrap();
+        let after = cold_store.expect_session("receipt-good").await;
         assert!(crate::execution::ChildCompletionSource::from_committed_session(&after).is_some());
         assert_eq!(
             serde_json::to_value(before.messages).unwrap(),
@@ -11225,27 +11107,11 @@ mod tests {
         assert_eq!(wrong_broker.pending_count().await.unwrap(), 1);
         assert_eq!(local_role_changed.pending_count().await.unwrap(), 0);
         assert_eq!(remote_unproven.pending_count().await.unwrap(), 1);
-        let good_child = store.load_session("receipt-good").await.unwrap().unwrap();
-        let wrong_child = store
-            .load_session("receipt-wrong-mailbox")
-            .await
-            .unwrap()
-            .unwrap();
-        let wrong_broker_child = store
-            .load_session("receipt-wrong-broker")
-            .await
-            .unwrap()
-            .unwrap();
-        let local_role_changed_child = store
-            .load_session("receipt-local-role-changed")
-            .await
-            .unwrap()
-            .unwrap();
-        let remote_unproven_child = store
-            .load_session("receipt-remote-unproven")
-            .await
-            .unwrap()
-            .unwrap();
+        let good_child = store.expect_session("receipt-good").await;
+        let wrong_child = store.expect_session("receipt-wrong-mailbox").await;
+        let wrong_broker_child = store.expect_session("receipt-wrong-broker").await;
+        let local_role_changed_child = store.expect_session("receipt-local-role-changed").await;
+        let remote_unproven_child = store.expect_session("receipt-remote-unproven").await;
         assert!(store
             .recover_broker_terminal_receipts(&good_child)
             .await
@@ -11295,11 +11161,7 @@ mod tests {
             1,
         );
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("ack-parent", "model");
         store.save_session(&root).await.unwrap();
         let mut child = Session::new_child_of("ack-child", &root, "model", "task");
@@ -11371,11 +11233,7 @@ mod tests {
                 1,
             );
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let root = Session::new("strict-ack-parent", "model");
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child_of("strict-ack-child", &root, "model", "work");
@@ -11450,9 +11308,7 @@ mod tests {
                 .await
                 .is_err());
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(commit));
-            let cold = bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap();
+            let cold = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
             let recovered = cold.recover_broker_terminal_receipts(&child).await;
             if commit {
                 let receipts = recovered.unwrap();
@@ -11466,10 +11322,8 @@ mod tests {
                     2
                 );
                 assert_eq!(
-                    cold.load_session(&child.id)
+                    cold.expect_session(&child.id)
                         .await
-                        .unwrap()
-                        .unwrap()
                         .last_run_status()
                         .as_deref(),
                     Some("completed")
@@ -11481,14 +11335,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                serde_json::to_value(
-                    cold.load_session(&child.id)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .messages
-                )
-                .unwrap(),
+                serde_json::to_value(cold.expect_session(&child.id).await.messages).unwrap(),
                 serde_json::to_value(&child.messages).unwrap(),
             );
         }
@@ -11511,11 +11358,7 @@ mod tests {
                 1,
             );
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let root = Session::new("failed-ack-parent", "model");
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child_of("failed-ack-child", &root, "model", "task");
@@ -11566,11 +11409,7 @@ mod tests {
             1,
         );
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("nested-ack-parent", "model");
         store.save_session(&root).await.unwrap();
         let mut child = Session::new_child_of("nested-ack-child", &root, "model", "task");
@@ -11608,10 +11447,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             store
-                .load_session(&child.id)
+                .expect_session(&child.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref(),
             Some("suspended")
@@ -11663,11 +11500,7 @@ mod tests {
             "append_failure",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let root = Session::new("notify-root", "model");
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child_of("notify-child", &root, "model", "assignment");
@@ -11741,43 +11574,24 @@ mod tests {
             let (_delivery, mut delivery_rx) = mpsc::unbounded_channel();
             let cancel = CancellationToken::new();
             let outcome = drive(ActorDriveContext {
-                client: &mut link,
-                parent_session_id: "notify-root",
-                child_session_id: "notify-child",
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut child,
-                expected_permission_posture: None,
-                expected_creation: None,
                 session_inbox_runtime: Some(&binding),
                 actor_directory_store: Some(store.as_ref()),
-                canonical_subagent_tool: None,
-                ticket_service: None,
                 activation_run_id: Some("notify-run"),
                 execution_epoch: 9,
                 expected_source_actor_id: "notify-worker",
-                initial_inflight_claims: VecDeque::new(),
                 plain_actor: true,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
-                local_history_tools: None,
-                local_history_read_only: false,
-                strict_history_output: None,
                 plain_input: Some(&activation),
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: Some(Duration::from_secs(1)),
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "notify-root",
+                    "notify-child",
+                    &tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut child,
+                )
             })
             .await;
             let admitted = !matches!(cut, "no_terminal" | "invalid_terminal");
@@ -11849,7 +11663,7 @@ mod tests {
                 assert_eq!(event.source_order.sequence, 3);
                 let json = serde_json::to_string(event).unwrap();
                 assert!(!json.contains("PRIVATE_") && !json.contains("notify-run"));
-                let persisted = store.load_session(&child.id).await.unwrap().unwrap();
+                let persisted = store.expect_session(&child.id).await;
                 assert_eq!(persisted.messages.last().unwrap().content, "PRIVATE_REPLY");
             }
             assert_eq!(
@@ -11897,15 +11711,14 @@ mod tests {
         denied_write: bool,
         reasoning: Option<&str>,
     ) -> (LocalToolCollector, Vec<bamboo_agent_core::Message>) {
-        use bamboo_agent_core::{FunctionCall, Message, ToolCall};
+        use bamboo_agent_core::{Message, ToolCall};
         let calls = ["Read", "Write"]
-            .map(|name| ToolCall {
-                id: format!("local-{name}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: "{\"file_path\":\"answer.txt\"}".into(),
-                },
+            .map(|name| {
+                ToolCall::function(
+                    format!("local-{name}"),
+                    name,
+                    "{\"file_path\":\"answer.txt\"}",
+                )
             })
             .to_vec();
         let mut rows = vec![Message::assistant("checking", Some(calls))];
@@ -12067,7 +11880,7 @@ mod tests {
 
     #[test]
     fn ticket_question_terminal_requires_exact_host_receipt_and_tool_result() {
-        use bamboo_agent_core::{FunctionCall, Message, ToolCall};
+        use bamboo_agent_core::{Message, ToolCall};
         let mut host = Session::new("question-child", "model");
         host.messages.push(Message::user("own assignment"));
         let question: bamboo_tickets::PendingRequest = serde_json::from_value(serde_json::json!({
@@ -12087,14 +11900,11 @@ mod tests {
             let rows = [
                 Message::assistant(
                     "",
-                    Some(vec![ToolCall {
-                        id: "own-call".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "Task".into(),
-                            arguments: args.to_string(),
-                        },
-                    }]),
+                    Some(vec![ToolCall::function(
+                        "own-call",
+                        "Task",
+                        args.to_string(),
+                    )]),
                 ),
                 Message::tool_result_with_status("own-call", &text, true),
             ];
@@ -12209,11 +12019,7 @@ mod tests {
 
         let run_id = host.agent_runtime_state.as_ref().unwrap().run_id.clone();
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let supervisor = Session::new(host.parent_session_id.as_deref().unwrap(), &host.model);
         store.save_session(&supervisor).await.unwrap();
         store.save_session(&host).await.unwrap();
@@ -12239,13 +12045,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let cold = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+        let cold = bamboo_storage::SessionStoreV2::for_test(temp.path())
             .await
-            .unwrap()
-            .load_session(&host.id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&host.id)
+            .await;
         assert_eq!(
             serde_json::to_value(&cold.messages).unwrap(),
             serde_json::to_value(worker_messages).unwrap(),
@@ -12416,11 +12219,7 @@ mod tests {
             "lost_owner",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let root = Session::new("local-tool-root", "model");
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child("local-tool-child", &root.id, "model", "child");
@@ -12519,13 +12318,10 @@ mod tests {
                 &cancel,
             )
             .await;
-            let cold = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+            let cold = bamboo_storage::SessionStoreV2::for_test(temp.path())
                 .await
-                .unwrap()
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&child.id)
+                .await;
             if !matches!(case, "success" | "reasoning" | "concurrent_input") {
                 assert!(result.is_err(), "{case}");
                 assert_eq!(
@@ -12703,43 +12499,24 @@ mod tests {
             }
             .into()];
             let outcome = drive(ActorDriveContext {
-                client: &mut link,
-                parent_session_id: "frame-root",
-                child_session_id: "frame-child",
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut session,
-                expected_permission_posture: None,
                 expected_creation: Some(&creation),
-                session_inbox_runtime: None,
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
                 activation_run_id: Some("current"),
                 execution_epoch: 7,
                 expected_source_actor_id: "selected",
                 initial_inflight_claims: vec![].into(),
-                plain_actor: false,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
                 local_history_tools: Some(&tools),
                 local_history_read_only: true,
-                strict_history_output: None,
-                plain_input: None,
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: Some(Duration::from_secs(1)),
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "frame-root",
+                    "frame-child",
+                    &tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut session,
+                )
             })
             .await;
             assert!(outcome.is_err(), "{case}: no last-text success fallback");
@@ -12893,11 +12670,7 @@ mod tests {
             "concurrent_input",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let root = Session::new("cancel-history-root", "model");
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child("cancel-history-child", &root.id, "model", "child");
@@ -12930,14 +12703,8 @@ mod tests {
             let identity = actor_event_logical_identity(&child, &root.id, Some(&creation));
             let tool = if case == "write" { "Write" } else { "Read" };
             let arguments = serde_json::json!({"file_path":"assigned.txt"});
-            let call = bamboo_agent_core::ToolCall {
-                id: "cancel-read".into(),
-                tool_type: "function".into(),
-                function: bamboo_agent_core::FunctionCall {
-                    name: tool.into(),
-                    arguments: arguments.to_string(),
-                },
-            };
+            let call =
+                bamboo_agent_core::ToolCall::function("cancel-read", tool, arguments.to_string());
             let mut rows = child.messages.clone();
             let mut events = Vec::new();
             if case != "empty" {
@@ -13103,44 +12870,28 @@ mod tests {
             let tools = vec!["Read".into(), "Glob".into()];
             let mut strict_history = None;
             let outcome = drive(ActorDriveContext {
-                client: &mut link,
-                parent_session_id: &root.id,
-                child_session_id: &child.id.clone(),
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut child,
                 expected_permission_posture: (case == "permission")
                     .then(|| expected_default_permission_posture(7)),
                 expected_creation: Some(&creation),
                 session_inbox_runtime: Some(&binding),
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
                 activation_run_id: Some("current"),
                 execution_epoch: 7,
                 expected_source_actor_id: "selected",
                 initial_inflight_claims: claims,
-                plain_actor: false,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
                 local_history_tools: Some(&tools),
                 local_history_read_only: case != "not_read_only",
                 strict_history_output: Some(&mut strict_history),
-                plain_input: None,
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: None,
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    &root.id,
+                    &child.id.clone(),
+                    &tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut child,
+                )
             })
             .await;
             let proven = matches!(case, "success" | "empty");
@@ -13150,13 +12901,10 @@ mod tests {
                 link.inner.acks, 0,
                 "{case}: pump cannot ACK before SDK save/proof"
             );
-            let cold = bamboo_storage::SessionStoreV2::new(temp.path().into())
+            let cold = bamboo_storage::SessionStoreV2::for_test(temp.path())
                 .await
-                .unwrap()
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&child.id)
+                .await;
             if proven {
                 assert!(matches!(outcome, Err(AgentError::Cancelled)), "{case}");
                 assert_eq!(link.inner.accepted, Some(TerminalStatus::Cancelled));
@@ -13232,11 +12980,7 @@ mod tests {
             "ordinary_lossy",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let root = Session::new("watermark-root", "model");
             store.save_session(&root).await.unwrap();
             let mut child = Session::new_child("watermark-child", &root.id, "model", "child");
@@ -13391,43 +13135,26 @@ mod tests {
             let tools = vec!["Read".into()];
             let mut strict_history = None;
             let outcome = drive(ActorDriveContext {
-                client: &mut link,
-                parent_session_id: &root.id,
-                child_session_id: "watermark-child",
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut child,
-                expected_permission_posture: None,
                 expected_creation: Some(&creation),
                 session_inbox_runtime: Some(&binding),
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
                 activation_run_id: Some("current"),
                 execution_epoch: 7,
                 expected_source_actor_id: "selected",
                 initial_inflight_claims: vec![].into(),
-                plain_actor: false,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
                 local_history_tools: (case != "ordinary_lossy").then_some(&tools),
                 local_history_read_only: true,
                 strict_history_output: Some(&mut strict_history),
-                plain_input: None,
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: Some(Duration::from_secs(1)),
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    &root.id,
+                    "watermark-child",
+                    &tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut child,
+                )
             })
             .await;
             assert_eq!(strict_history.is_some(), case == "success", "{case}");
@@ -13436,7 +13163,7 @@ mod tests {
                 assert_eq!(history.proof.contiguous_applied_seq(), 1);
                 assert_eq!(history.watermark.final_seq, 1);
             }
-            let cold = store.load_session(&child.id).await.unwrap().unwrap();
+            let cold = store.expect_session(&child.id).await;
             if matches!(case, "success" | "ordinary_lossy") {
                 assert_eq!(outcome.unwrap().as_deref(), Some("complete"), "{case}");
             } else {
@@ -13748,11 +13475,7 @@ mod tests {
         SessionInboxClaim,
     ) {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage));
         let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
@@ -13862,15 +13585,7 @@ mod tests {
             serde_json::to_value(&before.messages).unwrap()
         );
         assert_eq!(
-            serde_json::to_value(
-                &store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .messages
-            )
-            .unwrap(),
+            serde_json::to_value(&store.expect_session(&session.id).await.messages).unwrap(),
             serde_json::to_value(&before.messages).unwrap()
         );
         assert_eq!(inbox.inspect(&session.id).await.unwrap().claimed, 1);
@@ -13979,11 +13694,7 @@ mod tests {
             ],
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let session_id = "actor-mixed-intent-policy";
             store
                 .save_session(&Session::new(session_id, "model"))
@@ -14001,11 +13712,7 @@ mod tests {
                     .unwrap();
                 sent.push((envelope, policy, receipt));
             }
-            let restarted = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let restarted = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
                 restarted.clone(),
                 SessionInboxLimits::default(),
@@ -14015,7 +13722,7 @@ mod tests {
                 inbox.clone(),
                 Arc::new(bamboo_storage::LockedSessionStore::new(restarted.clone())),
             );
-            let mut session = restarted.load_session(session_id).await.unwrap().unwrap();
+            let mut session = restarted.expect_session(session_id).await;
             let pairs =
                 claim_canonical_deliveries(&binding, &mut session, "run-1", usize::MAX, None)
                     .await
@@ -14030,11 +13737,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let restarted = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let restarted = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
                 restarted.clone(),
                 SessionInboxLimits::default(),
@@ -14044,7 +13747,7 @@ mod tests {
                 inbox.clone(),
                 Arc::new(bamboo_storage::LockedSessionStore::new(restarted.clone())),
             );
-            session = restarted.load_session(session_id).await.unwrap().unwrap();
+            session = restarted.expect_session(session_id).await;
             for (envelope, policy, receipt) in &sent {
                 assert_eq!(
                     inbox
@@ -14112,7 +13815,7 @@ mod tests {
     async fn actor_concurrent_durable_id_collision_after_claim_never_acks() {
         let (_temp, store, locked, inbox, mut session, claim) =
             actor_inbox_fixture("actor-durable-id-collision").await;
-        let mut concurrent = store.load_session(&session.id).await.unwrap().unwrap();
+        let mut concurrent = store.expect_session(&session.id).await;
         let mut forged = bamboo_agent_core::Message::user("concurrent actor collision");
         forged.id = claim.envelope.id.to_string();
         concurrent.add_message(forged);
@@ -14130,7 +13833,7 @@ mod tests {
             .was_admitted(&session.id, &claim.envelope.id)
             .await
             .unwrap());
-        let durable = store.load_session(&session.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&session.id).await;
         assert!(!durable.messages.iter().any(|message| {
             bamboo_domain::is_matching_session_message(message, &claim.envelope)
         }));
@@ -14144,7 +13847,7 @@ mod tests {
         different.body = bamboo_domain::SessionMessageBody::Content(
             bamboo_domain::SessionMessageContent::text("forged actor body"),
         );
-        let mut concurrent = store.load_session(&session.id).await.unwrap().unwrap();
+        let mut concurrent = store.expect_session(&session.id).await;
         concurrent.add_message(different.to_provider_message().unwrap());
         store.save_session(&concurrent).await.unwrap();
         let persistence: Arc<dyn RuntimeSessionPersistence> = locked;
@@ -14160,7 +13863,7 @@ mod tests {
             .was_admitted(&session.id, &claim.envelope.id)
             .await
             .unwrap());
-        let durable = store.load_session(&session.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&session.id).await;
         assert!(!durable
             .messages
             .iter()
@@ -14197,7 +13900,7 @@ mod tests {
         let recovered = reopened.claim(&session.id, 1).await.unwrap().remove(0);
         let persistence: Arc<dyn RuntimeSessionPersistence> = locked;
         let binding = actor_binding(store.clone(), reopened.clone(), persistence);
-        let mut restarted = store.load_session(&session.id).await.unwrap().unwrap();
+        let mut restarted = store.expect_session(&session.id).await;
         checkpoint_and_ack_canonical_claim(&binding, &mut restarted, &recovered, None)
             .await
             .unwrap();
@@ -14234,7 +13937,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let durable = store.load_session(&session.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&session.id).await;
         assert_eq!(
             durable
                 .messages
@@ -14309,11 +14012,7 @@ mod tests {
             "oversize",
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let parent = Session::new("retry-parent", "model");
             store.save_session(&parent).await.unwrap();
             let mut child =
@@ -14403,7 +14102,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let before = store.load_session(&child.id).await.unwrap().unwrap();
+            let before = store.expect_session(&child.id).await;
             let expected_messages = serde_json::to_value(&before.messages).unwrap();
             child = before.clone();
             if case == "prefix-refusal" {
@@ -14429,7 +14128,7 @@ mod tests {
             .await;
             if case != "accepted" {
                 assert!(result.is_err(), "{case}: no retry Run may be dispatched");
-                let actual = store.load_session(&before.id).await.unwrap().unwrap();
+                let actual = store.expect_session(&before.id).await;
                 assert_eq!(
                     serde_json::to_value(&actual.messages).unwrap(),
                     expected_messages,
@@ -14470,11 +14169,8 @@ mod tests {
                     );
                 }
                 if case == "oversize" {
-                    let reopened = Arc::new(
-                        bamboo_storage::SessionStoreV2::new(temp.path().into())
-                            .await
-                            .unwrap(),
-                    );
+                    let reopened =
+                        bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
                     let cold_inbox = bamboo_storage::FileSessionInbox::new(
                         reopened,
                         bamboo_domain::SessionInboxLimits::default(),
@@ -14569,12 +14265,8 @@ mod tests {
                 .finish(ActorActivationFinish::Succeeded)
                 .await
                 .unwrap();
-            let reopened = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
-            let cold = reopened.load_session(&child.id).await.unwrap().unwrap();
+            let reopened = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
+            let cold = reopened.expect_session(&child.id).await;
             assert_eq!(cold.created_at, before.created_at);
             assert_eq!(cold.messages.len(), before.messages.len() + 2);
             assert_eq!(
@@ -14622,11 +14314,7 @@ mod tests {
 
         async fn run_case(case: &str) {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let parent = Session::new("recovery-parent", "model");
             store.save_session(&parent).await.unwrap();
             let mut child =
@@ -14859,15 +14547,13 @@ mod tests {
                 second.save_session(&sibling).await.unwrap();
                 let now = chrono::Utc::now();
                 let held = second
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: sibling.id,
-                        run_id: "occupy-root-budget".into(),
-                        lease_owner: "other-host".into(),
-                        lease_expires_at: now + chrono::Duration::minutes(1),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        sibling.id,
+                        "occupy-root-budget".into(),
+                        "other-host".into(),
                         now,
-                    })
+                        chrono::Duration::minutes(1),
+                    ))
                     .await
                     .unwrap();
                 let refusal = PlainActorActivation::start_and_prepare(
@@ -15028,7 +14714,6 @@ mod tests {
                 serde_json::to_value(wanted).unwrap()
             );
             let run = RunSpec {
-                assignment: "original task".into(),
                 logical_session: Some(LogicalSessionIdentity {
                     session_id: child.id.clone(),
                     parent_session_id: child.parent_session_id.clone(),
@@ -15038,8 +14723,6 @@ mod tests {
                         spawn_depth: child.spawn_depth,
                     }),
                 }),
-                project_id: None,
-                reasoning_effort: None,
                 permission_policy: Some(PermissionPolicyContext {
                     revision: policy.policy_revision(),
                     requested_mode: "default".into(),
@@ -15055,12 +14738,8 @@ mod tests {
                 messages,
                 activation_run_id: Some("replacement-run".into()),
                 execution_epoch: 2,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
                 initial_session_messages: vec![delivery.clone()],
-                secrets: Default::default(),
+                ..RunSpec::new("original task")
             };
             let policy_revision = policy.policy_revision();
             let mut expected = Some(expected_default_permission_posture(policy_revision));
@@ -15111,7 +14790,7 @@ mod tests {
                 .finish(ActorActivationFinish::Succeeded)
                 .await
                 .unwrap();
-            let cold = second.load_session(&child.id).await.unwrap().unwrap();
+            let cold = second.expect_session(&child.id).await;
             assert_eq!(cold.created_at, canonical.created_at);
             assert_eq!(
                 serde_json::to_value(&cold.messages[..canonical.messages.len()]).unwrap(),
@@ -15200,9 +14879,7 @@ mod tests {
     async fn ordinary_glob_only_observes_own_initialization_signals() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(home.clone())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(home.clone()).await;
         let parent = Session::new("glob-standard-parent", "model");
         store.save_session(&parent).await.unwrap();
         let child = Session::new_child_of("glob-standard-child", &parent, "model", "one Glob");
@@ -15230,14 +14907,7 @@ mod tests {
 
     #[test]
     fn owned_glob_collector_requires_actual_ordered_tool_trace_and_typed_tail() {
-        let call = bamboo_domain::ToolCall {
-            id: "glob".into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "Glob".into(),
-                arguments: r#"{"pattern":"marker.txt"}"#.into(),
-            },
-        };
+        let call = bamboo_domain::ToolCall::function("glob", "Glob", r#"{"pattern":"marker.txt"}"#);
         let messages = [
             bamboo_agent_core::Message::assistant("", Some(vec![call])),
             bamboo_agent_core::Message::tool_result("glob", "marker.txt"),
@@ -15318,11 +14988,7 @@ mod tests {
     #[tokio::test]
     async fn owned_initial_release_requires_current_prefix_ack_and_same_receipt() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let parent = Session::new("release-host-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("release-host-child", &parent, "model", "assignment");
@@ -15394,7 +15060,6 @@ mod tests {
         .unwrap();
         events_rx.recv().await.unwrap();
         let run = RunSpec {
-            assignment: "assignment".into(),
             logical_session: Some(LogicalSessionIdentity {
                 session_id: child.id.clone(),
                 parent_session_id: child.parent_session_id.clone(),
@@ -15404,8 +15069,6 @@ mod tests {
                     spawn_depth: child.spawn_depth,
                 }),
             }),
-            project_id: None,
-            reasoning_effort: None,
             permission_policy: Some(bamboo_subagent::proto::PermissionPolicyContext {
                 revision,
                 requested_mode: "default".into(),
@@ -15421,12 +15084,8 @@ mod tests {
             messages: prefix,
             activation_run_id: Some("release-host-run".into()),
             execution_epoch: 9,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
             initial_session_messages: vec![delivery.clone()],
-            secrets: Default::default(),
+            ..RunSpec::new("assignment")
         };
         let request = bamboo_subagent::proto::InitialInputReleaseRequest::from_run(
             &run,
@@ -15755,7 +15414,7 @@ mod tests {
             1,
             "no dispatch from rejected release checks"
         );
-        let cold = store.load_session(&child.id).await.unwrap().unwrap();
+        let cold = store.expect_session(&child.id).await;
         for id in [&envelope.id, &second.id] {
             assert_eq!(
                 cold.messages.iter().filter(|m| m.id == id.as_str()).count(),
@@ -15798,13 +15457,10 @@ mod tests {
             )
             .await
             .is_err());
-        let cold = bamboo_storage::SessionStoreV2::new(temp.path().into())
+        let cold = bamboo_storage::SessionStoreV2::for_test(temp.path())
             .await
-            .unwrap()
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&child.id)
+            .await;
         assert_eq!(
             cold.messages
                 .iter()
@@ -15818,11 +15474,7 @@ mod tests {
     async fn owned_actor_input_checkpoint_precedes_dispatch_and_exact_ack() {
         for reject_checkpoint in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let parent = Session::new("owned-input-parent", "model");
             store.save_session(&parent).await.unwrap();
             let mut child =
@@ -15903,10 +15555,6 @@ mod tests {
             };
             let policy_revision = policy.policy_revision();
             let run = RunSpec {
-                assignment: "one plain task".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
                 permission_policy: Some(PermissionPolicyContext {
                     revision: policy_revision,
                     requested_mode: "default".into(),
@@ -15919,15 +15567,9 @@ mod tests {
                     inherit_session_grants: false,
                     policy: serde_json::to_value(policy.to_serializable()).unwrap(),
                 }),
-                messages: vec![],
                 activation_run_id: Some(run_id.into()),
                 execution_epoch: 1,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: vec![],
-                secrets: Default::default(),
+                ..RunSpec::new("one plain task")
             };
             let epochs = AtomicU64::new(1);
             let (tx, mut rx) = mpsc::channel(1);
@@ -15978,7 +15620,7 @@ mod tests {
                     _ = async {
                         tokio::time::timeout(Duration::from_secs(5), async {
                             loop {
-                                let actual = store.load_session("owned-input-child").await.unwrap().unwrap();
+                                let actual = store.expect_session("owned-input-child").await;
                                 if actual.messages.iter().any(|m| m.content == "FIRST_PLAIN_REPLY") { break; }
                                 tokio::task::yield_now().await;
                             }
@@ -15998,7 +15640,7 @@ mod tests {
                     link.sent.is_empty(),
                     "zero worker/provider correction dispatch"
                 );
-                let durable = store.load_session(&child.id).await.unwrap().unwrap();
+                let durable = store.expect_session(&child.id).await;
                 assert!(durable
                     .messages
                     .iter()
@@ -16042,7 +15684,7 @@ mod tests {
                 .any(|m| m["id"] == envelope.id.as_str()));
             let delivery = &next.initial_session_messages[0];
             assert_eq!(delivery.envelope, envelope);
-            let durable = store.load_session(&child.id).await.unwrap().unwrap();
+            let durable = store.expect_session(&child.id).await;
             assert!(durable
                 .session_inbox_admission()
                 .unwrap()
@@ -16111,10 +15753,8 @@ mod tests {
                     .audit_revision
                     > first_audit
             );
-            let reopened = bamboo_storage::SessionStoreV2::new(temp.path().into())
-                .await
-                .unwrap();
-            let cold = reopened.load_session(&child.id).await.unwrap().unwrap();
+            let reopened = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
+            let cold = reopened.expect_session(&child.id).await;
             assert_eq!(
                 cold.messages
                     .iter()
@@ -16375,23 +16015,21 @@ mod tests {
         use bamboo_domain::Storage;
 
         let temp = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         let parent = Session::new("event-parent", "model");
         let child = Session::new_child_of("event-child", &parent, "model", "task");
         store.save_session(&parent).await.unwrap();
         store.save_session(&child).await.unwrap();
         store.ensure_actor(&child.id).await.unwrap();
         let now = chrono::Utc::now();
-        let claim = |run_id: &str| ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: run_id.into(),
-            lease_owner: "event-owner".into(),
-            lease_expires_at: now + chrono::Duration::minutes(2),
-            inbox_generation: 0,
-            placement_ref: None,
-            now,
+        let claim = |run_id: &str| {
+            ActorActivationClaim::local_for(
+                child.id.clone(),
+                run_id.into(),
+                "event-owner".into(),
+                now,
+                chrono::Duration::minutes(2),
+            )
         };
         let first = store.claim_activation(&claim("run-one")).await.unwrap();
         store.start_activation(&first.fence(), now).await.unwrap();
@@ -16466,43 +16104,18 @@ mod tests {
         let (_delivery_tx, mut delivery_rx) = mpsc::unbounded_channel();
         let mut session = Session::new(session_id, "model");
         let result = drive(ActorDriveContext {
-            expected_creation: None,
-            client: &mut link,
-            parent_session_id: "permission-parent",
-            child_session_id: session_id,
-            child_attempt: 0,
-            approval_registry: None,
-            approval_decider: None,
-            approval_reviewer: None,
-            escalation_bridge: None,
-            event_tx: &event_tx,
-            cancel_token: &cancel,
-            live_rx: &mut live_rx,
-            delivery_rx: &mut delivery_rx,
-            logical_session: &mut session,
             expected_permission_posture: Some(expected),
-            session_inbox_runtime: None,
-            actor_directory_store: None,
-            canonical_subagent_tool: None,
-            ticket_service: None,
-            activation_run_id: None,
-            execution_epoch: 0,
-            expected_source_actor_id: session_id,
-            initial_inflight_claims: VecDeque::new(),
-            plain_actor: false,
-            remote_environment_lease: false,
-            session_peer_discovery: false,
-            peer_send_permission: None,
-            readonly_output: None,
-            local_history_tools: None,
-            local_history_read_only: false,
-            strict_history_output: None,
-            plain_input: None,
-            canonical_activation: None,
-            canonical_placement_ref: None,
-            actor_event_observer: None,
-            plain_run: None,
             first_frame_timeout: Some(Duration::from_secs(1)),
+            ..ActorDriveContext::for_test(
+                &mut link,
+                "permission-parent",
+                session_id,
+                &event_tx,
+                &cancel,
+                &mut live_rx,
+                &mut delivery_rx,
+                &mut session,
+            )
         })
         .await;
         let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
@@ -16582,43 +16195,19 @@ mod tests {
             let (_delivery_tx, mut delivery_rx) = mpsc::unbounded_channel();
             let mut session = Session::new("remote-terminal-proof", "model");
             let result = drive(ActorDriveContext {
-                client: &mut link,
-                parent_session_id: "proof-parent",
-                child_session_id: "remote-terminal-proof",
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &event_tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut session,
                 expected_permission_posture: Some(expected_default_permission_posture(7)),
-                expected_creation: None,
-                session_inbox_runtime: None,
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
-                activation_run_id: None,
-                execution_epoch: 0,
-                expected_source_actor_id: "remote-terminal-proof",
-                initial_inflight_claims: VecDeque::new(),
-                plain_actor: false,
                 remote_environment_lease: true,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
-                local_history_tools: None,
-                local_history_read_only: false,
-                strict_history_output: None,
-                plain_input: None,
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: Some(Duration::from_secs(1)),
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "proof-parent",
+                    "remote-terminal-proof",
+                    &event_tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut session,
+                )
             })
             .await;
             assert!(result.is_err());
@@ -16670,9 +16259,7 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         let fence = ActorActivationFence {
             schema_version: 2,
             actor_id: "cancelled-remote-child".into(),
@@ -16695,43 +16282,24 @@ mod tests {
             let (_delivery_tx, mut delivery_rx) = mpsc::unbounded_channel();
             let mut session = Session::new("cancelled-remote-child", "model");
             let result = drive(ActorDriveContext {
-                expected_creation: None,
-                client: &mut link,
-                parent_session_id: "cancelled-remote-parent",
-                child_session_id: "cancelled-remote-child",
                 child_attempt: 1,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &event_tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut session,
                 expected_permission_posture: Some(expected_default_permission_posture(7)),
-                session_inbox_runtime: None,
                 actor_directory_store: Some(&store),
-                canonical_subagent_tool: None,
-                ticket_service: None,
                 activation_run_id: Some("cancelled-remote-run"),
-                execution_epoch: 0,
                 expected_source_actor_id: "cancelled-remote-worker",
-                initial_inflight_claims: VecDeque::new(),
-                plain_actor: false,
                 remote_environment_lease: true,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
-                local_history_tools: None,
-                local_history_read_only: false,
-                strict_history_output: None,
-                plain_input: None,
                 canonical_activation: Some(&fence),
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: None,
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "cancelled-remote-parent",
+                    "cancelled-remote-child",
+                    &event_tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut session,
+                )
             })
             .await;
             assert!(matches!(result, Err(AgentError::Cancelled)));
@@ -17787,11 +17355,7 @@ mod tests {
     #[tokio::test]
     async fn actor_initial_batch_acks_in_order_and_rejects_stale_confirmation() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
         let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
@@ -17834,7 +17398,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["actor-first", "actor-second"]
         );
-        let seeded = store.load_session(session_id).await.unwrap().unwrap();
+        let seeded = store.expect_session(session_id).await;
         assert_eq!(
             seeded
                 .messages
@@ -17902,43 +17466,20 @@ mod tests {
         let (_live_tx, mut live_rx) = mpsc::unbounded_channel();
         let (_delivery_tx, mut delivery_rx) = mpsc::unbounded_channel();
         let result = drive(ActorDriveContext {
-            expected_creation: None,
-            client: &mut link,
-            parent_session_id: "parent",
-            child_session_id: session_id,
-            child_attempt: 0,
-            approval_registry: None,
-            approval_decider: None,
-            approval_reviewer: None,
-            escalation_bridge: None,
-            event_tx: &event_tx,
-            cancel_token: &cancel,
-            live_rx: &mut live_rx,
-            delivery_rx: &mut delivery_rx,
-            logical_session: &mut session,
-            expected_permission_posture: None,
             session_inbox_runtime: Some(&binding),
-            actor_directory_store: None,
-            canonical_subagent_tool: None,
-            ticket_service: None,
             activation_run_id: Some(run_id),
-            execution_epoch: 0,
-            expected_source_actor_id: session_id,
             initial_inflight_claims: claims,
-            plain_actor: false,
-            remote_environment_lease: false,
-            session_peer_discovery: false,
-            peer_send_permission: None,
-            readonly_output: None,
-            local_history_tools: None,
-            local_history_read_only: false,
-            strict_history_output: None,
-            plain_input: None,
-            canonical_activation: None,
-            canonical_placement_ref: None,
-            actor_event_observer: None,
-            plain_run: None,
             first_frame_timeout: Some(Duration::from_secs(1)),
+            ..ActorDriveContext::for_test(
+                &mut link,
+                "parent",
+                session_id,
+                &event_tx,
+                &cancel,
+                &mut live_rx,
+                &mut delivery_rx,
+                &mut session,
+            )
         })
         .await
         .unwrap();
@@ -17954,7 +17495,7 @@ mod tests {
         );
         let backlog = inbox.inspect(session_id).await.unwrap();
         assert_eq!(backlog.pending + backlog.claimed, 0);
-        let confirmed = store.load_session(session_id).await.unwrap().unwrap();
+        let confirmed = store.expect_session(session_id).await;
         let cursor = confirmed
             .session_inbox_admission()
             .expect("exact worker confirmation must checkpoint the admission cursor");
@@ -18927,43 +18468,18 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             drive(ActorDriveContext {
-                expected_creation: None,
-                client: &mut link,
-                parent_session_id: "parent-reviewer",
-                child_session_id: "child-reviewer",
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
                 approval_reviewer: Some(&reviewer),
-                escalation_bridge: None,
-                event_tx: &event_tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut logical_session,
-                expected_permission_posture: None,
-                session_inbox_runtime: None,
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
-                activation_run_id: None,
-                execution_epoch: 0,
-                expected_source_actor_id: "child-reviewer",
-                initial_inflight_claims: VecDeque::new(),
-                plain_actor: false,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
-                local_history_tools: None,
-                local_history_read_only: false,
-                strict_history_output: None,
-                plain_input: None,
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: None,
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "parent-reviewer",
+                    "child-reviewer",
+                    &event_tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut logical_session,
+                )
             }),
         )
         .await
@@ -19008,43 +18524,17 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(1),
             drive(ActorDriveContext {
-                expected_creation: None,
-                client: &mut link,
-                parent_session_id: "parent-no-reviewer",
-                child_session_id: "child-no-reviewer",
-                child_attempt: 0,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &event_tx,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut logical_session,
-                expected_permission_posture: None,
-                session_inbox_runtime: None,
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
-                activation_run_id: None,
-                execution_epoch: 0,
-                expected_source_actor_id: "child-no-reviewer",
-                initial_inflight_claims: VecDeque::new(),
-                plain_actor: false,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
-                local_history_tools: None,
-                local_history_read_only: false,
-                strict_history_output: None,
-                plain_input: None,
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
-                plain_run: None,
                 first_frame_timeout: None,
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "parent-no-reviewer",
+                    "child-no-reviewer",
+                    &event_tx,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut logical_session,
+                )
             }),
         )
         .await
@@ -19087,43 +18577,17 @@ mod tests {
         let mut logical_session = Session::new("child-x", "model");
         let mut link = SilentLink;
         let r = drive(ActorDriveContext {
-            expected_creation: None,
-            client: &mut link,
-            parent_session_id: "parent-x",
-            child_session_id: "child-x",
-            child_attempt: 0,
-            approval_registry: None,
-            approval_decider: None,
-            approval_reviewer: None,
-            escalation_bridge: None,
-            event_tx: &event_tx,
-            cancel_token: &cancel,
-            live_rx: &mut live_rx,
-            delivery_rx: &mut delivery_rx,
-            logical_session: &mut logical_session,
-            expected_permission_posture: None,
-            session_inbox_runtime: None,
-            actor_directory_store: None,
-            canonical_subagent_tool: None,
-            ticket_service: None,
-            activation_run_id: None,
-            execution_epoch: 0,
-            expected_source_actor_id: "child-x",
-            initial_inflight_claims: VecDeque::new(),
-            plain_actor: false,
-            remote_environment_lease: false,
-            session_peer_discovery: false,
-            peer_send_permission: None,
-            readonly_output: None,
-            local_history_tools: None,
-            local_history_read_only: false,
-            strict_history_output: None,
-            plain_input: None,
-            canonical_activation: None,
-            canonical_placement_ref: None,
-            actor_event_observer: None,
-            plain_run: None,
             first_frame_timeout: Some(Duration::from_millis(100)),
+            ..ActorDriveContext::for_test(
+                &mut link,
+                "parent-x",
+                "child-x",
+                &event_tx,
+                &cancel,
+                &mut live_rx,
+                &mut delivery_rx,
+                &mut logical_session,
+            )
         })
         .await;
         assert!(
@@ -19143,43 +18607,17 @@ mod tests {
         // Even a tiny timeout must NOT trip: the terminal frame arrives first and
         // disarms the watchdog.
         let r = drive(ActorDriveContext {
-            expected_creation: None,
-            client: &mut link,
-            parent_session_id: "parent-y",
-            child_session_id: "child-y",
-            child_attempt: 0,
-            approval_registry: None,
-            approval_decider: None,
-            approval_reviewer: None,
-            escalation_bridge: None,
-            event_tx: &event_tx,
-            cancel_token: &cancel,
-            live_rx: &mut live_rx,
-            delivery_rx: &mut delivery_rx,
-            logical_session: &mut logical_session,
-            expected_permission_posture: None,
-            session_inbox_runtime: None,
-            actor_directory_store: None,
-            canonical_subagent_tool: None,
-            ticket_service: None,
-            activation_run_id: None,
-            execution_epoch: 0,
-            expected_source_actor_id: "child-y",
-            initial_inflight_claims: VecDeque::new(),
-            plain_actor: false,
-            remote_environment_lease: false,
-            session_peer_discovery: false,
-            peer_send_permission: None,
-            readonly_output: None,
-            local_history_tools: None,
-            local_history_read_only: false,
-            strict_history_output: None,
-            plain_input: None,
-            canonical_activation: None,
-            canonical_placement_ref: None,
-            actor_event_observer: None,
-            plain_run: None,
             first_frame_timeout: Some(Duration::from_millis(50)),
+            ..ActorDriveContext::for_test(
+                &mut link,
+                "parent-y",
+                "child-y",
+                &event_tx,
+                &cancel,
+                &mut live_rx,
+                &mut delivery_rx,
+                &mut logical_session,
+            )
         })
         .await;
         assert_eq!(r.ok().flatten().as_deref(), Some("done"));
@@ -19251,11 +18689,7 @@ mod tests {
             "remote-role".into(),
             ResolvedRemotePlacement {
                 endpoint: "wss://worker.example:8443".into(),
-                token: None,
-                ca_cert_file: None,
-                host_label: None,
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let runner = bogus_runner(remote).with_live_provider_config(live.clone());
@@ -19421,10 +18855,7 @@ mod tests {
             ResolvedRemotePlacement {
                 endpoint: "wss://gpu-host:8443".into(),
                 token: Some("T-secret".into()),
-                ca_cert_file: None,
-                host_label: None,
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let runner = bogus_runner(placements);
@@ -19447,10 +18878,7 @@ mod tests {
             ResolvedRemotePlacement {
                 endpoint: "wss://gpu-host:8443".into(),
                 token: Some("T".into()),
-                ca_cert_file: None,
-                host_label: None,
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let runner = bogus_runner(placements);
@@ -20097,10 +19525,8 @@ mod tests {
             ResolvedRemotePlacement {
                 endpoint: "ws://127.0.0.1:1".into(),
                 token: Some("remote-test-token".into()),
-                ca_cert_file: None,
                 host_label: Some("mini-e2e".into()),
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let runner = bogus_runner(placements);
@@ -20224,10 +19650,7 @@ mod tests {
             ResolvedRemotePlacement {
                 endpoint: "wss://fixed-host:8443".into(),
                 token: Some("T-remote".into()),
-                ca_cert_file: None,
-                host_label: None,
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let mut sched = HashMap::new();
@@ -20268,11 +19691,8 @@ mod tests {
             "explorer".to_string(),
             ResolvedRemotePlacement {
                 endpoint: "ws://169.254.230.101:8899".into(),
-                token: None,
-                ca_cert_file: None,
                 host_label: Some("mini".into()),
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let runner = bogus_runner(remote);
@@ -20289,11 +19709,7 @@ mod tests {
             "explorer".to_string(),
             ResolvedRemotePlacement {
                 endpoint: "ws://169.254.230.101:8899".into(),
-                token: None,
-                ca_cert_file: None,
-                host_label: None,
-                broker_peer: None,
-                requirements: None,
+                ..Default::default()
             },
         );
         let r2 = bogus_runner(remote_nolabel);

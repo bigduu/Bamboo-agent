@@ -1063,10 +1063,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                         owner.clone(),
                         store.clone(),
                         Arc::new(move |saved| {
-                            cache.insert(
-                                saved.id.clone(),
-                                Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                            );
+                            cache.publish(saved.clone());
                         }),
                     )
                     .map_err(|e| e.to_string())?,

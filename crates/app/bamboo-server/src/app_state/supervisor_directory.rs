@@ -57,18 +57,12 @@ struct CallerAuthority {
 impl SupervisorSessionDirectory {
     async fn caller_authority(&self, ctx: &ToolCtx) -> Result<CallerAuthority, ToolError> {
         let id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution(
-                "session_directory_authority_required: original authorized caller identity is required"
-                    .into(),
-            )
+            ToolError::execution("session_directory_authority_required: original authorized caller identity is required")
         })?;
         let observation = ctx
             .executing_supervisor_for(id)
             .ok_or_else(|| {
-                ToolError::Execution(
-                    "session_directory_authority_required: original authorized caller identity is required"
-                        .into(),
-                )
+                ToolError::execution("session_directory_authority_required: original authorized caller identity is required")
             })?;
         let reference = observation.supervisor_reference();
         let session = self
@@ -77,19 +71,13 @@ impl SupervisorSessionDirectory {
             .await
             .map_err(|e| ToolError::Execution(format!("session_directory_authority_unavailable: {e}")))?
             .ok_or_else(|| {
-                ToolError::Execution(
-                    "session_directory_authority_required: original authorized caller identity is required"
-                        .into(),
-                )
+                ToolError::execution("session_directory_authority_required: original authorized caller identity is required")
             })?;
         if bamboo_agent_core::tools::ExecutingSupervisorObservation::capture_from_executing_session(
             &session,
         ) != Some(observation)
         {
-            return Err(ToolError::Execution(
-                "session_directory_authority_required: original authorized caller identity is required"
-                    .into(),
-            ));
+            return Err(ToolError::execution("session_directory_authority_required: original authorized caller identity is required"));
         }
         let state = session.supervisor_management.clone();
         if let Some(state) = &state {
@@ -114,9 +102,8 @@ impl SupervisorSessionDirectory {
         let state = caller.state.as_ref();
         if let Some(state) = state {
             if state.links.len() > MAX_SUPERVISOR_LINKS {
-                return Err(ToolError::Execution(
-                    "session_directory_authority_unavailable: management link capacity exceeded"
-                        .into(),
+                return Err(ToolError::execution(
+                    "session_directory_authority_unavailable: management link capacity exceeded",
                 ));
             }
         }
@@ -209,8 +196,7 @@ impl SupervisorDirectoryPort for SupervisorSessionDirectory {
         let query = request
             .query
             .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(str::to_lowercase);
         let limit = request.limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
         let after = request
@@ -218,9 +204,7 @@ impl SupervisorDirectoryPort for SupervisorSessionDirectory {
             .as_ref()
             .map(|value| {
                 let cursor: DirectoryCursor = serde_json::from_str(value).map_err(|_| {
-                    ToolError::InvalidArguments(
-                        "session_directory_invalid_request: malformed directory cursor".into(),
-                    )
+                    ToolError::invalid_arguments("session_directory_invalid_request: malformed directory cursor")
                 })?;
                 if cursor.version != 1
                     || cursor.incarnation != caller.reference.incarnation_id
@@ -228,15 +212,10 @@ impl SupervisorDirectoryPort for SupervisorSessionDirectory {
                     || cursor.query != query
                     || cursor.limit != limit
                 {
-                    return Err(ToolError::Execution(
-                        "session_directory_cursor_stale: caller scope or query changed; start a new page"
-                            .into(),
-                    ));
+                    return Err(ToolError::execution("session_directory_cursor_stale: caller scope or query changed; start a new page"));
                 }
                 bamboo_domain::validate_supervisor_target_id(&cursor.after).map_err(|_| {
-                    ToolError::InvalidArguments(
-                        "session_directory_invalid_request: malformed cursor target".into(),
-                    )
+                    ToolError::invalid_arguments("session_directory_invalid_request: malformed cursor target")
                 })?;
                 Ok(cursor.after)
             })
@@ -245,10 +224,7 @@ impl SupervisorDirectoryPort for SupervisorSessionDirectory {
         let mut entries = self.collect_entries(&caller, query.as_deref()).await?;
         if let Some(after) = after.as_ref() {
             if !entries.iter().any(|entry| &entry.session_id == after) {
-                return Err(ToolError::Execution(
-                    "session_directory_cursor_stale: cursor target is no longer in the current scope"
-                        .into(),
-                ));
+                return Err(ToolError::execution("session_directory_cursor_stale: cursor target is no longer in the current scope"));
             }
         }
         let mut page: Vec<_> = entries

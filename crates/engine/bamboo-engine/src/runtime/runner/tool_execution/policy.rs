@@ -788,22 +788,15 @@ impl Default for ToolPolicyGuard {
 
 #[cfg(test)]
 mod tests {
+    use super::super::per_call::ToolExecutionOutcome;
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
 
     fn tool_call(name: &str, arguments: &str) -> ToolCall {
         tool_call_with_id("call-1", name, arguments)
     }
 
     fn tool_call_with_id(id: &str, name: &str, arguments: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
     }
 
     fn fingerprint(name: &str, arguments: serde_json::Value, result: &str) -> Option<[u8; 32]> {
@@ -812,16 +805,10 @@ mod tests {
             super::super::per_call::PortableToolExecution::with_input_fixture(name, arguments);
         dispatched_tool_fingerprint(
             &call,
-            &super::super::per_call::ToolExecutionOutcome {
+            &ToolExecutionOutcome {
                 output_cap: Some(None),
                 portable_tool: Some(tool),
-                permission_replay_origin: None,
-                result: Ok(ToolResult::text(true, result)),
-                needs_human: None,
-                post_tool_hook_eligible: true,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
+                ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, result)))
             },
         )
     }
@@ -978,15 +965,7 @@ mod tests {
         let call = tool_call("Read", "{}");
 
         for _ in 0..MAX_TOOL_CALLS_PER_ROUND {
-            guard.observe_outcome(
-                &call,
-                &Ok(ToolResult {
-                    success: true,
-                    result: "ok".to_string(),
-                    display_preference: None,
-                    images: Vec::new(),
-                }),
-            );
+            guard.observe_outcome(&call, &Ok(ToolResult::text(true, "ok")));
         }
 
         let violation = guard
@@ -1022,15 +1001,7 @@ mod tests {
         let call = tool_call("Task", "{}");
 
         guard.observe_outcome(&call, &Err("boom".to_string()));
-        guard.observe_outcome(
-            &call,
-            &Ok(ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }),
-        );
+        guard.observe_outcome(&call, &Ok(ToolResult::text(true, "ok")));
 
         assert!(guard.check_before_execution(&call, 0).is_ok());
     }
@@ -1038,28 +1009,20 @@ mod tests {
     #[test]
     fn pending_shell_calls_consume_round_allowance_without_resetting_failure_streaks() {
         let call = tool_call("default::exec_command", "{}");
-        let outcome =
-            |status: &str, needs_human: bool| super::super::per_call::ToolExecutionOutcome {
-                output_cap: None,
-                portable_tool: None,
-                permission_replay_origin: None,
-                result: Ok(ToolResult::text(
-                    true,
-                    serde_json::json!({"status":status, "exit_code":7, "output":""}).to_string(),
-                )),
-                needs_human: needs_human.then(|| bamboo_agent_core::PendingQuestion {
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.function.name.clone(),
-                    question: "Approve?".into(),
-                    options: vec![],
-                    allow_custom: false,
-                    source: bamboo_agent_core::PendingQuestionSource::PauseTool,
-                }),
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
-            };
+        let outcome = |status: &str, needs_human: bool| ToolExecutionOutcome {
+            needs_human: needs_human.then(|| bamboo_agent_core::PendingQuestion {
+                tool_call_id: call.id.clone(),
+                tool_name: call.function.name.clone(),
+                question: "Approve?".into(),
+                options: vec![],
+                allow_custom: false,
+                source: bamboo_agent_core::PendingQuestionSource::PauseTool,
+            }),
+            ..ToolExecutionOutcome::without_post_hook(Ok(ToolResult::text(
+                true,
+                serde_json::json!({"status":status, "exit_code":7, "output":""}).to_string(),
+            )))
+        };
         let mut guard = ToolPolicyGuard::new(4, 3);
         for _ in 0..2 {
             guard.observe_execution_outcome(
@@ -1131,7 +1094,7 @@ mod tests {
             guard.begin_round(80, 3);
             guard.observe_execution_outcome(
                 &delegation,
-                &super::super::per_call::ToolExecutionOutcome::rejected_before_dispatch(
+                &ToolExecutionOutcome::rejected_before_dispatch(
                     "Invalid SubAgent arguments: role selects a new child, so it requires \
                      intent=chat and no target"
                         .into(),

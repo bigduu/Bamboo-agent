@@ -9,7 +9,7 @@ use super::decision::{
 };
 use super::GOLD_AUTO_ANSWER_TOOL_NAME;
 use bamboo_agent_core::{
-    FunctionCall, GoldConfidence, PendingQuestion, PendingQuestionSource, Session, ToolCall,
+    GoldConfidence, PendingQuestion, PendingQuestionSource, Session, ToolCall,
 };
 use serde_json::json;
 
@@ -25,14 +25,11 @@ fn pending_question(tool_name: &str) -> PendingQuestion {
 }
 
 fn auto_answer_call(arguments: serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: "call-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: GOLD_AUTO_ANSWER_TOOL_NAME.to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(
+        "call-1",
+        GOLD_AUTO_ANSWER_TOOL_NAME.to_string(),
+        arguments.to_string(),
+    )
 }
 
 #[test]

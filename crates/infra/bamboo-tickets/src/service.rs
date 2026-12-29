@@ -72,25 +72,21 @@ impl Authority {
                 Ok(())
             }
             Principal::User { .. } => Ok(()),
-            _ => Err(Error::ScopeDenied(
-                "Supervisor/User authority required".into(),
-            )),
+            _ => Err(Error::denied("Supervisor/User authority required")),
         }
     }
     fn runtime(&self) -> Result<()> {
         if matches!(self.principal, Principal::Runtime) {
             Ok(())
         } else {
-            Err(Error::ScopeDenied(
-                "trusted Runtime authority required".into(),
-            ))
+            Err(Error::denied("trusted Runtime authority required"))
         }
     }
     pub(crate) fn user(&self) -> Result<()> {
         if matches!(self.principal, Principal::User { .. }) {
             Ok(())
         } else {
-            Err(Error::ScopeDenied("explicit User decision required".into()))
+            Err(Error::denied("explicit User decision required"))
         }
     }
     pub(crate) fn worker(&self, assignment: &Assignment) -> Result<()> {
@@ -110,9 +106,7 @@ impl Authority {
             {
                 Ok(())
             }
-            _ => Err(Error::ScopeDenied(
-                "worker execution identity mismatch".into(),
-            )),
+            _ => Err(Error::denied("worker execution identity mismatch")),
         }
     }
 }
@@ -170,7 +164,7 @@ impl TicketService {
             snapshot.authority_epoch = snapshot
                 .authority_epoch
                 .checked_add(1)
-                .ok_or_else(|| Error::AuthorityUnavailable("epoch overflow".into()))?;
+                .ok_or_else(|| Error::unavailable("epoch overflow"))?;
             snapshot.seq += 1;
             // Old running permissions never survive a writer restart. Admission
             // reconciliation must revalidate them; unknown effects stay isolated.
@@ -257,7 +251,7 @@ impl TicketService {
             .expect("store mutex")
             .published
             .clone()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified published snapshot".into()))
+            .ok_or_else(|| Error::unavailable("no verified published snapshot"))
     }
 
     /// Verify the Host scope without cloning every Ticket and its history.
@@ -268,7 +262,7 @@ impl TicketService {
             .published
             .as_ref()
             .map(|(_, snapshot)| snapshot.binding.clone())
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified published snapshot".into()))
+            .ok_or_else(|| Error::unavailable("no verified published snapshot"))
     }
 
     pub fn fixed_snapshot(&self, commit: &str) -> Result<Snapshot> {
@@ -289,11 +283,7 @@ impl TicketService {
     /// a Worker's declared URI/hash. Publication occurs with the Submission.
     pub fn store_artifact(&self, authority: &Authority, bytes: &[u8]) -> Result<Artifact> {
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         validate_authority(authority, snapshot)?;
         authority.runtime()?;
         store.store_artifact(bytes)
@@ -308,11 +298,7 @@ impl TicketService {
         budget: usize,
     ) -> Result<Vec<u8>> {
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         validate_authority(authority, snapshot)?;
         let permitted = (!matches!(authority.principal, Principal::Worker { .. })
             && (snapshot
@@ -355,9 +341,7 @@ impl TicketService {
                     }
             });
         if !permitted {
-            return Err(Error::ScopeDenied(
-                "Artifact is not a readable scope reference".into(),
-            ));
+            return Err(Error::denied("Artifact is not a readable scope reference"));
         }
         store.read_artifact(artifact, budget)
     }
@@ -389,7 +373,7 @@ impl TicketService {
         command: &Command,
     ) -> Result<OwnerControlReceipt> {
         if !matches!(authority.principal, Principal::User { .. }) {
-            return Err(Error::ScopeDenied("User authority required".into()));
+            return Err(Error::denied("User authority required"));
         }
         if !matches!(
             command.operations.as_slice(),
@@ -400,20 +384,17 @@ impl TicketService {
                 | Operation::Accept { .. }
                 | Operation::Reject { .. }]
         ) {
-            return Err(invalid("expected one owner Work control"));
+            return Err(Error::invalid("expected one owner Work control"));
         }
         let store = self.inner.lock().expect("store mutex");
         // After an uncertain HEAD publication the last in-memory snapshot
         // cannot establish absence. Wait for store recovery before answering.
         if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "control receipt requires a healthy store".into(),
+            return Err(Error::unavailable(
+                "control receipt requires a healthy store",
             ));
         }
-        let (_, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (_, snapshot) = store.require_published("no verified snapshot")?;
         let (_, receipt) = command_receipt(snapshot, authority, command)?;
         if command.expected_epoch != snapshot.authority_epoch || command.expected_seq > snapshot.seq
         {
@@ -438,26 +419,15 @@ impl TicketService {
         managed_start: Option<ManagedStart<'_>>,
     ) -> Result<OperationReceipt> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         let (hash, receipt) = command_receipt(snapshot, authority, command)?;
         if let Some(receipt) = receipt {
             return Ok(receipt.clone());
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
-        }
-        if command.expected_seq != snapshot.seq
-            || command.expected_epoch != snapshot.authority_epoch
-        {
-            return Err(Error::RevisionConflict);
-        }
+        store.check_write_revision(snapshot, command.expected_seq, command.expected_epoch)?;
         if command.operations.is_empty() || command.operations.len() > 64 {
-            return Err(Error::InvalidTransition(
-                "operation batch must contain 1..=64 operations".into(),
+            return Err(Error::invalid(
+                "operation batch must contain 1..=64 operations",
             ));
         }
         let (mut next, ids) =
@@ -490,28 +460,19 @@ impl TicketService {
         managed: Option<(&ManagedRootSelection<'_>, &ManagedInputValidation<'_>)>,
     ) -> Result<()> {
         let [Operation::Start { workspace, .. }] = command.operations.as_slice() else {
-            return Err(invalid("preview requires one Start"));
+            return Err(Error::invalid("preview requires one Start"));
         };
         if workspace.is_some() != managed.is_some() {
-            return Err(invalid("preview needs the matching Supervisor route"));
+            return Err(Error::invalid(
+                "preview needs the matching Supervisor route",
+            ));
         }
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         if command_receipt(snapshot, authority, command)?.1.is_some() {
             return Err(Error::IdempotencyConflict);
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
-        }
-        if command.expected_seq != snapshot.seq
-            || command.expected_epoch != snapshot.authority_epoch
-        {
-            return Err(Error::RevisionConflict);
-        }
+        store.check_write_revision(snapshot, command.expected_seq, command.expected_epoch)?;
         let managed = managed.map(|(select_root, validate_input)| ManagedStart {
             select_root,
             validate_input,
@@ -584,11 +545,11 @@ impl TicketService {
         validate_authority(authority, &snapshot)?;
         if let Some(receipt) = snapshot.receipts.get(operation_id) {
             if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("receipt subject".into()));
+                return Err(Error::denied("receipt subject"));
             }
             if receipt.canonical_request.is_empty() {
-                return Err(Error::AuthorityUnavailable(
-                    "legacy receipt lacks canonical request; retry needs original command".into(),
+                return Err(Error::unavailable(
+                    "legacy receipt lacks canonical request; retry needs original command",
                 ));
             }
             let original: Command = serde_json::from_str(&receipt.canonical_request)
@@ -627,12 +588,12 @@ impl TicketService {
             return Ok(None);
         };
         if receipt.principal != authority.identity() {
-            return Err(Error::ScopeDenied("receipt subject".into()));
+            return Err(Error::denied("receipt subject"));
         }
         validate_command_source(authority, source)?;
         if receipt.canonical_request.is_empty() {
-            return Err(Error::AuthorityUnavailable(
-                "legacy receipt lacks canonical request; retry needs original command".into(),
+            return Err(Error::unavailable(
+                "legacy receipt lacks canonical request; retry needs original command",
             ));
         }
         let original: Command = serde_json::from_str(&receipt.canonical_request)
@@ -648,15 +609,13 @@ impl TicketService {
         let (_, snapshot) = self.published()?;
         validate_authority(authority, &snapshot)?;
         let Principal::Worker { assignment_id, .. } = &authority.principal else {
-            return Err(Error::ScopeDenied("Worker permit required".into()));
+            return Err(Error::denied("Worker permit required"));
         };
         let assignment = assignment(&snapshot, assignment_id)?;
         authority.worker(assignment)?;
         active_permit(&snapshot, assignment)?;
         if !assignment.allowed_tools.contains(tool) {
-            return Err(Error::ScopeDenied(
-                "tool is outside contract capability".into(),
-            ));
+            return Err(Error::denied("tool is outside contract capability"));
         }
         Ok(())
     }
@@ -670,10 +629,10 @@ fn command_receipt<'a>(
 ) -> Result<(String, Option<&'a OperationReceipt>)> {
     validate_authority(authority, snapshot)?;
     if command.binding != snapshot.binding {
-        return Err(Error::ScopeDenied("command scope".into()));
+        return Err(Error::denied("command scope"));
     }
     if command.operation_id.is_empty() || command.operation_id.len() > 256 {
-        return Err(Error::InvalidTransition("invalid operation id".into()));
+        return Err(Error::invalid("invalid operation id"));
     }
     if let Some(source) = &command.source {
         validate_command_source(authority, source)?;
@@ -689,7 +648,7 @@ fn command_receipt<'a>(
     let existing = snapshot.receipts.get(&command.operation_id);
     if let Some(receipt) = existing {
         if receipt.principal != authority.identity() {
-            return Err(Error::ScopeDenied("receipt subject".into()));
+            return Err(Error::denied("receipt subject"));
         }
         if receipt.request_hash != hash {
             return Err(Error::IdempotencyConflict);
@@ -700,24 +659,24 @@ fn command_receipt<'a>(
 
 fn validate_command_source(authority: &Authority, source: &CommandSource) -> Result<()> {
     if !matches!(authority.principal, Principal::Worker { .. }) {
-        return Err(Error::ScopeDenied(
-            "Worker adapter input requires Worker identity".into(),
+        return Err(Error::denied(
+            "Worker adapter input requires Worker identity",
         ));
     }
     match source {
         CommandSource::WorkerTask { arguments } if arguments.is_object() => {}
-        _ => return Err(invalid("adapter arguments must be an object")),
+        _ => return Err(Error::invalid("adapter arguments must be an object")),
     }
     if canonical_bytes(source)?.len() > 65536 {
-        return Err(invalid("adapter input exceeds 64 KiB"));
+        return Err(Error::invalid("adapter input exceeds 64 KiB"));
     }
     Ok(())
 }
 
 fn source_matches(command: &Command, source: &CommandSource) -> Result<bool> {
     let stored = command.source.as_ref().ok_or_else(|| {
-        Error::AuthorityUnavailable(
-            "legacy adapter receipt lacks original input; retry needs original command".into(),
+        Error::unavailable(
+            "legacy adapter receipt lacks original input; retry needs original command",
         )
     })?;
     Ok(canonical_bytes(stored)? == canonical_bytes(source)?)
@@ -725,17 +684,15 @@ fn source_matches(command: &Command, source: &CommandSource) -> Result<bool> {
 
 pub(crate) fn validate_authority(authority: &Authority, snapshot: &Snapshot) -> Result<()> {
     if authority.binding != snapshot.binding {
-        return Err(Error::ScopeDenied("scope binding changed".into()));
+        return Err(Error::denied("scope binding changed"));
     }
     match &authority.principal {
         Principal::Supervisor { session_id }
             if session_id != &snapshot.binding.supervisor_session_id =>
         {
-            Err(Error::ScopeDenied("Supervisor identity".into()))
+            Err(Error::denied("Supervisor identity"))
         }
-        Principal::User { user_id } if user_id.is_empty() => {
-            Err(Error::ScopeDenied("User identity".into()))
-        }
+        Principal::User { user_id } if user_id.is_empty() => Err(Error::denied("User identity")),
         Principal::Worker { assignment_id, .. } => {
             authority.worker(assignment(snapshot, assignment_id)?)
         }
@@ -743,27 +700,24 @@ pub(crate) fn validate_authority(authority: &Authority, snapshot: &Snapshot) -> 
     }
 }
 
-fn invalid(reason: &str) -> Error {
-    Error::InvalidTransition(reason.into())
-}
 fn ticket<'a>(snapshot: &'a Snapshot, id: &str) -> Result<&'a Ticket> {
     snapshot
         .tickets
         .get(id)
-        .ok_or_else(|| invalid("ticket not found"))
+        .ok_or_else(|| Error::invalid("ticket not found"))
 }
 fn assignment<'a>(snapshot: &'a Snapshot, id: &str) -> Result<&'a Assignment> {
     snapshot
         .assignments
         .get(id)
-        .ok_or_else(|| invalid("assignment not found"))
+        .ok_or_else(|| Error::invalid("assignment not found"))
 }
 fn resolve(id: &str, ids: &BTreeMap<String, String>) -> String {
     ids.get(id).cloned().unwrap_or_else(|| id.into())
 }
 fn allocate(temp_id: &str, ids: &mut BTreeMap<String, String>) -> Result<String> {
     if temp_id.is_empty() || ids.contains_key(temp_id) {
-        return Err(invalid("duplicate/empty temporary id"));
+        return Err(Error::invalid("duplicate/empty temporary id"));
     }
     let id = uuid::Uuid::new_v4().to_string();
     ids.insert(temp_id.into(), id.clone());
@@ -776,7 +730,7 @@ pub(crate) fn touch(ticket: &mut Ticket, seq: u64) {
 pub(crate) fn active_permit(snapshot: &Snapshot, assignment: &Assignment) -> Result<()> {
     current_attempt(snapshot, assignment)?;
     if assignment.process_stopped {
-        return Err(Error::ScopeDenied("Worker process has stopped".into()));
+        return Err(Error::denied("Worker process has stopped"));
     }
     Ok(())
 }
@@ -793,9 +747,7 @@ fn current_attempt(snapshot: &Snapshot, assignment: &Assignment) -> Result<()> {
             AssignmentState::Admitted | AssignmentState::Running
         )
     {
-        return Err(Error::ScopeDenied(
-            "run permission is stale or inactive".into(),
-        ));
+        return Err(Error::denied("run permission is stale or inactive"));
     }
     Ok(())
 }
@@ -1217,9 +1169,7 @@ impl Snapshot {
         canonical_checkout: &Path,
     ) -> Result<()> {
         if prior_attempt.is_some_and(|attempt| !attempt.resources_settled()) {
-            return Err(Error::ResourceBlocked(
-                "Pause the Work and wait for Bamboo to confirm the attempt has stopped and its effects have settled".into(),
-            ));
+            return Err(Error::blocked("Pause the Work and wait for Bamboo to confirm the attempt has stopped and its effects have settled"));
         }
         let checkout_claim = format!("worktree:{}", canonical_checkout.display());
         let overlaps_checkout = |root: &str| {
@@ -1240,8 +1190,8 @@ impl Snapshot {
                         .any(|root| overlaps_checkout(root))
             })
         {
-            return Err(Error::ResourceBlocked(
-                "Work checkout has an active or unconfirmed owner".into(),
+            return Err(Error::blocked(
+                "Work checkout has an active or unconfirmed owner",
             ));
         }
         Ok(())
@@ -1277,7 +1227,7 @@ pub(crate) fn validate_new_assignment_contexts(
             .is_some()
         {
             let validate = validate_managed_input
-                .ok_or_else(|| invalid("managed Work input validation missing"))?;
+                .ok_or_else(|| Error::invalid("managed Work input validation missing"))?;
             validate(&packet)?;
         }
     }
@@ -1387,7 +1337,7 @@ fn validate_contract(contract: &Contract) -> Result<()> {
             .iter()
             .any(|item| item.trim().is_empty())
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "contract must include title, objective and acceptance",
         ));
     }
@@ -1403,16 +1353,12 @@ pub fn validate_native_tool_ceiling<'a>(tools: impl Iterator<Item = &'a str>) ->
     let mut task = false;
     for tool in tools {
         if !matches!(tool, "Task" | "Read" | "Write") {
-            return Err(Error::ScopeDenied(
-                "unsupported Ticket native ceiling".into(),
-            ));
+            return Err(Error::denied("unsupported Ticket native ceiling"));
         }
         task |= tool == "Task";
     }
     if !task {
-        return Err(Error::ScopeDenied(
-            "unsupported Ticket native ceiling".into(),
-        ));
+        return Err(Error::denied("unsupported Ticket native ceiling"));
     }
     Ok(())
 }
@@ -1421,7 +1367,7 @@ fn validate_request(snapshot: &Snapshot, id: &str, prompt_revision: u64) -> Resu
     let request = snapshot
         .requests
         .get(id)
-        .ok_or_else(|| invalid("request missing"))?;
+        .ok_or_else(|| Error::invalid("request missing"))?;
     let work = ticket(snapshot, &request.work_id)?;
     if request.status != RequestStatus::Open
         || request.prompt_revision != prompt_revision
@@ -1429,25 +1375,25 @@ fn validate_request(snapshot: &Snapshot, id: &str, prompt_revision: u64) -> Resu
         || request.contract_revision != work.contract_revision
         || work.state == WorkState::Cancelled
     {
-        return Err(invalid("request is superseded, answered or expired"));
+        return Err(Error::invalid("request is superseded, answered or expired"));
     }
     Ok(())
 }
 
 fn validate_plan(steps: &[LocalStep]) -> Result<()> {
     if steps.len() > 256 {
-        return Err(invalid("LocalPlan exceeds 256 Steps"));
+        return Err(Error::invalid("LocalPlan exceeds 256 Steps"));
     }
     let ids: BTreeSet<_> = steps.iter().map(|s| s.id.as_str()).collect();
     if ids.len() != steps.len() || ids.contains("") {
-        return Err(invalid("duplicate/empty Step id"));
+        return Err(Error::invalid("duplicate/empty Step id"));
     }
     for step in steps {
         if step
             .status
             .is_some_and(|status| (status == StepStatus::Completed) != step.completed)
         {
-            return Err(invalid("Step status/completed mismatch"));
+            return Err(Error::invalid("Step status/completed mismatch"));
         }
         let mut seen = BTreeSet::new();
         let mut next = Some(step.id.as_str());
@@ -1458,7 +1404,7 @@ fn validate_plan(steps: &[LocalStep]) -> Result<()> {
             let step = steps
                 .iter()
                 .find(|s| s.id == id)
-                .ok_or_else(|| invalid("Step parent outside LocalPlan"))?;
+                .ok_or_else(|| Error::invalid("Step parent outside LocalPlan"))?;
             next = step.parent.as_deref();
         }
     }
@@ -1471,7 +1417,7 @@ fn validate_workspace(workspace: &ExecutionWorkspace) -> Result<()> {
         || workspace.branch.is_empty()
         || workspace.claims.is_empty()
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "code Assignment needs explicit repo/base/branch/resource claims",
         ));
     }
@@ -1480,7 +1426,9 @@ fn validate_workspace(workspace: &ExecutionWorkspace) -> Result<()> {
         || Path::new(&workspace.worktree) != root
         || !root.is_dir()
     {
-        return Err(invalid("worktree must be a canonical absolute directory"));
+        return Err(Error::invalid(
+            "worktree must be a canonical absolute directory",
+        ));
     }
     for path in &workspace.write_roots {
         let path = Path::new(path);
@@ -1492,7 +1440,7 @@ fn validate_workspace(workspace: &ExecutionWorkspace) -> Result<()> {
             || path.canonicalize()? != path
             || !path.starts_with(&root)
         {
-            return Err(Error::ScopeDenied("write root escapes worktree".into()));
+            return Err(Error::denied("write root escapes worktree"));
         }
     }
     Ok(())
@@ -1507,7 +1455,7 @@ fn validate_artifact(artifact: &Artifact) -> Result<()> {
         || artifact.uri.contains('%')
         || artifact.uri.contains('\\')
     {
-        return Err(invalid("artifact URI/hash invalid"));
+        return Err(Error::invalid("artifact URI/hash invalid"));
     }
     Ok(())
 }
@@ -1537,13 +1485,15 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
     crate::submission_verification::validate(snapshot)?;
     for (id, work) in &snapshot.tickets {
         if id != &work.id {
-            return Err(invalid("Ticket manifest identity mismatch"));
+            return Err(Error::invalid("Ticket manifest identity mismatch"));
         }
         if work.scope_id != snapshot.binding.scope_id {
-            return Err(Error::ScopeDenied("cross-scope Ticket".into()));
+            return Err(Error::denied("cross-scope Ticket"));
         }
         if work.paused && (work.state != WorkState::Blocked || work.blocked.is_none()) {
-            return Err(invalid("paused Work requires an explicit blocked reason"));
+            return Err(Error::invalid(
+                "paused Work requires an explicit blocked reason",
+            ));
         }
         if let Some(parent) = &work.parent {
             let parent = ticket(snapshot, parent)?;
@@ -1553,7 +1503,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
                     | (TicketKind::Work, TicketKind::Step)
                     | (TicketKind::Step, TicketKind::Step)
             ) {
-                return Err(invalid("invalid containment kinds"));
+                return Err(Error::invalid("invalid containment kinds"));
             }
         }
         let mut seen = BTreeSet::new();
@@ -1565,7 +1515,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
             next = ticket(snapshot, id)?.parent.as_deref();
         }
         if !work.depends_on.is_empty() && work.kind != TicketKind::Work {
-            return Err(invalid("only Work can have execution dependencies"));
+            return Err(Error::invalid("only Work can have execution dependencies"));
         }
         let mut frontier: Vec<_> = work.depends_on.iter().map(String::as_str).collect();
         let mut visited = BTreeSet::new();
@@ -1576,14 +1526,14 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
             if visited.insert(id) {
                 let prerequisite = ticket(snapshot, id)?;
                 if prerequisite.kind != TicketKind::Work {
-                    return Err(invalid("dependency prerequisite must be Work"));
+                    return Err(Error::invalid("dependency prerequisite must be Work"));
                 }
                 frontier.extend(prerequisite.depends_on.iter().map(String::as_str));
             }
         }
         if let Some(id) = &work.active_assignment {
             if assignment(snapshot, id)?.work_id != work.id {
-                return Err(invalid("active assignment mismatch"));
+                return Err(Error::invalid("active assignment mismatch"));
             }
         }
     }
@@ -1593,7 +1543,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
             let r = snapshot
                 .requests
                 .get(id)
-                .ok_or_else(|| invalid("Assignment question reference missing"))?;
+                .ok_or_else(|| Error::invalid("Assignment question reference missing"))?;
             if r.kind != RequestKind::Question
                 || r.assignment_id.as_deref() != Some(a.id.as_str())
                 || r.work_id != a.work_id
@@ -1601,17 +1551,17 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
                 || r.contract_revision != a.contract_revision
                 || r.worker_packet_hash.as_ref().is_none_or(|h| h.len() != 64)
             {
-                return Err(invalid("Assignment question binding invalid"));
+                return Err(Error::invalid("Assignment question binding invalid"));
             }
         }
         let intent = snapshot
             .intents
             .get(&a.dispatch_key)
-            .ok_or_else(|| invalid("Assignment missing atomic DispatchIntent"))?;
+            .ok_or_else(|| Error::invalid("Assignment missing atomic DispatchIntent"))?;
         if intent.assignment_id != a.id
             || intent.spec_hash != content_hash(&canonical_bytes(&intent.immutable_spec)?)
         {
-            return Err(invalid("DispatchIntent mismatch"));
+            return Err(Error::invalid("DispatchIntent mismatch"));
         }
         match (
             &intent.immutable_spec.managed_root,
@@ -1624,7 +1574,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
                     && a.runtime
                         .as_ref()
                         .is_some_and(|r| target.matches_admission(r, admission)) => {}
-            _ => return Err(invalid("managed DispatchIntent admission mismatch")),
+            _ => return Err(Error::invalid("managed DispatchIntent admission mismatch")),
         }
     }
     Ok(())
@@ -1654,8 +1604,8 @@ pub(crate) fn apply_operations(
             for write_root in &workspace.write_roots {
                 let path = Path::new(write_root).canonicalize()?;
                 if root.starts_with(&path) || path.starts_with(root) {
-                    return Err(Error::ScopeDenied(
-                        "Ticket authority cannot be in a Worker write root".into(),
+                    return Err(Error::denied(
+                        "Ticket authority cannot be in a Worker write root",
                     ));
                 }
             }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test, App};
 use std::fs;
 use std::process::Command;
@@ -35,6 +36,11 @@ fn committed_repo(path: &Path) {
     }
 }
 
+fn worktree_routes(cfg: &mut actix_web::web::ServiceConfig) {
+    cfg.route("/projects/{id}/worktrees", web::get().to(list))
+        .route("/projects/{id}/worktrees", web::post().to(create));
+}
+
 #[actix_web::test]
 async fn container_project_discovers_and_creates_from_selected_repo_without_rebinding() {
     let temp = tempfile::tempdir().unwrap();
@@ -47,7 +53,7 @@ async fn container_project_discovers_and_creates_from_selected_repo_without_rebi
     committed_repo(&backend);
     fs::create_dir(&destination).unwrap();
     fs::write(frontend.join("draft.txt"), "keep this uncommitted work").unwrap();
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Container", None, container.to_str().unwrap(), vec![])
@@ -55,15 +61,8 @@ async fn container_project_discovers_and_creates_from_selected_repo_without_rebi
     let manifest = state.project_store.paths().manifest_path(&project.id);
     let before = fs::read(&manifest).unwrap();
     let uri = format!("/projects/{}/worktrees", project.id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/projects/{id}/worktrees", web::get().to(list))
-            .route("/projects/{id}/worktrees", web::post().to(create)),
-    )
-    .await;
-    let body: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let app = crate::test_http::app(state.clone(), worktree_routes).await;
+    let body: Value = app.get_json(&uri).await;
     let repositories = body["repositories"].as_array().unwrap();
     let paths: HashSet<_> = repositories
         .iter()
@@ -80,9 +79,7 @@ async fn container_project_discovers_and_creates_from_selected_repo_without_rebi
     assert!(repositories
         .iter()
         .all(|repo| repo["worktrees"][0]["openable"] == true));
-    let response = test::call_service(&app, test::TestRequest::post().uri(&uri)
-        .set_json(json!({"repository": backend, "root": destination, "name": "backend-task", "branch": "feature/backend-task"}))
-        .to_request()).await;
+    let response = app.post_json(&uri, json!({"repository": backend, "root": destination, "name": "backend-task", "branch": "feature/backend-task"})).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CREATED);
     let result: Value = test::read_body_json(response).await;
     let checkout = destination.join("backend-task");
@@ -93,8 +90,7 @@ async fn container_project_discovers_and_creates_from_selected_repo_without_rebi
         git::repository(&backend).unwrap()
     );
     assert_eq!(git::list(&frontend).unwrap().len(), 1);
-    let body: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let body: Value = app.get_json(&uri).await;
     let created = body["repositories"]
         .as_array()
         .unwrap()
@@ -111,19 +107,17 @@ async fn container_project_discovers_and_creates_from_selected_repo_without_rebi
 
     let owned_destination = container.join("a-worktrees");
     fs::create_dir(&owned_destination).unwrap();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&uri)
-            .set_json(json!({
+    let response = app
+        .post_json(
+            &uri,
+            json!({
                 "repository": backend,
                 "root": owned_destination,
                 "name": "owned-task",
                 "branch": "feature/owned-task"
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CREATED);
     let owned: Value = test::read_body_json(response).await;
     assert_eq!(
@@ -131,13 +125,7 @@ async fn container_project_discovers_and_creates_from_selected_repo_without_rebi
         owned_destination.join("owned-task").to_str().unwrap()
     );
     assert_eq!(owned["project_owned_at_revision"], project.revision);
-    let sources: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{uri}?sources_only=true"))
-            .to_request(),
-    )
-    .await;
+    let sources: Value = app.get_json(&format!("{uri}?sources_only=true")).await;
     assert_eq!(sources["project_id"], project.id.to_string());
     let repositories = sources["repositories"].as_array().unwrap();
     let paths: HashSet<_> = repositories
@@ -197,21 +185,14 @@ async fn broken_and_excluded_sources_do_not_hide_valid_repositories_or_gain_crea
     let linked = git::create(&good, &destination, "native", "native").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, container.join("alias")).unwrap();
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Container", None, container.to_str().unwrap(), vec![])
         .unwrap();
     let uri = format!("/projects/{}/worktrees", project.id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/projects/{id}/worktrees", web::get().to(list))
-            .route("/projects/{id}/worktrees", web::post().to(create)),
-    )
-    .await;
-    let body: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let app = crate::test_http::app(state.clone(), worktree_routes).await;
+    let body: Value = app.get_json(&uri).await;
     let repositories = body["repositories"].as_array().unwrap();
     assert_eq!(repositories.len(), 3);
     assert!(repositories
@@ -235,9 +216,7 @@ async fn broken_and_excluded_sources_do_not_hide_valid_repositories_or_gain_crea
     rejected.push(container.join("alias"));
     for (index, repository) in rejected.into_iter().enumerate() {
         let name = format!("denied-{index}");
-        let response = test::call_service(&app, test::TestRequest::post().uri(&uri)
-            .set_json(json!({"repository": repository, "root": destination, "name": name, "branch": name}))
-            .to_request()).await;
+        let response = app.post_json(&uri, json!({"repository": repository, "root": destination, "name": name, "branch": name})).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert!(!destination.join(&name).exists());
     }
@@ -246,9 +225,7 @@ async fn broken_and_excluded_sources_do_not_hide_valid_repositories_or_gain_crea
         let relocated = base.join("relocated");
         fs::rename(&good, &relocated).unwrap();
         std::os::unix::fs::symlink(&relocated, &good).unwrap();
-        let response = test::call_service(&app, test::TestRequest::post().uri(&uri)
-            .set_json(json!({"repository": good, "root": destination, "name": "stale", "branch": "stale"}))
-            .to_request()).await;
+        let response = app.post_json(&uri, json!({"repository": good, "root": destination, "name": "stale", "branch": "stale"})).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert!(!destination.join("stale").exists());
         assert!(!git::list(&relocated)
@@ -275,30 +252,26 @@ async fn explicitly_bound_repository_subdirectory_remains_the_only_selected_sour
     fs::create_dir(&binding).unwrap();
     let destination = base.join("worktrees");
     fs::create_dir(&destination).unwrap();
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Subdirectory", None, binding.to_str().unwrap(), vec![])
         .unwrap();
     let uri = format!("/projects/{}/worktrees", project.id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/projects/{id}/worktrees", web::get().to(list))
-            .route("/projects/{id}/worktrees", web::post().to(create)),
-    )
-    .await;
-    let body: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let app = crate::test_http::app(state.clone(), worktree_routes).await;
+    let body: Value = app.get_json(&uri).await;
     assert_eq!(body["repositories"].as_array().unwrap().len(), 1);
     assert_eq!(body["repositories"][0]["path"], binding.to_str().unwrap());
     for (source, name, expected) in [
         (&repo, "ancestor", actix_web::http::StatusCode::BAD_REQUEST),
         (&binding, "selected", actix_web::http::StatusCode::CREATED),
     ] {
-        let response = test::call_service(&app, test::TestRequest::post().uri(&uri)
-            .set_json(json!({"repository": source, "root": destination, "name": name, "branch": name}))
-            .to_request()).await;
+        let response = app
+            .post_json(
+                &uri,
+                json!({"repository": source, "root": destination, "name": name, "branch": name}),
+            )
+            .await;
         assert_eq!(response.status(), expected);
     }
     assert!(!destination.join("ancestor").exists());
@@ -318,21 +291,14 @@ async fn truncated_descendants_warn_without_duplicate_or_unselectable_repository
     fs::create_dir(repository.join("beyond-scan-depth")).unwrap();
     let destination = base.join("worktrees");
     fs::create_dir(&destination).unwrap();
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Container", None, container.to_str().unwrap(), vec![])
         .unwrap();
     let uri = format!("/projects/{}/worktrees", project.id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/projects/{id}/worktrees", web::get().to(list))
-            .route("/projects/{id}/worktrees", web::post().to(create)),
-    )
-    .await;
-    let body: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let app = crate::test_http::app(state.clone(), worktree_routes).await;
+    let body: Value = app.get_json(&uri).await;
     let repositories = body["repositories"].as_array().unwrap();
     assert_eq!(repositories.len(), 1);
     assert_eq!(repositories[0]["path"], repository.to_str().unwrap());
@@ -341,9 +307,7 @@ async fn truncated_descendants_warn_without_duplicate_or_unselectable_repository
         .as_str()
         .unwrap()
         .contains("truncated at depth"));
-    let response = test::call_service(&app, test::TestRequest::post().uri(&uri)
-        .set_json(json!({"repository": repository, "root": destination, "name": "selected", "branch": "selected"}))
-        .to_request()).await;
+    let response = app.post_json(&uri, json!({"repository": repository, "root": destination, "name": "selected", "branch": "selected"})).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CREATED);
     state.shutdown().await;
 }
@@ -375,7 +339,7 @@ async fn discovered_submodule_opens_its_owned_checkout_instead_of_git_metadata()
         String::from_utf8_lossy(&output.stderr)
     );
     let submodule = parent.join("modules/child");
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Container", None, container.to_str().unwrap(), vec![])
@@ -386,13 +350,9 @@ async fn discovered_submodule_opens_its_owned_checkout_instead_of_git_metadata()
             .route("/projects/{id}/worktrees", web::get().to(list)),
     )
     .await;
-    let body: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/projects/{}/worktrees", project.id))
-            .to_request(),
-    )
-    .await;
+    let body: Value = app
+        .get_json(&format!("/projects/{}/worktrees", project.id))
+        .await;
     let repository = body["repositories"]
         .as_array()
         .unwrap()

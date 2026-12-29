@@ -189,10 +189,10 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
 fn require_unique_json(bytes: &[u8]) -> Result<(), SessionInboxError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     <UniqueJson as serde::Deserialize>::deserialize(&mut deserializer)
-        .map_err(|_| SessionInboxError::InvalidClaim("ambiguous Inbox receipt".into()))?;
+        .map_err(|_| SessionInboxError::invalid_claim("ambiguous Inbox receipt"))?;
     deserializer
         .end()
-        .map_err(|_| SessionInboxError::InvalidClaim("invalid Inbox receipt".into()))
+        .map_err(|_| SessionInboxError::invalid_claim("invalid Inbox receipt"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -335,33 +335,24 @@ pub(crate) fn supervised_root_outcome_envelope(
         inputs: vec![input.clone()],
         ..outcome.clone()
     };
-    SessionMessageEnvelope {
-        id: SessionMessageId::stable(
+    SessionMessageEnvelope::runtime_instruction(
+        SessionMessageId::stable(
             "supervised-root-outcome:v1",
             &serde_json::json!({"supervisor":supervisor,"supervisor_created_at":supervisor_created_at,"outcome":&data}),
         ),
-        source: SessionMessageSource::Runtime {
-            subsystem: "supervised_root_outcome".into(),
-        },
-        target_session_id: supervisor.session_id.clone(),
-        kind: bamboo_domain::SessionMessageKind::RuntimeInstruction,
-        body: bamboo_domain::SessionMessageBody::RuntimeInstruction(
-            bamboo_domain::SessionRuntimeInstruction {
-                instruction: "supervised_root_outcome_v1".into(),
-                content: Some(bamboo_domain::SessionMessageContent::text(format!(
-                    "{}\nThis notice does not grant authority or answer a pending question.",
-                    bamboo_domain::observer_root_outcome_status(&one_input)
-                ))),
-                data: Some(data),
-                provider_message: None,
-            },
+        "supervised_root_outcome".into(),
+        supervisor.session_id.clone(),
+        bamboo_domain::SessionRuntimeInstruction::with_content(
+            "supervised_root_outcome_v1".into(),
+            bamboo_domain::SessionMessageContent::text(format!(
+                "{}\nThis notice does not grant authority or answer a pending question.",
+                bamboo_domain::observer_root_outcome_status(&one_input)
+            )),
+            Some(data),
         ),
-        created_at: now,
-        thread_id: None,
-        in_reply_to: None,
-        attempt: None,
-        correlation_id: Some(input.operation_id.to_string()),
-    }
+        now,
+        Some(input.operation_id.to_string()),
+    )
 }
 
 fn managed_root_blocker_envelope(
@@ -381,34 +372,20 @@ fn managed_root_blocker_envelope(
         },
         "input_receipt_id":input_receipt_id,
     });
-    SessionMessageEnvelope {
-        id: SessionMessageId::stable(
+    SessionMessageEnvelope::runtime_instruction(SessionMessageId::stable(
             "managed-root-blocker:v1",
             &serde_json::json!({
                 "supervisor":supervisor,
                 "supervisor_created_at":supervisor_created_at,
                 "event":data,
             }),
-        ),
-        source: SessionMessageSource::Runtime { subsystem: "supervised_root_outcome".into() },
-        target_session_id: supervisor.session_id.clone(),
-        kind: bamboo_domain::SessionMessageKind::RuntimeInstruction,
-        body: bamboo_domain::SessionMessageBody::RuntimeInstruction(
-            bamboo_domain::SessionRuntimeInstruction {
-                instruction: "managed_root_blocker_v1".into(),
-                content: Some(bamboo_domain::SessionMessageContent::text(
+        ), "supervised_root_outcome".into(), supervisor.session_id.clone(), bamboo_domain::SessionRuntimeInstruction::with_content(
+"managed_root_blocker_v1".into(),
+bamboo_domain::SessionMessageContent::text(
                     format!("A managed Session recorded a Task blocker. Inspect the cited Task and decide whether intervention is required. Evidence reference: {data}"),
-                )),
-                data: Some(data),
-                provider_message: None,
-            },
-        ),
-        created_at: now,
-        thread_id: None,
-        in_reply_to: None,
-        attempt: None,
-        correlation_id: Some(input_receipt_id.to_string()),
-    }
+                ),
+Some(data),
+), now, Some(input_receipt_id.to_string()))
 }
 
 #[derive(Clone)]
@@ -477,8 +454,8 @@ impl ExpectedRunAdmission {
             self.target_created_at,
             &self.expected_run_id,
         ) {
-            return Err(SessionInboxError::InvalidClaim(
-                "runtime run guard identity mismatch".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "runtime run guard identity mismatch",
             ));
         }
         Ok(guard)
@@ -723,54 +700,52 @@ impl UnownedActorClaimGuard {
         if FileSessionInbox::claim_generation(&claim.claim_id)? != claim.generation
             || claim.envelope.target_session_id != self.target
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Actor claim identity changed before dispatch".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Actor claim identity changed before dispatch",
             ));
         }
         let path = self.dir.join("cur").join(&claim.claim_id);
         let file = File::open(path)
-            .map_err(|_| SessionInboxError::InvalidClaim("Actor claim disappeared".into()))?;
+            .map_err(|_| SessionInboxError::invalid_claim("Actor claim disappeared"))?;
         if !file
             .metadata()
-            .map_err(|_| SessionInboxError::InvalidClaim("Actor claim unreadable".into()))?
+            .map_err(|_| SessionInboxError::invalid_claim("Actor claim unreadable"))?
             .is_file()
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Actor claim is not a regular file".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Actor claim is not a regular file",
             ));
         }
         let mut bytes = Vec::new();
         file.take(self.max_transport_bytes as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| SessionInboxError::InvalidClaim("Actor claim unreadable".into()))?;
+            .map_err(|_| SessionInboxError::invalid_claim("Actor claim unreadable"))?;
         if bytes.len() > self.max_transport_bytes {
-            return Err(SessionInboxError::InvalidClaim(
-                "Actor claim exceeds transport limit".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Actor claim exceeds transport limit",
             ));
         }
         let wrapper: InboxMessage = serde_json::from_slice(&bytes)
-            .map_err(|_| SessionInboxError::InvalidClaim("Actor claim is invalid".into()))?;
+            .map_err(|_| SessionInboxError::invalid_claim("Actor claim is invalid"))?;
         if wrapper.kind != InboxKind::SessionEnvelope {
-            return Err(SessionInboxError::InvalidClaim(
-                "Actor claim kind changed".into(),
-            ));
+            return Err(SessionInboxError::invalid_claim("Actor claim kind changed"));
         }
         if FileSessionInbox::activation_intent(&wrapper.body)?
             .as_ref()
             .is_some_and(|intent| !intent.admits_run(Some(active_run_id)))
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Actor claim belongs to another run".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Actor claim belongs to another run",
             ));
         }
         let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
-            .map_err(|_| SessionInboxError::InvalidClaim("Actor envelope is invalid".into()))?;
+            .map_err(|_| SessionInboxError::invalid_claim("Actor envelope is invalid"))?;
         envelope
             .validate()
-            .map_err(|_| SessionInboxError::InvalidClaim("Actor envelope is invalid".into()))?;
+            .map_err(|_| SessionInboxError::invalid_claim("Actor envelope is invalid"))?;
         if envelope != claim.envelope {
-            return Err(SessionInboxError::InvalidClaim(
-                "Actor claim envelope changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Actor claim envelope changed",
             ));
         }
         Ok(())
@@ -937,9 +912,7 @@ impl FileSessionInbox {
         if envelope.kind != bamboo_domain::SessionMessageKind::UserInput
             || envelope.source != SessionMessageSource::User
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "expected a User input".into(),
-            ));
+            return Err(SessionInboxError::invalid_claim("expected a User input"));
         }
         Self::semantic_digest(envelope)
     }
@@ -960,8 +933,7 @@ impl FileSessionInbox {
         let admitted = Self::admitted_path(&dir, input_id);
         match Self::read_receipt_bytes_retaining(&admitted, mode, Some(&filesystem)).await {
             Ok(bytes) => {
-                let receipt: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes)
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                let receipt: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes)?;
                 if receipt.id == *input_id
                     && receipt.generation > 0
                     && receipt.semantic_digest == input_digest
@@ -971,8 +943,8 @@ impl FileSessionInbox {
                         generation: receipt.generation,
                     }));
                 }
-                return Err(SessionInboxError::InvalidClaim(
-                    "the admitted input receipt has a different identity".into(),
+                return Err(SessionInboxError::invalid_claim(
+                    "the admitted input receipt has a different identity",
                 ));
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -989,20 +961,19 @@ impl FileSessionInbox {
                 if wrapper.kind != InboxKind::SessionEnvelope {
                     continue;
                 }
-                let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)?;
                 if envelope.id == *input_id {
                     if lease.is_some() && !Self::owned_enabled(&dir).await? {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "owned lease requires v3 watermarks".into(),
+                        return Err(SessionInboxError::invalid_claim(
+                            "owned lease requires v3 watermarks",
                         ));
                     }
                     if envelope.target_session_id != target_session_id
                         || generation == 0
                         || Self::user_input_digest(&envelope)? != input_digest
                     {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "the queued input receipt has a different identity".into(),
+                        return Err(SessionInboxError::invalid_claim(
+                            "the queued input receipt has a different identity",
                         ));
                     }
                     envelope
@@ -1030,8 +1001,8 @@ impl FileSessionInbox {
         if !matches!(&envelope.source, SessionMessageSource::Runtime { .. })
             || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "RuntimeInstruction is required for permanent receipt proof".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "RuntimeInstruction is required for permanent receipt proof",
             ));
         }
         let (dir, filesystem) = self.owned_filesystem(&envelope.target_session_id).await?;
@@ -1075,9 +1046,7 @@ impl FileSessionInbox {
         }
         let envelope: SessionMessageEnvelope = serde_json::from_value(
             message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
+                .metadata_value("session_message")
                 .cloned()
                 .ok_or_else(|| invalid("Root outcome input marker is unavailable"))?,
         )
@@ -1150,8 +1119,7 @@ impl FileSessionInbox {
         let authority = self
             .sessions
             .observer_root_outcome_authority(caller, supervisor, target_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let root = &authority.main;
         let Some(outcomes) = root
             .runtime_metadata
@@ -1297,8 +1265,7 @@ impl FileSessionInbox {
         let root = self
             .sessions
             .load_execution_admission_unchecked(&target.session_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
             .ok_or_else(|| invalid("Root outcome source disappeared"))?;
         if let Some(outcomes) = root
             .runtime_metadata
@@ -1328,8 +1295,7 @@ impl FileSessionInbox {
         let authority = Arc::new(
             self.sessions
                 .lock_unscoped_supervisor_root(caller, supervisor, target)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?,
+                .await?,
         );
         let invalid = |message: &str| SessionInboxError::InvalidClaim(message.into());
         let root = self.load_managed_root_main(&authority).await?;
@@ -1397,8 +1363,7 @@ impl FileSessionInbox {
         let authority = Arc::new(
             self.sessions
                 .lock_unscoped_supervisor_root(caller, supervisor, target)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?,
+                .await?,
         );
         let root = self.load_managed_root_main(&authority).await?;
         self.read_managed_root_event_guarded(
@@ -1591,13 +1556,11 @@ impl FileSessionInbox {
         let send_scope = self
             .sessions
             .retain_current_user_send_scope(&selected.caller)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let mut authority = self
             .sessions
             .try_lock_current_user_target(&supervisor, &selected.target.session_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         if !selected.caller.matches_session(&authority.source)
             || selected.target != authority.reference
             || selected.target.kind != bamboo_domain::SessionKind::Root
@@ -1605,8 +1568,7 @@ impl FileSessionInbox {
             return Err(invalid("material notice caller or target changed"));
         }
         self.sessions
-            .validate_current_user_send_scope(&send_scope, &authority)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .validate_current_user_send_scope(&send_scope, &authority)?;
         authority._send_scope = Some(send_scope);
         let authority = Arc::new(authority);
         let root = self.load_managed_root_main(&authority).await?;
@@ -1733,8 +1695,8 @@ impl FileSessionInbox {
             if format.is_none() {
                 return Ok(envelope);
             }
-            return Err(SessionInboxError::InvalidClaim(
-                "handoff conversation generation changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "handoff conversation generation changed",
             ));
         }
         let Some((project, present)) = self.material_handoff.get() else {
@@ -1838,11 +1800,7 @@ impl FileSessionInbox {
         {
             return Err(invalid("Root outcome caller differs from Supervisor"));
         }
-        let send_scope = self
-            .sessions
-            .retain_current_user_send_scope(caller)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let send_scope = self.sessions.retain_current_user_send_scope(caller).await?;
         let scoped = matches!(
             &send_scope,
             crate::v2::host_session_scope::CurrentUserSendScope::Scoped { .. }
@@ -1850,16 +1808,14 @@ impl FileSessionInbox {
         let mut authority = self
             .sessions
             .lock_current_user_target(supervisor, root_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         if !caller.matches_session(&authority.source)
             || authority.target.kind != bamboo_domain::SessionKind::Root
         {
             return Err(invalid("Root outcome caller or target changed"));
         }
         self.sessions
-            .validate_current_user_send_scope(&send_scope, &authority)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .validate_current_user_send_scope(&send_scope, &authority)?;
         authority._send_scope = Some(send_scope);
         let authority = Arc::new(authority);
         let guarded = GuardedSupervisorRoot::from_sessions(&authority.source, &authority.target)
@@ -1867,8 +1823,7 @@ impl FileSessionInbox {
         let root = self
             .sessions
             .load_execution_admission_unchecked(root_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
             .ok_or_else(|| invalid("Root outcome source disappeared"))?;
         let outcomes = root
             .runtime_metadata
@@ -1970,8 +1925,7 @@ impl FileSessionInbox {
         let authority = self
             .sessions
             .observer_root_outcome_authority(observer, supervisor, target_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         if authority.pending.as_ref().is_none_or(|pending| {
             pending.target_session_id != target_id
                 || pending.root_outcome.as_ref().is_none_or(|position| {
@@ -2037,8 +1991,7 @@ impl FileSessionInbox {
         let authority = self
             .sessions
             .begin_observer_notice(supervisor, observer_id, now)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         if !authority.supervisor_receipts.is_empty() {
             let (parent_inbox, parent_filesystem) = self
                 .filesystem_with_authority(
@@ -2066,8 +2019,8 @@ impl FileSessionInbox {
                 )
                 .await?;
                 if receipt.is_none_or(|(receipt, _)| receipt.delivery.generation == 0) {
-                    return Err(SessionInboxError::InvalidClaim(
-                        "Observer Root outcome lacks its Supervisor Inbox receipt".into(),
+                    return Err(SessionInboxError::invalid_claim(
+                        "Observer Root outcome lacks its Supervisor Inbox receipt",
                     ));
                 }
             }
@@ -2101,8 +2054,7 @@ impl FileSessionInbox {
         }
         self.sessions
             .finish_observer_notice(&authority, &receipt.delivery, now)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         Ok(receipt)
     }
 
@@ -2123,8 +2075,7 @@ impl FileSessionInbox {
             Err(error) => {
                 self.sessions
                     .record_observer_fault_delivery_failure(supervisor, observer_id, now)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                    .await?;
                 return Err(SessionInboxError::Storage(error.to_string()));
             }
         };
@@ -2145,8 +2096,7 @@ impl FileSessionInbox {
             Err(error) => {
                 self.sessions
                     .finish_observer_fault(&authority, None, now)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                    .await?;
                 return Err(error);
             }
         };
@@ -2161,8 +2111,7 @@ impl FileSessionInbox {
         }
         self.sessions
             .finish_observer_fault(&authority, Some(&receipt.delivery), now)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         Ok(receipt)
     }
 
@@ -2357,8 +2306,8 @@ impl FileSessionInbox {
             return Ok(None);
         }
         if self.sessions.root_sessions_directory() != sessions_dir {
-            return Err(SessionInboxError::InvalidClaim(
-                "Root child wait expiry Inbox belongs to another store".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Root child wait expiry Inbox belongs to another store",
             ));
         }
         let (dir, filesystem) = self
@@ -2372,16 +2321,15 @@ impl FileSessionInbox {
                 .join(&envelope.target_session_id)
                 .join(INBOX_DIR)
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Root child wait expiry Inbox directory changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Root child wait expiry Inbox directory changed",
             ));
         }
         let expected = Self::wrapper(envelope, receipt.generation, None);
         let admitted = Self::admitted_path(&dir, &receipt.id);
         let found = filesystem
             .has_staged_child_wait_expiry(&dir, expected, admitted, self.max_transport_bytes())
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         Ok(found.then_some(filesystem))
     }
 
@@ -2392,8 +2340,8 @@ impl FileSessionInbox {
         let dir = self.inbox_dir(target).await?;
         let (process, file) = self.lock_operation(&dir).await?;
         if Self::owned_enabled(&dir).await? {
-            return Err(SessionInboxError::InvalidClaim(
-                "unowned Actor claim required".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "unowned Actor claim required",
             ));
         }
         Ok(UnownedActorClaimGuard {
@@ -2496,8 +2444,8 @@ impl FileSessionInbox {
     async fn inbox_dir(&self, session_id: &str) -> Result<PathBuf, SessionInboxError> {
         let session_dir = if let Some(owner) = &self.child_owner {
             if session_id != owner.fence.actor_id {
-                return Err(SessionInboxError::InvalidClaim(
-                    "Child Inbox target differs from its owner".into(),
+                return Err(SessionInboxError::invalid_claim(
+                    "Child Inbox target differs from its owner",
                 ));
             }
             // A bound execution uses its canonical physical tree, never a
@@ -2670,18 +2618,11 @@ impl FileSessionInbox {
         intent: Option<SessionInboxActivationIntent>,
     ) -> InboxMessage {
         let from = match &envelope.source {
-            SessionMessageSource::User => AgentRef {
-                session_id: "user".to_string(),
-                role: None,
-            },
-            SessionMessageSource::Session { session_id } => AgentRef {
-                session_id: session_id.clone(),
-                role: None,
-            },
-            SessionMessageSource::Runtime { subsystem } => AgentRef {
-                session_id: format!("runtime:{subsystem}"),
-                role: None,
-            },
+            SessionMessageSource::User => AgentRef::session("user"),
+            SessionMessageSource::Session { session_id } => AgentRef::session(session_id.clone()),
+            SessionMessageSource::Runtime { subsystem } => {
+                AgentRef::session(format!("runtime:{subsystem}"))
+            }
         };
         // The Maildir filename sorts on this transport timestamp. The original
         // sender timestamp remains intact inside the typed envelope body.
@@ -2735,7 +2676,7 @@ impl FileSessionInbox {
         };
         let intent: SessionInboxActivationIntent =
             serde_json::from_value(raw.clone()).map_err(|_| {
-                SessionInboxError::InvalidClaim("invalid SessionInbox activation intent".into())
+                SessionInboxError::invalid_claim("invalid SessionInbox activation intent")
             })?;
         intent.policy()?;
         Ok(Some(intent))
@@ -2831,8 +2772,8 @@ impl FileSessionInbox {
             })?
             .len();
         if size > limit as u64 {
-            return Err(SessionInboxError::InvalidClaim(
-                "inbox activation scan exceeds byte limit".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "inbox activation scan exceeds byte limit",
             ));
         }
         #[cfg(test)]
@@ -2850,8 +2791,8 @@ impl FileSessionInbox {
                 SessionInboxError::Storage(format!("read inbox activation bytes: {error}"))
             })?;
         if bytes.len() > limit {
-            return Err(SessionInboxError::InvalidClaim(
-                "inbox activation scan exceeds byte limit".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "inbox activation scan exceeds byte limit",
             ));
         }
         // Corrupt legacy transports remain claim-time quarantine work. Their
@@ -2860,13 +2801,15 @@ impl FileSessionInbox {
             return Ok((None, false));
         };
         if lease.is_some()
-            && !Self::owned_enabled(path.parent().and_then(Path::parent).ok_or_else(|| {
-                SessionInboxError::InvalidClaim("invalid inbox queue path".into())
-            })?)
+            && !Self::owned_enabled(
+                path.parent()
+                    .and_then(Path::parent)
+                    .ok_or_else(|| SessionInboxError::invalid_claim("invalid inbox queue path"))?,
+            )
             .await?
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "owned lease requires v3 watermarks".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "owned lease requires v3 watermarks",
             ));
         }
         if wrapper.kind != InboxKind::SessionEnvelope {
@@ -2874,8 +2817,8 @@ impl FileSessionInbox {
         }
         let intent = Self::message_activation_intent(&wrapper.body)?;
         if intent.is_some() && !versioned {
-            return Err(SessionInboxError::InvalidClaim(
-                "activation intent requires its v2 watermark".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "activation intent requires its v2 watermark",
             ));
         }
         // Wake inspection must agree with exact lease readiness after an ACK
@@ -2895,8 +2838,8 @@ impl FileSessionInbox {
                             lease.as_ref(),
                         )
                     {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "Inbox terminal lease mismatch".into(),
+                        return Err(SessionInboxError::invalid_claim(
+                            "Inbox terminal lease mismatch",
                         ));
                     }
                     acknowledged = true;
@@ -2964,8 +2907,8 @@ impl FileSessionInbox {
             .map(String::as_str)
             != expected_dispatch
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "tracked_work: inspect the Ticket and its Assignment before continuing".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "tracked_work: inspect the Ticket and its Assignment before continuing",
             ));
         }
         Ok(())
@@ -3000,8 +2943,8 @@ impl FileSessionInbox {
             || envelope.target_session_id != target.actor_id
             || envelope.kind != bamboo_domain::SessionMessageKind::PeerMessage
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "peer delivery identity differs from its observations".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "peer delivery identity differs from its observations",
             ));
         }
         Ok(())
@@ -3019,8 +2962,7 @@ impl FileSessionInbox {
         let authority = self
             .sessions
             .lock_peer_delivery(source, target, reply_to)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_with_lifecycle_held_state(
             envelope,
             InboxAuthority::Peer { _guard: authority },
@@ -3261,9 +3203,7 @@ impl FileSessionInbox {
             Ok(bytes) => {
                 if matches!(mode, ReceiptLookupMode::ObserverProof { .. }) {
                     let receipt: AdmittedInputReceipt<'_> = serde_json::from_slice(&bytes)
-                        .map_err(|_| {
-                            SessionInboxError::InvalidClaim("invalid admitted proof".into())
-                        })?;
+                        .map_err(|_| SessionInboxError::invalid_claim("invalid admitted proof"))?;
                     let intent = receipt.session_inbox_activation_intent;
                     if receipt.id != *id
                         || receipt.generation == 0
@@ -3277,9 +3217,7 @@ impl FileSessionInbox {
                             .as_ref()
                             .is_some_and(|intent| intent.policy().is_err())
                     {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "admitted proof differs".into(),
-                        ));
+                        return Err(SessionInboxError::invalid_claim("admitted proof differs"));
                     }
                     let lease = receipt
                         .session_inbox_lease
@@ -3294,8 +3232,7 @@ impl FileSessionInbox {
                         lease,
                     }));
                 }
-                let receipt: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
                 let stored_id = receipt["id"].as_str().ok_or_else(|| {
                     SessionInboxError::Storage(format!(
                         "admitted receipt {} has no message id",
@@ -3476,8 +3413,8 @@ impl FileSessionInbox {
         if origin.matches_input_envelope(envelope) {
             base.with_supervised_root_origin(origin)
         } else if notification_requested {
-            Err(SessionInboxError::InvalidClaim(
-                "created Root notification source differs from its first input".into(),
+            Err(SessionInboxError::invalid_claim(
+                "created Root notification source differs from its first input",
             ))
         } else {
             Ok(base)
@@ -3546,14 +3483,14 @@ impl FileSessionInbox {
                     Err(_) => continue,
                 };
                 if lease.is_some() && !Self::owned_enabled(dir).await? {
-                    return Err(SessionInboxError::InvalidClaim(
-                        "owned lease requires v3 watermarks".into(),
+                    return Err(SessionInboxError::invalid_claim(
+                        "owned lease requires v3 watermarks",
                     ));
                 }
                 if wrapper.kind != InboxKind::SessionEnvelope {
                     if mode.is_observation() {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "unsupported peer receipt transport kind".into(),
+                        return Err(SessionInboxError::invalid_claim(
+                            "unsupported peer receipt transport kind",
                         ));
                     }
                     continue;
@@ -3563,8 +3500,8 @@ impl FileSessionInbox {
                 {
                     Ok(envelope) => envelope,
                     Err(_) if mode.is_observation() => {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "invalid peer receipt envelope".into(),
+                        return Err(SessionInboxError::invalid_claim(
+                            "invalid peer receipt envelope",
                         ));
                     }
                     Err(_) => continue,
@@ -3619,15 +3556,12 @@ impl FileSessionInbox {
             || !matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "project_worker")
             || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "invalid Manager notice".into(),
-            ));
+            return Err(SessionInboxError::invalid_claim("invalid Manager notice"));
         }
         let guard = self
             .sessions
             .lock_project_manager_notice(manager, worker, proof)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_with_lifecycle_held_state(
             envelope,
             InboxAuthority::ProjectNotice {
@@ -3650,8 +3584,8 @@ impl FileSessionInbox {
         if !matches!(envelope.source, SessionMessageSource::Runtime { .. })
             || envelope.kind != bamboo_domain::SessionMessageKind::RuntimeInstruction
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "lifetime-bound Runtime admission requires RuntimeInstruction".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "lifetime-bound Runtime admission requires RuntimeInstruction",
             ));
         }
         let lifecycle = self.lock_lifecycle().await?;
@@ -3659,11 +3593,10 @@ impl FileSessionInbox {
             self.sessions.as_ref(),
             &envelope.target_session_id,
         )
-        .await
-        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        .await?;
         if target.is_none_or(|session| session.created_at != target_created_at) {
-            return Err(SessionInboxError::InvalidClaim(
-                "Runtime completion target lifetime changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Runtime completion target lifetime changed",
             ));
         }
         self.deliver_with_lifecycle_held(
@@ -3783,7 +3716,7 @@ impl FileSessionInbox {
         // notifying an owner. Ordinary sends could activate the bound Worker.
         let worker_admission = match general_authority {
             _ if tracked_peer && expected.is_none() => {
-                return Err(SessionInboxError::InvalidClaim("tracked_work".into()));
+                return Err(SessionInboxError::invalid_claim("tracked_work"));
             }
             _ if tracked_peer => Some(Some("tracked_work")),
             Some(InboxAuthority::ProjectPeer { _guard }) if _guard.is_manager_followup() => {
@@ -3799,8 +3732,8 @@ impl FileSessionInbox {
                     .as_ref()
                     .is_some_and(|guard| guard.matches_origin(origin, envelope))
             }) {
-                return Err(SessionInboxError::InvalidClaim(
-                    "Supervisor input origin requires its guarded writer".into(),
+                return Err(SessionInboxError::invalid_claim(
+                    "Supervisor input origin requires its guarded writer",
                 ));
             }
         }
@@ -3814,8 +3747,8 @@ impl FileSessionInbox {
                 Some(InboxAuthority::SupervisedRootOutcome { .. })
             )
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Root outcome notice requires its guarded source and receipt".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Root outcome notice requires its guarded source and receipt",
             ));
         }
         let observer_notice = matches!(&envelope.source,
@@ -3823,8 +3756,8 @@ impl FileSessionInbox {
             || matches!(&envelope.body, bamboo_domain::SessionMessageBody::RuntimeInstruction(instruction)
                 if matches!(instruction.instruction.as_str(),"observer_view_available_v1"|"observer_subscription_fault_v1"));
         if observer_notice && !matches!(general_authority, Some(InboxAuthority::Observer { .. })) {
-            return Err(SessionInboxError::InvalidClaim(
-                "Observer notice requires canonical integrated admission".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Observer notice requires canonical integrated admission",
             ));
         }
         if bamboo_domain::is_scoped_loop_control(envelope)
@@ -3833,8 +3766,8 @@ impl FileSessionInbox {
                 .and_then(|expected| expected.scoped_loop.as_ref())
                 .is_none()
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "typed Loop control requires its dedicated admission port".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "typed Loop control requires its dedicated admission port",
             ));
         }
         let paced_marker = matches!(&envelope.source,
@@ -3843,8 +3776,8 @@ impl FileSessionInbox {
                 bamboo_domain::SessionMessageBody::RuntimeInstruction(instruction)
                     if instruction.instruction == PACED_LOOP_INSTRUCTION);
         if paced_marker && !matches!(&authority, RunDeliveryAuthority::PacedLoop(_)) {
-            return Err(SessionInboxError::InvalidClaim(
-                "paced Loop input requires its exact reserved Root".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "paced Loop input requires its exact reserved Root",
             ));
         }
         if intent.as_ref().and_then(|intent| intent.expected_run_id())
@@ -3855,8 +3788,8 @@ impl FileSessionInbox {
                 .as_ref()
                 .is_some_and(|expected| expected.target_session_id != envelope.target_session_id)
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "run intent and publication guard identity differ".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "run intent and publication guard identity differ",
             ));
         }
         #[cfg(test)]
@@ -3864,8 +3797,7 @@ impl FileSessionInbox {
         envelope
             .validate()
             .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-        let payload = serde_json::to_vec(envelope)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let payload = serde_json::to_vec(envelope)?;
         if payload.len() > self.limits.max_payload_bytes {
             return Err(SessionInboxError::PayloadTooLarge {
                 actual: payload.len(),
@@ -3892,8 +3824,7 @@ impl FileSessionInbox {
                 let (dir, filesystem) = self
                     .sessions
                     .root_owned_inbox_filesystem(self, &envelope.target_session_id, owner)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                    .await?;
                 self.retire_stale_paced_loop_deliveries(&dir, &filesystem, owner)
                     .await?;
                 (dir, filesystem)
@@ -3947,16 +3878,16 @@ impl FileSessionInbox {
                     Self::read_activation_watermark(&dir).await?.1
                 };
                 if !versioned {
-                    return Err(mode.lookup_error(SessionInboxError::InvalidClaim(
-                        "activation intent requires its v2 watermark".into(),
+                    return Err(mode.lookup_error(SessionInboxError::invalid_claim(
+                        "activation intent requires its v2 watermark",
                     )));
                 }
             }
             if expected.is_some() && worker_admission.is_none() {
                 let high = Self::read_generation(&dir).await?;
                 if receipt.delivery.generation == 0 || receipt.delivery.generation > high {
-                    return Err(SessionInboxError::InvalidClaim(
-                        "steer receipt is outside delivered generation range".into(),
+                    return Err(SessionInboxError::invalid_claim(
+                        "steer receipt is outside delivered generation range",
                     ));
                 }
             }
@@ -3972,8 +3903,7 @@ impl FileSessionInbox {
                     .job("scoped_loop_retry", &dir, move |_, _| {
                         expected.retain().map(|_| ()).map_err(std::io::Error::other)
                     })
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                    .await?;
             }
             if child_steering_admission_matches == Some(false) {
                 // Report the exact historical delivery without waking a
@@ -3999,8 +3929,8 @@ impl FileSessionInbox {
             .as_ref()
             .is_some_and(|expected| expected.scoped_loop_stopped)
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "scoped Loop execution stopped before new carrier admission".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "scoped Loop execution stopped before new carrier admission",
             ));
         }
         if let Some(expected) = &expected {
@@ -4009,8 +3939,7 @@ impl FileSessionInbox {
                 .job("expected_run_preflight", &dir, move |_, _| {
                     Ok(expected.retain().map(|_| ()))
                 })
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))??;
+                .await??;
         }
         if let Some(gate) = gate {
             if gate.is_cancelled() {
@@ -4031,13 +3960,9 @@ impl FileSessionInbox {
                 for (_, _, path) in &entries {
                     let (wrapper, _) = self.read_owned_transport(path).await?;
                     let pending: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
-                        .map_err(|_| {
-                            SessionInboxError::InvalidClaim("invalid pending input".into())
-                        })?;
+                        .map_err(|_| SessionInboxError::invalid_claim("invalid pending input"))?;
                     if pending.is_human_interactive_input() {
-                        return Err(SessionInboxError::InvalidClaim(
-                            "pending_human_input".into(),
-                        ));
+                        return Err(SessionInboxError::invalid_claim("pending_human_input"));
                     }
                 }
             }
@@ -4144,8 +4069,8 @@ impl FileSessionInbox {
         };
         let (wrapper, stored_lease) = Self::decode_owned_wrapper(&bytes)?;
         if !StoredLease::same_optional_identity(stored_lease.as_ref(), expected_lease) {
-            return Err(SessionInboxError::InvalidClaim(
-                "Inbox lease identity mismatch".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Inbox lease identity mismatch",
             ));
         }
         if wrapper.kind != InboxKind::SessionEnvelope {
@@ -4213,8 +4138,7 @@ impl FileSessionInbox {
                 serde_json::to_value(lease).expect("lease serialization"),
             );
         }
-        let receipt = serde_json::to_vec_pretty(&receipt)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let receipt = serde_json::to_vec_pretty(&receipt)?;
         let admitted_dir = admitted_path.parent().ok_or_else(|| {
             SessionInboxError::Storage(format!(
                 "admitted receipt has no parent: {}",
@@ -4290,8 +4214,8 @@ impl FileSessionInbox {
             )
             .await?;
         if Self::owned_enabled_retaining(&dir, Some(&filesystem)).await? {
-            return Err(SessionInboxError::InvalidClaim(
-                "owned Inbox claim API required".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "owned Inbox claim API required",
             ));
         }
         for queue in ["new", "cur", "corrupt"] {
@@ -4327,9 +4251,7 @@ impl FileSessionInbox {
                 if Self::eligible(generation, activation_generation, intent.clone()) {
                     {
                         let path = dir.join(queue).join(&name);
-                        let bytes = tokio::fs::read(&path)
-                            .await
-                            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                        let bytes = tokio::fs::read(&path).await?;
                         if let Ok(wrapper) = serde_json::from_slice::<InboxMessage>(&bytes) {
                             if Self::activation_intent(&wrapper.body)?
                                 .as_ref()
@@ -4520,10 +4442,7 @@ impl FileSessionInbox {
                         .expected_run_id()
                         .is_some_and(|run| run != owner.fence.run_id)
                 {
-                    filesystem
-                        .remove(&path)
-                        .await
-                        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                    filesystem.remove(&path).await?;
                 }
             }
         }
@@ -4559,24 +4478,18 @@ impl FileSessionInbox {
         Self::validate_claim_name(&claim.claim_id)?;
         use std::io::Read;
         let path = dir.join("cur").join(&claim.claim_id);
-        if !std::fs::symlink_metadata(&path)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            .file_type()
-            .is_file()
-        {
-            return Err(SessionInboxError::InvalidClaim(
-                "Loop claim is not a regular file".into(),
+        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(SessionInboxError::invalid_claim(
+                "Loop claim is not a regular file",
             ));
         }
-        let file =
-            File::open(&path).map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let file = File::open(&path)?;
         let mut bytes = Vec::new();
         file.take(self.max_transport_bytes() as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .read_to_end(&mut bytes)?;
         if bytes.len() > self.max_transport_bytes() {
-            return Err(SessionInboxError::InvalidClaim(
-                "claim exceeds transport limit".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "claim exceeds transport limit",
             ));
         }
         let (wrapper, lease) = Self::decode_owned_wrapper(&bytes)?;
@@ -4588,15 +4501,15 @@ impl FileSessionInbox {
             || envelope != claim.envelope
             || !bamboo_domain::is_scoped_loop_control(&envelope)
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "legacy Loop claim identity changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "legacy Loop claim identity changed",
             ));
         }
         if !allow_terminal {
             match std::fs::symlink_metadata(Self::admitted_path(dir, &envelope.id)) {
                 Ok(_) => {
-                    return Err(SessionInboxError::InvalidClaim(
-                        "Loop claim already terminal".into(),
+                    return Err(SessionInboxError::invalid_claim(
+                        "Loop claim already terminal",
                     ))
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -4637,8 +4550,7 @@ impl FileSessionInbox {
                 stop_input.command,
                 bamboo_domain::LoopControlRequest::Stop { .. }
             )
-            || !SessionStoreV2::scoped_loop_execution_stopped(committed, binding)
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            || !SessionStoreV2::scoped_loop_execution_stopped(committed, binding)?
             || !bamboo_domain::has_scoped_loop_consumption(committed, stop.envelope())
             || !bamboo_domain::scoped_loop_consumptions(committed)
                 .map_err(SessionInboxError::InvalidClaim)?
@@ -4660,11 +4572,7 @@ impl FileSessionInbox {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
             };
-            while let Some(entry) = reader
-                .next_entry()
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            {
+            while let Some(entry) = reader.next_entry().await? {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.ends_with(".json") || name.starts_with('.') {
                     continue;
@@ -4672,12 +4580,7 @@ impl FileSessionInbox {
                 let Ok(generation) = Self::claim_generation(&name) else {
                     continue;
                 };
-                if !entry
-                    .file_type()
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-                    .is_file()
-                {
+                if !entry.file_type().await?.is_file() {
                     continue;
                 }
                 entries.push((generation, name, entry.path()));
@@ -4770,10 +4673,7 @@ impl FileSessionInbox {
                 // A durable application is not an unadmitted cancellation.
                 return Err(invalid("scoped Stop tail already has admission proof"));
             }
-            filesystem
-                .cancel_if_absent(dir, &path, &name)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.cancel_if_absent(dir, &path, &name).await?;
         }
         Ok(())
     }
@@ -4791,8 +4691,8 @@ impl FileSessionInbox {
             .as_ref()
             .is_some_and(|owner| owner.fence.run_id == run)
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Root Inbox run differs from its execution capability".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Root Inbox run differs from its execution capability",
             ));
         }
         let inbox = self.clone();
@@ -4877,24 +4777,20 @@ impl SessionInboxPort for FileSessionInbox {
                 .scoped_transport_runtime_instance()
                 .is_some_and(|actual| Arc::ptr_eq(&actual, expected))
             {
-                return Err(SessionInboxError::InvalidClaim(
-                    "scoped Loop delivery belongs to another runtime".into(),
+                return Err(SessionInboxError::invalid_claim(
+                    "scoped Loop delivery belongs to another runtime",
                 ));
             }
         }
         let input = bamboo_domain::scoped_loop_control_input(envelope)
             .map_err(SessionInboxError::InvalidClaim)?
-            .ok_or_else(|| SessionInboxError::InvalidClaim("typed Loop input required".into()))?;
+            .ok_or_else(|| SessionInboxError::invalid_claim("typed Loop input required"))?;
         if input.binding != *binding {
-            return Err(SessionInboxError::InvalidClaim(
-                "Loop input binding mismatch".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Loop input binding mismatch",
             ));
         }
-        let authority = self
-            .sessions
-            .lock_scoped_loop_authority(binding)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let authority = self.sessions.lock_scoped_loop_authority(binding).await?;
         let scoped_loop_stopped = authority.scoped_loop_stopped();
         let native_census = authority.scoped_native();
         let state = self
@@ -5054,13 +4950,13 @@ impl SessionInboxPort for FileSessionInbox {
         consumer: &bamboo_domain::SessionInboxConsumerId,
     ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
         let Some(owner) = &self.child_owner else {
-            return Err(SessionInboxError::InvalidClaim(
-                "Child input requires a bound Child Inbox".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Child input requires a bound Child Inbox",
             ));
         };
         if owner.fence.actor_id != target || owner.fence.run_id != run {
-            return Err(SessionInboxError::InvalidClaim(
-                "Child Inbox target or run differs from its execution capability".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Child Inbox target or run differs from its execution capability",
             ));
         }
         let inbox = self.clone();
@@ -5241,8 +5137,8 @@ impl SessionInboxPort for FileSessionInbox {
         target_created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         if envelope.is_exact_runtime_startup() {
-            return Err(SessionInboxError::InvalidClaim(
-                "queue-only Runtime admission cannot schedule a startup".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "queue-only Runtime admission cannot schedule a startup",
             ));
         }
         self.deliver_runtime_for_lifetime(
@@ -5282,16 +5178,15 @@ impl SessionInboxPort for FileSessionInbox {
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         let completion = envelope
             .mcp_task_completion()
-            .ok_or_else(|| SessionInboxError::InvalidClaim("invalid MCP task completion".into()))?;
+            .ok_or_else(|| SessionInboxError::invalid_claim("invalid MCP task completion"))?;
         let lifecycle = self.lock_lifecycle().await?;
         if !self
             .sessions
             .mcp_task_conversation_is_current(&envelope.target_session_id, &completion.conversation)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "MCP task completion target conversation changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "MCP task completion target conversation changed",
             ));
         }
         self.deliver_with_lifecycle_held(
@@ -5312,8 +5207,8 @@ impl SessionInboxPort for FileSessionInbox {
         if envelope.paced_loop_run_id() != Some(owner.fence.run_id.as_str())
             || envelope.target_session_id != owner.fence.actor_id
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "invalid paced Loop runtime input or Root target".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "invalid paced Loop runtime input or Root target",
             ));
         }
         let expected_run_id = &owner.fence.run_id;
@@ -5419,8 +5314,8 @@ impl SessionInboxPort for FileSessionInbox {
         mode: &bamboo_domain::RootChatModePrecondition,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         if !envelope.is_human_interactive_input() {
-            return Err(SessionInboxError::InvalidClaim(
-                "Root mode precondition requires a chat input".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Root mode precondition requires a chat input",
             ));
         }
         let intent = SessionInboxActivationIntent::for_root_chat_mode(policy, mode)?;
@@ -5429,8 +5324,7 @@ impl SessionInboxPort for FileSessionInbox {
         let guard = self
             .sessions
             .lock_root_chat_mode(&envelope.target_session_id, mode, None)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
             .ok_or(SessionInboxError::RootChatModeConflict)?;
         self.deliver_with_lifecycle_held(
             envelope,
@@ -5447,8 +5341,8 @@ impl SessionInboxPort for FileSessionInbox {
         expected: &bamboo_domain::TaskRequestGuard,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
         if !envelope.is_human_interactive_input() {
-            return Err(SessionInboxError::InvalidClaim(
-                "Task retry requires a user input".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Task retry requires a user input",
             ));
         }
         let intent = SessionInboxActivationIntent::for_root_chat_mode(
@@ -5458,8 +5352,7 @@ impl SessionInboxPort for FileSessionInbox {
         let guard = self
             .sessions
             .lock_root_chat_mode(&envelope.target_session_id, &expected.mode, Some(expected))
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
             .ok_or(SessionInboxError::RootChatModeConflict)?;
         self.deliver_with_lifecycle_held(
             envelope,
@@ -5482,21 +5375,20 @@ impl SessionInboxPort for FileSessionInbox {
             })
             || envelope.kind != bamboo_domain::SessionMessageKind::PeerMessage
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Supervisor followup requires its own typed Session peer origin".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Supervisor followup requires its own typed Session peer origin",
             ));
         }
         let authority = self
             .sessions
             .lock_current_user_target(supervisor, &envelope.target_session_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         // The legacy operation ID omits birth. Retain the caller's original
         // observation under the same physical guards before receipt lookup;
         // neither a fresh ID lookup nor a new empty Inbox may retarget it.
         if authority.target.created_at != target_created_at {
-            return Err(SessionInboxError::InvalidClaim(
-                "Supervisor followup target lifetime changed".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Supervisor followup target lifetime changed",
             ));
         }
         let base = SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait);
@@ -5626,11 +5518,7 @@ impl SessionInboxPort for FileSessionInbox {
         }
         // Respect an installed finite Host send capability, or retain the
         // never-installed namespace. This fence outlives every started writer.
-        let send_scope = self
-            .sessions
-            .retain_current_user_send_scope(caller)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let send_scope = self.sessions.retain_current_user_send_scope(caller).await?;
         let requires_host_scope = matches!(
             &send_scope,
             crate::v2::host_session_scope::CurrentUserSendScope::Scoped { .. }
@@ -5638,8 +5526,7 @@ impl SessionInboxPort for FileSessionInbox {
         let mut authority = self
             .sessions
             .lock_current_user_target(supervisor, &target.session_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         if !caller.matches_session(&authority.source) || *target != authority.reference {
             return Err(invalid(
                 "current-user original caller or target lifetime changed",
@@ -5656,12 +5543,10 @@ impl SessionInboxPort for FileSessionInbox {
                     authority.target.created_at,
                     envelope.id.as_str(),
                 )
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                .await?;
         }
         self.sessions
-            .validate_current_user_send_scope(&send_scope, &authority)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .validate_current_user_send_scope(&send_scope, &authority)?;
         authority._send_scope = Some(send_scope);
         let base = SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait);
         let intent = if authority.target.kind == bamboo_domain::SessionKind::Root {
@@ -5716,15 +5601,14 @@ impl SessionInboxPort for FileSessionInbox {
                 if instruction.instruction == "ticket_patrol_escalation_v1"
                     && instruction.provider_message.is_none())
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Patrol notice requires its canonical runtime origin and Supervisor target".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Patrol notice requires its canonical runtime origin and Supervisor target",
             ));
         }
         let authority = self
             .sessions
             .lock_supervisor_patrol_notice(supervisor, orchestration_revision)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_with_lifecycle_held(
             envelope,
             InboxAuthority::Supervisor { _guard: authority },
@@ -5758,8 +5642,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_peer_delivery(source, target, None)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_peer_for_run(
             envelope,
             target.session_created_at,
@@ -5783,8 +5666,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_unscoped_peer_delivery(caller, source, target)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_peer_for_run(
             envelope,
             target.session_created_at,
@@ -5847,8 +5729,7 @@ impl SessionInboxPort for FileSessionInbox {
         let (authority, gate) = self
             .sessions
             .lock_remote_peer_to_parent(caller, source, parent, fence, placement)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_with_lifecycle_held_state(
             envelope,
             InboxAuthority::Unscoped { _guard: authority },
@@ -5871,8 +5752,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_child_steering_delivery(parent, child, record)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_with_lifecycle_held_state(
             envelope,
             InboxAuthority::Peer { _guard: authority },
@@ -5894,8 +5774,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_host_scoped_peer_delivery(token, caller, envelope, false)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let base = authority.identity.activation_intent(intent);
         let observation = token
             .binding()
@@ -5941,8 +5820,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_host_scoped_peer_delivery(token, caller, envelope, true)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         self.deliver_peer_for_run(
             envelope,
             authority.target.identity.created_at,
@@ -5965,8 +5843,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_same_project_root_peer(caller, &envelope.target_session_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         crate::v2::host_session_scope::validate_host_peer_envelope(
             caller,
             authority.target.created_at,
@@ -5997,8 +5874,7 @@ impl SessionInboxPort for FileSessionInbox {
         let mut guard = self
             .sessions
             .lock_same_project_root_peer(caller, &envelope.target_session_id)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let birth = guard.target.created_at;
         let identity = crate::v2::host_session_scope::validate_host_peer_envelope(
             caller,
@@ -6009,7 +5885,7 @@ impl SessionInboxPort for FileSessionInbox {
         .map_err(|error| SessionInboxError::InvalidClaim(error.to_string()))?;
         guard.retain_manager(proof).map_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
-                SessionInboxError::InvalidClaim("Project Worker observation changed".into())
+                SessionInboxError::invalid_claim("Project Worker observation changed")
             } else {
                 SessionInboxError::Storage(error.to_string())
             }
@@ -6051,8 +5927,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_host_root_first_input(token, caller, operation_id, reserved_root, envelope)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let intent = Self::legacy_supervisor_root_intent(
             SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait),
             caller,
@@ -6089,8 +5964,7 @@ impl SessionInboxPort for FileSessionInbox {
                 reserved_root,
                 envelope,
             )
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let intent = Self::legacy_supervisor_root_intent(
             SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait),
             caller,
@@ -6137,13 +6011,10 @@ impl SessionInboxPort for FileSessionInbox {
                 reserved_root,
                 envelope,
             )
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let notification_target = if notify_on_material_event {
             let (_, target) = authority.supervisor_sessions().ok_or_else(|| {
-                SessionInboxError::InvalidClaim(
-                    "first-input Supervisor authority is missing".into(),
-                )
+                SessionInboxError::invalid_claim("first-input Supervisor authority is missing")
             })?;
             let reference = bamboo_domain::SupervisorCurrentUserTarget::capture(target)
                 .map_err(|error| SessionInboxError::InvalidClaim(error.into()))?;
@@ -6153,8 +6024,7 @@ impl SessionInboxPort for FileSessionInbox {
                     target.created_at,
                     envelope.id.as_str(),
                 )
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                .await?;
             Some(reference)
         } else {
             None
@@ -6190,8 +6060,7 @@ impl SessionInboxPort for FileSessionInbox {
         let authority = self
             .sessions
             .lock_unscoped_peer_delivery(caller, source, target)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let mut receipt = self
             .deliver_with_lifecycle_held_state(
                 envelope,
@@ -6228,8 +6097,8 @@ impl SessionInboxPort for FileSessionInbox {
             })
             || envelope.kind != bamboo_domain::SessionMessageKind::PeerMessage
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Supervisor followup requires its original Session origin".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Supervisor followup requires its original Session origin",
             ));
         }
         let authority = self
@@ -6240,12 +6109,11 @@ impl SessionInboxPort for FileSessionInbox {
                 &envelope.target_session_id,
                 target_created_at,
             )
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         let base = SessionInboxActivationIntent::new(SessionActivationPolicy::RespectSpecificWait);
-        let (_, target) = authority.supervisor_sessions().ok_or_else(|| {
-            SessionInboxError::InvalidClaim("Supervisor target unavailable".into())
-        })?;
+        let (_, target) = authority
+            .supervisor_sessions()
+            .ok_or_else(|| SessionInboxError::invalid_claim("Supervisor target unavailable"))?;
         Self::check_ticket_input(target, None)?;
         let intent = if authority.is_supervisor_root_target() {
             Self::legacy_supervisor_root_intent(
@@ -6361,8 +6229,7 @@ impl SessionInboxPort for FileSessionInbox {
         let path = Self::admitted_path(&dir, id);
         match tokio::fs::read(&path).await {
             Ok(bytes) => {
-                let receipt: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                let receipt: serde_json::Value = serde_json::from_slice(&bytes)?;
                 let stored_id = receipt["id"].as_str().ok_or_else(|| {
                     SessionInboxError::Storage(format!(
                         "admitted receipt {} has no message id",
@@ -6391,15 +6258,13 @@ impl SessionInboxPort for FileSessionInbox {
         claim: &SessionInboxClaim,
     ) -> Result<(), SessionInboxError> {
         if bamboo_domain::is_scoped_loop_control(&claim.envelope) {
-            return Err(SessionInboxError::InvalidClaim(
-                "Loop controls require checkpoint-before-ACK".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Loop controls require checkpoint-before-ACK",
             ));
         }
         Self::validate_claim_name(&claim.claim_id)?;
         if claim.envelope.target_session_id != target_session_id {
-            return Err(SessionInboxError::InvalidClaim(
-                "claim target mismatch".into(),
-            ));
+            return Err(SessionInboxError::invalid_claim("claim target mismatch"));
         }
         let lifecycle = self.lock_lifecycle().await?;
         let (dir, filesystem) = self
@@ -6409,8 +6274,8 @@ impl SessionInboxPort for FileSessionInbox {
             )
             .await?;
         if Self::owned_enabled_retaining(&dir, Some(&filesystem)).await? {
-            return Err(SessionInboxError::InvalidClaim(
-                "owned Inbox ACK API required".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "owned Inbox ACK API required",
             ));
         }
         self.ack_unlocked(
@@ -6433,13 +6298,9 @@ impl SessionInboxPort for FileSessionInbox {
         entries.sort_by_key(|entry| entry.0);
         let mut result = Vec::new();
         for (_, _, path) in entries {
-            let bytes = tokio::fs::read(path)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-            let wrapper: InboxMessage = serde_json::from_slice(&bytes)
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-            let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            let bytes = tokio::fs::read(path).await?;
+            let wrapper: InboxMessage = serde_json::from_slice(&bytes)?;
+            let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)?;
             if envelope.is_guidance() && envelope.target_session_id == target_session_id {
                 result.push(envelope);
             }
@@ -6458,21 +6319,14 @@ impl SessionInboxPort for FileSessionInbox {
         // The same operation lock protects claim and withdrawal across adapters.
         // Retain the original envelope as a permanent deduplication tombstone.
         for (_, name, path) in Self::owned_queue_entries(&dir, "new", &filesystem).await? {
-            let bytes = tokio::fs::read(&path)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-            let wrapper: InboxMessage = serde_json::from_slice(&bytes)
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
-            let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            let bytes = tokio::fs::read(&path).await?;
+            let wrapper: InboxMessage = serde_json::from_slice(&bytes)?;
+            let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body)?;
             if &envelope.id == id
                 && envelope.is_guidance()
                 && envelope.target_session_id == target_session_id
             {
-                filesystem
-                    .cancel(&dir, &path, &name)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                filesystem.cancel(&dir, &path, &name).await?;
                 return Ok(true);
             }
         }
@@ -6592,11 +6446,7 @@ mod tests {
         limits: SessionInboxLimits,
     ) -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
         let temp = TempDir::new().unwrap();
-        let sessions = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let sessions = SessionStoreV2::shared_for_test(temp.path()).await;
         sessions
             .save_session(&Session::new("session-1", "model"))
             .await
@@ -6620,7 +6470,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_task_completion_requires_the_original_conversation_and_reuses_its_receipt() {
         let (_temp, sessions, inbox) = fixture(SessionInboxLimits::default()).await;
-        let session = sessions.load_session("session-1").await.unwrap().unwrap();
+        let session = sessions.expect_session("session-1").await;
         let from_session = |origin: &Session| {
             bamboo_domain::SessionMcpTaskCompletion {
                 conversation: bamboo_domain::SessionConversationFence::capture(origin).unwrap(),
@@ -6767,7 +6617,7 @@ mod tests {
         let mut violations = Vec::new();
         for link in ["inbox", "lock"] {
             let (temp, sessions, inbox) = fixture(SessionInboxLimits::default()).await;
-            let mut root = sessions.load_session("session-1").await.unwrap().unwrap();
+            let mut root = sessions.expect_session("session-1").await;
             root.set_project_id_meta("synthetic-project");
             // A Project change must advance the canonical metadata revision, or
             // the Root context CAS rejects the save before this fixture reaches
@@ -6872,27 +6722,18 @@ mod tests {
             ("supervised_root_outcome", "other_instruction"),
             ("other_runtime", "managed_root_blocker_v1"),
         ] {
-            let envelope = SessionMessageEnvelope {
-                id: SessionMessageId::new(),
-                source: SessionMessageSource::Runtime {
-                    subsystem: subsystem.into(),
-                },
-                target_session_id: "session-1".into(),
-                kind: SessionMessageKind::RuntimeInstruction,
-                body: SessionMessageBody::RuntimeInstruction(
-                    bamboo_domain::SessionRuntimeInstruction {
-                        instruction: instruction.into(),
-                        content: Some(bamboo_domain::SessionMessageContent::text("untrusted")),
-                        data: None,
-                        provider_message: None,
-                    },
+            let envelope = SessionMessageEnvelope::runtime_instruction(
+                SessionMessageId::new(),
+                subsystem.into(),
+                "session-1".into(),
+                bamboo_domain::SessionRuntimeInstruction::with_content(
+                    instruction.into(),
+                    bamboo_domain::SessionMessageContent::text("untrusted"),
+                    None,
                 ),
-                created_at: Utc::now(),
-                thread_id: None,
-                in_reply_to: None,
-                attempt: None,
-                correlation_id: None,
-            };
+                Utc::now(),
+                None,
+            );
             assert!(matches!(
                 inbox.deliver(&envelope).await,
                 Err(SessionInboxError::InvalidClaim(_))
@@ -7127,11 +6968,7 @@ mod tests {
             .await
             .unwrap();
         let reference = bamboo_domain::SupervisorReference::from(&bootstrap);
-        let mut supervisor = sessions
-            .load_session(&bootstrap.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut supervisor = sessions.expect_session(&bootstrap.session_id).await;
         supervisor.set_root_orchestration_only(true).unwrap();
         sessions.save_session(&supervisor).await.unwrap();
         let mut envelope = SessionMessageEnvelope::user_input(&bootstrap.session_id, "");
@@ -7140,14 +6977,11 @@ mod tests {
         };
         envelope.kind = bamboo_domain::SessionMessageKind::RuntimeInstruction;
         envelope.body = bamboo_domain::SessionMessageBody::RuntimeInstruction(
-            bamboo_domain::SessionRuntimeInstruction {
-                instruction: "ticket_patrol_escalation_v1".into(),
-                content: Some(bamboo_domain::SessionMessageContent::text(
-                    "Current decision pending",
-                )),
-                data: None,
-                provider_message: None,
-            },
+            bamboo_domain::SessionRuntimeInstruction::with_content(
+                "ticket_patrol_escalation_v1".into(),
+                bamboo_domain::SessionMessageContent::text("Current decision pending"),
+                None,
+            ),
         );
         let (send, entered) = tokio::sync::oneshot::channel();
         let send = std::sync::Mutex::new(Some(send));
@@ -7599,27 +7433,19 @@ mod tests {
     #[tokio::test]
     async fn runtime_receipt_proof_requires_a_permanent_exact_ack() {
         let (_temp, sessions, inbox) = fixture(SessionInboxLimits::default()).await;
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::parse("exact-runtime-instruction").unwrap(),
-            source: SessionMessageSource::Runtime {
-                subsystem: "approval_handoff".into(),
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::parse("exact-runtime-instruction").unwrap(),
+            "approval_handoff".into(),
+            "session-1".into(),
+            bamboo_domain::SessionRuntimeInstruction {
+                instruction: "approval_handoff_v1".into(),
+                content: None,
+                data: Some(serde_json::json!({"operation": "one"})),
+                provider_message: None,
             },
-            target_session_id: "session-1".into(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(
-                bamboo_domain::SessionRuntimeInstruction {
-                    instruction: "approval_handoff_v1".into(),
-                    content: None,
-                    data: Some(serde_json::json!({"operation": "one"})),
-                    provider_message: None,
-                },
-            ),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            Utc::now(),
+            None,
+        );
         inbox.deliver(&envelope).await.unwrap();
         assert!(!inbox
             .verify_admitted_runtime_instruction(&envelope)
@@ -7710,26 +7536,20 @@ mod tests {
         );
         second_inner.insert("z".to_string(), serde_json::json!({"a": 1, "b": 2}));
 
-        let make = |data| SessionMessageEnvelope {
-            id: SessionMessageId::parse("nested-canonical-id").unwrap(),
-            source: SessionMessageSource::Runtime {
-                subsystem: "canonical-test".to_string(),
-            },
-            target_session_id: "session-1".to_string(),
-            kind: bamboo_domain::SessionMessageKind::RuntimeInstruction,
-            body: bamboo_domain::SessionMessageBody::RuntimeInstruction(
+        let make = |data| {
+            SessionMessageEnvelope::runtime_instruction(
+                SessionMessageId::parse("nested-canonical-id").unwrap(),
+                "canonical-test".to_string(),
+                "session-1".to_string(),
                 bamboo_domain::SessionRuntimeInstruction {
                     instruction: "nested".to_string(),
                     content: None,
                     data: Some(data),
                     provider_message: None,
                 },
-            ),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: Some("canonical-json".to_string()),
+                Utc::now(),
+                Some("canonical-json".to_string()),
+            )
         };
         let first = make(serde_json::Value::Object(first_inner));
         let mut second = make(serde_json::Value::Object(second_inner));
@@ -7780,27 +7600,18 @@ mod tests {
     async fn deterministic_legacy_retry_ignores_only_retry_metadata() {
         let (_temp, sessions, inbox) = fixture(SessionInboxLimits::default()).await;
         let value = serde_json::json!({"content": "legacy retry"});
-        let mut original = SessionMessageEnvelope {
-            id: SessionMessageId::legacy("session-1", 0, &value),
-            source: SessionMessageSource::Runtime {
-                subsystem: "legacy_pending_injected_messages".to_string(),
-            },
-            target_session_id: "session-1".to_string(),
-            kind: bamboo_domain::SessionMessageKind::RuntimeInstruction,
-            body: bamboo_domain::SessionMessageBody::RuntimeInstruction(
-                bamboo_domain::SessionRuntimeInstruction {
-                    instruction: "legacy_pending_injected_message".to_string(),
-                    content: Some(bamboo_domain::SessionMessageContent::text("legacy retry")),
-                    data: Some(value),
-                    provider_message: None,
-                },
+        let mut original = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::legacy("session-1", 0, &value),
+            "legacy_pending_injected_messages".to_string(),
+            "session-1".to_string(),
+            bamboo_domain::SessionRuntimeInstruction::with_content(
+                "legacy_pending_injected_message".to_string(),
+                bamboo_domain::SessionMessageContent::text("legacy retry"),
+                Some(value),
             ),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: Some("legacy_pending_injected_messages".to_string()),
-        };
+            Utc::now(),
+            Some("legacy_pending_injected_messages".to_string()),
+        );
         let first = inbox.deliver(&original).await.unwrap();
         original.created_at += chrono::Duration::seconds(5);
         original.attempt = Some(2);
@@ -7963,10 +7774,7 @@ mod tests {
         mailbox
             .deliver(&InboxMessage {
                 id: MsgId("malformed".to_string()),
-                from: AgentRef {
-                    session_id: "runtime:test".to_string(),
-                    role: None,
-                },
+                from: AgentRef::session("runtime:test"),
                 kind: InboxKind::SessionEnvelope,
                 body: serde_json::json!({"not": "an envelope"}),
                 created_at: Utc.timestamp_nanos(0),

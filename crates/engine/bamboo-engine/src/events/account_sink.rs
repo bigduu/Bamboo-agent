@@ -988,6 +988,7 @@ mod root_actor_tests;
 mod tests {
     use super::*;
     use crate::events::journal;
+    use bamboo_infrastructure::test_support::within_secs;
 
     fn deletion(id: &str) -> AgentEvent {
         AgentEvent::SessionDeleted {
@@ -1126,10 +1127,7 @@ mod tests {
             }
         };
         enqueue(a.clone(), "first-terminal-source").await;
-        let first = tokio::time::timeout(Duration::from_secs(5), a_live.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let first = within_secs(5, a_live.recv()).await.unwrap();
         assert_eq!(first.seq, 2);
         let history = AgentEvent::SessionHistoryCommitted {
             session_id: "resident-child".into(),
@@ -1153,10 +1151,7 @@ mod tests {
             b.record_confirmed(None, &session_created("rolling-marker"))
                 .await
         );
-        let observed = tokio::time::timeout(Duration::from_secs(5), b_live.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let observed = within_secs(5, b_live.recv()).await.unwrap();
         assert_eq!(observed.seq, first.seq);
         drop(a);
         drop(b);

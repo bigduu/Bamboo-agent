@@ -12,13 +12,13 @@ impl Batch<'_> {
         let work_id = resolve(work_id, &self.ids);
         let work = ticket(snapshot, &work_id)?;
         if work.state == WorkState::Cancelled {
-            return Err(invalid("cancelled Work cannot ask"));
+            return Err(Error::invalid("cancelled Work cannot ask"));
         }
         let assignment_id = if matches!(self.authority.principal, Principal::Worker { .. }) {
             let id = work
                 .active_assignment
                 .clone()
-                .ok_or_else(|| invalid("no active assignment"))?;
+                .ok_or_else(|| Error::invalid("no active assignment"))?;
             let a = assignment(snapshot, &id)?;
             self.authority.worker(a)?;
             active_permit(snapshot, a)?;
@@ -28,7 +28,7 @@ impl Batch<'_> {
             work.active_assignment.clone()
         };
         if prompt.trim().is_empty() {
-            return Err(invalid("empty request prompt"));
+            return Err(Error::invalid("empty request prompt"));
         }
         let kind = match action {
             Some(action) => RequestKind::Approval {
@@ -71,10 +71,10 @@ impl Batch<'_> {
         validate_request(snapshot, request_id, prompt_revision)?;
         let request = snapshot.requests.get_mut(request_id).expect("request");
         if request.kind != RequestKind::Question {
-            return Err(invalid("question answer cannot approve an action"));
+            return Err(Error::invalid("question answer cannot approve an action"));
         }
         if answer.trim().is_empty() {
-            return Err(invalid("empty answer"));
+            return Err(Error::invalid("empty answer"));
         }
         request.answer = Some(answer.to_owned());
         request.status = RequestStatus::Answered;
@@ -122,7 +122,7 @@ impl Batch<'_> {
             || packet_hash.len() != 64
             || !packet_hash.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err(invalid("question yield binding mismatch"));
+            return Err(Error::invalid("question yield binding mismatch"));
         }
         snapshot
             .requests
@@ -159,7 +159,7 @@ impl Batch<'_> {
         let request = snapshot.requests.get_mut(request_id).expect("request");
         if !matches!(&request.kind, RequestKind::Approval { fingerprint: actual, .. } if actual == fingerprint)
         {
-            return Err(invalid("action fingerprint mismatch"));
+            return Err(Error::invalid("action fingerprint mismatch"));
         }
         request.status = if approve {
             RequestStatus::Approved
@@ -180,13 +180,13 @@ impl Batch<'_> {
         let request = snapshot
             .requests
             .get(request_id)
-            .ok_or_else(|| invalid("request missing"))?;
+            .ok_or_else(|| Error::invalid("request missing"))?;
         let a = assignment(
             snapshot,
             request
                 .assignment_id
                 .as_deref()
-                .ok_or_else(|| invalid("approval has no execution binding"))?,
+                .ok_or_else(|| Error::invalid("approval has no execution binding"))?,
         )?;
         self.authority.worker(a)?;
         active_permit(snapshot, a)?;
@@ -196,7 +196,7 @@ impl Batch<'_> {
             || request.generation != a.generation
             || request.contract_revision != a.contract_revision
         {
-            return Err(invalid("approval binding mismatch"));
+            return Err(Error::invalid("approval binding mismatch"));
         }
         if request.status == RequestStatus::Consumed
             && request.consumed_attempt.as_deref() == Some(attempt_id)
@@ -204,10 +204,10 @@ impl Batch<'_> {
             return Ok(());
         }
         if request.status != RequestStatus::Approved {
-            return Err(invalid("action is not approved or already consumed"));
+            return Err(Error::invalid("action is not approved or already consumed"));
         }
         if a.effects.contains_key(attempt_id) {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "action attempt already belongs to another approval",
             ));
         }
@@ -247,25 +247,27 @@ impl Batch<'_> {
         let old = a
             .effects
             .get(attempt_id)
-            .ok_or_else(|| invalid("action attempt was not atomically authorized"))?;
+            .ok_or_else(|| Error::invalid("action attempt was not atomically authorized"))?;
         if attempt_id.starts_with("worker-file/")
             || old.artifact != effect.artifact
             || old.file_intent != effect.file_intent
         {
-            return Err(Error::ScopeDenied(
-                "Host file receipts cannot be supplied by Worker".into(),
+            return Err(Error::denied(
+                "Host file receipts cannot be supplied by Worker",
             ));
         }
         if old.action_fingerprint != effect.action_fingerprint
             || !valid_effect_transition(old.state, effect.state)
             || (old.state == effect.state && old != effect)
         {
-            return Err(invalid("invalid effect transition"));
+            return Err(Error::invalid("invalid effect transition"));
         }
         if effect.state == EffectState::Succeeded
             && effect.provider_receipt.as_deref().is_none_or(str::is_empty)
         {
-            return Err(invalid("successful effect requires provider receipt"));
+            return Err(Error::invalid(
+                "successful effect requires provider receipt",
+            ));
         }
         let a = snapshot
             .assignments
@@ -284,9 +286,7 @@ impl Batch<'_> {
             || resolution.proposal.is_some()
             || resolution.proposal_hash.is_some()
         {
-            return Err(Error::ScopeDenied(
-                "canonical Human ingress needs its Host port".into(),
-            ));
+            return Err(Error::denied("canonical Human ingress needs its Host port"));
         }
         if let Some(previous) = snapshot.resolutions.get(&resolution.message_id) {
             if canonical_bytes(previous)? != canonical_bytes(resolution)? {
@@ -302,7 +302,7 @@ impl Batch<'_> {
                 + 1
                 != resolution.ingress_seq
             {
-                return Err(invalid("ingress resolution out of sequence"));
+                return Err(Error::invalid("ingress resolution out of sequence"));
             }
             snapshot
                 .resolutions

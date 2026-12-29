@@ -224,17 +224,10 @@ mod tests {
 
     #[test]
     fn heuristic_summarizer_extracts_tools_used() {
-        use bamboo_domain::{FunctionCall, ToolCall};
+        use bamboo_domain::ToolCall;
 
         let summarizer = HeuristicSummarizer::new();
-        let tool_call = ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: "{}".to_string(),
-            },
-        };
+        let tool_call = ToolCall::function("call_1", "search", "{}");
 
         let messages = vec![
             Message::user("Search for something"),

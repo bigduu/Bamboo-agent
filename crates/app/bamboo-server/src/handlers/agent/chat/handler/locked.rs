@@ -64,25 +64,19 @@ fn has_workflow_authority(session: &Session) -> bool {
 fn preparation_error(session_id: &str, error: ChatError) -> HttpResponse {
     use bamboo_domain::RootToolAuthorityError;
     match error {
-        ChatError::InvalidWorkflowSelection(error) => {
-            HttpResponse::BadRequest().json(serde_json::json!({
-                "error": crate::error::error_value(error)
-            }))
-        }
+        ChatError::InvalidWorkflowSelection(error) => json_error(StatusCode::BAD_REQUEST, error),
         ChatError::RootToolAuthority(error) => {
             let (status, code) = match error {
-                RootToolAuthorityError::NotRoot => (
-                    actix_web::http::StatusCode::BAD_REQUEST,
-                    "root_orchestration_requires_root",
-                ),
+                RootToolAuthorityError::NotRoot => {
+                    (StatusCode::BAD_REQUEST, "root_orchestration_requires_root")
+                }
                 RootToolAuthorityError::LegacyPlanActive
-                | RootToolAuthorityError::WorkflowSelected => (
-                    actix_web::http::StatusCode::CONFLICT,
-                    "root_orchestration_incompatible_mode",
-                ),
+                | RootToolAuthorityError::WorkflowSelected => {
+                    (StatusCode::CONFLICT, "root_orchestration_incompatible_mode")
+                }
                 RootToolAuthorityError::RevisionOverflow
                 | RootToolAuthorityError::StaleSnapshot => (
-                    actix_web::http::StatusCode::CONFLICT,
+                    StatusCode::CONFLICT,
                     "root_orchestration_authority_conflict",
                 ),
             };
@@ -113,9 +107,10 @@ fn preparation_error(session_id: &str, error: ChatError) -> HttpResponse {
         }
         error => {
             tracing::error!("Chat turn preparation failed: {error}");
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(format!("Failed to prepare chat: {error}"))
-            }))
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to prepare chat: {error}"),
+            )
         }
     }
 }
@@ -160,8 +155,8 @@ impl Chat<'_> {
                 .ok()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
             if !session.is_some_and(|session| birth.is_some_and(|v| session.created_at == v)) {
-                return Err(Box::new(crate::error::json_error(
-                    actix_web::http::StatusCode::CONFLICT,
+                return Err(Box::new(json_error(
+                    StatusCode::CONFLICT,
                     "The selected session lifetime changed before input admission",
                 )));
             }
@@ -179,9 +174,10 @@ impl Chat<'_> {
         }
         if loop_prompt {
             let Some(existing) = session else {
-                return Err(Box::new(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                }))));
+                return Err(Box::new(json_error(
+                    StatusCode::NOT_FOUND,
+                    "Session not found",
+                )));
             };
             paced_loop::validate_natural_session(existing)?;
         }
@@ -327,8 +323,8 @@ impl Chat<'_> {
             Ok(session) => session,
             Err(error) => {
                 tracing::error!(%error, "failed to load authoritative chat session");
-                return Err(Box::new(crate::error::json_error(
-                    actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                return Err(Box::new(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     "Failed to load authoritative chat session",
                 )));
             }
@@ -349,7 +345,7 @@ impl Chat<'_> {
             .as_ref()
             .is_some_and(has_workflow_authority);
         if input.root_orchestration_only.is_some() && existing_root {
-            return Err(Box::new(HttpResponse::build(actix_web::http::StatusCode::PRECONDITION_REQUIRED).json(
+            return Err(Box::new(HttpResponse::build(StatusCode::PRECONDITION_REQUIRED).json(
         serde_json::json!({
             "error": {
                 "type": "api_error",
@@ -377,8 +373,8 @@ impl Chat<'_> {
                 Ok(true) => Some(session.messages.clone()),
                 Ok(false) => None,
                 Err(error) => {
-                    return Err(Box::new(crate::error::json_error(
-                        actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    return Err(Box::new(json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Failed to classify Root input: {error}"),
                     )))
                 }

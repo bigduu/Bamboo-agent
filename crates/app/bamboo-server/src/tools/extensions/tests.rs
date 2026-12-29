@@ -1,6 +1,6 @@
 use super::*;
 use crate::{app_state::AppState, tools::ToolSurface};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
 
 fn ctx() -> ToolCtx {
     let mut ctx = ToolCtx::none("extension-test");
@@ -19,7 +19,7 @@ async fn run(tool: &dyn Tool, args: Value) -> Value {
 #[tokio::test]
 async fn extensions_are_root_only_and_gate_changes_before_execution() {
     let temp = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp.path().into()).await.unwrap();
+    let state = AppState::for_test(temp.path()).await;
     let root = state.tools_for(ToolSurface::Root);
     for name in ["manage_skills", "manage_mcp"] {
         assert!(bamboo_domain::normalize_tool_ref(name).is_none());
@@ -32,14 +32,11 @@ async fn extensions_are_root_only_and_gate_changes_before_execution() {
         }
         let mut context = ToolExecutionContext::none("extension-test");
         context.session_id = Some("extension-session");
-        let mut call = ToolCall {
-            id: "extension-test".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({"action":"status","id":"uninstalled"}).to_string(),
-            },
-        };
+        let mut call = ToolCall::function(
+            "extension-test",
+            name,
+            json!({"action":"status","id":"uninstalled"}).to_string(),
+        );
         let result = root.execute_with_context(&call, context).await.unwrap();
         assert!(result.success, "{}", result.result);
         let change = if name == "manage_mcp" {
@@ -70,14 +67,12 @@ const MARKDOWN: &str =
 #[tokio::test]
 async fn skill_management_reads_reuse_publication_but_detect_external_edits() {
     let temp = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp.path().join("host")).await.unwrap();
+    let state = AppState::for_test(temp.path().join("host")).await;
     // Own a separate store without a watcher. Only the management reads
     // below can publish changes to this catalog.
-    let manager = Arc::new(SkillManager::with_config(bamboo_skills::SkillStoreConfig {
-        skills_dir: temp.path().join("catalog/skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let manager = Arc::new(SkillManager::with_config(
+        bamboo_skills::SkillStoreConfig::for_directory(temp.path().join("catalog/skills")),
+    ));
     let store = manager.store();
     store.initialize().await.unwrap();
     let tool = skills::ManageSkills {
@@ -135,7 +130,7 @@ async fn skill_management_reads_reuse_publication_but_detect_external_edits() {
 #[tokio::test]
 async fn skills_publish_verify_replace_and_retain_previous_without_overwriting() {
     let temp = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp.path().into()).await.unwrap();
+    let state = AppState::for_test(temp.path()).await;
     let tool = skills::ManageSkills {
         manager: state.skill_manager.clone(),
         editor: Arc::new(OnceLock::from(McpEditor::from(&state))),
@@ -269,7 +264,7 @@ for line in sys.stdin:
 async fn nova_requires_a_writable_explicit_connect_and_active_bootstrap() {
     let temp = tempfile::tempdir().unwrap();
     // Constructing AppState alone does not opt into official plugin installs.
-    let state = AppState::new(temp.path().into()).await.unwrap();
+    let state = AppState::for_test(temp.path()).await;
     let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
     let status = json!({"action":"status","id":"nova"});
     let connect = json!({"action":"connect","id":"nova"});
@@ -295,7 +290,7 @@ async fn nova_requires_a_writable_explicit_connect_and_active_bootstrap() {
 async fn explicit_nova_connect_uses_existing_custom_server_for_root_and_http() {
     use actix_web::{test, web, App};
     let temp = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp.path().into()).await.unwrap();
+    let state = AppState::for_test(temp.path()).await;
     let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
     let root = state.tools_for(ToolSurface::Root);
     let (python, script) = echo_server();
@@ -310,14 +305,7 @@ async fn explicit_nova_connect_uses_existing_custom_server_for_root_and_http() {
     let mut context = ToolExecutionContext::none("extension-test");
     context.session_id = Some("extension-session");
     context.bypass_permissions = true;
-    let call = ToolCall {
-        id: "extension-test".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "manage_mcp".into(),
-            arguments: connect.to_string(),
-        },
-    };
+    let call = ToolCall::function("extension-test", "manage_mcp", connect.to_string());
     let result = root.execute_with_context_outcome(&call, context).await;
     assert!(!matches!(result, Ok(ToolOutcome::Completed(ref r)) if r.success));
     assert_eq!(run(&tool, status.clone()).await["enabled"], false);
@@ -346,7 +334,7 @@ async fn explicit_nova_connect_uses_existing_custom_server_for_root_and_http() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_publishes_live_aliases_retains_last_good_on_failure_and_removes() {
     let temp = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp.path().into()).await.unwrap();
+    let state = AppState::for_test(temp.path()).await;
     let tool = ManageMcp(Arc::new(OnceLock::from(McpEditor::from(&state))));
     let root = state.tools_for(ToolSurface::Root);
     let (python, script) = echo_server();

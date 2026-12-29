@@ -9,9 +9,8 @@ use bamboo_domain::session::history::{
     APPROVAL_HANDOFF_INSTRUCTION as INSTRUCTION, APPROVAL_HANDOFF_SUBSYSTEM as SUBSYSTEM,
 };
 use bamboo_domain::{
-    Session, SessionCallerReference, SessionMessageBody, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-    SessionProviderMessage, SessionRuntimeInstruction, SupervisorReference,
+    Session, SessionCallerReference, SessionMessageContent, SessionMessageEnvelope,
+    SessionMessageId, SessionProviderMessage, SessionRuntimeInstruction, SupervisorReference,
 };
 use bamboo_permission::{
     config::canonicalize_path_for_matching, PermissionConfig, PermissionDecisionKind,
@@ -197,12 +196,7 @@ impl ApprovalHandoff {
             "tool_name": request.tool_name,
             "file": request.resource,
         });
-        Some(SessionMessageEnvelope {
-            id,
-            source: SessionMessageSource::Runtime { subsystem: SUBSYSTEM.into() },
-            target_session_id: supervisor.session_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+        Some(SessionMessageEnvelope::runtime_instruction(id, SUBSYSTEM.into(), supervisor.session_id.clone(), SessionRuntimeInstruction {
                 instruction: INSTRUCTION.into(),
                 content: None,
                 data: Some(data.clone()),
@@ -222,13 +216,7 @@ impl ApprovalHandoff {
                     metadata: [("hidden_from_ui".into(), true.into())].into_iter().collect(),
                     never_compress: false,
                 }),
-            }),
-            created_at: self.parked_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        })
+            }, self.parked_at, None))
     }
 }
 

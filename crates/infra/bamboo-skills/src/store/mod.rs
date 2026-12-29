@@ -5152,6 +5152,10 @@ impl SkillStore {
             .ok_or_else(|| SkillError::NotFound(id.to_string()))
     }
 
+    fn read_only_error() -> SkillError {
+        SkillError::ReadOnly("Skills are read-only and must be edited as Markdown files".to_owned())
+    }
+
     /// Create a new skill (not supported - read-only mode).
     ///
     /// Skills must be created by writing Markdown files directly to the
@@ -5161,9 +5165,7 @@ impl SkillStore {
     ///
     /// Always returns `SkillError::ReadOnly`.
     pub async fn create_skill(&self, _skill: SkillDefinition) -> SkillResult<SkillDefinition> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Update an existing skill (not supported - read-only mode).
@@ -5179,9 +5181,7 @@ impl SkillStore {
         _id: &str,
         _updates: SkillUpdate,
     ) -> SkillResult<SkillDefinition> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Delete a skill (not supported - read-only mode).
@@ -5193,9 +5193,7 @@ impl SkillStore {
     ///
     /// Always returns `SkillError::ReadOnly`.
     pub async fn delete_skill(&self, _id: &str) -> SkillResult<()> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Enable a skill globally (not supported - read-only mode).
@@ -5207,9 +5205,7 @@ impl SkillStore {
     ///
     /// Always returns `SkillError::ReadOnly`.
     pub async fn enable_skill_global(&self, _id: &str) -> SkillResult<()> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Disable a skill globally (not supported - read-only mode).
@@ -5221,9 +5217,7 @@ impl SkillStore {
     ///
     /// Always returns `SkillError::ReadOnly`.
     pub async fn disable_skill_global(&self, _id: &str) -> SkillResult<()> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Enable a skill for a specific chat (not supported - read-only mode).
@@ -5235,9 +5229,7 @@ impl SkillStore {
     ///
     /// Always returns `SkillError::ReadOnly`.
     pub async fn enable_skill_for_chat(&self, _skill_id: &str, _chat_id: &str) -> SkillResult<()> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Disable a skill for a specific chat (not supported - read-only mode).
@@ -5249,9 +5241,7 @@ impl SkillStore {
     ///
     /// Always returns `SkillError::ReadOnly`.
     pub async fn disable_skill_for_chat(&self, _skill_id: &str, _chat_id: &str) -> SkillResult<()> {
-        Err(SkillError::ReadOnly(
-            "Skills are read-only and must be edited as Markdown files".to_string(),
-        ))
+        Err(Self::read_only_error())
     }
 
     /// Get all skills from the cache.
@@ -5701,10 +5691,7 @@ mod tests {
             .await
             .unwrap();
         let store = Arc::new(SkillStore::new_with_source_limits(
-            SkillStoreConfig {
-                skills_dir: skills_root,
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(skills_root),
             crate::progressive::source::SourceLimits {
                 temporary: 8,
                 ..Default::default()
@@ -5812,10 +5799,7 @@ Use this skill for testing.
         let skill_file = skill_dir.join("SKILL.md");
         fs::write(&skill_file, content).await.expect("write");
 
-        let config = SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        };
+        let config = SkillStoreConfig::for_directory(skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -5827,10 +5811,7 @@ Use this skill for testing.
     #[tokio::test]
     async fn create_builtin_skills_when_empty() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let config = SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        };
+        let config = SkillStoreConfig::for_directory(directory.path().join("skills"));
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -5847,10 +5828,9 @@ Use this skill for testing.
     #[tokio::test]
     async fn skill_builtins_are_versioned_instruction_catalog_entries() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("skills"),
+        ));
         store.initialize().await.expect("initialize");
 
         let catalog = store.skill_catalog_snapshot().await;
@@ -5883,10 +5863,7 @@ Use this skill for testing.
             .expect("skill creator");
         materialize_legacy_builtin(&skills_dir, &bundle).await;
 
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir.clone()));
         store.initialize().await.expect("initialize");
         assert!(
             !skills_dir.join("skill-creator").exists(),
@@ -5967,10 +5944,7 @@ Use this skill for testing.
             .await
             .expect("customize legacy skill");
 
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir.clone()));
         store.initialize().await.expect("initialize");
 
         assert!(legacy_skill.exists(), "customized user clone must remain");
@@ -6152,11 +6126,7 @@ Use this skill for testing.
         .await
         .expect("write mode skill");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6186,11 +6156,7 @@ Use this skill for testing.
         .await
         .expect("write plugin skill");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6254,11 +6220,7 @@ Use this skill for testing.
         .await
         .expect("write npm plugin skill");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6312,11 +6274,7 @@ Use this skill for testing.
         .await
         .expect("write plugin skill");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6351,11 +6309,7 @@ Use this skill for testing.
             .await
             .expect("write beta skill");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6387,11 +6341,7 @@ Use this skill for testing.
             .await
             .expect("create global skills dir");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir.clone(),
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir.clone());
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6449,11 +6399,7 @@ Use this skill for testing.
         .await
         .expect("write mode skill");
 
-        let config = SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        };
+        let config = SkillStoreConfig::for_directory(global_skills_dir);
         let store = SkillStore::new(config);
         store.initialize().await.expect("initialize");
 
@@ -6495,11 +6441,7 @@ Use this skill for testing.
         )
         .await
         .expect("valid workflow metadata");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: global_skills_dir,
-            project_dir: None,
-            active_mode: None,
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(global_skills_dir));
         store.initialize().await.expect("initialize");
         assert!(store
             .get_skill_for_mode("mode-catalog", Some("code"))
@@ -6585,10 +6527,7 @@ Use this skill for testing.
         let root = write_skill(&skills_dir, "steady", "original", "Original prompt")
             .await
             .expect("skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let mut events = store.subscribe_workflow_catalog();
 
@@ -6690,10 +6629,7 @@ Use this skill for testing.
         )
         .await
         .expect("workflow yaml");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let original = store
             .workflow_catalog_snapshot()
@@ -6786,10 +6722,7 @@ Use this skill for testing.
             .set_len((super::MAX_WORKFLOW_FILE_BYTES + 1) as u64)
             .await
             .unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
 
         let catalog = store.workflow_catalog_snapshot().await;
@@ -6843,10 +6776,7 @@ Use this skill for testing.
         )
         .await
         .expect("workflow yaml");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let original = store
             .pin_workflow_definition_bundle("steady-flow", 7)
@@ -6902,10 +6832,7 @@ Use this skill for testing.
         )
         .await
         .unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.unwrap();
         store.set_source_snapshot_hook(move || {
             std::fs::rename(&root, retained).unwrap();
@@ -6964,10 +6891,7 @@ Use this skill for testing.
         )
             .await
             .expect("invalid workflow metadata");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store
             .initialize()
             .await
@@ -7003,10 +6927,7 @@ Use this skill for testing.
         )
         .await
         .expect("invalid skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
 
         store.initialize().await.expect("isolate invalid skill");
         let serialized = serde_json::to_string(&store.skill_catalog_snapshot().await)
@@ -7042,10 +6963,7 @@ Use this skill for testing.
         )
         .await
         .expect("invalid shadowed skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
 
         store.initialize().await.expect("initialize");
         let snapshot = store.skill_catalog_snapshot().await;
@@ -7077,10 +6995,7 @@ Use this skill for testing.
         write_skill(&skills_dir, "beta", "beta", "Beta prompt")
             .await
             .expect("beta skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let before = store.skill_catalog_snapshot().await;
         let alpha_before = before
@@ -7205,10 +7120,7 @@ Use this skill for testing.
             "---\nname: watcher-startup-fixture\ndescription: Watch startup fixture\n---\nFixture.\n",
         )
         .unwrap();
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(skills_dir));
         let (entered, entry) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel();
         *manager.store().watcher_registration_hook.lock().unwrap() = Some(Box::new(move || {
@@ -7264,10 +7176,9 @@ Use this skill for testing.
     #[tokio::test]
     async fn dropping_a_skill_store_stops_its_task_during_pending_registration() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        }));
+        let store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("skills"),
+        )));
         store.initialize().await.unwrap();
         let (entered, entry) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -7301,10 +7212,7 @@ Use this skill for testing.
     async fn idle_scope_can_be_reclaimed_while_watcher_catch_up_waits_for_admission() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().to_path_buf();
-        let config = SkillStoreConfig {
-            skills_dir: workspace.join("data/skills"),
-            ..Default::default()
-        };
+        let config = SkillStoreConfig::for_directory(workspace.join("data/skills"));
         let store = SkillStore::new(config.clone());
         let admission = store.retained_budget.scoped_admission.write().await;
         let scoped = store.new_scoped_store(config, None, Some(workspace.clone()));
@@ -7343,10 +7251,9 @@ Use this skill for testing.
     async fn first_watch_reconciles_an_edit_made_during_pending_registration() {
         let directory = tempfile::tempdir().unwrap();
         let skills_dir = directory.path().join("skills");
-        let store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        }));
+        let store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(
+            skills_dir.clone(),
+        )));
         store.initialize().await.unwrap();
         let (entered, entry) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -7422,10 +7329,9 @@ Use this skill for testing.
                 ),
             )
         };
-        let healthy = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        }));
+        let healthy = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(
+            skills_dir.clone(),
+        )));
         healthy.initialize().await.unwrap();
         healthy.start_live_reload();
         assert_watcher_ready_and_delivering(
@@ -7438,10 +7344,9 @@ Use this skill for testing.
         .await;
 
         let blocked_directory = tempfile::tempdir().unwrap();
-        let blocked = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir: blocked_directory.path().join("skills"),
-            ..Default::default()
-        }));
+        let blocked = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(
+            blocked_directory.path().join("skills"),
+        )));
         blocked.initialize().await.unwrap();
         let (entered, entry) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
@@ -7513,10 +7418,9 @@ Use this skill for testing.
             .any(|entry| entry.id == "independent-plugin" && entry.description == "Plugin edited"));
 
         let new_directory = tempfile::tempdir().unwrap();
-        let new_store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir: new_directory.path().join("skills"),
-            ..Default::default()
-        }));
+        let new_store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(
+            new_directory.path().join("skills"),
+        )));
         new_store.initialize().await.unwrap();
         new_store.start_live_reload();
         assert_watcher_ready_and_delivering(
@@ -7533,10 +7437,8 @@ Use this skill for testing.
         let directory = tempfile::tempdir().expect("tempdir");
         let skills_dir = directory.path().join("data/skills");
         fs::create_dir_all(&skills_dir).await.expect("skills dir");
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        });
+        let manager =
+            SkillManager::with_config(SkillStoreConfig::for_directory(skills_dir.clone()));
         manager.initialize().await.expect("initialize manager");
         let data_root = directory.path().join("data");
         let readiness_probe = data_root.join(".plugin-watcher-readiness-probe");
@@ -7679,10 +7581,7 @@ Use this skill for testing.
         let workspace = directory.path().join("workspace");
         fs::create_dir_all(&skills_dir).await.expect("skills dir");
         fs::create_dir_all(&workspace).await.expect("workspace");
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(skills_dir));
         manager.initialize().await.expect("initialize manager");
         let store = manager
             .store_for_workspace(Some(&workspace))
@@ -7803,10 +7702,7 @@ Use this skill for testing.
         write_skill(&two.join(".bamboo/skills"), "only-two", "two", "Two")
             .await
             .expect("two skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let mut events = store.subscribe_workflow_catalog();
         let first_store = store
@@ -7893,10 +7789,7 @@ Use this skill for testing.
             .unwrap();
         let workspace = directory.path().join("workspace");
         fs::create_dir(&workspace).await.unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir.clone()));
         store.reload().await.unwrap();
         let global = store.skill_catalog_snapshot().await.entries.remove(0);
         let mut selection = crate::WorkflowSelection {
@@ -7986,10 +7879,7 @@ Use this skill for testing.
         fs::write(root.join("large.txt"), vec![b'x'; 2 * 1024 * 1024])
             .await
             .unwrap();
-        let store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        }));
+        let store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(skills_dir)));
         store.initialize().await.unwrap();
         let prepared = store.prepare_current_input_store(None).await.unwrap();
         let catalog = store.skill_catalog_snapshot().await;
@@ -8086,10 +7976,7 @@ Use this skill for testing.
             .unwrap();
         fs::write(root.join("zeta.txt"), b"zeta").await.unwrap();
         fs::write(root.join("alpha.txt"), b"alpha").await.unwrap();
-        let store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        }));
+        let store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(skills_dir)));
 
         let (started, ready) = tokio::sync::oneshot::channel();
         let (entered, physical_walk) = mpsc::channel();
@@ -8160,10 +8047,7 @@ Use this skill for testing.
         fs::write(skill_dir.join("references/value.txt"), "resource N")
             .await
             .expect("resource N");
-        let store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        }));
+        let store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(skills_dir)));
         store.initialize().await.expect("initialize");
         let ids = vec!["revision-demo".to_string()];
 
@@ -8300,10 +8184,7 @@ Use this skill for testing.
         write_skill(&skills_dir, "bounded", "bounded", "bounded")
             .await
             .expect("skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let ids = vec!["bounded".to_string()];
         for index in 0..super::MAX_PINNED_SKILL_ACTIVATIONS {
@@ -8333,10 +8214,7 @@ Use this skill for testing.
         write_skill(&skills_dir, "bounded", "bounded", "bounded")
             .await
             .expect("skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let ids = vec!["bounded".to_string()];
         for index in 0..super::MAX_PINNED_SKILL_ACTIVATIONS {
@@ -8374,10 +8252,7 @@ Use this skill for testing.
         fs::write(skill_dir.join("references/value.txt"), "resource N")
             .await
             .expect("resource N");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir.clone()));
         store.initialize().await.expect("initialize");
         let ids = vec!["lkg-demo".to_string()];
         store
@@ -8471,10 +8346,7 @@ Use this skill for testing.
         )
         .await
         .expect("fast skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let ids = vec!["mode-demo".to_string()];
         store
@@ -8509,10 +8381,7 @@ Use this skill for testing.
         )
         .await
         .expect("tools N");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize");
         let ids = vec!["tools-demo".to_string()];
         store
@@ -8570,10 +8439,9 @@ Use this skill for testing.
         )
         .await
         .expect("workspace skill");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         store.initialize().await.expect("initialize");
         let workspace_store = store
             .skill_store_for_workspace(&workspace)
@@ -8626,10 +8494,7 @@ Use this skill for testing.
         write_skill(&skills_dir, "release-scope", "scope", "private scope")
             .await
             .unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.unwrap();
         let project_id = bamboo_domain::ProjectId::new();
         let project = store
@@ -8684,10 +8549,7 @@ Use this skill for testing.
             .await
             .expect("resource N");
         let store = SkillStore::new_with_snapshot_limits(
-            SkillStoreConfig {
-                skills_dir,
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(skills_dir),
             super::SkillSnapshotLimits {
                 max_file_bytes: 128,
                 max_skill_bytes: 512,
@@ -8809,10 +8671,7 @@ Use this skill for testing.
         .expect("definition N+1")
         .len();
         let store = SkillStore::new_with_snapshot_limits(
-            SkillStoreConfig {
-                skills_dir,
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(skills_dir),
             super::SkillSnapshotLimits {
                 max_file_bytes: 256,
                 max_skill_bytes: 1024,
@@ -8879,10 +8738,7 @@ Use this skill for testing.
         write_skill(&skills, "available", "available", "Body")
             .await
             .unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: skills,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(skills));
         let mut winners = super::refresh::Winners::new();
         let _reload = store.reload_lock.lock().await;
         assert_eq!(
@@ -8919,10 +8775,7 @@ Use this skill for testing.
         fs::write(skill.join("data.bin"), vec![b'x'; 4096])
             .await
             .unwrap();
-        let mut manager = SkillStore::new(SkillStoreConfig {
-            skills_dir: global.clone(),
-            ..Default::default()
-        });
+        let mut manager = SkillStore::new(SkillStoreConfig::for_directory(global.clone()));
         // Install the real scoped publication without a native watcher racing reclamation.
         let scoped = manager.new_scoped_store(
             SkillStoreConfig {
@@ -9011,10 +8864,7 @@ Use this skill for testing.
                 .expect("resource");
         }
         let store = SkillStore::new_with_snapshot_limits(
-            SkillStoreConfig {
-                skills_dir: directory.path().join("data/skills"),
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(directory.path().join("data/skills")),
             super::SkillSnapshotLimits {
                 max_file_bytes: 256,
                 max_skill_bytes: 1024,
@@ -9095,10 +8945,7 @@ Use this skill for testing.
         fs::write(workspace_root.join("data.bin"), vec![b'x'; 128])
             .await
             .unwrap();
-        let mut store = SkillStore::new(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        });
+        let mut store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir.clone()));
         store.reload().await.unwrap();
         let original = store.skill_catalog_snapshot().await;
         let workspace_store = store.new_scoped_store(
@@ -9203,10 +9050,9 @@ Use this skill for testing.
         let project_home = directory.path().join("project");
         fs::create_dir(&project_home).await.unwrap();
         let project_id = bamboo_domain::ProjectId::new();
-        let mut store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let mut store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         let project = store
             .skill_store_for_project_workspace(&project_id, &project_home, Some(&first_path))
             .await
@@ -9275,10 +9121,9 @@ Use this skill for testing.
         let project_home = directory.path().join("project");
         fs::create_dir(&project_home).await.unwrap();
         let project_id = bamboo_domain::ProjectId::new();
-        let mut store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let mut store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         let project = store
             .skill_store_for_project_workspace(&project_id, &project_home, Some(&project_workspace))
             .await
@@ -9318,10 +9163,9 @@ Use this skill for testing.
     #[tokio::test]
     async fn empty_workspace_store_cache_is_globally_bounded() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         let overflow = directory.path().join("workspace-overflow");
         fs::create_dir_all(&overflow)
             .await
@@ -9373,10 +9217,7 @@ Use this skill for testing.
         )
         .await
         .expect("legacy workflow");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(data.join("skills")));
 
         store.initialize().await.expect("initialize");
         let catalog = store.workflow_catalog_snapshot().await;
@@ -9426,10 +9267,7 @@ Use this skill for testing.
         )
         .await
         .expect("workflow");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(data.join("skills")));
         store.initialize().await.expect("initialize");
 
         let skills = store.list_skills(None, false).await;
@@ -9493,10 +9331,7 @@ Use this skill for testing.
             source.display()
         );
         fs::write(&bundle, &stale).await.expect("stale bundle");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(data.join("skills")));
 
         store.initialize().await.expect("initialize");
         assert!(store.get_skill("legacy").await.is_err());
@@ -9541,10 +9376,9 @@ Use this skill for testing.
         )
         .await
         .expect("legacy workflow");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         let workspace_store = store
             .skill_store_for_workspace(&workspace)
             .await
@@ -9624,10 +9458,9 @@ Use this skill for testing.
         fs::write(&source, "Review the diff.\n")
             .await
             .expect("legacy source");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         let workspace_store = store
             .skill_store_for_workspace(&workspace)
             .await
@@ -9707,10 +9540,7 @@ Use this skill for testing.
         )
         .await
         .expect("plugin manifest");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(data.join("skills")));
         store.reload().await.expect("plugin catalog");
         let catalog = store.workflow_catalog_snapshot().await;
         let entry = catalog
@@ -9747,10 +9577,7 @@ Use this skill for testing.
         )
         .await
         .expect("plugin manifest");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(data.join("skills")));
         store.reload().await.expect("plugin catalog");
         assert!(store
             .workflow_catalog_snapshot()
@@ -9768,10 +9595,9 @@ Use this skill for testing.
         let directory = tempfile::tempdir().expect("tempdir");
         let target = directory.path().join("target");
         fs::create_dir_all(&target).await.expect("target");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(
+            directory.path().join("data/skills"),
+        ));
         let held = store
             .skill_store_for_workspace(&target)
             .await

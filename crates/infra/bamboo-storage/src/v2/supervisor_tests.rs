@@ -9,9 +9,7 @@ use tempfile::TempDir;
 
 async fn fixture() -> (SessionStoreV2, TempDir) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     (store, home)
 }
 
@@ -23,7 +21,7 @@ async fn locked_admission_reuses_only_this_reads_validated_history() {
     store.save_session(&root).await.unwrap();
     let read = || store.load_execution_admission_snapshot(&root.id);
     assert_eq!(read().await.unwrap().unwrap().messages.len(), 1);
-    let mut newer = store.load_session(&root.id).await.unwrap().unwrap();
+    let mut newer = store.expect_session(&root.id).await;
     newer.add_message(Message::user("second"));
     store.save_session(&newer).await.unwrap();
     let current = read().await.unwrap().unwrap();
@@ -31,7 +29,7 @@ async fn locked_admission_reuses_only_this_reads_validated_history() {
         current.messages.last().unwrap().id,
         newer.messages.last().unwrap().id
     );
-    let authority = store.load_root_authority(&root.id).await.unwrap().unwrap();
+    let authority = store.expect_root_authority(&root.id).await;
     assert!(authority.messages.is_empty());
     let directory = store.sessions_root_dir().join(&root.id);
     let main = directory.join("session.json");
@@ -66,8 +64,8 @@ async fn independent_supervisor_writers_cannot_replace_an_unclaimed_permission_a
         bamboo_domain::PendingQuestionSource::PauseTool,
     );
     first.save_session(&parked).await.unwrap();
-    let second = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let stale = second.load_session(&parked.id).await.unwrap().unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
+    let stale = second.expect_session(&parked.id).await;
     let occurrence = bamboo_domain::pending_permission_occurrence(&parked).unwrap();
     let answer = |mut session: Session, kind: &str| {
         session.clear_pending_question();
@@ -115,7 +113,7 @@ async fn independent_supervisor_writers_cannot_replace_an_unclaimed_permission_a
         .claim_once_response_handoff(&winner, None, None)
         .await
         .unwrap();
-    let current = second.load_session(&winner.id).await.unwrap().unwrap();
+    let current = second.expect_session(&winner.id).await;
     assert_eq!(current.messages.last().unwrap().content, "deny_once");
     assert!(!current
         .metadata
@@ -176,18 +174,14 @@ async fn supervisor_identity_precedes_model_setup_and_reopens_without_rebinding(
     let birth = initial.created_at;
     drop(store);
 
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     let second = reopened
         .get_or_create_default_supervisor("configured-later")
         .await
         .unwrap();
     assert!(!second.created);
     assert_eq!(second.incarnation_id, first.incarnation_id);
-    let mut session = reopened
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = reopened.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     assert_eq!(session.created_at, birth);
     assert!(session.model.is_empty());
     assert_eq!(session.title, "Personal Bot");
@@ -203,21 +197,15 @@ async fn supervisor_identity_precedes_model_setup_and_reopens_without_rebinding(
         .unwrap();
     assert!(!third.created);
     assert_eq!(authority(&reopened).await.model, "selected-model");
-    let current = reopened
-        .load_session(&third.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = reopened.expect_session(&third.session_id).await;
     assert_eq!(current.title, "My existing conversation");
     assert_eq!(third.incarnation_id, first.incarnation_id);
 }
 
 async fn authority(store: &SessionStoreV2) -> Session {
     store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
         .await
-        .unwrap()
-        .unwrap()
 }
 
 fn incarnation(session: &Session) -> Uuid {
@@ -264,9 +252,7 @@ async fn reject_without_writes(store: &SessionStoreV2, candidate: &Session) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_stores_bootstrap_one_incarnation_and_restart_reuses_it() {
     let (first, home) = fixture().await;
-    let second = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
     let (a, b) = tokio::join!(
         first.get_or_create_default_supervisor("model-a"),
         second.get_or_create_default_supervisor("model-b"),
@@ -288,9 +274,7 @@ async fn independent_stores_bootstrap_one_incarnation_and_restart_reuses_it() {
     assert!(current.messages.is_empty());
     assert!(matches!(current.model.as_str(), "model-a" | "model-b"));
     let before = files(&first).await;
-    let restarted = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
     let replay = restarted
         .get_or_create_default_supervisor("ignored-new-model")
         .await
@@ -326,11 +310,7 @@ async fn ordinary_reserved_id_is_a_conflict_and_cannot_be_promoted() {
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(files(&store).await, before);
-    let persisted = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let persisted = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     assert_eq!(
         persisted.authority_identity,
         SessionAuthorityIdentity::Ordinary
@@ -368,9 +348,7 @@ async fn ordinary_reserved_id_is_a_conflict_and_cannot_be_promoted() {
 async fn child_reserved_id_blocks_bootstrap_despite_missing_or_stale_index() {
     for index_state in ["indexed", "missing", "stale"] {
         let (store, home) = fixture().await;
-        let stale = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let stale = SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("other-root", "model");
         store.save_session(&root).await.unwrap();
         let id = DEFAULT_SUPERVISOR_SESSION_ID;
@@ -596,11 +574,7 @@ async fn strict_authority_reads_identity_without_deserializing_full_conversation
 async fn raw_ordinary_writers_must_reload_authority_before_saving_supervisor() {
     let (store, _home) = fixture().await;
     let receipt = bootstrap(&store).await;
-    let mut stale = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut stale = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     stale.authority_identity = SessionAuthorityIdentity::Ordinary;
     stale.add_message(Message::user("unbound writer history"));
     stale.set_last_run_status("running");
@@ -616,11 +590,7 @@ async fn raw_ordinary_writers_must_reload_authority_before_saving_supervisor() {
 async fn wrong_incarnation_full_and_runtime_writers_fail_without_mutating_files() {
     let (store, _home) = fixture().await;
     bootstrap(&store).await;
-    let mut candidate = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut candidate = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     candidate.authority_identity = SessionAuthorityIdentity::Supervisor {
         incarnation_id: Uuid::new_v4(),
     };
@@ -635,11 +605,7 @@ async fn wrong_incarnation_full_and_runtime_writers_fail_without_mutating_files(
 async fn deleted_and_recreated_supervisor_rejects_the_previous_incarnation_history() {
     let (store, _home) = fixture().await;
     let first = bootstrap(&store).await;
-    let mut old = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut old = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     old.add_message(Message::user("old incarnation history"));
     store.save_session(&old).await.unwrap();
     assert!(store
@@ -651,10 +617,8 @@ async fn deleted_and_recreated_supervisor_rejects_the_previous_incarnation_histo
     assert_ne!(second.incarnation_id, first.incarnation_id);
     reject_without_writes(&store, &old).await;
     assert!(store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
+        .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
         .await
-        .unwrap()
-        .unwrap()
         .messages
         .is_empty());
 }
@@ -663,11 +627,7 @@ async fn deleted_and_recreated_supervisor_rejects_the_previous_incarnation_histo
 async fn copying_supervisor_preserves_conversation_context_but_creates_ordinary_root() {
     let (store, _home) = fixture().await;
     let receipt = bootstrap(&store).await;
-    let mut source = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut source = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     source.title = "Coordinator discussion".into();
     source.set_project_id_meta("project-original");
     source.metadata_version += 1;
@@ -779,9 +739,7 @@ async fn bootstrap_failure_before_index_keeps_complete_identity_and_retry_repair
         .await
         .is_none());
     let before = files(&store).await;
-    let restarted = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(home.path()).await;
     let result = restarted
         .get_or_create_default_supervisor("ignored-model")
         .await

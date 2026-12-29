@@ -797,8 +797,7 @@ impl SessionStoreV2 {
         }
         let scope = self.current_user_supervisor_scope(reference).await?;
         let query = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(str::to_lowercase);
         let (snapshot, last_catalog_id) = self.current_user_directory_snapshot().await?;
         let mut scan_after = after.unwrap_or_default().to_owned();

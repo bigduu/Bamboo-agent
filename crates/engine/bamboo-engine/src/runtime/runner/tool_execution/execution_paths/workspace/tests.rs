@@ -2,28 +2,16 @@ use super::maybe_apply_workspace_update;
 use crate::project_context::{
     WORKSPACE_BINDING_STATUS_METADATA_KEY, WORKSPACE_SOURCE_METADATA_KEY,
 };
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_agent_core::{Message, Session};
 use serde_json::json;
 
 fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: "workspace-result".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function("workspace-result", name, arguments.to_string())
 }
 
 fn result(payload: serde_json::Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        result: payload.to_string(),
-        display_preference: Some("json".into()),
-        images: Vec::new(),
-    }
+    ToolResult::text(true, payload.to_string()).with_display_preference("json")
 }
 
 #[test]

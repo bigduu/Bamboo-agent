@@ -300,12 +300,7 @@ impl LLMProvider for ReceiptRetryProvider {
         assert!(tools
             .iter()
             .any(|tool| tool.function.name == "loop_control"));
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         self.seen.lock().unwrap().push(RetryObservation {
             messages: messages.to_vec(),
             durable,
@@ -357,12 +352,7 @@ async fn mutation_feedback_context_and_retry_preserve_exact_canonical_receipt_by
             .count(),
         1
     );
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     let state = read_loop_state(&durable).unwrap().unwrap();
     assert_eq!(state.status, LoopStatus::Completed);
     assert_eq!(
@@ -565,12 +555,7 @@ async fn assert_post_hook_terminal(
         .save_runtime_session(&mut fixture.session)
         .await
         .unwrap();
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
     assert_eq!(
         durable.agent_runtime_state,

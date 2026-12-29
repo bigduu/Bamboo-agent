@@ -424,26 +424,21 @@ mod tests {
     }
 
     async fn assert_natural_loop_uses_native_user_input_only_when_idle(ultra: bool) {
-        use actix_web::{test, App};
+        use actix_web::test;
         use bamboo_agent_core::Session;
         use bamboo_domain::{SessionMessageEnvelope, SessionMessageId};
         use bamboo_storage::FileSessionInbox;
         use serde_json::Value;
 
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let session_id = "natural-loop-http";
         let prompt = "/loop 每隔五分钟检查构建";
         let mut session = Session::new(session_id, "test-model");
         session.set_root_orchestration_only(ultra).unwrap();
         session.title_generated = true;
         state.storage.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
         let request = |payload| {
             test::TestRequest::post()
                 .peer_addr("127.0.0.1:5700".parse().unwrap())
@@ -512,24 +507,19 @@ mod tests {
 
     #[actix_web::test]
     async fn chat_and_http_manage_the_same_loop_without_sending_a_turn() {
-        use actix_web::{test, App};
+        use actix_web::test;
         use bamboo_agent_core::Session;
         use serde_json::Value;
 
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let session_id = "loop-http-session";
         state
             .storage
             .save_session(&Session::new(session_id, "test-model"))
             .await
             .unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
         let loop_api = format!("/api/v1/sessions/{session_id}/loop");
 
         for (payload, expected_status) in [
@@ -543,10 +533,7 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
         ] {
-            let request = test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(payload)
-                .to_request();
+            let request = crate::test_http::post_json("/api/v1/chat", payload);
             let response = test::call_service(&app, request).await;
             assert_eq!(response.status(), expected_status);
         }
@@ -557,10 +544,10 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let start = test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(json!({"session_id":session_id,"message":"/loop 5m check the build"}))
-            .to_request();
+        let start = crate::test_http::post_json(
+            "/api/v1/chat",
+            json!({"session_id":session_id,"message":"/loop 5m check the build"}),
+        );
         let start: Value = test::call_and_read_body_json(&app, start).await;
         assert_eq!(start["loop_command"]["action"], "start");
         assert_eq!(start["loop_command"]["should_execute"], false);
@@ -575,31 +562,28 @@ mod tests {
             .write()
             .await
             .insert(session_id.into(), runner);
-        let status = test::TestRequest::get().uri(&loop_api).to_request();
+        let status = crate::test_http::get(&loop_api);
         let status: Value = test::call_and_read_body_json(&app, status).await;
         assert_eq!(status["session_id"], session_id);
         assert_eq!(status["loop"], start["loop_command"]["loop"]);
 
-        let stop = test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(json!({"session_id":session_id,"message":"/loop stop"}))
-            .to_request();
+        let stop = crate::test_http::post_json(
+            "/api/v1/chat",
+            json!({"session_id":session_id,"message":"/loop stop"}),
+        );
         let stop: Value = test::call_and_read_body_json(&app, stop).await;
         assert_eq!(stop["loop_command"]["action"], "stop");
         assert_eq!(stop["loop_command"]["should_execute"], false);
         assert!(!cancel.is_cancelled());
 
-        let repeated_stop = test::TestRequest::post()
-            .uri(&loop_api)
-            .set_json(json!({"action": "stop"}))
-            .to_request();
+        let repeated_stop = crate::test_http::post_json(&loop_api, json!({"action": "stop"}));
         let repeated_stop: Value = test::call_and_read_body_json(&app, repeated_stop).await;
         assert_eq!(repeated_stop["loop"], stop["loop_command"]["loop"]);
 
-        let adaptive = test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(json!({"session_id":session_id,"message":"/loop check the build"}))
-            .to_request();
+        let adaptive = crate::test_http::post_json(
+            "/api/v1/chat",
+            json!({"session_id":session_id,"message":"/loop check the build"}),
+        );
         let adaptive: Value = test::call_and_read_body_json(&app, adaptive).await;
         assert_eq!(adaptive["loop_command"]["action"], "start_adaptive");
         assert_eq!(adaptive["loop_command"]["should_execute"], false);
@@ -610,27 +594,19 @@ mod tests {
         );
         assert!(!cancel.is_cancelled());
 
-        let stop = test::TestRequest::post()
-            .uri(&loop_api)
-            .set_json(json!({"action": "stop"}))
-            .to_request();
+        let stop = crate::test_http::post_json(&loop_api, json!({"action": "stop"}));
         let stop: Value = test::call_and_read_body_json(&app, stop).await;
         assert_eq!(stop["loop"]["mode"], "adaptive");
         assert_eq!(stop["loop"]["state"], "stopped");
-        let start = test::TestRequest::post()
-            .uri(&loop_api)
-            .set_json(json!({"action": "start_adaptive", "prompt": "检查部署"}))
-            .to_request();
+        let start = crate::test_http::post_json(
+            &loop_api,
+            json!({"action": "start_adaptive", "prompt": "检查部署"}),
+        );
         let start: Value = test::call_and_read_body_json(&app, start).await;
         assert_eq!(start["loop"]["mode"], "adaptive");
         assert_eq!(start["loop"]["prompt"], "检查部署");
 
-        let durable = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = state.storage.expect_session(session_id).await;
         assert!(durable.messages.is_empty());
         assert_eq!(
             state

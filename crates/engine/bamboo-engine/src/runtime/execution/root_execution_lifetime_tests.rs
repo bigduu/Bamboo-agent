@@ -4,6 +4,7 @@ use crate::runtime::execution::{
     runner_lifecycle::{reserve_runner_core, ReserveOutcome},
     AgentRunner, AgentStatus,
 };
+use bamboo_infrastructure::test_support::within_secs;
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
@@ -233,13 +234,12 @@ async fn cancelled_shutdown_waiter_keeps_real_join_and_does_not_cancel_independe
     });
     let owner = lifetime.clone();
     let waiter = tokio::spawn(async move { owner.close_and_join().await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    within_secs(5, async {
         while !lifetime.closed.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     assert_eq!(lifetime.outer_closure(), RootOuterClosure::Pending);
@@ -340,11 +340,7 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
     for final_save_fault in [false, true] {
         use bamboo_domain::Storage;
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let mut session = session();
         session.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new(&session.id));
         session.agent_runtime_state.as_mut().unwrap().status =
@@ -466,9 +462,7 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
             on_complete,
             child_completion_handler: None,
         });
-        tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
-            .await
-            .unwrap();
+        within_secs(5, pause.entered.notified()).await;
         assert!(matches!(
             runners.read().await.get(&session.id).unwrap().status,
             AgentStatus::Cancelled
@@ -504,14 +498,9 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
                 settled(&lifetime).await,
                 RootOuterClosure::Unconfirmed(_)
             ));
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .unwrap()
-                .unwrap();
-            let reopened = bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap();
-            let durable = reopened.load_session(&session.id).await.unwrap().unwrap();
+            within_secs(5, drain).await.unwrap();
+            let reopened = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+            let durable = reopened.expect_session(&session.id).await;
             assert_eq!(durable.last_run_status().as_deref(), Some("cancelled"));
             assert_eq!(
                 durable.agent_runtime_state.as_ref().unwrap().status,
@@ -535,10 +524,7 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
                     chrono::Utc::now() - chrono::Duration::hours(1),
                     None,
                     Arc::new(move |saved| {
-                        cache_for_repair.insert(
-                            saved.id.clone(),
-                            Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                        );
+                        cache_for_repair.publish(saved.clone());
                     }),
                 )
                 .await
@@ -563,10 +549,7 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
                 actor_finished: true
             }
         );
-        tokio::time::timeout(Duration::from_secs(5), drain)
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(5, drain).await.unwrap();
         let reset = runners
             .read()
             .await
@@ -580,7 +563,7 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
             io::ErrorKind::Unsupported
         );
         drop(reset);
-        let resources = tokio::time::timeout(Duration::from_secs(5), async {
+        let resources = within_secs(5, async {
             loop {
                 if let Some(resources) = update.try_hold_ordinary_root_resources().await.unwrap() {
                     break resources;
@@ -588,8 +571,7 @@ async fn actual_root_spawn_terminal_badge_precedes_real_join_and_actor_finish() 
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         update
             .commit_parked_roots_with_resources(&resources, |parked| {
                 assert!(parked.is_empty(), "the cancelled Root already finalized");

@@ -18,6 +18,12 @@ pub mod session_merge;
 pub mod v2;
 pub mod v3;
 
+/// Stored bytes failed validation. Keep the original error available for
+/// downcasts and distinguish corrupt data from I/O and authority failures.
+fn invalid_data(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, cause)
+}
+
 pub use jsonl::JsonlStorage;
 pub use search_index::{SessionSearchIndex, SessionSearchMatch};
 pub use session_inbox::FileSessionInbox;

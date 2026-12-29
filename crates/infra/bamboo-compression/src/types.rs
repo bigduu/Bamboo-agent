@@ -30,6 +30,24 @@ pub struct PreparedContext {
     pub prompt_cached_tool_tokens_saved: u32,
 }
 
+impl PreparedContext {
+    /// A context whose messages have not been truncated, compressed or cached.
+    pub fn unmodified(
+        messages: Vec<bamboo_domain::Message>,
+        token_usage: TokenUsageBreakdown,
+    ) -> Self {
+        Self {
+            messages,
+            token_usage,
+            truncation_occurred: false,
+            segments_removed: 0,
+            compressed_message_ids: Vec::new(),
+            prompt_cached_tool_outputs: 0,
+            prompt_cached_tool_tokens_saved: 0,
+        }
+    }
+}
+
 /// Errors that can occur during budget management.
 #[derive(Debug, Error)]
 pub enum BudgetError {

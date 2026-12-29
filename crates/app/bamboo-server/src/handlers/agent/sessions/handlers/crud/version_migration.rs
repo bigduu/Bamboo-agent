@@ -153,7 +153,7 @@ mod tests {
     #[actix_web::test]
     async fn version_migration_http_owner_only_preserves_history_and_returns_current_version() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut legacy = Session::new("migration-http", "kept-model");
         legacy.session_version = None;
         legacy.add_message(Message::user("Keep this exact history."));
@@ -244,10 +244,8 @@ mod tests {
         assert_eq!(
             state
                 .storage
-                .load_session(&legacy.id)
+                .expect_session(&legacy.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .session_version,
             None
         );
@@ -265,12 +263,7 @@ mod tests {
         let receipt: Value = test::read_body_json(migrated).await;
         assert_eq!(receipt["status"], "committed");
         assert_eq!(receipt["target_version"], 2);
-        let loaded = state
-            .storage
-            .load_session(&legacy.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let loaded = state.storage.expect_session(&legacy.id).await;
         assert_eq!(
             serde_json::to_value(&loaded.messages).unwrap(),
             serde_json::to_value(&legacy.messages).unwrap()

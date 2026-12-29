@@ -23,7 +23,7 @@ async fn actual_authenticated_route_uses_durable_project_without_workspace_or_ca
     let _key = bamboo_config::encryption::set_test_encryption_key([0x38; 32]);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+    let state = AppState::test_data(home.clone()).await;
     let id = ProjectId::parse("durable-project").unwrap();
     let manifest = state
         .project_store
@@ -47,12 +47,7 @@ async fn actual_authenticated_route_uses_durable_project_without_workspace_or_ca
         .insert(session.id.clone(), Arc::new(SessionSnapshot::new(cached)));
     let main = home.join("sessions/catalog-session/session.json");
     let before = fs::read(&main).unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
     let uri = "/api/v1/sessions/catalog-session/named-agent-profiles";
     let response = test::call_service(&app, local(uri).to_request()).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -147,14 +142,9 @@ async fn durable_missing_invalid_archived_foreign_and_unrecoverable_project_fail
     let _key = bamboo_config::encryption::set_test_encryption_key([0x38; 32]);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+    let state = AppState::test_data(home.clone()).await;
     profile(&home, "global", "PRIVATE_GLOBAL_BODY");
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
     state.sessions.insert(
         "absent".into(),
         Arc::new(SessionSnapshot::new(Session::new("absent", "model"))),
@@ -254,7 +244,7 @@ async fn existing_project_backup_recovery_is_usable_and_catalog_creates_no_agent
     let _key = bamboo_config::encryption::set_test_encryption_key([0x38; 32]);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+    let state = AppState::test_data(home.clone()).await;
     let id = ProjectId::parse("recovered").unwrap();
     let manifest = state
         .project_store
@@ -273,12 +263,7 @@ async fn existing_project_backup_recovery_is_usable_and_catalog_creates_no_agent
     let mut session = Session::new("recovered-session", "model");
     session.set_project_id_meta(id.as_str());
     state.storage.save_session(&session).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
     let response = test::call_service(
         &app,
         local("/api/v1/sessions/recovered-session/named-agent-profiles").to_request(),
@@ -321,7 +306,7 @@ async fn app_state_homes_remain_distinct_and_anonymous_project_source_disables_h
     let second = tempfile::tempdir().unwrap();
     for (temp, name) in [(&first, "first"), (&second, "second")] {
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let state = AppState::test_data(home.clone()).await;
         profile(&home, name, "PRIVATE_BODY");
         let session = Session::new("same-session", "model");
         state.storage.save_session(&session).await.unwrap();
@@ -354,8 +339,7 @@ async fn app_state_homes_remain_distinct_and_anonymous_project_source_disables_h
         assigned.set_project_id_meta(id.as_str());
         assigned.metadata_version = assigned.metadata_version.checked_add(1).unwrap();
         state.storage.save_session(&assigned).await.unwrap();
-        let app =
-            test::init_service(App::new().app_data(state).configure(crate::agent_routes)).await;
+        let app = crate::test_http::app(state, crate::agent_routes).await;
         let response = test::call_service(
             &app,
             local("/api/v1/sessions/same-session/named-agent-profiles").to_request(),

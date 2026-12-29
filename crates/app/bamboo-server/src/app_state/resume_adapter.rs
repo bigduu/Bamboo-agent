@@ -521,7 +521,7 @@ async fn claim_once_response_handoff(
 
 #[cfg(test)]
 mod replay_target_tests {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::{Message, Session};
 
     use super::{apply_tool_result, find_pending_tool_call};
@@ -535,14 +535,11 @@ mod replay_target_tests {
     ) {
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Write".to_string(),
-                    arguments: arguments.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                call_id.to_string(),
+                "Write",
+                arguments.to_string(),
+            )]),
         ));
         let mut result = Message::tool_result(
             call_id,

@@ -1,6 +1,6 @@
 mod coordinator_reads {
     use super::*;
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
     use serde_json::json;
 
     const RECEIPT: &str = "Host observed ";
@@ -19,13 +19,8 @@ mod coordinator_reads {
         parent.add_message(Message::user("Delegate the independent check."));
         let paths: Vec<_> = (0..count).map(|i| format!("/private/item{i}")).collect();
         let task = format!("Read {}", paths.join(" "));
-        let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
+        let call = |id: &str, name: &str, args: serde_json::Value| {
+            ToolCall::function(id, name, args.to_string())
         };
         parent.add_message(Message::assistant(
             "",
@@ -209,15 +204,11 @@ mod coordinator_reads {
             assert!(notice(&parent, &child, 0).content.contains(RECEIPT));
             parent.add_message(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "next".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "SubAgent".into(),
-                        arguments: json!({"target":child.id,"message":"Check other data"})
-                            .to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "next",
+                    "SubAgent",
+                    json!({"target":child.id,"message":"Check other data"}).to_string(),
+                )]),
             ));
             for status in [
                 "queued",

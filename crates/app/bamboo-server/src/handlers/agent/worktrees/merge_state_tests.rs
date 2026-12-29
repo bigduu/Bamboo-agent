@@ -3,6 +3,7 @@
 //! These use real temporary repositories: the endpoint's whole value is Git's
 //! actual answer, which a canned fixture would not exercise.
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test, App};
 use std::fs;
 use std::process::Command;
@@ -87,7 +88,7 @@ fn init_repository_with_separate_metadata(base: &Path) -> PathBuf {
 }
 
 async fn register_container(base: &Path, container: &Path) -> (web::Data<AppState>, String) {
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Container", None, container.to_str().unwrap(), vec![])
@@ -102,22 +103,10 @@ async fn merge_state_uses_verified_main_path_with_separate_git_metadata() {
     let base = temp.path().canonicalize().unwrap();
     let primary = init_repository_with_separate_metadata(&base);
     let (state, uri) = register_container(&base, &primary).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-    let inventory: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
-    let response: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{uri}/merge-state?forge=off"))
-            .to_request(),
-    )
-    .await;
+    let inventory: Value = app.get_json(&uri).await;
+    let response: Value = app.get_json(&format!("{uri}/merge-state?forge=off")).await;
     state.shutdown().await;
 
     for result in [&inventory, &response] {
@@ -153,20 +142,9 @@ async fn merge_state_preserves_linked_checkout_when_separate_main_binding_is_unv
     );
     commit(&linked, "linked.txt", "unique work\n");
     let (state, uri) = register_container(&base, &linked).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-    let response: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{uri}/merge-state?forge=off"))
-            .to_request(),
-    )
-    .await;
+    let response: Value = app.get_json(&format!("{uri}/merge-state?forge=off")).await;
     state.shutdown().await;
 
     let diagnostics = response["discovery_diagnostics"]
@@ -202,22 +180,10 @@ async fn merge_state_discovers_the_same_deep_repository_as_inventory() {
     let repo = container.join("a/b/c/d/repo");
     init_repository_with_base(&repo);
     let (state, uri) = register_container(&base, &container).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-    let inventory: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request()).await;
-    let merge_state: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{uri}/merge-state?forge=off"))
-            .to_request(),
-    )
-    .await;
+    let inventory: Value = app.get_json(&uri).await;
+    let merge_state: Value = app.get_json(&format!("{uri}/merge-state?forge=off")).await;
     state.shutdown().await;
 
     let path = repo.to_str().unwrap();
@@ -261,20 +227,9 @@ async fn merge_state_reports_depth_truncation_without_losing_known_repositories(
     }
     init_repository_with_base(&boundary.join("omitted"));
     let (state, uri) = register_container(&base, &container).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-    let response: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{uri}/merge-state?forge=off"))
-            .to_request(),
-    )
-    .await;
+    let response: Value = app.get_json(&format!("{uri}/merge-state?forge=off")).await;
     state.shutdown().await;
 
     let repositories = response["repositories"].as_array().unwrap();
@@ -312,20 +267,9 @@ async fn merge_state_uses_physical_primary_when_linked_source_is_discovered_firs
     );
     commit(&linked, "linked.txt", "unique work\n");
     let (state, uri) = register_container(&base, &container).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-    let response: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("{uri}/merge-state?forge=off"))
-            .to_request(),
-    )
-    .await;
+    let response: Value = app.get_json(&format!("{uri}/merge-state?forge=off")).await;
     state.shutdown().await;
 
     let repositories = response["repositories"].as_array().unwrap();
@@ -391,7 +335,7 @@ async fn merge_state_reports_landed_and_outstanding_checkouts_then_degrades_with
     git(&repo, &["commit", "--allow-empty", "-m", "follow-up"]);
     git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Merge", None, repo.to_str().unwrap(), vec![])
@@ -403,7 +347,7 @@ async fn merge_state_reports_landed_and_outstanding_checkouts_then_degrades_with
     ))
     .await;
 
-    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let response = app.get(&uri).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["project_id"], project.id.to_string());
@@ -431,7 +375,7 @@ async fn merge_state_reports_landed_and_outstanding_checkouts_then_degrades_with
     // repository-level reason instead of guessing, and the request still
     // succeeds: an unavailable answer must never become an HTTP failure.
     git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
-    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let response = app.get(&uri).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let body: Value = test::read_body_json(response).await;
     let repository = &body["repositories"][0];

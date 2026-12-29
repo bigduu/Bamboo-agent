@@ -22,21 +22,19 @@ pub(super) fn render(
         expected_sha256: None,
     } = op
     else {
-        return Err(Error::InvalidTransition(
-            "A proposal needs an absent output".into(),
-        ));
+        return Err(Error::invalid("A proposal needs an absent output"));
     };
     let workspace = assignment
         .workspace
         .as_ref()
-        .ok_or_else(|| Error::ScopeDenied("No Assignment workspace".into()))?;
+        .ok_or_else(|| Error::denied("No Assignment workspace"))?;
     let relative = |path: &str| {
         Path::new(path)
             .strip_prefix(&workspace.worktree)
             .ok()
             .and_then(Path::to_str)
             .map(str::to_owned)
-            .ok_or_else(|| Error::ScopeDenied("Path outside the worktree".into()))
+            .ok_or_else(|| Error::denied("Path outside the worktree"))
     };
     let out = relative(file_path)?;
     let name = relative(&source.file_path)?;
@@ -51,8 +49,8 @@ pub(super) fn render(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._/-+".contains(&b))
     {
-        return Err(Error::ScopeDenied(
-            "Require Read, Write, a simple worktree source and a declared .patch output".into(),
+        return Err(Error::denied(
+            "Require Read, Write, a simple worktree source and a declared .patch output",
         ));
     }
     let path = Path::new(&source.file_path);
@@ -64,12 +62,10 @@ pub(super) fn render(
     if content_hash(&bytes) != source.sha256 {
         return Err(Error::RevisionConflict);
     }
-    let before = std::str::from_utf8(&bytes)
-        .map_err(|_| Error::InvalidTransition("A patch requires UTF-8 source".into()))?;
+    let before =
+        std::str::from_utf8(&bytes).map_err(|_| Error::invalid("A patch requires UTF-8 source"))?;
     if before == content || before.contains('\0') || content.contains('\0') {
-        return Err(Error::InvalidTransition(
-            "A proposal requires changed text".into(),
-        ));
+        return Err(Error::invalid("A proposal requires changed text"));
     }
     let range = |text: &str| {
         if text.is_empty() {

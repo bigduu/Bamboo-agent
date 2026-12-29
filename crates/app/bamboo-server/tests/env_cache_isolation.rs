@@ -16,13 +16,9 @@ impl Drop for ResetGlobalEnvCache {
 fn config_with_marker(value: &str, description: &str) -> Config {
     let mut config = Config::default();
     config.env_vars.push(EnvVarEntry {
-        name: CACHE_OWNER.to_string(),
-        value: value.to_string(),
-        secret: false,
-        value_encrypted: None,
-        credential_ref: None,
         configured: true,
         description: Some(description.to_string()),
+        ..EnvVarEntry::inline(CACHE_OWNER.to_string(), value.to_string(), false)
     });
     config
 }

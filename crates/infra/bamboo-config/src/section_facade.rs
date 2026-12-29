@@ -6,6 +6,7 @@
 //! Server/API/CLI authority routing is deliberately layered on top of this
 //! crate rather than embedded here.
 
+use crate::config_store::invalid_config;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -975,11 +976,9 @@ where
     } else if existing_envelope && existing_data.as_ref() == Some(&merged_data) {
         existing_revision
     } else {
-        existing_revision.checked_add(1).ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "configuration revision counter exhausted".to_string(),
-            )
-        })?
+        existing_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?
     };
     validate_ordinary_section_json_for_file(name, &merged_data)?;
     let typed: T = serde_json::from_value(merged_data.clone())?;
@@ -1015,23 +1014,20 @@ fn compatible_section_data(bytes: &[u8]) -> ConfigStoreResult<(u64, Option<Value
     let schema = object
         .get("schema_version")
         .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            crate::ConfigStoreError::Validation("section revision envelope is invalid".to_string())
-        })?;
+        .ok_or_else(|| invalid_config("section revision envelope is invalid"))?;
     if schema > u64::from(SECTION_SCHEMA_VERSION) {
-        return Err(crate::ConfigStoreError::Validation(
-            "section document schema is newer than this runtime".to_string(),
+        return Err(invalid_config(
+            "section document schema is newer than this runtime",
         ));
     }
     let revision = object
         .get("revision")
         .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            crate::ConfigStoreError::Validation("section revision envelope is invalid".to_string())
-        })?;
-    let data = object.get("data").cloned().ok_or_else(|| {
-        crate::ConfigStoreError::Validation("section revision envelope is invalid".to_string())
-    })?;
+        .ok_or_else(|| invalid_config("section revision envelope is invalid"))?;
+    let data = object
+        .get("data")
+        .cloned()
+        .ok_or_else(|| invalid_config("section revision envelope is invalid"))?;
     Ok((revision, Some(data)))
 }
 
@@ -1178,27 +1174,15 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
         match value {
             Value::Object(object) => {
                 for (key, value) in object {
-                    let normalized_key = normalized_credential_key(key);
-                    let reference_metadata = credential_reference_metadata_key(key);
-                    if classify_object_keys && key_contains_literal_credential_material(key, value)
-                    {
+                    let field = CredentialKey::new(key);
+                    let normalized_key = &field.normalized;
+                    let reference_metadata = field.is_reference();
+                    if classify_object_keys && field.contains_material(credential_context, value) {
                         return Err(format!(
                             "ordinary section contains forbidden credential material in {key}"
                         ));
                     }
-                    if classify_object_keys
-                        && credential_context != CredentialScanContext::None
-                        && NORMALIZED_CREDENTIAL_PAYLOAD_SUFFIXES.contains(&normalized_key.as_str())
-                        && !value_is_empty(value)
-                    {
-                        return Err(format!(
-                            "ordinary section contains forbidden credential material in {key}"
-                        ));
-                    }
-                    if classify_object_keys
-                        && (normalized_key == "credentialref"
-                            || normalized_key.ends_with("credentialref"))
-                    {
+                    if classify_object_keys && normalized_key.ends_with("credentialref") {
                         if let Some(reference) = value.as_str() {
                             CredentialRef::parse(reference.to_string()).map_err(|_| {
                                 "credential reference has an invalid format".to_string()
@@ -1239,32 +1223,10 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
                             }
                         }
                     }
-                    let child_keys_are_identifiers = classify_object_keys
-                        && (matches!(
-                            normalized_key.as_str(),
-                            "headers" | "providerinstances" | "credentialrefs"
-                        ) || normalized_key.ends_with("credentialrefs"));
-                    let key_credential_context = if value.is_object() || value.is_array() {
-                        credential_context_key(key)
-                    } else {
-                        credential_literal_key(key)
-                    };
-                    let key_metadata_context = (value.is_object() || value.is_array())
-                        && credential_metadata_container_key(key);
-                    let child_credential_context = if !classify_object_keys || reference_metadata {
-                        CredentialScanContext::None
-                    } else if credential_context == CredentialScanContext::Strong
-                        && credential_public_metadata_key(key)
-                    {
-                        CredentialScanContext::Adjacent
-                    } else if credential_context == CredentialScanContext::Strong
-                        || key_credential_context
-                    {
-                        CredentialScanContext::Strong
-                    } else if credential_context == CredentialScanContext::Adjacent
-                        || key_metadata_context
-                    {
-                        CredentialScanContext::Adjacent
+                    let child_keys_are_identifiers =
+                        classify_object_keys && field.has_identifier_keys();
+                    let child_credential_context = if classify_object_keys {
+                        field.child_context(credential_context, value)
                     } else {
                         CredentialScanContext::None
                     };
@@ -1415,14 +1377,6 @@ fn credential_key_tokens(key: &str) -> Vec<String> {
         tokens.push(current.to_ascii_lowercase());
     }
     tokens
-}
-
-fn credential_reference_metadata_key(key: &str) -> bool {
-    let normalized = normalized_credential_key(key);
-    normalized == "credentialref"
-        || normalized.ends_with("credentialref")
-        || normalized == "credentialrefs"
-        || normalized.ends_with("credentialrefs")
 }
 
 const SAFE_CREDENTIAL_METADATA_SUFFIXES: &[&str] = &[
@@ -1586,86 +1540,78 @@ fn normalized_terminal_token_collection(normalized: &str) -> bool {
     normalized.ends_with("tokens") && !normalized_public_token_metadata_name(normalized)
 }
 
+// Keep the narrow literal policy separate from the broader name checks used
+// for objects and request overrides. Public token counts are not credentials.
+fn normalized_credential_payload_name(normalized: &str) -> bool {
+    normalized_terminal_token_collection(normalized)
+        || [
+            "encrypted",
+            "token",
+            "password",
+            "passwords",
+            "secret",
+            "secrets",
+            "credential",
+            "credentials",
+            "accesskeys",
+            "authkeys",
+            "privatekeys",
+            "devicekeys",
+            "secretkeys",
+            "signingkeys",
+            "encryptionkeys",
+        ]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+}
+
+fn normalized_credential_suffix(normalized: &str) -> bool {
+    normalized_credential_payload_name(normalized)
+        || [
+            "authorization",
+            "authkey",
+            "auth",
+            "accesskey",
+            "privatekey",
+            "devicekey",
+            "secretkey",
+            "signingkey",
+            "encryptionkey",
+            "ciphertext",
+            "ciphertexts",
+            "passphrase",
+            "passphrases",
+        ]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+}
+
 fn normalized_request_override_credential_name(normalized: &str) -> bool {
-    matches!(
-        normalized,
-        "cookie" | "setcookie" | "authentication" | "secret" | "secrets" | "password" | "passwords"
-    ) || normalized.ends_with("authorization")
-        || normalized.ends_with("authkey")
-        || normalized.ends_with("authkeys")
-        || normalized.ends_with("auth")
+    matches!(normalized, "cookie" | "setcookie" | "authentication")
         || normalized.contains("apikey")
-        || normalized.ends_with("token")
-        || normalized_terminal_token_collection(normalized)
-        || normalized.ends_with("secret")
-        || normalized.ends_with("secrets")
-        || normalized.ends_with("password")
-        || normalized.ends_with("passwords")
-        || normalized.ends_with("accesskey")
-        || normalized.ends_with("accesskeys")
-        || normalized.ends_with("privatekey")
-        || normalized.ends_with("privatekeys")
-        || normalized.ends_with("devicekey")
-        || normalized.ends_with("devicekeys")
-        || normalized.ends_with("secretkey")
-        || normalized.ends_with("secretkeys")
-        || normalized.ends_with("signingkey")
-        || normalized.ends_with("signingkeys")
-        || normalized.ends_with("encryptionkey")
-        || normalized.ends_with("encryptionkeys")
-        || normalized.ends_with("credential")
-        || normalized.ends_with("credentials")
-        || normalized.ends_with("ciphertext")
-        || normalized.ends_with("ciphertexts")
-        || normalized.ends_with("encrypted")
-        || normalized.ends_with("passphrase")
-        || normalized.ends_with("passphrases")
+        || normalized_credential_suffix(normalized)
 }
 
 fn normalized_terminal_credential_name(normalized: &str) -> bool {
-    normalized.ends_with("auth")
-        || normalized.ends_with("authentication")
-        || normalized.ends_with("authorization")
-        || normalized.ends_with("oauth")
-        || normalized.ends_with("oauth2")
-        || normalized.ends_with("bearer")
-        || normalized.ends_with("credential")
-        || normalized.ends_with("credentials")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("secrets")
-        || normalized.ends_with("token")
-        || normalized_terminal_token_collection(normalized)
-        || normalized.ends_with("password")
-        || normalized.ends_with("passwords")
-        || normalized.ends_with("private")
-        || normalized.ends_with("access")
-        || normalized.ends_with("ciphertext")
-        || normalized.ends_with("ciphertexts")
-        || normalized.ends_with("encrypted")
-        || normalized.ends_with("cookie")
-        || normalized.ends_with("cookies")
-        || normalized.ends_with("passphrase")
-        || normalized.ends_with("passphrases")
-        || normalized.ends_with("apikey")
-        || normalized.ends_with("apikeys")
-        || normalized.ends_with("accesskey")
-        || normalized.ends_with("accesskeys")
-        || normalized.ends_with("authkey")
-        || normalized.ends_with("authkeys")
-        || normalized.ends_with("privatekey")
-        || normalized.ends_with("privatekeys")
-        || normalized.ends_with("devicekey")
-        || normalized.ends_with("devicekeys")
-        || normalized.ends_with("secretkey")
-        || normalized.ends_with("secretkeys")
-        || normalized.ends_with("signingkey")
-        || normalized.ends_with("signingkeys")
-        || normalized.ends_with("encryptionkey")
-        || normalized.ends_with("encryptionkeys")
-        || normalized.ends_with("passwordhash")
-        || normalized.ends_with("passwordsalt")
-        || normalized.ends_with("tokenhash")
-        || normalized.ends_with("tokensalt")
+    normalized_credential_suffix(normalized)
+        || [
+            "authentication",
+            "oauth",
+            "oauth2",
+            "bearer",
+            "private",
+            "access",
+            "cookie",
+            "cookies",
+            "apikey",
+            "apikeys",
+            "passwordhash",
+            "passwordsalt",
+            "tokenhash",
+            "tokensalt",
+        ]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn normalized_credential_context_name(normalized: &str) -> bool {
@@ -1688,118 +1634,136 @@ fn normalized_credential_context_name(normalized: &str) -> bool {
     normalized_terminal_credential_name(candidate)
 }
 
-fn credential_metadata_container_key(key: &str) -> bool {
-    if credential_reference_metadata_key(key) {
-        return false;
-    }
-    let normalized = normalized_credential_key(key);
-    if normalized_public_token_metadata_name(&normalized) {
-        return false;
-    }
-    let tokens = credential_key_tokens(key);
-    let tokenized_metadata = credential_name_has_sensitive_tokens(&tokens)
-        && tokens
-            .last()
-            .is_some_and(|suffix| SAFE_CREDENTIAL_METADATA_SUFFIXES.contains(&suffix.as_str()));
-    let normalized_metadata = SAFE_CREDENTIAL_METADATA_SUFFIXES.iter().any(|suffix| {
-        normalized
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| !prefix.is_empty() && normalized_terminal_credential_name(prefix))
-    });
-    tokenized_metadata || normalized_metadata
+/// Classify each key once per visit. All three consumers (validation,
+/// redaction and reconciliation) must agree about the context of a child.
+struct CredentialKey {
+    normalized: String,
+    tokens: Vec<String>,
 }
 
-fn credential_public_metadata_key(key: &str) -> bool {
-    let normalized = normalized_credential_key(key);
-    normalized_public_token_metadata_name(&normalized)
-        || SAFE_CREDENTIAL_METADATA_SUFFIXES.contains(&normalized.as_str())
-        || credential_key_tokens(key)
+impl CredentialKey {
+    fn new(key: &str) -> Self {
+        Self {
+            normalized: normalized_credential_key(key),
+            tokens: credential_key_tokens(key),
+        }
+    }
+
+    fn is_reference(&self) -> bool {
+        self.normalized.ends_with("credentialref") || self.normalized.ends_with("credentialrefs")
+    }
+
+    fn has_identifier_keys(&self) -> bool {
+        matches!(self.normalized.as_str(), "headers" | "providerinstances")
+            || self.normalized.ends_with("credentialrefs")
+    }
+
+    fn is_public_token_metadata(&self) -> bool {
+        normalized_public_token_metadata_name(&self.normalized)
+    }
+
+    fn has_metadata_suffix(&self) -> bool {
+        self.tokens
             .last()
             .is_some_and(|token| SAFE_CREDENTIAL_METADATA_SUFFIXES.contains(&token.as_str()))
-}
+    }
 
-fn credential_context_key(key: &str) -> bool {
-    if credential_reference_metadata_key(key) {
-        return false;
+    fn is_metadata_container(&self) -> bool {
+        if self.is_reference() || self.is_public_token_metadata() {
+            return false;
+        }
+        (self.has_metadata_suffix() && credential_name_has_sensitive_tokens(&self.tokens))
+            || SAFE_CREDENTIAL_METADATA_SUFFIXES.iter().any(|suffix| {
+                self.normalized.strip_suffix(suffix).is_some_and(|prefix| {
+                    !prefix.is_empty() && normalized_terminal_credential_name(prefix)
+                })
+            })
     }
-    let normalized = normalized_credential_key(key);
-    if normalized_public_token_metadata_name(&normalized) {
-        return false;
-    }
-    let tokens = credential_key_tokens(key);
-    let tokenized_context = credential_name_has_sensitive_tokens(&tokens)
-        && !tokens
-            .last()
-            .is_some_and(|suffix| SAFE_CREDENTIAL_METADATA_SUFFIXES.contains(&suffix.as_str()));
-    tokenized_context || normalized_credential_context_name(&normalized)
-}
 
-fn credential_literal_key(key: &str) -> bool {
-    if credential_reference_metadata_key(key) {
-        return false;
+    fn is_public_metadata(&self) -> bool {
+        self.is_public_token_metadata()
+            || SAFE_CREDENTIAL_METADATA_SUFFIXES.contains(&self.normalized.as_str())
+            || self.has_metadata_suffix()
     }
-    let normalized = normalized_credential_key(key);
-    if normalized_public_token_metadata_name(&normalized) {
-        return false;
-    }
-    let tokens = credential_key_tokens(key);
-    if tokens
-        .last()
-        .is_some_and(|suffix| SAFE_CREDENTIAL_METADATA_SUFFIXES.contains(&suffix.as_str()))
-    {
-        return false;
-    }
-    let tokenized_literal = credential_name_has_terminal_sensitive_tokens(&tokens)
-        || tokens.last().is_some_and(|suffix| {
-            NORMALIZED_CREDENTIAL_PAYLOAD_SUFFIXES.contains(&suffix.as_str())
-                && credential_name_has_sensitive_tokens(&tokens[..tokens.len().saturating_sub(1)])
-        });
-    tokenized_literal || normalized_credential_context_name(&normalized)
-}
 
-fn key_contains_literal_credential_material(key: &str, value: &Value) -> bool {
-    let normalized = normalized_credential_key(key);
-    let credential_reference_metadata = credential_reference_metadata_key(key);
-    let contextual_literal =
-        (value.is_string() || value.is_number()) && credential_literal_key(key);
-    let credential_owned = key.to_ascii_lowercase().ends_with("_encrypted")
-        || normalized.ends_with("encrypted")
-        || normalized.ends_with("token")
-        || normalized_terminal_token_collection(&normalized)
-        || normalized.ends_with("password")
-        || normalized.ends_with("passwords")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("secrets")
-        || normalized.ends_with("credential")
-        || normalized.ends_with("credentials")
-        || normalized.ends_with("apikeys")
-        || normalized.ends_with("accesskeys")
-        || normalized.ends_with("authkeys")
-        || normalized.ends_with("privatekeys")
-        || normalized.ends_with("devicekeys")
-        || normalized.ends_with("secretkeys")
-        || normalized.ends_with("signingkeys")
-        || normalized.ends_with("encryptionkeys")
-        || matches!(
-            normalized.as_str(),
-            "apikey"
-                | "proxyauth"
-                | "passwordhash"
-                | "passwordsalt"
-                | "tokenhash"
-                | "tokensalt"
-                | "privatekey"
-                | "passphrase"
-                | "devicekey"
-        )
-        || contextual_literal;
-    let boolean_secret_metadata = normalized == "secret" && value.is_boolean();
-    let boolean_configured_metadata = normalized.ends_with("configured") && value.is_boolean();
-    credential_owned
-        && !credential_reference_metadata
-        && !boolean_secret_metadata
-        && !boolean_configured_metadata
-        && !value_is_empty(value)
+    fn is_credential_container(&self) -> bool {
+        !self.is_reference()
+            && !self.is_public_token_metadata()
+            && ((!self.has_metadata_suffix() && credential_name_has_sensitive_tokens(&self.tokens))
+                || normalized_credential_context_name(&self.normalized))
+    }
+
+    fn is_literal_key(&self) -> bool {
+        if self.is_reference() || self.is_public_token_metadata() || self.has_metadata_suffix() {
+            return false;
+        }
+        credential_name_has_terminal_sensitive_tokens(&self.tokens)
+            || self.tokens.last().is_some_and(|suffix| {
+                NORMALIZED_CREDENTIAL_PAYLOAD_SUFFIXES.contains(&suffix.as_str())
+                    && credential_name_has_sensitive_tokens(&self.tokens[..self.tokens.len() - 1])
+            })
+            || normalized_credential_context_name(&self.normalized)
+    }
+
+    fn contains_literal(&self, value: &Value) -> bool {
+        let normalized = self.normalized.as_str();
+        if self.is_reference()
+            || value_is_empty(value)
+            || (value.is_boolean()
+                && (normalized == "secret" || normalized.ends_with("configured")))
+        {
+            return false;
+        }
+        normalized_credential_payload_name(normalized)
+            || normalized.ends_with("apikeys")
+            || matches!(
+                normalized,
+                "apikey"
+                    | "proxyauth"
+                    | "passwordhash"
+                    | "passwordsalt"
+                    | "tokenhash"
+                    | "tokensalt"
+                    | "privatekey"
+                    | "passphrase"
+                    | "devicekey"
+            )
+            || ((value.is_string() || value.is_number()) && self.is_literal_key())
+    }
+
+    fn contains_material(&self, parent: CredentialScanContext, value: &Value) -> bool {
+        self.contains_literal(value)
+            || (parent != CredentialScanContext::None
+                && NORMALIZED_CREDENTIAL_PAYLOAD_SUFFIXES.contains(&self.normalized.as_str())
+                && !value_is_empty(value))
+    }
+
+    fn child_context(&self, parent: CredentialScanContext, value: &Value) -> CredentialScanContext {
+        use CredentialScanContext::{Adjacent, None, Strong};
+        if self.is_reference() {
+            return None;
+        }
+        if parent == Strong {
+            return if self.is_public_metadata() {
+                Adjacent
+            } else {
+                Strong
+            };
+        }
+        let container = value.is_object() || value.is_array();
+        let sensitive = if container {
+            self.is_credential_container()
+        } else {
+            self.is_literal_key()
+        };
+        if sensitive {
+            Strong
+        } else if parent == Adjacent || (container && self.is_metadata_container()) {
+            Adjacent
+        } else {
+            None
+        }
+    }
 }
 
 /// Remove credential authority and literal credential material from provider
@@ -1830,44 +1794,14 @@ pub fn scrub_provider_metadata_credentials(value: &mut Value) {
                     let Some(child) = object.get_mut(&key) else {
                         continue;
                     };
-                    let normalized = normalized_credential_key(&key);
-                    let reference_metadata = credential_reference_metadata_key(&key);
-
-                    if reference_metadata
-                        || key_contains_literal_credential_material(&key, child)
-                        || (credential_context != CredentialScanContext::None
-                            && NORMALIZED_CREDENTIAL_PAYLOAD_SUFFIXES
-                                .contains(&normalized.as_str())
-                            && !value_is_empty(child))
-                    {
+                    let field = CredentialKey::new(&key);
+                    let normalized = &field.normalized;
+                    if field.is_reference() || field.contains_material(credential_context, child) {
                         object.remove(&key);
                         continue;
                     }
-
-                    let child_keys_are_identifiers = matches!(
-                        normalized.as_str(),
-                        "headers" | "providerinstances" | "credentialrefs"
-                    ) || normalized.ends_with("credentialrefs");
-                    let key_context = if child.is_object() || child.is_array() {
-                        credential_context_key(&key)
-                    } else {
-                        credential_literal_key(&key)
-                    };
-                    let key_metadata_context = (child.is_object() || child.is_array())
-                        && credential_metadata_container_key(&key);
-                    let child_context = if credential_context == CredentialScanContext::Strong
-                        && credential_public_metadata_key(&key)
-                    {
-                        CredentialScanContext::Adjacent
-                    } else if credential_context == CredentialScanContext::Strong || key_context {
-                        CredentialScanContext::Strong
-                    } else if credential_context == CredentialScanContext::Adjacent
-                        || key_metadata_context
-                    {
-                        CredentialScanContext::Adjacent
-                    } else {
-                        CredentialScanContext::None
-                    };
+                    let child_keys_are_identifiers = field.has_identifier_keys();
+                    let child_context = field.child_context(credential_context, child);
 
                     if child_keys_are_identifiers {
                         match child {
@@ -2640,8 +2574,7 @@ pub fn validate_codex_subagents_config(value: &SubagentsConfig) -> Result<(), St
             let raw = value
                 .codex_base_url
                 .as_deref()
-                .map(str::trim)
-                .filter(|raw| !raw.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
                 .ok_or_else(|| "custom auth requires codex_base_url".to_string())?;
             let parsed = url::Url::parse(raw)
                 .map_err(|_| "codex_base_url must be an absolute HTTP(S) URL".to_string())?;
@@ -2973,13 +2906,11 @@ pub(crate) fn validate_section_envelope(
 ) -> ConfigStoreResult<u64> {
     let envelope: SectionDocument<Value> = serde_json::from_slice(bytes)?;
     if envelope.schema_version != SECTION_SCHEMA_VERSION {
-        return Err(crate::ConfigStoreError::Validation(
-            "section document schema is unsupported".to_string(),
-        ));
+        return Err(invalid_config("section document schema is unsupported"));
     }
     if envelope.revision < minimum_revision {
-        return Err(crate::ConfigStoreError::Validation(
-            "section document revision moved backwards during migration".to_string(),
+        return Err(invalid_config(
+            "section document revision moved backwards during migration",
         ));
     }
     validate_section_data(name, &envelope.data)?;
@@ -3112,9 +3043,7 @@ fn load_strict_root(
         Some(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)?;
             if !value.is_object() {
-                return Err(crate::ConfigStoreError::Validation(
-                    "legacy configuration must be an object".to_string(),
-                ));
+                return Err(invalid_config("legacy configuration must be an object"));
             }
             value
         }
@@ -3133,9 +3062,9 @@ fn load_strict_root(
     if let Some(provider_sidecar) =
         load_strict_sidecar_value_from(data_dir, "providers.json", overrides)?
     {
-        let provider_sidecar = provider_sidecar.as_object().ok_or_else(|| {
-            crate::ConfigStoreError::Validation("providers.json must contain an object".to_string())
-        })?;
+        let provider_sidecar = provider_sidecar
+            .as_object()
+            .ok_or_else(|| invalid_config("providers.json must contain an object"))?;
         for field in [
             "provider",
             "defaults",
@@ -3172,7 +3101,7 @@ fn load_strict_root(
         scrub_preflight_access_control_secrets(access)?;
     }
     let config = serde_json::from_value::<Config>(effective).map_err(|error| {
-        crate::ConfigStoreError::Validation(format!(
+        invalid_config(format!(
             "legacy configuration failed strict decoding: {error}"
         ))
     })?;
@@ -3188,13 +3117,11 @@ fn load_strict_sidecar_value_from(
         return Ok(None);
     };
     if bytes.is_empty() {
-        return Err(crate::ConfigStoreError::Validation(format!(
-            "{name} is empty"
-        )));
+        return Err(invalid_config(format!("{name} is empty")));
     }
     compatible_section_data(&bytes).and_then(|(_, data)| {
         data.map(Some)
-            .ok_or_else(|| crate::ConfigStoreError::Validation(format!("{name} is empty")))
+            .ok_or_else(|| invalid_config(format!("{name} is empty")))
     })
 }
 
@@ -3209,9 +3136,7 @@ where
     load_strict_sidecar_value_from(data_dir, name, overrides)?
         .map(|raw| {
             let typed = serde_json::from_value(raw.clone()).map_err(|error| {
-                crate::ConfigStoreError::Validation(format!(
-                    "{name} failed strict decoding: {error}"
-                ))
+                invalid_config(format!("{name} failed strict decoding: {error}"))
             })?;
             Ok((typed, raw))
         })
@@ -3256,11 +3181,10 @@ fn validate_preflight_provider_secret_consistency(raw: &Value) -> ConfigStoreRes
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty());
         if let (Some(plaintext), Some(ciphertext)) = (plaintext, ciphertext) {
-            let decrypted = crate::encryption::decrypt(ciphertext).map_err(|_| {
-                crate::ConfigStoreError::Validation(format!("{label} ciphertext is invalid"))
-            })?;
+            let decrypted = crate::encryption::decrypt(ciphertext)
+                .map_err(|_| invalid_config(format!("{label} ciphertext is invalid")))?;
             if decrypted != plaintext {
-                return Err(crate::ConfigStoreError::Validation(format!(
+                return Err(invalid_config(format!(
                     "{label} plaintext and ciphertext disagree"
                 )));
             }
@@ -3364,9 +3288,9 @@ fn scrub_preflight_config_secrets(config: &Config) -> ConfigStoreResult<Config> 
     sanitized.sanitize_notifications_for_disk();
     sanitized.sanitize_cluster_fabric_for_disk();
     let mut raw = serde_json::to_value(&sanitized)?;
-    let object = raw.as_object_mut().ok_or_else(|| {
-        crate::ConfigStoreError::Validation("configuration must serialize as an object".to_string())
-    })?;
+    let object = raw
+        .as_object_mut()
+        .ok_or_else(|| invalid_config("configuration must serialize as an object"))?;
     for key in [
         "proxy_auth",
         "proxy_auth_encrypted",
@@ -3459,9 +3383,7 @@ fn scrub_preflight_connect_secrets(raw: &mut Value) {
 /// facade preflight by invoking the same pure sanitizer against a clone. The
 /// returned extraction plan is intentionally discarded: durable writes remain
 /// owned by the migration transaction after every preflight succeeds.
-fn scrub_preflight_access_control_secrets(raw: &mut Value) -> ConfigStoreResult<()> {
-    crate::credential_migration::sanitize_access_control_for_preflight(raw)
-}
+use crate::credential_migration::sanitize_access_control_for_preflight as scrub_preflight_access_control_secrets;
 
 fn preflight_legacy_root_sections(
     data_dir: &Path,
@@ -3654,9 +3576,9 @@ fn load_strict_planning_input_with_overrides(
     if let Some((providers, raw)) =
         decode_strict_sidecar::<ProvidersSection>(data_dir, "providers.json", overrides)?
     {
-        let raw = raw.as_object().ok_or_else(|| {
-            crate::ConfigStoreError::Validation("providers.json must contain an object".to_string())
-        })?;
+        let raw = raw
+            .as_object()
+            .ok_or_else(|| invalid_config("providers.json must contain an object"))?;
         let owns_provider = raw.contains_key("provider");
         let owns_defaults = raw.contains_key("defaults");
         let owns_instances = raw.contains_key("provider_instances");
@@ -3709,7 +3631,7 @@ fn load_strict_planning_input_with_overrides(
             .map(serde_json::from_value)
             .transpose()
             .map_err(|error| {
-                crate::ConfigStoreError::Validation(format!(
+                invalid_config(format!(
                     "inline model_limits failed strict decoding: {error}"
                 ))
             })?
@@ -3730,9 +3652,9 @@ fn project_legacy_raw_sections(
     broker_raw: Option<Value>,
     authoritative_sidecars: &BTreeSet<SectionId>,
 ) -> ConfigStoreResult<BTreeMap<SectionId, Value>> {
-    let root = root_raw.as_object().ok_or_else(|| {
-        crate::ConfigStoreError::Validation("legacy configuration must be an object".to_string())
-    })?;
+    let root = root_raw
+        .as_object()
+        .ok_or_else(|| invalid_config("legacy configuration must be an object"))?;
     let mut sections = BTreeMap::<SectionId, Value>::new();
     let mut core = Map::new();
     let mut providers = Map::new();
@@ -3767,9 +3689,7 @@ fn project_legacy_raw_sections(
             }
             "providers" => {
                 let object = value.as_object().ok_or_else(|| {
-                    crate::ConfigStoreError::Validation(
-                        "legacy providers configuration must be an object".to_string(),
-                    )
+                    invalid_config("legacy providers configuration must be an object")
                 })?;
                 providers.extend(object.clone());
             }
@@ -3784,9 +3704,7 @@ fn project_legacy_raw_sections(
             }
             "subagents" => {
                 let object = value.as_object().ok_or_else(|| {
-                    crate::ConfigStoreError::Validation(
-                        "legacy subagents configuration must be an object".to_string(),
-                    )
+                    invalid_config("legacy subagents configuration must be an object")
                 })?;
                 subagents.extend(object.clone());
             }
@@ -3807,9 +3725,7 @@ fn project_legacy_raw_sections(
             }
             "hooks" => {
                 let object = value.as_object().ok_or_else(|| {
-                    crate::ConfigStoreError::Validation(
-                        "legacy hooks configuration must be an object".to_string(),
-                    )
+                    invalid_config("legacy hooks configuration must be an object")
                 })?;
                 hooks.extend(object.clone());
             }
@@ -3876,15 +3792,12 @@ fn unwrapped_document_data(value: Value) -> ConfigStoreResult<Value> {
         != Some(u64::from(SECTION_SCHEMA_VERSION))
         || object.get("revision").and_then(Value::as_u64).is_none()
     {
-        return Err(crate::ConfigStoreError::Validation(
-            "configuration revision envelope is invalid".to_string(),
-        ));
+        return Err(invalid_config("configuration revision envelope is invalid"));
     }
-    object.get("data").cloned().ok_or_else(|| {
-        crate::ConfigStoreError::Validation(
-            "configuration revision envelope is invalid".to_string(),
-        )
-    })
+    object
+        .get("data")
+        .cloned()
+        .ok_or_else(|| invalid_config("configuration revision envelope is invalid"))
 }
 
 fn preflight_broker_document(data_dir: &Path) -> ConfigStoreResult<bool> {
@@ -4013,18 +3926,14 @@ pub fn migrate_config_facade_layout(
         let authority_boundary = modular_authority_boundary_present(data_dir)?;
         let completed_marker = has_completed_section_layout_marker(data_dir)?;
         if authority_boundary && !completed_marker {
-            return Err(crate::ConfigStoreError::Validation(
-                "modular configuration authority evidence is incomplete; legacy fallback is forbidden"
-                    .to_string(),
-            ));
+            return Err(invalid_config("modular configuration authority evidence is incomplete; legacy fallback is forbidden"));
         }
         if completed_marker {
             if !section_layout_is_active(data_dir)?
                 && !completed_layout_allows_legacy_root_reconciliation(data_dir)?
             {
-                return Err(crate::ConfigStoreError::Validation(
-                    "completed modular configuration evidence is inconsistent; repair is forbidden"
-                        .to_string(),
+                return Err(invalid_config(
+                    "completed modular configuration evidence is inconsistent; repair is forbidden",
                 ));
             }
             // Validate the embedded outbox/health payload before any repair
@@ -4105,8 +4014,8 @@ pub fn migrate_config_facade_layout(
             return Ok(outcome);
         }
     }
-    Err(crate::ConfigStoreError::Validation(
-        "configuration changed repeatedly during facade preflight".to_string(),
+    Err(invalid_config(
+        "configuration changed repeatedly during facade preflight",
     ))
 }
 
@@ -4124,11 +4033,9 @@ fn sync_active_external_broker(data_dir: &Path) -> ConfigStoreResult<()> {
         let current = current.ok_or_else(layout_not_committed)?;
         let revision = crate::config_store::editable::exact_input(&path, &bytes)?;
         let mut candidate = current.clone();
-        let object = candidate.as_object_mut().ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "subagents section must contain an object".to_string(),
-            )
-        })?;
+        let object = candidate
+            .as_object_mut()
+            .ok_or_else(|| invalid_config("subagents section must contain an object"))?;
         if object.get("external_broker") == Some(&broker_raw) {
             return Ok(());
         }
@@ -4142,8 +4049,8 @@ fn sync_active_external_broker(data_dir: &Path) -> ConfigStoreResult<()> {
             Err(error) => return Err(error),
         }
     }
-    Err(crate::ConfigStoreError::Validation(
-        "subagents section changed repeatedly while adopting the repaired broker".to_string(),
+    Err(invalid_config(
+        "subagents section changed repeatedly while adopting the repaired broker",
     ))
 }
 
@@ -4274,11 +4181,10 @@ fn expected_section_layout() -> BTreeMap<String, String> {
 }
 
 fn validate_section_layout_completion_shape(marker: &SectionLayoutMarker) -> ConfigStoreResult<()> {
-    let completion = marker.completion.as_ref().ok_or_else(|| {
-        crate::ConfigStoreError::Validation(
-            "section layout marker has no completion attestation".to_string(),
-        )
-    })?;
+    let completion = marker
+        .completion
+        .as_ref()
+        .ok_or_else(|| invalid_config("section layout marker has no completion attestation"))?;
     let expected_members = SECTION_DESCRIPTORS
         .iter()
         .map(|descriptor| descriptor.file_name.to_string())
@@ -4298,8 +4204,8 @@ fn validate_section_layout_completion_shape(marker: &SectionLayoutMarker) -> Con
                     .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
         })
     {
-        return Err(crate::ConfigStoreError::Validation(
-            "section layout completion attestation is invalid".to_string(),
+        return Err(invalid_config(
+            "section layout completion attestation is invalid",
         ));
     }
     Ok(())
@@ -4327,11 +4233,9 @@ pub(crate) fn validate_completed_section_layout_marker(
 ) -> ConfigStoreResult<SectionLayoutCompletion> {
     let marker: SectionLayoutMarker = serde_json::from_slice(bytes)?;
     validate_section_layout_completion_shape(&marker)?;
-    marker.completion.ok_or_else(|| {
-        crate::ConfigStoreError::Validation(
-            "section layout marker has no completion attestation".to_string(),
-        )
-    })
+    marker
+        .completion
+        .ok_or_else(|| invalid_config("section layout marker has no completion attestation"))
 }
 
 pub(crate) enum SectionLayoutMembers {
@@ -4369,11 +4273,7 @@ pub(crate) fn check_section_layout_members(
         let attested = completion
             .members
             .get(descriptor.file_name)
-            .ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "section layout completion attestation is incomplete".to_string(),
-                )
-            })?;
+            .ok_or_else(|| invalid_config("section layout completion attestation is incomplete"))?;
         let current_revision = if descriptor.id == SectionId::Credentials {
             match CredentialStore::validate_section_document_revision(&bytes) {
                 Ok(revision) => revision,
@@ -4665,8 +4565,8 @@ impl CredentialSection {
             return Ok(None);
         }
         if current.revision == health.revision && current.data.as_ref() != &statuses {
-            return Err(crate::ConfigStoreError::Validation(
-                "credential document reused the live revision with different data".to_string(),
+            return Err(invalid_config(
+                "credential document reused the live revision with different data",
             ));
         }
         if current.revision == health.revision
@@ -4688,8 +4588,8 @@ impl CredentialSection {
             || health.source != SectionSourceKind::File
             || document_lkg.revision() != health.revision
         {
-            return Err(crate::ConfigStoreError::Validation(
-                "captured credential transaction snapshot is not healthy".to_string(),
+            return Err(invalid_config(
+                "captured credential transaction snapshot is not healthy",
             ));
         }
 
@@ -5059,11 +4959,7 @@ impl CredentialSection {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "credential last-known-good document is unavailable".to_string(),
-                )
-            })?;
+            .ok_or_else(|| invalid_config("credential last-known-good document is unavailable"))?;
         if lkg.revision() != expected_revision {
             return Err(crate::ConfigStoreError::Conflict {
                 expected: expected_revision,
@@ -5218,8 +5114,8 @@ impl SectionRegistry {
             }
         }
         if matches!(id, SectionId::Providers | SectionId::Mcp) {
-            return Err(crate::ConfigStoreError::Validation(
-                "provider and MCP sections require runtime-staged endpoints".to_string(),
+            return Err(invalid_config(
+                "provider and MCP sections require runtime-staged endpoints",
             ));
         }
         macro_rules! commit {
@@ -5244,8 +5140,8 @@ impl SectionRegistry {
         dispatch_section!(
             id,
             commit,
-            Err(crate::ConfigStoreError::Validation(
-                "credentials require the status/replace/clear API".to_string(),
+            Err(invalid_config(
+                "credentials require the status/replace/clear API"
             ))
         )
     }
@@ -5339,8 +5235,8 @@ pub(crate) fn load_durable_effective_config_under_migration_lock(
     data_dir: &Path,
 ) -> ConfigStoreResult<Config> {
     if !section_layout_is_active(data_dir)? {
-        return Err(crate::ConfigStoreError::Validation(
-            "durable credential ownership requires the modular configuration layout".to_string(),
+        return Err(invalid_config(
+            "durable credential ownership requires the modular configuration layout",
         ));
     }
     let registry = SectionRegistry::open_configured(data_dir, true)?;
@@ -5362,7 +5258,7 @@ pub(crate) fn load_durable_effective_config_under_migration_lock(
             .expect("every durable credential owner has section health");
         if health.status != SectionStatus::Healthy || health.source_kind != SectionSourceKind::File
         {
-            return Err(crate::ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "durable {} credential ownership is unavailable",
                 id.descriptor().name
             )));
@@ -5387,7 +5283,7 @@ pub(crate) fn load_durable_effective_section_under_migration_lock(
         load_durable_effective_section_snapshot_under_migration_lock(data_dir, id)?;
     if envelope.status != SectionStatus::Healthy || envelope.source_kind != SectionSourceKind::File
     {
-        return Err(crate::ConfigStoreError::Validation(format!(
+        return Err(invalid_config(format!(
             "durable {} credential ownership is unavailable",
             id.descriptor().name
         )));
@@ -5471,8 +5367,8 @@ impl ConfigFacade {
                 after_registry_open(&registry);
                 let after = capture_layout_member_states(data_dir)?;
                 if before != after {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "configuration changed while opening the modular facade".to_string(),
+                    return Err(invalid_config(
+                        "configuration changed while opening the modular facade",
                     ));
                 }
                 crate::ensure_provider_mcp_migration_ready(data_dir)?;
@@ -5501,10 +5397,7 @@ impl ConfigFacade {
         if modular_authority_boundary_present(data_dir)?
             && !has_completed_section_layout_marker(data_dir)?
         {
-            return Err(crate::ConfigStoreError::Validation(
-                "modular configuration authority evidence is incomplete; legacy fallback is forbidden"
-                    .to_string(),
-            ));
+            return Err(invalid_config("modular configuration authority evidence is incomplete; legacy fallback is forbidden"));
         }
         // A valid completion marker makes this call recovery/repair-only;
         // `migrate_config_facade_layout` branches before reading any legacy
@@ -5529,10 +5422,7 @@ impl ConfigFacade {
                     &completion,
                 )?
             {
-                return Err(crate::ConfigStoreError::Validation(
-                    "completed modular configuration evidence is inconsistent; legacy fallback is forbidden"
-                        .to_string(),
-                ));
+                return Err(invalid_config("completed modular configuration evidence is inconsistent; legacy fallback is forbidden"));
             }
             let (registry, outcome) =
                 crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
@@ -5540,9 +5430,8 @@ impl ConfigFacade {
                     let outcome =
                         reconcile_reappeared_legacy_root_locked(data_dir, Some(&registry))?
                             .ok_or_else(|| {
-                                crate::ConfigStoreError::Validation(
-                                    "completed modular configuration reconciliation is unavailable"
-                                        .to_string(),
+                                invalid_config(
+                                    "completed modular configuration reconciliation is unavailable",
                                 )
                             })?;
                     Ok((registry, outcome))
@@ -5766,9 +5655,8 @@ impl ConfigFacade {
                 runtime.hydrate_notification_credentials_from_snapshot(&document)?
             }
             _ => {
-                return Err(crate::ConfigStoreError::Validation(
-                    "observed credential hydration is unsupported for this runtime domain"
-                        .to_string(),
+                return Err(invalid_config(
+                    "observed credential hydration is unsupported for this runtime domain",
                 ))
             }
         }
@@ -5846,8 +5734,8 @@ impl ConfigFacade {
         dispatch_section!(
             id,
             adopt,
-            Err(crate::ConfigStoreError::Validation(
-                "credential snapshots require opaque credential adoption".to_string(),
+            Err(invalid_config(
+                "credential snapshots require opaque credential adoption"
             ))
         )
     }
@@ -5917,17 +5805,15 @@ pub fn commit_core_metadata_from_durable_base(
         }
         let durable: CoreSection = serde_json::from_value(durable_envelope.data)?;
         if durable.proxy_auth_credential_ref != candidate.proxy_auth_credential_ref {
-            return Err(crate::ConfigStoreError::Validation(
-                "Core credential bindings are server-managed; use the proxy-auth API".to_string(),
+            return Err(invalid_config(
+                "Core credential bindings are server-managed; use the proxy-auth API",
             ));
         }
 
         let store = CredentialStore::open(data_dir);
         let (credential_lkg, _, credential_health) = store.snapshot_with_health_unchecked()?;
         if credential_health.status == SectionStatus::Degraded {
-            return Err(crate::ConfigStoreError::Validation(
-                "Core metadata mutation base is unavailable".to_string(),
-            ));
+            return Err(invalid_config("Core metadata mutation base is unavailable"));
         }
         durable_config.proxy_auth_credential_ref = candidate.proxy_auth_credential_ref.clone();
         crate::credential_migration::validate_active_section_credential_values(
@@ -6027,8 +5913,8 @@ fn materialize_facade_commit_runtime_under_lock(
         | SectionId::ModelPolicy
         | SectionId::ModelLimits => {}
         SectionId::Credentials => {
-            return Err(crate::ConfigStoreError::Validation(
-                "compatibility config cannot own the credential section".to_string(),
+            return Err(invalid_config(
+                "compatibility config cannot own the credential section",
             ))
         }
     }
@@ -6171,7 +6057,7 @@ fn persist_facade_effective_config_inner(
         record_change!(Hooks, hooks);
         record_change!(ModelPolicy, model_policy);
         if changed.len() > 1 {
-            return Err(crate::ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "a compatibility write changed multiple sections ({}); split the request",
                 changed
                     .iter()
@@ -6196,7 +6082,7 @@ fn persist_facade_effective_config_inner(
                 | SectionId::AccessControl
         );
         if process_facade.is_none() && exact_credential_section {
-            return Err(crate::ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "{} must be changed through its dedicated revisioned API",
                 section.descriptor().name
             )));
@@ -6205,7 +6091,7 @@ fn persist_facade_effective_config_inner(
             && exact_section_credential_bindings(&source, section)
                 != exact_section_credential_bindings(&candidate, section)
         {
-            return Err(crate::ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "{} credential bindings are server-managed; use its dedicated revisioned API",
                 section.descriptor().name
             )));
@@ -6225,7 +6111,7 @@ fn persist_facade_effective_config_inner(
             });
         }
         if source_value != durable_value {
-            return Err(crate::ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "{} changed without advancing revision {expected_revision}",
                 section.descriptor().name
             )));
@@ -6236,7 +6122,7 @@ fn persist_facade_effective_config_inner(
                 || durable_status != SectionStatus::Healthy
                 || durable_kind != SectionSourceKind::File)
         {
-            return Err(crate::ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "{} compatibility mutation base is unavailable",
                 section.descriptor().name
             )));
@@ -6245,7 +6131,7 @@ fn persist_facade_effective_config_inner(
             let store = CredentialStore::open(data_dir);
             let (credential_lkg, _, credential_health) = store.snapshot_with_health_unchecked()?;
             if credential_health.status == SectionStatus::Degraded {
-                return Err(crate::ConfigStoreError::Validation(format!(
+                return Err(invalid_config(format!(
                     "{} compatibility mutation base is unavailable",
                     section.descriptor().name
                 )));
@@ -6291,8 +6177,8 @@ fn persist_facade_effective_config_inner(
                 .connect
                 .commit(expected_revision, candidate.connect)?,
             SectionId::ClusterFabric => {
-                return Err(crate::ConfigStoreError::Validation(
-                    "cluster-fabric requires the dedicated revisioned API".to_string(),
+                return Err(invalid_config(
+                    "cluster-fabric requires the dedicated revisioned API",
                 ))
             }
             SectionId::Env => facade
@@ -6312,13 +6198,13 @@ fn persist_facade_effective_config_inner(
                 .model_policy
                 .commit(expected_revision, candidate.model_policy)?,
             SectionId::ModelLimits => {
-                return Err(crate::ConfigStoreError::Validation(
-                    "model limits require their dedicated persistence path".to_string(),
+                return Err(invalid_config(
+                    "model limits require their dedicated persistence path",
                 ))
             }
             SectionId::Credentials => {
-                return Err(crate::ConfigStoreError::Validation(
-                    "compatibility config cannot own the credential section".to_string(),
+                return Err(invalid_config(
+                    "compatibility config cannot own the credential section",
                 ))
             }
         };
@@ -6406,11 +6292,7 @@ pub fn persist_facade_effective_config_with_adoption(
         Some(process_facade),
         Some(process_facade),
     )?;
-    commit.ok_or_else(|| {
-        crate::ConfigStoreError::Validation(
-            "compatibility commit omitted process adoption result".to_string(),
-        )
-    })
+    commit.ok_or_else(|| invalid_config("compatibility commit omitted process adoption result"))
 }
 
 /// Compare two effective configs using the same section projection as the
@@ -6489,7 +6371,7 @@ fn capture_layout_member_states(
 }
 
 fn layout_not_committed() -> crate::ConfigStoreError {
-    crate::ConfigStoreError::Validation("modular configuration layout is not committed".to_string())
+    invalid_config("modular configuration layout is not committed")
 }
 #[cfg(test)]
 mod tests {
@@ -10923,13 +10805,8 @@ mod tests {
     #[test]
     fn section_validators_reject_semantic_and_secret_candidates() {
         assert!(validate_env(&EnvSection(vec![EnvVarEntry {
-            name: "VISIBLE".to_string(),
-            value: "safe".to_string(),
-            secret: false,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
-            description: None,
+            ..EnvVarEntry::inline("VISIBLE", "safe", false)
         }]))
         .is_ok());
         let isolated_secret_env = serde_json::to_vec(&section_document(
@@ -12450,15 +12327,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let initial_facade = ConfigFacade::open_or_migrate(dir.path()).unwrap();
         let mut initial = initial_facade.effective_config();
-        initial.cluster_fabric.nodes.push(crate::Node {
-            id: "owned-node".to_string(),
-            label: "generation-one".to_string(),
-            placement: crate::NodePlacement::Local,
-            trust_level: crate::TrustLevel::Trusted,
-            deploy: crate::DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
+        initial
+            .cluster_fabric
+            .nodes
+            .push(crate::Node::trusted_for_test(
+                "owned-node".to_string(),
+                "generation-one".to_string(),
+                crate::NodePlacement::Local,
+            ));
         let intents = std::collections::BTreeMap::from([(
             "owned-node".to_string(),
             crate::ClusterNodeCredentialIntents::clear_all(),
@@ -13454,15 +13330,21 @@ mod tests {
 
         for suffix in SAFE_CREDENTIAL_METADATA_SUFFIXES {
             let key = format!("auth_{suffix}");
-            assert!(!credential_context_key(&key), "safe metadata key {key}");
             assert!(
-                credential_metadata_container_key(&key),
+                !CredentialKey::new(&key).is_credential_container(),
+                "safe metadata key {key}"
+            );
+            assert!(
+                CredentialKey::new(&key).is_metadata_container(),
                 "credential-adjacent metadata container {key}"
             );
         }
         for suffix in ["header", "headers", "value", "literal", "fallback"] {
             let key = format!("authorization_{suffix}");
-            assert!(credential_context_key(&key), "credential payload key {key}");
+            assert!(
+                CredentialKey::new(&key).is_credential_container(),
+                "credential payload key {key}"
+            );
         }
 
         for forbidden in [
@@ -14699,8 +14581,8 @@ fn read_legacy_reconciliation_record(
                     .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
         })
     {
-        return Err(crate::ConfigStoreError::Validation(
-            "legacy root reconciliation status is invalid".to_string(),
+        return Err(invalid_config(
+            "legacy root reconciliation status is invalid",
         ));
     }
     Ok(Some(record))
@@ -14745,11 +14627,8 @@ fn legacy_root_publication_matches_durable_locked(
     if publication.revision != revision {
         return Ok(false);
     }
-    let id = SectionId::from_name(section).ok_or_else(|| {
-        crate::ConfigStoreError::Validation(
-            "legacy root publication section is invalid".to_string(),
-        )
-    })?;
+    let id = SectionId::from_name(section)
+        .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
     let registry = SectionRegistry::open_configured(data_dir, true)?;
     let envelope = registry.envelope_value(id)?;
     Ok(envelope.revision == publication.revision
@@ -15042,11 +14921,8 @@ fn reject_stale_legacy_root_publication(
         {
             return Ok(false);
         }
-        let id = SectionId::from_name(section).ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "legacy root publication section is invalid".to_string(),
-            )
-        })?;
+        let id = SectionId::from_name(section)
+            .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
         record.committed.remove(section);
         record.rejected.push(LegacyRootSectionRejection {
             section: id,
@@ -15069,38 +14945,36 @@ type ReconciliationRootSections = (
     Vec<LegacyRootSectionRejection>,
 );
 
-type ReconciliationRootSectionsResult =
-    Result<ReconciliationRootSections, Vec<LegacyRootSectionRejection>>;
-
-fn reconciliation_root_sections(root: &Value) -> ReconciliationRootSectionsResult {
-    let Some(root) = root.as_object() else {
-        return Err(vec![LegacyRootSectionRejection {
-            section: SectionId::Core,
-            reason: LegacyRootRejectionReason::InvalidDocument,
-        }]);
+fn reconciliation_root_sections(bytes: &[u8]) -> ReconciliationRootSections {
+    use LegacyRootRejectionReason::{
+        AmbiguousAlias, CredentialMaterial, DedicatedAuthority, InvalidDocument,
     };
-    let mut sections = BTreeMap::<SectionId, Value>::new();
+    const PROVIDER_FIELDS: &[&str] = &[
+        "provider",
+        "defaults",
+        "provider_instances",
+        "default_provider_instance",
+        "features",
+    ];
+    let mut sections = BTreeMap::new();
+    let mut rejected = Vec::new();
+    let mut reject =
+        |section, reason| rejected.push(LegacyRootSectionRejection { section, reason });
+    let Ok(Value::Object(root)) = parse_legacy_root_without_duplicate_keys(bytes) else {
+        reject(SectionId::Core, InvalidDocument);
+        return (sections, 0, rejected);
+    };
+
     let mut object_sections = BTreeMap::<SectionId, Map<String, Value>>::new();
     let mut unknown_fields = 0usize;
-    let mut rejected = Vec::new();
     let ambiguous_mcp = root.contains_key("mcp") && root.contains_key("mcpServers");
     if ambiguous_mcp {
-        rejected.push(LegacyRootSectionRejection {
-            section: SectionId::Mcp,
-            reason: LegacyRootRejectionReason::AmbiguousAlias,
-        });
+        reject(SectionId::Mcp, AmbiguousAlias);
     }
     for (key, value) in root {
-        let object =
-            |id: SectionId,
-             key: &str,
-             value: &Value,
-             object_sections: &mut BTreeMap<SectionId, Map<String, Value>>| {
-                object_sections
-                    .entry(id)
-                    .or_default()
-                    .insert(key.to_string(), value.clone());
-            };
+        let mut object = |id, key, value| {
+            object_sections.entry(id).or_default().insert(key, value);
+        };
         match key.as_str() {
             "http_proxy"
             | "https_proxy"
@@ -15113,141 +14987,100 @@ fn reconciliation_root_sections(root: &Value) -> ReconciliationRootSectionsResul
             | "worktrees"
             | "run_budget"
             | "stream_timeout"
-            | "context_management" => object(SectionId::Core, key, value, &mut object_sections),
-            "provider"
-            | "defaults"
-            | "provider_instances"
-            | "default_provider_instance"
-            | "features" => object(SectionId::Providers, key, value, &mut object_sections),
-            "providers" => match value.as_object() {
-                Some(providers)
-                    if providers.keys().any(|key| {
-                        matches!(
-                            key.as_str(),
-                            "provider"
-                                | "defaults"
-                                | "provider_instances"
-                                | "default_provider_instance"
-                                | "features"
-                        )
-                    }) =>
+            | "context_management" => object(SectionId::Core, key, value),
+            name if PROVIDER_FIELDS.contains(&name) => object(SectionId::Providers, key, value),
+            "providers" => match value {
+                Value::Object(providers)
+                    if providers
+                        .keys()
+                        .any(|key| PROVIDER_FIELDS.contains(&key.as_str())) =>
                 {
-                    rejected.push(LegacyRootSectionRejection {
-                        section: SectionId::Providers,
-                        reason: LegacyRootRejectionReason::AmbiguousAlias,
-                    })
+                    reject(SectionId::Providers, AmbiguousAlias)
                 }
-                Some(providers) => object_sections
+                Value::Object(providers) => object_sections
                     .entry(SectionId::Providers)
                     .or_default()
-                    .extend(providers.clone()),
-                None => rejected.push(LegacyRootSectionRejection {
-                    section: SectionId::Providers,
-                    reason: LegacyRootRejectionReason::InvalidDocument,
-                }),
+                    .extend(providers),
+                _ => reject(SectionId::Providers, InvalidDocument),
             },
-            "mcp" | "mcpServers" if !ambiguous_mcp => {
-                sections.insert(SectionId::Mcp, value.clone());
+            "mcp" | "mcpServers" => {
+                if !ambiguous_mcp {
+                    sections.insert(SectionId::Mcp, value);
+                }
             }
-            "mcp" | "mcpServers" => {}
-            "tools" | "skills" | "plugin_trust" => {
-                object(SectionId::ToolsSkills, key, value, &mut object_sections)
-            }
+            "tools" | "skills" | "plugin_trust" => object(SectionId::ToolsSkills, key, value),
             "memory" => {
-                sections.insert(SectionId::Memory, value.clone());
+                sections.insert(SectionId::Memory, value);
             }
-            "subagents" => match value.as_object() {
-                Some(subagents) => {
+            "subagents" => match value {
+                Value::Object(subagents) => {
                     if subagents.contains_key("external_broker") || subagents.contains_key("broker")
                     {
-                        rejected.push(LegacyRootSectionRejection {
-                            section: SectionId::Subagents,
-                            reason: LegacyRootRejectionReason::DedicatedAuthority,
-                        });
+                        reject(SectionId::Subagents, DedicatedAuthority);
                     }
                     if subagents.contains_key("codex_provider_key_ref") {
-                        rejected.push(LegacyRootSectionRejection {
-                            section: SectionId::Subagents,
-                            reason: LegacyRootRejectionReason::CredentialMaterial,
-                        });
+                        reject(SectionId::Subagents, CredentialMaterial);
                     }
                     object_sections
                         .entry(SectionId::Subagents)
                         .or_default()
-                        .extend(subagents.clone());
+                        .extend(subagents);
                 }
-                None => rejected.push(LegacyRootSectionRejection {
-                    section: SectionId::Subagents,
-                    reason: LegacyRootRejectionReason::InvalidDocument,
-                }),
+                _ => reject(SectionId::Subagents, InvalidDocument),
             },
-            "notifications" => object(
-                SectionId::Notifications,
-                "notifications",
-                value,
-                &mut object_sections,
-            ),
+            "notifications" => object(SectionId::Notifications, key, value),
             "connect" => {
-                sections.insert(SectionId::Connect, value.clone());
+                sections.insert(SectionId::Connect, value);
             }
             "cluster_fabric" => {
-                sections.insert(SectionId::ClusterFabric, value.clone());
+                sections.insert(SectionId::ClusterFabric, value);
             }
-            "credentials" => rejected.push(LegacyRootSectionRejection {
-                section: SectionId::Credentials,
-                reason: if raw_reconciliation_secret_material_is_forbidden_for_section(
+            "credentials" => {
+                let reason = if raw_reconciliation_secret_material_is_forbidden_for_section(
                     SectionId::Credentials,
-                    value,
-                ) || !server_metadata_inventory(value).is_empty()
+                    &value,
+                ) || !server_metadata_inventory(&value).is_empty()
                 {
-                    LegacyRootRejectionReason::CredentialMaterial
+                    CredentialMaterial
                 } else {
-                    LegacyRootRejectionReason::DedicatedAuthority
-                },
-            }),
+                    DedicatedAuthority
+                };
+                reject(SectionId::Credentials, reason);
+            }
             "env_vars" => {
-                sections.insert(SectionId::Env, value.clone());
+                sections.insert(SectionId::Env, value);
             }
             "access_control" => {
-                sections.insert(SectionId::AccessControl, value.clone());
+                sections.insert(SectionId::AccessControl, value);
             }
-            "hooks" => match value.as_object() {
-                Some(hooks) if hooks.contains_key("lifecycle_hooks") => {
-                    rejected.push(LegacyRootSectionRejection {
-                        section: SectionId::Hooks,
-                        reason: LegacyRootRejectionReason::AmbiguousAlias,
-                    })
+            "hooks" => match value {
+                Value::Object(hooks) if hooks.contains_key("lifecycle_hooks") => {
+                    reject(SectionId::Hooks, AmbiguousAlias)
                 }
-                Some(hooks) => object_sections
+                Value::Object(hooks) => object_sections
                     .entry(SectionId::Hooks)
                     .or_default()
-                    .extend(hooks.clone()),
-                None => rejected.push(LegacyRootSectionRejection {
-                    section: SectionId::Hooks,
-                    reason: LegacyRootRejectionReason::InvalidDocument,
-                }),
+                    .extend(hooks),
+                _ => reject(SectionId::Hooks, InvalidDocument),
             },
-            "lifecycle_hooks" => object(SectionId::Hooks, key, value, &mut object_sections),
+            "lifecycle_hooks" => object(SectionId::Hooks, key, value),
             "keyword_masking"
             | "anthropic_model_mapping"
             | "gemini_model_mapping"
-            | "patrol_model" => object(SectionId::ModelPolicy, key, value, &mut object_sections),
+            | "patrol_model" => object(SectionId::ModelPolicy, key, value),
             "model_limits" => {
-                sections.insert(SectionId::ModelLimits, value.clone());
+                sections.insert(SectionId::ModelLimits, value);
             }
             _ => {
                 unknown_fields = unknown_fields.saturating_add(1);
-                let fragment = Value::Object(Map::from_iter([(key.clone(), value.clone())]));
+                let fragment = Value::Object(Map::from_iter([(key, value)]));
                 if raw_reconciliation_secret_material_is_forbidden(&fragment)
                     || !server_metadata_inventory(&fragment).is_empty()
                 {
-                    rejected.push(LegacyRootSectionRejection {
-                        // Unknown keys have no typed owner. Attribute the
-                        // generic fail-closed health to the root document
-                        // without persisting the user-controlled key or value.
-                        section: SectionId::Core,
-                        reason: LegacyRootRejectionReason::CredentialMaterial,
-                    });
+                    // Unknown keys have no typed owner. Attribute the
+                    // generic fail-closed health to the root document
+                    // without persisting the user-controlled key or value.
+                    reject(SectionId::Core, CredentialMaterial);
                 }
             }
         }
@@ -15259,7 +15092,7 @@ fn reconciliation_root_sections(root: &Value) -> ReconciliationRootSectionsResul
     );
     rejected.sort_by_key(|rejection| rejection.section);
     rejected.dedup_by_key(|rejection| rejection.section);
-    Ok((sections, unknown_fields, rejected))
+    (sections, unknown_fields, rejected)
 }
 
 fn raw_reconciliation_secret_material_is_forbidden(value: &Value) -> bool {
@@ -15316,12 +15149,10 @@ fn raw_reconciliation_secret_material_is_forbidden_with_context(
                 }
                 for (key, value) in object {
                     path.push(key.clone());
-                    let normalized = normalized_credential_key(key);
-                    let reference_metadata = credential_reference_metadata_key(key);
-                    let child_keys_are_identifiers = matches!(
-                        normalized.as_str(),
-                        "headers" | "providerinstances" | "credentialrefs"
-                    ) || normalized.ends_with("credentialrefs");
+                    let field = CredentialKey::new(key);
+                    let normalized = &field.normalized;
+                    let reference_metadata = field.is_reference();
+                    let child_keys_are_identifiers = field.has_identifier_keys();
                     if child_keys_are_identifiers {
                         let identifier_context = if reference_metadata {
                             CredentialScanContext::None
@@ -15386,33 +15217,8 @@ fn raw_reconciliation_secret_material_is_forbidden_with_context(
                         continue;
                     }
 
-                    let key_context = if value.is_object() || value.is_array() {
-                        credential_context_key(key)
-                    } else {
-                        credential_literal_key(key)
-                    };
-                    let key_metadata_context = (value.is_object() || value.is_array())
-                        && credential_metadata_container_key(key);
-                    let child_context = if reference_metadata {
-                        CredentialScanContext::None
-                    } else if credential_context == CredentialScanContext::Strong
-                        && credential_public_metadata_key(key)
-                    {
-                        CredentialScanContext::Adjacent
-                    } else if credential_context == CredentialScanContext::Strong || key_context {
-                        CredentialScanContext::Strong
-                    } else if credential_context == CredentialScanContext::Adjacent
-                        || key_metadata_context
-                    {
-                        CredentialScanContext::Adjacent
-                    } else {
-                        CredentialScanContext::None
-                    };
-                    let forbidden = key_contains_literal_credential_material(key, value)
-                        || (credential_context != CredentialScanContext::None
-                            && NORMALIZED_CREDENTIAL_PAYLOAD_SUFFIXES
-                                .contains(&normalized.as_str())
-                            && !value_is_empty(value))
+                    let child_context = field.child_context(credential_context, value);
+                    let forbidden = field.contains_material(credential_context, value)
                         || (!reference_metadata && walk(section, value, child_context, path));
                     path.pop();
                     if forbidden {
@@ -15483,14 +15289,10 @@ fn credential_bearing_subtree_changed(authority: &Value, candidate: &Value) -> b
                     return true;
                 }
                 for (key, candidate_value) in candidate {
-                    let normalized = key
-                        .chars()
-                        .filter(|character| character.is_ascii_alphanumeric())
-                        .flat_map(char::to_lowercase)
-                        .collect::<String>();
+                    let field = CredentialKey::new(key);
                     let credential_payload =
-                        matches!(normalized.as_str(), "value" | "literal" | "fallback")
-                            || key_contains_literal_credential_material(key, candidate_value);
+                        matches!(field.normalized.as_str(), "value" | "literal" | "fallback")
+                            || field.contains_literal(candidate_value);
                     if credential_payload
                         && !value_is_empty(candidate_value)
                         && authority.get(key) != Some(candidate_value)
@@ -15619,8 +15421,8 @@ fn adopt_recovered_legacy_root_section(
                 || reloaded.data != current.data
                 || reloaded.status != SectionStatus::Healthy
             {
-                return Err(crate::ConfigStoreError::Validation(
-                    "legacy root committed section could not be adopted as healthy".to_string(),
+                return Err(invalid_config(
+                    "legacy root committed section could not be adopted as healthy",
                 ));
             }
         }
@@ -15655,11 +15457,10 @@ fn recover_legacy_root_planned_commits(
         };
         let envelope = durable_registry.envelope_value(id)?;
         let candidate_hash = canonical_value_sha256(&envelope.data)?;
-        let committed_revision = planned.expected_revision.checked_add(1).ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "legacy root planned revision counter exhausted".to_string(),
-            )
-        })?;
+        let committed_revision = planned
+            .expected_revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("legacy root planned revision counter exhausted"))?;
         if envelope.revision == committed_revision && candidate_hash == planned.candidate_sha256 {
             adopt_recovered_legacy_root_section(
                 process_registry,
@@ -15705,11 +15506,8 @@ fn reject_stale_legacy_root_publications_locked(
 ) -> ConfigStoreResult<()> {
     let mut stale = Vec::new();
     for (section, publication) in &record.committed {
-        let id = SectionId::from_name(section).ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "legacy root publication section is invalid".to_string(),
-            )
-        })?;
+        let id = SectionId::from_name(section)
+            .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
         let envelope = durable_registry.envelope_value(id)?;
         let candidate_sha256 = canonical_value_sha256(&envelope.data)?;
         if envelope.revision != publication.revision
@@ -15745,25 +15543,21 @@ fn adopt_pending_legacy_root_publications_locked(
     process_registry: &SectionRegistry,
 ) -> ConfigStoreResult<()> {
     for (section, publication) in &record.committed {
-        let id = SectionId::from_name(section).ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "legacy root publication section is invalid".to_string(),
-            )
-        })?;
+        let id = SectionId::from_name(section)
+            .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
         let envelope = durable_registry.envelope_value(id)?;
         if envelope.revision != publication.revision
             || envelope.status != SectionStatus::Healthy
             || canonical_value_sha256(&envelope.data)? != publication.candidate_sha256
         {
-            return Err(crate::ConfigStoreError::Validation(
-                "legacy root publication no longer names a healthy durable section".to_string(),
+            return Err(invalid_config(
+                "legacy root publication no longer names a healthy durable section",
             ));
         }
-        let expected_revision = publication.revision.checked_sub(1).ok_or_else(|| {
-            crate::ConfigStoreError::Validation(
-                "legacy root publication revision is invalid".to_string(),
-            )
-        })?;
+        let expected_revision = publication
+            .revision
+            .checked_sub(1)
+            .ok_or_else(|| invalid_config("legacy root publication revision is invalid"))?;
         adopt_recovered_legacy_root_section(
             process_registry,
             id,
@@ -15922,30 +15716,9 @@ fn reconcile_reappeared_legacy_root_locked(
         .filter(|record| record.root_sha256 == fingerprint)
         .map(|record| record.rejected.clone())
         .unwrap_or_default();
-    let root = match parse_legacy_root_without_duplicate_keys(&root_bytes) {
-        Ok(root) => root,
-        Err(_) => {
-            rejected.push(LegacyRootSectionRejection {
-                section: SectionId::Core,
-                reason: LegacyRootRejectionReason::InvalidDocument,
-            });
-            Value::Object(Map::new())
-        }
-    };
-    let (raw_sections, unknown_fields, mut ownership_rejections) =
-        match reconciliation_root_sections(&root) {
-            Ok(result) => result,
-            Err(mut errors) => {
-                rejected.append(&mut errors);
-                (BTreeMap::new(), 0, Vec::new())
-            }
-        };
-    rejected.append(&mut ownership_rejections);
-
-    // Planning always observes the freshly opened durable authority. The
-    // process registry may intentionally lag; its commit-from-durable-base
-    // seam can jump over those already-durable revisions while still
-    // installing this operation's exact successful CAS snapshot.
+    let (raw_sections, unknown_fields, ownership_rejections) =
+        reconciliation_root_sections(&root_bytes);
+    rejected.extend(ownership_rejections);
     let rejected_ids = rejected
         .iter()
         .map(|rejection| rejection.section)
@@ -15958,32 +15731,26 @@ fn reconcile_reappeared_legacy_root_locked(
         if !retry_planned.is_empty() && !retry_planned.contains_key(id.descriptor().name) {
             continue;
         }
+        let mut reject = |reason| {
+            rejected.push(LegacyRootSectionRejection {
+                section: id,
+                reason,
+            })
+        };
         let envelope = durable_registry.envelope_value(id)?;
         if envelope.status != SectionStatus::Healthy
             || envelope.source_kind != SectionSourceKind::File
         {
-            rejected.push(LegacyRootSectionRejection {
-                section: id,
-                reason: LegacyRootRejectionReason::AuthorityUnavailable,
-            });
+            reject(LegacyRootRejectionReason::AuthorityUnavailable);
             continue;
         }
         let raw_has_secret_material =
             raw_reconciliation_secret_material_is_forbidden_for_section(id, &raw);
         let mut candidate = envelope.data.clone();
         crate::patch::deep_merge_json(&mut candidate, raw);
-        if raw_has_secret_material {
-            rejected.push(LegacyRootSectionRejection {
-                section: id,
-                reason: LegacyRootRejectionReason::CredentialMaterial,
-            });
-            continue;
-        }
-        if credential_bearing_subtree_changed(&envelope.data, &candidate) {
-            rejected.push(LegacyRootSectionRejection {
-                section: id,
-                reason: LegacyRootRejectionReason::CredentialMaterial,
-            });
+        if raw_has_secret_material || credential_bearing_subtree_changed(&envelope.data, &candidate)
+        {
+            reject(LegacyRootRejectionReason::CredentialMaterial);
             continue;
         }
         // Compatibility writers commonly echo the full safe projection.
@@ -15993,24 +15760,15 @@ fn reconcile_reappeared_legacy_root_locked(
             continue;
         }
         if id == SectionId::ClusterFabric {
-            rejected.push(LegacyRootSectionRejection {
-                section: id,
-                reason: LegacyRootRejectionReason::DedicatedAuthority,
-            });
+            reject(LegacyRootRejectionReason::DedicatedAuthority);
             continue;
         }
         if server_metadata_inventory(&candidate) != server_metadata_inventory(&envelope.data) {
-            rejected.push(LegacyRootSectionRejection {
-                section: id,
-                reason: LegacyRootRejectionReason::CredentialMaterial,
-            });
+            reject(LegacyRootRejectionReason::CredentialMaterial);
             continue;
         }
         if validate_section_data(id.descriptor().file_name, &candidate).is_err() {
-            rejected.push(LegacyRootSectionRejection {
-                section: id,
-                reason: LegacyRootRejectionReason::InvalidDocument,
-            });
+            reject(LegacyRootRejectionReason::InvalidDocument);
             continue;
         }
         let candidate = canonicalize_legacy_root_candidate(id, candidate)?;
@@ -16022,10 +15780,7 @@ fn reconcile_reappeared_legacy_root_locked(
         }
         if let Some(intent) = retry_planned.get(id.descriptor().name) {
             if canonical_value_sha256(&candidate)? != intent.candidate_sha256 {
-                rejected.push(LegacyRootSectionRejection {
-                    section: id,
-                    reason: LegacyRootRejectionReason::RevisionConflict,
-                });
+                reject(LegacyRootRejectionReason::RevisionConflict);
                 continue;
             }
         }
@@ -16131,11 +15886,7 @@ fn reconcile_reappeared_legacy_root_locked(
             .planned
             .get(&section)
             .map(|planned| planned.candidate_sha256.clone())
-            .ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "legacy root publication intent is unavailable".to_string(),
-                )
-            })?;
+            .ok_or_else(|| invalid_config("legacy root publication intent is unavailable"))?;
         if crate::credential_migration::read_section_attestation_target(
             &data_dir.join("config.json"),
         )?

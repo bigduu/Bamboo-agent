@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
 
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::{AgentError, AgentEvent, StreamTimeoutPhase};
 use bamboo_config::StreamTimeoutConfig;
 use bamboo_llm::provider::LLMError;
@@ -143,14 +143,11 @@ async fn finalized_browser_arguments_hide_private_invalid_json_in_logs() {
         "default::browser",
     ] {
         let stream = build_stream(vec![
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                id: "call_private".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: private_args.to_string(),
-                },
-            }])),
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                "call_private",
+                name.to_string(),
+                private_args.to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ]);
         let (event_tx, _) = mpsc::channel::<AgentEvent>(8);
@@ -180,14 +177,11 @@ async fn finalized_browser_arguments_hide_private_invalid_json_in_logs() {
 
 async fn finalized_tool_warnings(name: &str, arguments: &str) -> Vec<String> {
     let stream = build_stream(vec![
-        Ok(LLMChunk::ToolCalls(vec![ToolCall {
-            id: "call_stream_preview".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }])),
+        Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+            "call_stream_preview",
+            name.to_string(),
+            arguments.to_string(),
+        )])),
         Ok(LLMChunk::Done),
     ]);
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(8);
@@ -300,22 +294,16 @@ async fn consume_llm_stream_accumulates_tokens_and_tool_calls() {
         Ok(LLMChunk::ResponseId("resp_123".to_string())),
         Ok(LLMChunk::ReasoningToken("thinking".to_string())),
         Ok(LLMChunk::Token("hi".to_string())),
-        Ok(LLMChunk::ToolCalls(vec![ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "test_tool".to_string(),
-                arguments: "{".to_string(),
-            },
-        }])),
-        Ok(LLMChunk::ToolCalls(vec![ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: String::new(),
-                arguments: "}".to_string(),
-            },
-        }])),
+        Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+            "call_1",
+            "test_tool",
+            "{",
+        )])),
+        Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+            "call_1",
+            String::new(),
+            "}",
+        )])),
         Ok(LLMChunk::Done),
     ]);
 
@@ -1852,14 +1840,7 @@ async fn direct_read_watchdog_only_replaces_unissued_private_progress() {
                 0,
                 LLMChunk::ToolCallsIndexed(vec![(
                     0,
-                    ToolCall {
-                        id: "call".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "Read".into(),
-                            arguments: "{\"file".into(),
-                        },
-                    },
+                    ToolCall::function("call", "Read", "{\"file"),
                 )]),
             )),
             "continued" => frames.push((10, LLMChunk::ReasoningToken("progress".into()))),

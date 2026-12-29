@@ -9,7 +9,7 @@ use bamboo_agent_core::Session;
 /// Provider-visible context is rebuilt from this state during round assembly.
 /// Assigning or switching a workspace never creates or edits a persisted
 /// System message.
-pub(super) fn apply_workspace_path_to_session(
+pub(in crate::runtime::runner) fn apply_workspace_path_to_session(
     session: &mut Session,
     workspace_path: &str,
     binding_status: WorkspaceBindingStatus,

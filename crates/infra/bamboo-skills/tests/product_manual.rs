@@ -343,10 +343,9 @@ async fn builtin_manual_reads_without_repository_via_existing_paginated_reader()
     use bamboo_skills::progressive::SkillCatalogEligibility;
     use bamboo_skills::{SkillStore, SkillStoreConfig};
     let directory = tempfile::tempdir().unwrap();
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: directory.path().join("empty-user-skills"),
-        ..Default::default()
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(
+        directory.path().join("empty-user-skills"),
+    ));
     store.initialize().await.unwrap();
     let access = SkillCatalogEligibility {
         ceiling: None,

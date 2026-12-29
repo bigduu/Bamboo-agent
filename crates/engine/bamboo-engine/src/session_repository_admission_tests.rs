@@ -34,8 +34,8 @@ async fn finish(binding: &mut RootActorExecutionBinding) {
 #[tokio::test]
 async fn bound_root_admission_reads_full_canonical_history_with_stale_index() {
     let home = tempfile::tempdir().unwrap();
-    let stale = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-    let publisher = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let stale = SessionStoreV2::shared_for_test(home.path()).await;
+    let publisher = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = Session::new("bound-root-admission-stale-index", "model");
     root.add_message(Message::assistant("completed iteration", None));
     root.add_message(Message::user("pending repeat input"));
@@ -171,7 +171,7 @@ async fn bound_root_runtime_rechecks_fence_after_snapshot_materialization() {
 async fn assert_replaced_owner_rejected(read: RuntimeRead) {
     for rebirth in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = Session::new("bound-root-admission-race", "model");
         root.add_message(Message::user("original Root history"));
         store.save_session(&root).await.unwrap();
@@ -340,7 +340,7 @@ impl Storage for FaultyRootAdmissionStorage {
 async fn bound_root_admission_rejects_changed_identity_and_read_failures() {
     for fault in ["id", "birth", "kind", "generation", "absent", "io"] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("bound-root-admission-fault", "model");
         store.save_session(&root).await.unwrap();
         let storage = Arc::new(FaultyRootAdmissionStorage {

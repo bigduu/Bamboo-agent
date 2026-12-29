@@ -143,10 +143,7 @@ impl ProjectWorkerFollowupProof for WorkerProof<'_> {
     fn retain(&self, manager: &Session, worker: &Session) -> io::Result<Box<dyn Send + Sync>> {
         let lease = self.manager.retain(manager, worker)?;
         if !self.caller.matches_session(manager)
-            || manager
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|state| state.plan_mode.is_some())
+            || manager.has_plan_overlay()
             || !worker_reference(self.caller, self.project, worker)
                 .is_ok_and(|current| current.as_str() == self.current_ref)
         {

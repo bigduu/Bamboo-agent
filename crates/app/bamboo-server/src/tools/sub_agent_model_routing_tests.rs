@@ -205,10 +205,8 @@ async fn routing_contract_subagent_precedence_and_hot_changes_preserve_exact_ref
             let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
             let child = harness
                 .storage
-                .load_session(payload["child_session_id"].as_str().unwrap())
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(payload["child_session_id"].as_str().unwrap())
+                .await;
             assert_eq!(child.model_ref, Some(expected));
         }
     }
@@ -290,10 +288,8 @@ async fn routing_contract_saved_provider_alias_does_not_select_another_account()
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         let child = harness
             .storage
-            .load_session(payload["child_session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(payload["child_session_id"].as_str().unwrap())
+            .await;
         assert_eq!(
             child.model_ref,
             Some(
@@ -372,10 +368,8 @@ async fn routing_contract_hybrid_legacy_alias_requires_the_effective_default() {
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         let child = harness
             .storage
-            .load_session(payload["child_session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(payload["child_session_id"].as_str().unwrap())
+            .await;
         assert_eq!(
             child.model_ref,
             Some(ProviderModelRef::new("openai", "legacy-model"))
@@ -407,10 +401,8 @@ async fn routing_contract_explicit_child_override_wins_invalid_default_role() {
     let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
     let child = harness
         .storage
-        .load_session(payload["child_session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(payload["child_session_id"].as_str().unwrap())
+        .await;
     assert_eq!(
         child.model_ref,
         Some(ProviderModelRef::new("chat-a", "explicit-child"))
@@ -449,10 +441,8 @@ async fn routing_contract_legacy_instance_normalizes_and_falls_back_before_child
             let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
             let child = harness
                 .storage
-                .load_session(payload["child_session_id"].as_str().unwrap())
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(payload["child_session_id"].as_str().unwrap())
+                .await;
             assert_eq!(child.model, expected_model, "flag {flag:?}, fast {fast:?}");
             assert_eq!(
                 child.model_ref,
@@ -510,10 +500,8 @@ async fn routing_contract_legacy_provider_blank_fast_inherits_parent_but_keeps_r
             let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
             let child = harness
                 .storage
-                .load_session(payload["child_session_id"].as_str().unwrap())
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(payload["child_session_id"].as_str().unwrap())
+                .await;
             assert_eq!(child.model, expected_model, "flag {flag:?}, fast {fast:?}");
             assert_eq!(
                 child.model_ref,
@@ -651,10 +639,8 @@ async fn routing_contract_guardian_override_keeps_parent_account_and_child_admis
     let harness = routing_harness(Some(true)).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.model_ref = Some(ProviderModelRef::new("chat-a", "gpt-5"));
     parent.set_workspace_path_meta(harness.workspace_path.to_string_lossy());
     harness.storage.save_session(&parent).await.unwrap();
@@ -700,12 +686,7 @@ async fn routing_contract_guardian_override_keeps_parent_account_and_child_admis
         )
         .await
         .unwrap();
-    let child = harness
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&child_id).await;
     assert_eq!(
         child.model_ref,
         Some(ProviderModelRef::new("chat-a", "explicit-child"))

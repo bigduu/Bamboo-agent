@@ -1,4 +1,4 @@
-use actix_web::{http::header, web, HttpRequest, HttpResponse, Result};
+use actix_web::{http::header, http::StatusCode, web, HttpRequest, HttpResponse, Result};
 use bamboo_agent_core::{PendingQuestion, Role, Session};
 use bamboo_tools::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use bamboo_tools::permission::{
@@ -7,6 +7,7 @@ use bamboo_tools::permission::{
 };
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PendingInteractionKind {
@@ -77,11 +78,7 @@ pub(super) fn persisted_permission_request(
     let message = session.messages.iter().rev().find(|message| {
         matches!(&message.role, Role::Tool) && message.tool_call_id.as_deref() == Some(tool_call_id)
     })?;
-    let from_metadata = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("permission_request"))
-        .cloned();
+    let from_metadata = message.metadata_value("permission_request").cloned();
     from_metadata
         .or_else(|| {
             serde_json::from_str::<serde_json::Value>(&message.content)
@@ -433,9 +430,7 @@ pub async fn get_pending_question(
     }
 
     let Some(session) = state.load_session_merged(&session_id).await else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found")
-        })));
+        return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
 
     Ok(HttpResponse::Ok().json(pending_question_display(&state, &session, None)))
@@ -797,11 +792,12 @@ fn pending_question_display(
 #[cfg(test)]
 mod http_tests {
     use super::*;
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test, web};
     use serde_json::Value;
     use tempfile::tempdir;
 
-    use bamboo_agent_core::{FunctionCall, Message, PendingQuestionSource, Session, ToolCall};
+    use bamboo_agent_core::{Message, PendingQuestionSource, Session, ToolCall};
     use bamboo_tools::permission::{
         PermissionDecisionKind, PermissionMatcher, PermissionMatcherKind, PermissionMode,
         PermissionReasonCode, PermissionRequest, PermissionType, RiskLevel,
@@ -842,14 +838,11 @@ mod http_tests {
     fn assistant_tool_call(tool_call_id: &str, arguments: &str) -> Message {
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: tool_call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Bash".to_string(),
-                    arguments: arguments.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                tool_call_id.to_string(),
+                "Bash",
+                arguments.to_string(),
+            )]),
         )
     }
 
@@ -868,14 +861,11 @@ mod http_tests {
     fn assistant_named_tool_call(tool_name: &str, tool_call_id: &str, arguments: &str) -> Message {
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: tool_call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: tool_name.to_string(),
-                    arguments: arguments.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                tool_call_id.to_string(),
+                tool_name.to_string(),
+                arguments.to_string(),
+            )]),
         )
     }
 
@@ -904,7 +894,7 @@ mod http_tests {
         use bamboo_orchestration::managed_session::approval::MAX_APPROVAL_CANDIDATES;
 
         let home = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         SupervisorSessionService::new(state.session_store.clone())
             .get_or_create_default("test-model")
             .await
@@ -946,12 +936,7 @@ mod http_tests {
             );
             state.storage.save_session(&session).await.unwrap();
         }
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let get = |peer: &str| {
             test::TestRequest::get()
                 .uri("/api/v1/supervisor/default/approvals")
@@ -991,25 +976,12 @@ mod http_tests {
     async fn get_pending_question_not_found_uses_canonical_error_envelope() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let state = AppState::test_data(temp_dir.path()).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/does-not-exist/respond/pending")
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .get("/api/v1/sessions/does-not-exist/respond/pending")
+            .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let body: Value = test::read_body_json(resp).await;
@@ -1021,11 +993,7 @@ mod http_tests {
     async fn get_pending_question_includes_matching_typed_request_and_json_arguments() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "typed-permission-pending";
         let tool_call_id = "permission-call-1";
         let mut session = Session::new(session_id, "test-model");
@@ -1072,11 +1040,7 @@ mod http_tests {
     #[actix_web::test]
     async fn get_pending_question_redacts_focused_input_and_preserves_selector_literal() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let private_input = "private browser input";
         for (action, argument, resource, selector) in [
             ("type", "text", "browser:17:type:focused:opaque", None),
@@ -1177,11 +1141,7 @@ mod http_tests {
     #[actix_web::test]
     async fn get_pending_question_hides_native_select_values_but_keeps_parked_call() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "native-select-private-display";
         let tool_call_id = "native-select-call";
         let private_value = "private-option-value";
@@ -1254,11 +1214,7 @@ mod http_tests {
     #[actix_web::test]
     async fn pending_browser_file_input_keeps_original_call_but_redacts_http_display() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         for (case, data_base64, repaired_original) in [
             ("short", "cHJpdmF0ZSBieXRlcw==".to_string(), false),
             ("oversized-preview", "A".repeat(20_000), false),
@@ -1347,11 +1303,7 @@ mod http_tests {
     #[actix_web::test]
     async fn namespaced_native_select_pending_projection_hides_values_and_resource() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "namespaced-native-select";
         let tool_call_id = "namespaced-select-call";
         let args = serde_json::json!({
@@ -1421,11 +1373,7 @@ mod http_tests {
     #[actix_web::test]
     async fn pending_browser_dialog_response_hides_prompt_text_and_receipt_resource() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "browser-dialog-display";
         let tool_call_id = "browser-dialog-call";
         let dialog_id = "a".repeat(24);
@@ -1499,11 +1447,7 @@ mod http_tests {
     #[actix_web::test]
     async fn browser_download_pending_projection_hides_selector_and_extra_fields() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         for (index, tool_name) in ["browser", "default::browser", "private-selector::browser"]
             .into_iter()
             .enumerate()
@@ -1602,11 +1546,7 @@ mod http_tests {
     #[actix_web::test]
     async fn parked_download_without_decodable_arguments_offers_only_one_shot_choices() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let resource = format!("browser:17:download:css:{}", "a".repeat(64));
         for (tool_index, tool_name) in ["browser", "default::browser", "private-selector::browser"]
             .into_iter()
@@ -1721,11 +1661,7 @@ mod http_tests {
     #[actix_web::test]
     async fn browser_permission_without_decodable_arguments_uses_safe_question() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         for (case, raw_arguments) in [
             ("malformed", Some("{private input".to_string())),
             (
@@ -1785,11 +1721,7 @@ mod http_tests {
     #[actix_web::test]
     async fn get_pending_question_redacts_browser_eval_source_url_and_resource() {
         let temp_dir = tempdir().expect("tempdir");
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         for (tool_name, session_id) in [
             ("browser_eval", "browser-eval-pending-display"),
             (
@@ -1890,11 +1822,7 @@ mod http_tests {
     async fn ordinary_clarification_omits_typed_request_and_tool_arguments() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "ordinary-clarification-pending";
         let tool_call_id = "clarification-call-1";
         let mut session = Session::new(session_id, "test-model");
@@ -2051,11 +1979,7 @@ mod http_tests {
     async fn malformed_typed_payload_remains_a_fail_closed_permission_interaction() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "malformed-typed-permission";
         let tool_call_id = "malformed-permission-call";
         let mut session = Session::new(session_id, "test-model");

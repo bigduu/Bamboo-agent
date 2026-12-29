@@ -6,10 +6,8 @@ const MANAGER: &str = "project_manager_work";
 pub(super) async fn supervisor_read(state: &AppState, id: &str) -> Value {
     let supervisor = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     project_tool(
         state,
         &supervisor,
@@ -92,10 +90,8 @@ pub(super) async fn running(
     assert_eq!(supervisor["followup_blocker"], "tracked_work");
     let caller = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     // Authorize the exact tool action in this fixture so that the call
     // reaches the Ticket admission check instead of pausing for permission.
     use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
@@ -186,10 +182,8 @@ pub(super) async fn submitted(
     assert_eq!(previous["session_id"], id);
     let supervisor = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let args = json!({"action":"inspect","work_id":ticket,"project_id":link["project_id"]});
     let scoped = project_tool(
         state,

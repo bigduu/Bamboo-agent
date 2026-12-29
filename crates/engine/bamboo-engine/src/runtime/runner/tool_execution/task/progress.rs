@@ -61,7 +61,7 @@ mod tests {
     use crate::runtime::config::AgentLoopConfig;
     use crate::runtime::runner::session_finalize::finalize_session;
     use crate::runtime::task_context::TaskLoopItem;
-    use bamboo_agent_core::tools::FunctionCall;
+
     use bamboo_domain::{
         AgentRuntimeState, Storage, TaskBlocker, TaskBlockerKind, TaskItem, TaskList,
     };
@@ -112,7 +112,7 @@ mod tests {
     #[tokio::test]
     async fn ordinary_root_progress_and_completion_match_task_readback() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let repository = Arc::new(crate::SessionRepository::new(
             Default::default(),
             store.clone(),
@@ -120,37 +120,28 @@ mod tests {
         ));
         let now = Utc::now();
         let mut session = Session::new("root", "model");
-        session.set_task_list(TaskList {
-            session_id: "root".into(),
-            title: "Plan".into(),
-            items: vec![
+        session.set_task_list(TaskList::at(
+            "root".into(),
+            "Plan".into(),
+            vec![
                 TaskItem {
                     id: "prepare".into(),
                     status: TaskItemStatus::Completed,
                     ..Default::default()
                 },
-                TaskItem {
-                    id: "read".into(),
-                    description: "Read fixture".into(),
-                    status: TaskItemStatus::InProgress,
-                    ..Default::default()
-                },
+                TaskItem::new(
+                    "read".into(),
+                    "Read fixture".into(),
+                    TaskItemStatus::InProgress,
+                ),
             ],
-            created_at: now,
-            updated_at: now,
-        });
+            now,
+        ));
         session.set_task_list_version_meta("1");
         store.save_session(&session).await.unwrap();
         let mut session = repository.load("root").await.unwrap();
         let mut context = TaskLoopContext::from_session(&session);
-        let mut call = ToolCall {
-            id: "reader".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let mut call = ToolCall::function("reader", "Read", "{}");
         let result = ToolResult::text(true, "fixture");
         let (tx, mut rx) = mpsc::channel(8);
         for round in 1..=4 {
@@ -233,7 +224,7 @@ mod tests {
             Ok(AgentEvent::TaskListCompleted { version: Some(completed), total_tool_calls: 4, .. })
                 if completed == version
         ));
-        let reopened = store.load_session("root").await.unwrap().unwrap();
+        let reopened = store.expect_session("root").await;
         let cached = repository.load("root").await.unwrap();
         let expected = serde_json::to_value(task_list).unwrap();
         for snapshot in [cached, reopened] {

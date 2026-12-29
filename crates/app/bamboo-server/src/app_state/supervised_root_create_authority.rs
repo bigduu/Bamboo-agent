@@ -164,13 +164,13 @@ impl SupervisedRootCreator {
             .map_err(|error| {
                 ToolError::Execution(format!("Root caller admission unavailable: {error}"))
             })?
-            .ok_or_else(|| ToolError::Execution("Root caller is unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("Root caller is unavailable"))?;
         current
             .check_execution_compatibility()
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         if !caller.matches_session(&current) {
-            return Err(ToolError::Execution(
-                "Root caller lifetime, generation or authority changed".into(),
+            return Err(ToolError::execution(
+                "Root caller lifetime, generation or authority changed",
             ));
         }
         Ok(current)
@@ -192,7 +192,7 @@ impl CallerRootCreator {
                 .store
                 .inspect_supervisor_current_user_scope(&reference)
                 .await
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             return Ok(CreationAuthority::Supervisor {
                 reference,
                 original_caller: Some(caller.clone()),
@@ -215,7 +215,7 @@ impl CallerRootCreator {
             }),
             None => {
                 let incarnation_id = current.supervisor_incarnation_id().ok_or_else(|| {
-                    ToolError::Execution("session_root_scope_unavailable: this caller has no explicit Host Root creation scope".into())
+                    ToolError::execution("session_root_scope_unavailable: this caller has no explicit Host Root creation scope")
                 })?;
                 Ok(CreationAuthority::Supervisor {
                     reference: SupervisorReference {
@@ -369,7 +369,7 @@ impl CreationAuthority {
         Ok((
             digest,
             reserved_id,
-            fingerprint.map_err(|error| ToolError::InvalidArguments(error.to_string()))?,
+            fingerprint.map_err(ToolError::invalid_arguments)?,
         ))
     }
 
@@ -398,7 +398,7 @@ impl CreationAuthority {
                 let project = creator
                     .projects
                     .get_read_only(project_id)
-                    .map_err(|error| ToolError::Execution(error.to_string()))?;
+                    .map_err(ToolError::execution)?;
                 if project.status != bamboo_domain::ProjectStatus::Active
                     || !super::super::ticket_application::project_manager::manager_matches(
                         &project, &session,
@@ -408,11 +408,11 @@ impl CreationAuthority {
                         .store
                         .find_host_session_scope(caller)
                         .await
-                        .map_err(|error| ToolError::Execution(error.to_string()))?
+                        .map_err(ToolError::execution)?
                         .is_some()
                 {
-                    return Err(ToolError::Execution(
-                        "Project Manager binding or workspace changed".into(),
+                    return Err(ToolError::execution(
+                        "Project Manager binding or workspace changed",
                     ));
                 }
                 Ok(0)
@@ -427,12 +427,12 @@ impl CreationAuthority {
                         ToolError::Execution(format!("Host Root scope unavailable: {error}"))
                     })?
                     .ok_or_else(|| {
-                        ToolError::Execution(
-                            "Host Root scope is unavailable; no fallback is permitted".into(),
+                        ToolError::execution(
+                            "Host Root scope is unavailable; no fallback is permitted",
                         )
                     })?;
                 if !current.same_installation(token) {
-                    return Err(ToolError::Execution("Host Root scope was replaced; start a fresh admission with the unchanged request".into()));
+                    return Err(ToolError::execution("Host Root scope was replaced; start a fresh admission with the unchanged request"));
                 }
                 // The integrated finite read validates publication, caller,
                 // Project and complete lineage while holding canonical guards.
@@ -466,8 +466,8 @@ impl CreationAuthority {
                 }
                 Ok(result)
             }
-            Self::ProjectManager { .. } => Err(ToolError::Execution(
-                "Use the Project Manager's own Session actions".into(),
+            Self::ProjectManager { .. } => Err(ToolError::execution(
+                "Use the Project Manager's own Session actions",
             )),
             Self::Host { token, .. } => {
                 let revision = self.current_revision(creator).await?;

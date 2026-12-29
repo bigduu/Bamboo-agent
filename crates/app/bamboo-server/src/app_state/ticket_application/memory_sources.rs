@@ -25,12 +25,12 @@ impl TicketApplication {
         memory_id: &str,
     ) -> Result<ProjectMemoryRead> {
         if memory_id.is_empty() || memory_id.len() > 256 {
-            return Err(Error::ScopeDenied("invalid memory source selector".into()));
+            return Err(Error::denied("invalid memory source selector"));
         }
         let (service, authority) = self.authority(Principal::Runtime).await?;
         if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "current Work source authority unavailable".into(),
+            return Err(Error::unavailable(
+                "current Work source authority unavailable",
             ));
         }
         let (commit, snapshot) = service.published()?;
@@ -48,12 +48,12 @@ impl TicketApplication {
             .tickets
             .get(work_id)
             .filter(|work| work.kind == TicketKind::Work)
-            .ok_or_else(|| Error::ScopeDenied("Work source scope denied".into()))?;
+            .ok_or_else(|| Error::denied("Work source scope denied"))?;
         let project = snapshot
             .project
             .links
             .get(work_id)
-            .ok_or_else(|| Error::ScopeDenied("Work has no authorized Project".into()))?;
+            .ok_or_else(|| Error::denied("Work has no authorized Project"))?;
         let context = snapshot
             .project
             .work_contexts
@@ -63,13 +63,11 @@ impl TicketApplication {
                 &context.project_id == project
                     && context.contract_revision == work.contract_revision
             })
-            .ok_or_else(|| {
-                Error::ScopeDenied("Work needs a current adopted Project context".into())
-            })?;
+            .ok_or_else(|| Error::denied("Work needs a current adopted Project context"))?;
         self.validate_project_context(project, Some(context), false)?;
         let key = format!("jiandu:project:{project}:memory:{memory_id}");
         let version = context.sources.get(&key).ok_or_else(|| {
-            Error::ResourceBlocked("Jiandu source is not explicitly adopted by this Work".into())
+            Error::blocked("Jiandu source is not explicitly adopted by this Work")
         })?;
         let read = memory
             .read_project_source_read_only(project, memory_id, version)

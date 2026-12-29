@@ -280,11 +280,7 @@ mod tests {
     #[tokio::test]
     async fn ql_same_builtin_manager_returns_separate_data_to_real_run_owners() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -427,11 +423,7 @@ mod tests {
     #[tokio::test]
     async fn adapter_admits_typed_inbox_input_then_cancels_before_prompt_context() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -502,11 +494,7 @@ mod tests {
     #[tokio::test]
     async fn adapter_admits_inbox_input_without_passive_memory_recall() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -542,11 +530,8 @@ mod tests {
             session_inbox: Some(inbox),
             app_data_dir: Some(directory.path().join("bamboo")),
             prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-                project_prompt_injection: false,
                 relevant_recall: true,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
+                ..Default::default()
             },
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {

@@ -1,5 +1,6 @@
 //! Actual compatibility receipt activation over the existing Native contracts.
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 
 fn activation_headers(input: &Value, key: &str, id: &str) -> Vec<(&'static str, String)> {
     let mut headers = receipt_headers(input, key);
@@ -133,15 +134,10 @@ async fn visible_activation(
     let (status, receipt, _) =
         request_headers(state, path, body, &activation_headers(input, key, id)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     let run = receipt["run_id"].as_str().unwrap();
     let birth = input["session_created_at"].as_str().unwrap();
-    let published = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    let published = within_secs(15, async {
         loop {
             let (status, body) = output(state, id, run, Some(birth)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -158,8 +154,7 @@ async fn visible_activation(
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     (receipt, published)
 }
 
@@ -180,15 +175,7 @@ async fn compat_activation_real_skills_reader_pages_then_action_preserves_curren
     let sibling = chat(&state, id, "NEVER_READ_THIS_SIBLING").await;
     let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
-    selected["session_created_at"] = json!(
-        state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at
-    );
+    selected["session_created_at"] = json!(state.storage.expect_session(id).await.created_at);
     let (status, receipt, _) = request_headers(
         &state,
         "/openai/v1/chat/completions",
@@ -197,12 +184,7 @@ async fn compat_activation_real_skills_reader_pages_then_action_preserves_curren
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     let run = receipt["run_id"].as_str().unwrap();
     assert_eq!(state.agent_runners.read().await[id].run_id, run);
     assert_eq!(
@@ -374,12 +356,7 @@ async fn compat_activation_real_coordinator_wins_receipt_race_without_adoption_o
     // Actual default ChildCompletionCoordinator remains installed. Chat may
     // wake and admit its new input before any explicit compatibility request.
     let automatic = chat(&state, id, "COORDINATOR_OWNS_THIS_INPUT").await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     assert!(state
         .session_inbox
         .was_admitted(id, &durable_receipt(&automatic).id)
@@ -698,12 +675,7 @@ async fn compat_activation_authenticated_owner_ceiling_and_duplicate_headers_fai
     seed(&state, id).await;
     let input = chat(&state, id, "AUTHORIZATION_CANNOT_BE_PROMOTED").await;
     let headers = activation_headers(&input, "owner-ceiling", id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     let issued = state.codex_run_tokens.issue("worker-only").unwrap();
     let mut req = test::TestRequest::post()
         .uri("/openai/v1/chat/completions")
@@ -981,24 +953,11 @@ impl ReceiptApi {
         "workspace_path":home.path(), "workflow_selection":selection(&state,"native-proof").await
     })).await;
         assert_eq!(status, StatusCode::CREATED, "{selected}");
-        selected["session_created_at"] = json!(
-            state
-                .storage
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .created_at
-        );
+        selected["session_created_at"] = json!(state.storage.expect_session(id).await.created_at);
         let (status, receipt, _) =
             request_headers(&state, path, body, &activation_headers(&selected, key, id)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            provider.entered.notified(),
-        )
-        .await
-        .unwrap();
+        within_secs(30, provider.entered.notified()).await;
         let run = receipt["run_id"].as_str().unwrap();
         assert_eq!(state.agent_runners.read().await[id].run_id, run);
         assert_eq!(
@@ -1082,12 +1041,7 @@ impl ReceiptApi {
         let retained = committed_output(&state, id, old, birth).await;
         // No activation spawner replacement: the actual default coordinator wins.
         let automatic = chat(&state, id, owner_text).await;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            provider.entered.notified(),
-        )
-        .await
-        .unwrap();
+        within_secs(30, provider.entered.notified()).await;
         assert!(state
             .session_inbox
             .was_admitted(id, &durable_receipt(&automatic).id)

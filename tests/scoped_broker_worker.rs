@@ -2,6 +2,7 @@
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_broker::{client_config_trusting_cert, BrokerClient, BrokerStreamEvent};
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_storage::SessionStoreV2;
 use bamboo_subagent::{
     proto::{ChildCreationIdentity, LogicalSessionIdentity, RunSpec, TerminalStatus},
@@ -260,7 +261,7 @@ async fn fixture() {
         Some(spec.to_json().unwrap().into_bytes()),
         &dir.join("worker.log"),
     );
-    tokio::time::timeout(Duration::from_secs(20), async {
+    within_secs(20, async {
         loop {
             if parent.list_connected("worker").await.unwrap() == vec!["worker-native".to_owned()] {
                 break;
@@ -268,8 +269,7 @@ async fn fixture() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let identity = LogicalSessionIdentity {
         session_id: "native-child".into(),
@@ -281,33 +281,21 @@ async fn fixture() {
         }),
     };
     let run = RunSpec {
-        assignment: "AUTH_NATIVE_TASK".into(),
         logical_session: Some(identity.clone()),
-        project_id: None,
-        reasoning_effort: None,
-        permission_policy: None,
-        messages: vec![],
         activation_run_id: Some("auth-native-run".into()),
         execution_epoch: 7,
-        forwarded_idle_drafts: false,
-        forwarded_parent_work: false,
-        session_peer_discovery: false,
-        session_peer_send: false,
-        initial_session_messages: vec![],
-        secrets: Default::default(),
+        ..RunSpec::new("AUTH_NATIVE_TASK")
     };
     let mut restricted = connect(&url, Some(&cert), "worker-native", "worker", WORKER).await;
     assert!(restricted
         .deliver(
             "worker-native",
-            InboxMessage {
-                id: MsgId::new(),
-                from: agent("worker-native", "worker"),
-                kind: InboxKind::Run,
-                body: serde_json::to_value(&run).unwrap(),
-                created_at: Utc::now(),
-                correlation_id: None
-            }
+            InboxMessage::new(
+                MsgId::new(),
+                agent("worker-native", "worker"),
+                InboxKind::Run,
+                serde_json::to_value(&run).unwrap()
+            )
         )
         .await
         .is_err());
@@ -316,19 +304,17 @@ async fn fixture() {
     parent
         .deliver(
             "worker-native",
-            InboxMessage {
-                id: id.clone(),
-                from: agent("host-native", "host"),
-                kind: InboxKind::Run,
-                body: serde_json::to_value(run).unwrap(),
-                created_at: Utc::now(),
-                correlation_id: None,
-            },
+            InboxMessage::new(
+                id.clone(),
+                agent("host-native", "host"),
+                InboxKind::Run,
+                serde_json::to_value(run).unwrap(),
+            ),
         )
         .await
         .unwrap();
     let mut events = 0;
-    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+    let outcome = within_secs(30, async {
         loop {
             match parent.next_message_or_event_batch().await {
                 BrokerStreamEvent::Message(Some(m)) => {
@@ -356,8 +342,7 @@ async fn fixture() {
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         outcome.status,
         TerminalStatus::Completed,
@@ -380,8 +365,8 @@ async fn fixture() {
     _worker.0.kill().unwrap();
     _worker.0.wait().unwrap();
     drop(_worker);
-    let cold = SessionStoreV2::new(worker_cache.clone()).await.unwrap();
-    let cached = cold.load_session("native-child").await.unwrap().unwrap();
+    let cold = SessionStoreV2::for_test(worker_cache.clone()).await;
+    let cached = cold.expect_session("native-child").await;
     assert_eq!(cached.id, identity.session_id);
     assert_eq!(
         cached.created_at,
@@ -422,22 +407,17 @@ async fn fixture() {
     )
     .await;
     legacy_child.subscribe().await.unwrap();
-    let ask = InboxMessage {
-        id: MsgId::new(),
-        from: agent("host-native", "host"),
-        kind: InboxKind::Ask,
-        body: json!({"question":"legacy control"}),
-        created_at: Utc::now(),
-        correlation_id: None,
-    };
+    let ask = InboxMessage::new(
+        MsgId::new(),
+        agent("host-native", "host"),
+        InboxKind::Ask,
+        json!({"question":"legacy control"}),
+    );
     legacy_parent
         .deliver("worker-native", ask.clone())
         .await
         .unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(3), legacy_child.next_message())
-        .await
-        .unwrap()
-        .unwrap();
+    let got = within_secs(3, legacy_child.next_message()).await.unwrap();
     assert_eq!(got, ask);
     legacy_child.ack(got.id).await.unwrap();
     assert!(base.join("mailboxes/worker-native").exists());

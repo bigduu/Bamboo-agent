@@ -1403,11 +1403,7 @@ fn adopt_turn_controls(
                 .map(|state| (latest, state.effective_permission_mode()))
         })
         .and_then(|(latest, disk_mode)| {
-            let current_mode = session
-                .agent_runtime_state
-                .as_ref()
-                .map(|state| state.effective_permission_mode())
-                .unwrap_or_default();
+            let current_mode = session.runtime_permission_mode();
             bamboo_domain::fresher_disk_permission_audit(
                 current_mode,
                 &session.metadata,
@@ -1813,13 +1809,7 @@ mod tests {
                 storage: Some(storage.clone()),
                 persistence: Some(persistence),
                 session_inbox: Some(inbox.clone()),
-                prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-                    project_prompt_injection: false,
-                    relevant_recall: false,
-                    relevant_recall_rerank: false,
-                    project_first_dream: false,
-                    ledger_agenda: false,
-                },
+                prompt_memory_flags: crate::runtime::config::PromptMemoryFlags::default(),
                 ..Default::default()
             };
             let mut runtime = AgentRuntimeState::new("actual-parity-run");
@@ -1886,7 +1876,7 @@ mod tests {
                     .await
                     .unwrap());
             }
-            let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+            let cold = storage.expect_session(&session.id).await;
             assert_eq!(
                 cold.messages
                     .iter()
@@ -2207,7 +2197,7 @@ mod tests {
             .any(|m| m.id == envelope.id.as_str()));
         assert!(!inbox.was_admitted(&session.id, &envelope.id).await.unwrap());
         faulted.fail_checkpoint.store(false, Ordering::SeqCst);
-        session = storage.load_session(&session.id).await.unwrap().unwrap();
+        session = storage.expect_session(&session.id).await;
         let (refresh, observation) = refresh_turn_boundary_with_observation(
             &mut session,
             Some(&storage),
@@ -2270,7 +2260,7 @@ mod tests {
                 "retain original pre-ACK durable prefix"
             );
             assert!(observation.is_unavailable());
-            let mut cold = storage.load_session(&session.id).await.unwrap().unwrap();
+            let mut cold = storage.expect_session(&session.id).await;
             let (refresh, observation) = refresh_turn_boundary_with_observation(
                 &mut cold,
                 Some(&storage),
@@ -2503,27 +2493,18 @@ mod tests {
         let human = ql_envelope(&root.id, 1, Some(17))
             .with_root_chat_prompt("Root system".into())
             .unwrap();
-        let notice = SessionMessageEnvelope {
-            id: SessionMessageId::parse("child-stop-notice").unwrap(),
-            source: SessionMessageSource::Runtime {
-                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
-            },
-            target_session_id: root.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
-                content: Some(SessionMessageContent::text(
-                    "The Host could not confirm the Child stopped.",
-                )),
-                data: None,
-                provider_message: None,
-            }),
-            created_at: human.created_at - chrono::TimeDelta::seconds(1),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+        let notice = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::parse("child-stop-notice").unwrap(),
+            CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+            root.id.clone(),
+            SessionRuntimeInstruction::with_content(
+                CHILD_STOP_UNCONFIRMED_INSTRUCTION.into(),
+                SessionMessageContent::text("The Host could not confirm the Child stopped."),
+                None,
+            ),
+            human.created_at - chrono::TimeDelta::seconds(1),
+            None,
+        );
         let repo = crate::SessionRepository::new(Arc::default(), store.clone(), locked)
             .with_root_actor_directory(store.clone());
         let run_id = "owned-root-stop-notice";
@@ -2822,11 +2803,8 @@ mod tests {
     #[tokio::test]
     async fn revoked_early_root_cannot_be_recreated_by_initial_runtime_publication() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let store =
+            bamboo_storage::SessionStoreV2::shared_for_test(home.path().join("sessions")).await;
         let stale = Session::new("revoked-early-root", "model");
         store.save_session(&stale).await.unwrap();
         assert!(store.delete_session(&stale.id).await.unwrap());
@@ -2852,11 +2830,8 @@ mod tests {
     #[tokio::test]
     async fn old_sdk_root_cannot_adopt_a_recreated_root_lifetime() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let store =
+            bamboo_storage::SessionStoreV2::shared_for_test(home.path().join("sessions")).await;
         let mut old = Session::new("recreated-sdk-root", "model");
         old.agent_runtime_state = Some(AgentRuntimeState::new("old-run"));
         store.save_session(&old).await.unwrap();
@@ -2900,17 +2875,14 @@ mod tests {
     #[tokio::test]
     async fn active_supervisor_adopts_mode_before_next_provider_catalog() {
         let home = tempfile::tempdir().unwrap();
-        let store = std::sync::Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let store =
+            bamboo_storage::SessionStoreV2::shared_for_test(home.path().join("sessions")).await;
         store
             .get_or_create_default_supervisor("model")
             .await
             .unwrap();
         let id = bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID;
-        let mut running = store.load_root_authority(id).await.unwrap().unwrap();
+        let mut running = store.expect_root_authority(id).await;
         assert!(!running.root_orchestration_only_enabled());
         assert!(running.model_orchestration_only_enabled());
         assert!(!running.allows_model_tool_execution("Bash"));
@@ -2943,7 +2915,7 @@ mod tests {
         let repository =
             crate::SessionRepository::new(std::sync::Arc::default(), storage.clone(), persistence);
         repository.save(&mut running).await.unwrap();
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         assert_eq!(durable.root_mode_transition_epoch, 1);
         assert_eq!(
             durable.messages.last().unwrap().content,
@@ -3354,11 +3326,7 @@ mod tests {
         Session,
     ) {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(storage));
         let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
@@ -3441,7 +3409,7 @@ mod tests {
         .await;
         assert!(refresh.admission_error.is_none(), "{refresh:?}");
         assert_eq!(refresh.merged, outcomes.len());
-        let durable = store.load_session(&child.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&child.id).await;
         for outcome in &outcomes {
             assert!(inbox.was_admitted(&child.id, &outcome.id).await.unwrap());
             assert!(durable
@@ -3474,7 +3442,7 @@ mod tests {
             .expect("user-source user_input records the engagement mark");
         assert_eq!(mark.at, envelope.created_at);
         assert_eq!(mark.source, bamboo_domain::HumanInputSource::User);
-        let persisted = store.load_session(&session.id).await.unwrap().unwrap();
+        let persisted = store.expect_session(&session.id).await;
         assert_eq!(
             persisted
                 .agent_runtime_state
@@ -3593,7 +3561,7 @@ mod tests {
             .iter()
             .any(|message| message.id == envelope.id.as_str()));
         assert!(!inbox.was_admitted(&running.id, &envelope.id).await.unwrap());
-        let cold = store.load_session(&running.id).await.unwrap().unwrap();
+        let cold = store.expect_session(&running.id).await;
         assert!(!cold
             .messages
             .iter()
@@ -3781,7 +3749,7 @@ mod tests {
             bamboo_domain::SessionInboxLimits::default(),
         ));
         let normal: Arc<dyn bamboo_domain::RuntimeSessionPersistence> = locked;
-        let mut restarted = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut restarted = store.expect_session(&running.id).await;
         let refresh = refresh_turn_boundary_with_inbox(
             &mut restarted,
             Some(&storage),
@@ -3850,7 +3818,7 @@ mod tests {
         // A concurrent writer lands after the running snapshot was loaded but
         // before checkpoint merge. LockedSessionStore preserves that durable
         // message, so post-checkpoint proof must catch the collision.
-        let mut concurrent = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut concurrent = store.expect_session(&running.id).await;
         let mut forged = bamboo_agent_core::Message::user("concurrent unrelated message");
         forged.id = envelope.id.to_string();
         concurrent.add_message(forged);
@@ -3873,7 +3841,7 @@ mod tests {
         let backlog = inbox.inspect(&running.id).await.unwrap();
         assert_eq!(backlog.claimed, 1);
         assert!(!inbox.was_admitted(&running.id, &envelope.id).await.unwrap());
-        let durable = store.load_session(&running.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&running.id).await;
         assert!(!durable
             .messages
             .iter()
@@ -3893,7 +3861,7 @@ mod tests {
         different.body = bamboo_domain::SessionMessageBody::Content(
             bamboo_domain::SessionMessageContent::text("forged different body"),
         );
-        let mut concurrent = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut concurrent = store.expect_session(&running.id).await;
         concurrent.add_message(different.to_provider_message().unwrap());
         store.save_session(&concurrent).await.unwrap();
 
@@ -3913,7 +3881,7 @@ mod tests {
         );
         assert_eq!(inbox.inspect(&running.id).await.unwrap().claimed, 1);
         assert!(!inbox.was_admitted(&running.id, &envelope.id).await.unwrap());
-        let durable = store.load_session(&running.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&running.id).await;
         assert!(!durable
             .messages
             .iter()
@@ -4024,7 +3992,7 @@ mod tests {
         assert_eq!(read.writes.load(Ordering::SeqCst), 0);
         assert_eq!(serde_json::to_value(&running).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(store.load_session(&running.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(store.expect_session(&running.id).await).unwrap(),
             before
         );
     }
@@ -4072,8 +4040,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&original).unwrap(), before);
         assert_eq!(serde_json::to_value(&runtime).unwrap(), before_runtime);
         assert_eq!(
-            serde_json::to_value(storage.load_session(&original.id).await.unwrap().unwrap())
-                .unwrap(),
+            serde_json::to_value(storage.expect_session(&original.id).await).unwrap(),
             serde_json::to_value(&current).unwrap()
         );
     }
@@ -4153,7 +4120,7 @@ mod tests {
         )
         .await;
 
-        let checkpointed = store.load_session(&running.id).await.unwrap().unwrap();
+        let checkpointed = store.expect_session(&running.id).await;
         assert_eq!(
             checkpointed
                 .messages
@@ -4182,7 +4149,7 @@ mod tests {
                 + reopened.inspect(&running.id).await.unwrap().claimed,
             0
         );
-        let mut restarted = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut restarted = store.expect_session(&running.id).await;
         refresh_turn_boundary_with_inbox(
             &mut restarted,
             Some(&storage),
@@ -4221,7 +4188,7 @@ mod tests {
             Some(&faulted),
         )
         .await;
-        let checkpointed = store.load_session(&running.id).await.unwrap().unwrap();
+        let checkpointed = store.expect_session(&running.id).await;
         assert_eq!(
             checkpointed
                 .messages
@@ -4388,12 +4355,8 @@ mod tests {
                     usize::from(!after_receipt)
                 );
 
-                let reopened = Arc::new(
-                    bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                        .await
-                        .unwrap(),
-                );
-                let mut retry = reopened.load_session(&id).await.unwrap().unwrap();
+                let reopened = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
+                let mut retry = reopened.expect_session(&id).await;
                 assert_eq!(
                     retry
                         .messages
@@ -4432,7 +4395,7 @@ mod tests {
                 assert!(inbox.was_admitted(&id, &envelope.id).await.unwrap());
                 let backlog = inbox.inspect(&id).await.unwrap();
                 assert_eq!(backlog.pending + backlog.claimed, 0);
-                let durable = reopened.load_session(&id).await.unwrap().unwrap();
+                let durable = reopened.expect_session(&id).await;
                 assert_eq!(
                     durable
                         .messages
@@ -4471,7 +4434,7 @@ mod tests {
         assert!(!running.has_pending_injected_messages());
 
         let message_id = SessionMessageId::legacy(&running.id, 0, &legacy[0]);
-        let reloaded = store.load_session(&running.id).await.unwrap().unwrap();
+        let reloaded = store.expect_session(&running.id).await;
         assert!(!reloaded.has_pending_injected_messages());
         assert_eq!(
             reloaded
@@ -4510,7 +4473,7 @@ mod tests {
             "content": "survive clear crash",
             "nested": {"z": 1, "a": 2}
         })];
-        let mut producer = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut producer = store.expect_session(&running.id).await;
         producer.set_pending_injected_messages(legacy.clone());
         store.save_session(&producer).await.unwrap();
 
@@ -4540,10 +4503,8 @@ mod tests {
         assert_eq!(after_crash.interrupt_generation, 1);
         assert!(after_crash.activation_pending());
         assert!(store
-            .load_session(&running.id)
+            .expect_session(&running.id)
             .await
-            .unwrap()
-            .unwrap()
             .has_pending_injected_messages());
 
         // Process restart: deterministic delivery reuses generation one, then
@@ -4553,7 +4514,7 @@ mod tests {
             bamboo_domain::SessionInboxLimits::default(),
         ));
         let normal: Arc<dyn bamboo_domain::RuntimeSessionPersistence> = locked;
-        let mut restarted = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut restarted = store.expect_session(&running.id).await;
         let recovered = migrate_legacy_pending_only(
             &mut restarted,
             Some(&storage),
@@ -4569,10 +4530,8 @@ mod tests {
         assert_eq!(backlog.activation_generation, 1);
         assert_eq!(backlog.interrupt_generation, 1);
         assert!(!store
-            .load_session(&running.id)
+            .expect_session(&running.id)
             .await
-            .unwrap()
-            .unwrap()
             .has_pending_injected_messages());
     }
 
@@ -4581,7 +4540,7 @@ mod tests {
         let (_temp, store, locked, inbox, mut running) =
             durable_inbox_fixture("legacy-mark-failure").await;
         let legacy = vec![serde_json::json!({"content": "do not clear"})];
-        let mut producer = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut producer = store.expect_session(&running.id).await;
         producer.set_pending_injected_messages(legacy);
         store.save_session(&producer).await.unwrap();
         let storage: Arc<dyn Storage> = store.clone();
@@ -4618,10 +4577,8 @@ mod tests {
         assert_eq!(backlog.generation, 1);
         assert_eq!(backlog.activation_generation, 0);
         assert!(store
-            .load_session(&running.id)
+            .expect_session(&running.id)
             .await
-            .unwrap()
-            .unwrap()
             .has_pending_injected_messages());
     }
 
@@ -4633,7 +4590,7 @@ mod tests {
             serde_json::json!({"content": "first"}),
             serde_json::json!({"content": "second"}),
         ];
-        let mut producer = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut producer = store.expect_session(&running.id).await;
         producer.set_pending_injected_messages(legacy.clone());
         store.save_session(&producer).await.unwrap();
         let storage: Arc<dyn Storage> = store.clone();
@@ -4659,15 +4616,13 @@ mod tests {
         assert_eq!(prefix.interrupt_generation, 1);
         assert!(prefix.activation_pending());
         assert!(store
-            .load_session(&running.id)
+            .expect_session(&running.id)
             .await
-            .unwrap()
-            .unwrap()
             .has_pending_injected_messages());
 
         // A retry sees the first envelope's permanent enqueue identity, adds
         // only the missing suffix, publishes generation two, then clears.
-        let mut restarted = store.load_session(&running.id).await.unwrap().unwrap();
+        let mut restarted = store.expect_session(&running.id).await;
         let complete = migrate_legacy_pending_only(
             &mut restarted,
             Some(&storage),
@@ -4684,10 +4639,8 @@ mod tests {
         assert_eq!(backlog.interrupt_generation, 2);
         assert_eq!(backlog.pending, 2);
         assert!(!store
-            .load_session(&running.id)
+            .expect_session(&running.id)
             .await
-            .unwrap()
-            .unwrap()
             .has_pending_injected_messages());
     }
 
@@ -4857,7 +4810,7 @@ mod tests {
             "content": "legacy after final round",
             "created_at": "2026-07-25T00:00:00Z"
         })];
-        let mut producer_snapshot = store.load_session(&first_run.id).await.unwrap().unwrap();
+        let mut producer_snapshot = store.expect_session(&first_run.id).await;
         producer_snapshot.set_pending_injected_messages(legacy.clone());
         store.save_session(&producer_snapshot).await.unwrap();
 
@@ -4880,10 +4833,8 @@ mod tests {
             .await
             .unwrap());
         assert!(!store
-            .load_session(&first_run.id)
+            .expect_session(&first_run.id)
             .await
-            .unwrap()
-            .unwrap()
             .has_pending_injected_messages());
 
         let router = crate::SessionActivationRouter::new();

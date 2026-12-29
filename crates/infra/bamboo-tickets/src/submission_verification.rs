@@ -7,6 +7,7 @@ use crate::{
     EffectState, Error, FileOperation, Operation, Result, Snapshot, Submission,
     SubmissionArtifactVerification, Ticket, TicketKind, WorkState,
 };
+use bamboo_domain::is_lowercase_hex_64;
 use std::{collections::BTreeSet, path::Path};
 use unicode_normalization::UnicodeNormalization;
 
@@ -23,30 +24,25 @@ pub(crate) fn configure(
     required_new_files: &BTreeSet<String>,
 ) -> Result<()> {
     authority.user()?;
-    if expected_sha256.is_some_and(|sha| !valid_sha256(sha)) {
-        return Err(Error::InvalidTransition(
-            "expected artifact SHA-256 must be 64 lowercase hexadecimal digits".into(),
+    if expected_sha256.is_some_and(|sha| !is_lowercase_hex_64(sha)) {
+        return Err(Error::invalid(
+            "expected artifact SHA-256 must be 64 lowercase hexadecimal digits",
         ));
     }
     if !valid_new_files(required_new_files) {
-        return Err(Error::InvalidTransition(
-            "required new files must be bounded, distinct worktree-relative paths across case and Unicode spellings".into(),
-        ));
+        return Err(Error::invalid("required new files must be bounded, distinct worktree-relative paths across case and Unicode spellings"));
     }
     let work = snapshot
         .tickets
         .get_mut(work_id)
-        .ok_or_else(|| Error::InvalidTransition("Work not found".into()))?;
+        .ok_or_else(|| Error::invalid("Work not found"))?;
     if work.kind != TicketKind::Work
         || !matches!(work.state, WorkState::Draft | WorkState::Ready)
         || work.archived
         || work.active_assignment.is_some()
         || work.current_submission.is_some()
     {
-        return Err(Error::InvalidTransition(
-            "artifact verification requires a Draft or Ready Work without an active submission or assignment"
-                .into(),
-        ));
+        return Err(Error::invalid("artifact verification requires a Draft or Ready Work without an active submission or assignment"));
     }
     if work.expected_artifact_sha256.as_deref() != expected_sha256
         || &work.required_new_files != required_new_files
@@ -72,9 +68,8 @@ pub(crate) fn verify_output_paths(
         .as_ref()
         .filter(|_| assignment.allowed_tools.contains("Write"))
         .ok_or_else(|| {
-            Error::ResourceBlocked(
-                "Required new files need an isolated Assignment worktree and Write authorization"
-                    .into(),
+            Error::blocked(
+                "Required new files need an isolated Assignment worktree and Write authorization",
             )
         })?;
     for path in &work.required_new_files {
@@ -101,8 +96,8 @@ pub(crate) fn check_acceptance(work: &Ticket, submission: &Submission) -> Result
                 matches_policy(check, work) && check.status == ArtifactVerificationStatus::Passed
             })
     {
-        return Err(Error::ResourceBlocked(
-            "acceptance awaits the current submission's required artifact verification".into(),
+        return Err(Error::blocked(
+            "acceptance awaits the current submission's required artifact verification",
         ));
     }
     Ok(())
@@ -373,13 +368,6 @@ fn has_managed_artifact(submission: &Submission, sha: &str) -> bool {
     })
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn valid_new_files(files: &BTreeSet<String>) -> bool {
     let mut portable_paths = BTreeSet::new();
     files.len() <= MAX_NEW_FILES
@@ -417,19 +405,17 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
             || work
                 .expected_artifact_sha256
                 .as_deref()
-                .is_some_and(|sha| !valid_sha256(sha))
+                .is_some_and(|sha| !is_lowercase_hex_64(sha))
             || !valid_new_files(&work.required_new_files)
         {
-            return Err(Error::InvalidTransition(
-                "invalid Work artifact requirement".into(),
-            ));
+            return Err(Error::invalid("invalid Work artifact requirement"));
         }
         if work.state == WorkState::Accepted {
             let submission = work
                 .accepted_submission
                 .as_ref()
                 .and_then(|id| snapshot.submissions.get(id))
-                .ok_or_else(|| Error::InvalidTransition("accepted submission missing".into()))?;
+                .ok_or_else(|| Error::invalid("accepted submission missing"))?;
             check_acceptance(work, submission)?;
         }
     }
@@ -443,12 +429,10 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
             || check
                 .expected_sha256
                 .as_deref()
-                .is_some_and(|sha| !valid_sha256(sha))
+                .is_some_and(|sha| !is_lowercase_hex_64(sha))
             || !valid_new_files(&check.required_new_files)
         {
-            return Err(Error::InvalidTransition(
-                "invalid submission artifact check".into(),
-            ));
+            return Err(Error::invalid("invalid submission artifact check"));
         }
         let consistent = if check.status == ArtifactVerificationStatus::Pending {
             check.missing_new_files.is_empty()
@@ -459,9 +443,8 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                 && (check.status == ArtifactVerificationStatus::Passed) == passed
         };
         if !consistent {
-            return Err(Error::InvalidTransition(
-                "artifact verification differs from the submission's managed artifacts and writes"
-                    .into(),
+            return Err(Error::invalid(
+                "artifact verification differs from the submission's managed artifacts and writes",
             ));
         }
     }

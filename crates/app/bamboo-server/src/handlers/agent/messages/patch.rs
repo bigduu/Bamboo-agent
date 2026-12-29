@@ -55,7 +55,8 @@ pub async fn patch_message(
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test, web};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -65,11 +66,7 @@ mod tests {
     async fn new_state() -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        )
+        AppState::test_data(temp_dir.path()).await
     }
 
     /// `PATCH /api/v1/sessions/{id}/messages/{id}` on an unknown session must
@@ -78,21 +75,14 @@ mod tests {
     #[actix_web::test]
     async fn patch_message_not_found_uses_canonical_error_envelope() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri("/api/v1/sessions/does-not-exist/messages/does-not-exist")
-                .set_json(serde_json::json!({ "content": "edited" }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .patch_json(
+                "/api/v1/sessions/does-not-exist/messages/does-not-exist",
+                serde_json::json!({ "content": "edited" }),
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let body: Value = test::read_body_json(resp).await;
@@ -105,21 +95,14 @@ mod tests {
     #[actix_web::test]
     async fn patch_message_empty_content_uses_canonical_error_envelope() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri("/api/v1/sessions/some-session/messages/some-message")
-                .set_json(serde_json::json!({ "content": "   " }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .patch_json(
+                "/api/v1/sessions/some-session/messages/some-message",
+                serde_json::json!({ "content": "   " }),
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let body: Value = test::read_body_json(resp).await;

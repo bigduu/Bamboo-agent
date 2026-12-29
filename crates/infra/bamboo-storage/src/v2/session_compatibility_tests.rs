@@ -49,15 +49,15 @@ async fn pair(home: &Path, id: &str) -> [Vec<u8>; 2] {
 async fn session_version_store_overlay_preserves_main_and_conflict_after_reopen() {
     for (main, runtime) in [(Some(99), Some(1)), (Some(1), Some(99)), (None, Some(99))] {
         let home = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let storage = SessionStoreV2::for_test(home.path()).await;
         let mut session = Session::new("pair", "model");
         session.add_message(Message::user("history survives a behavior conflict"));
         storage.save_session(&session).await.unwrap();
         change_stamp(home.path(), "pair", main, runtime).await;
         let before = pair(home.path(), "pair").await;
         drop(storage);
-        let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let loaded = storage.load_session("pair").await.unwrap().unwrap();
+        let storage = SessionStoreV2::for_test(home.path()).await;
+        let loaded = storage.expect_session("pair").await;
         assert_eq!(loaded.session_version, main, "Main owns the behavior stamp");
         assert!(!loaded.execution_compatibility().execution_allowed);
         assert_eq!(
@@ -70,12 +70,12 @@ async fn session_version_store_overlay_preserves_main_and_conflict_after_reopen(
 
 async fn conflicting_checkpoint(runtime_only: bool) {
     let home = tempfile::tempdir().unwrap();
-    let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let storage = SessionStoreV2::for_test(home.path()).await;
     let session = Session::new("future", "model");
     storage.save_session(&session).await.unwrap();
     change_stamp(home.path(), "future", Some(99), Some(99)).await;
     let before = pair(home.path(), "future").await;
-    let mut loaded = storage.load_session("future").await.unwrap().unwrap();
+    let mut loaded = storage.expect_session("future").await;
     loaded.title = "must not publish".into();
     loaded.add_message(Message::user("must not append"));
     let result = if runtime_only {
@@ -104,21 +104,21 @@ async fn session_version_store_future_runtime_checkpoint_has_no_effect() {
 #[tokio::test]
 async fn session_version_store_legacy_checkpoints_preserve_missing_stamp() {
     let home = tempfile::tempdir().unwrap();
-    let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let storage = SessionStoreV2::for_test(home.path()).await;
     storage
         .save_session(&Session::new("legacy", "model"))
         .await
         .unwrap();
     change_stamp(home.path(), "legacy", None, None).await;
-    let mut loaded = storage.load_session("legacy").await.unwrap().unwrap();
+    let mut loaded = storage.expect_session("legacy").await;
     assert!(loaded.execution_compatibility().execution_allowed);
     loaded.title = "valid legacy runtime update".into();
     storage.save_runtime_state(&loaded).await.unwrap();
     loaded.add_message(Message::user("valid legacy continuation"));
     storage.save_session(&loaded).await.unwrap();
     drop(storage);
-    let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let loaded = storage.load_session("legacy").await.unwrap().unwrap();
+    let storage = SessionStoreV2::for_test(home.path()).await;
+    let loaded = storage.expect_session("legacy").await;
     assert!(loaded.session_version.is_none());
     assert!(loaded.execution_compatibility().execution_allowed);
     assert_eq!(loaded.messages[0].content, "valid legacy continuation");
@@ -131,13 +131,13 @@ async fn session_version_store_legacy_checkpoints_preserve_missing_stamp() {
 #[tokio::test]
 async fn session_version_store_ordinary_save_cannot_upgrade_an_existing_stamp() {
     let home = tempfile::tempdir().unwrap();
-    let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let storage = SessionStoreV2::for_test(home.path()).await;
     storage
         .save_session(&Session::new("legacy", "model"))
         .await
         .unwrap();
     change_stamp(home.path(), "legacy", None, None).await;
-    let mut loaded = storage.load_session("legacy").await.unwrap().unwrap();
+    let mut loaded = storage.expect_session("legacy").await;
     let before = pair(home.path(), "legacy").await;
     loaded.session_version = Some(1);
     let error = storage
@@ -157,26 +157,18 @@ async fn session_version_store_ordinary_save_cannot_upgrade_an_existing_stamp() 
 async fn session_version_store_compatible_main_and_side_preserve_legacy_execution() {
     for (main, runtime) in [(None, Some(1)), (Some(1), None)] {
         let home = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let storage = SessionStoreV2::for_test(home.path()).await;
         storage
             .save_session(&Session::new("compatible-pair", "model"))
             .await
             .unwrap();
         change_stamp(home.path(), "compatible-pair", main, runtime).await;
-        let mut loaded = storage
-            .load_session("compatible-pair")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut loaded = storage.expect_session("compatible-pair").await;
         assert_eq!(loaded.session_version, main);
         assert!(loaded.execution_compatibility().execution_allowed);
         loaded.title = "compatible checkpoint".into();
         storage.save_runtime_state(&loaded).await.unwrap();
-        let loaded = storage
-            .load_session("compatible-pair")
-            .await
-            .unwrap()
-            .unwrap();
+        let loaded = storage.expect_session("compatible-pair").await;
         assert_eq!(loaded.session_version, main);
         assert!(loaded.execution_compatibility().execution_allowed);
     }
@@ -185,20 +177,17 @@ async fn session_version_store_compatible_main_and_side_preserve_legacy_executio
 #[tokio::test]
 async fn session_version_store_rejected_checkpoint_does_not_publish_cache_snapshot() {
     use crate::session_merge::LockedSessionStore;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     for runtime_only in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let storage = SessionStoreV2::shared_for_test(home.path()).await;
         storage
             .save_session(&Session::new("future-cache", "model"))
             .await
             .unwrap();
         change_stamp(home.path(), "future-cache", Some(99), Some(99)).await;
-        let mut loaded = storage.load_session("future-cache").await.unwrap().unwrap();
+        let mut loaded = storage.expect_session("future-cache").await;
         loaded.title = "must not publish into cache".into();
         let before = pair(home.path(), "future-cache").await;
         let locked = LockedSessionStore::new(storage);
@@ -224,13 +213,10 @@ async fn session_version_store_rejected_checkpoint_does_not_publish_cache_snapsh
 
 async fn rejected_context_merge(runtime_only: bool, durable_conflict: bool, stamp: Option<u32>) {
     use crate::session_merge::LockedSessionStore;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let home = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(home.path()).await;
     let mut incoming = Session::new("context-merge", "model");
     incoming.session_version = stamp;
     incoming.model_context_state = Some(bamboo_domain::ModelContextState {
@@ -304,14 +290,11 @@ async fn session_version_merge_rejects_unknown_durable_schema_before_mutating_th
 #[tokio::test]
 async fn session_version_store_stale_checkpoint_cannot_replace_an_unknown_main() {
     use crate::session_merge::LockedSessionStore;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
     for runtime_only in [false, true] {
         for through_wrapper in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let storage = SessionStoreV2::shared_for_test(home.path()).await;
             let mut stale = Session::new("stale-main-stamp", "model");
             stale.model_context_state = Some(bamboo_domain::ModelContextState {
                 state_revision: 7,
@@ -449,7 +432,7 @@ async fn session_version_compatible_io_failure_preserves_existing_publication_co
 
 async fn missing_main_repair_retains_contract(conflict: Option<&str>) {
     let home = tempfile::tempdir().unwrap();
-    let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let storage = SessionStoreV2::for_test(home.path()).await;
     let mut caller = Session::new("missing-main-contract", "model");
     caller.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new("retained-run"));
     caller.model_context_state = Some(bamboo_domain::ModelContextState::default());
@@ -471,7 +454,7 @@ async fn missing_main_repair_retains_contract(conflict: Option<&str>) {
             .unwrap();
         // The fixture remains a legal same-birth Root with a readable future
         // contract, not a failure caused by broken actor/authority evidence.
-        let retained = storage.load_session(&caller.id).await.unwrap().unwrap();
+        let retained = storage.expect_session(&caller.id).await;
         assert!(!retained.execution_compatibility().execution_allowed);
     }
     let runtime_before = tokio::fs::read(&runtime_path).await.unwrap();
@@ -493,7 +476,7 @@ async fn missing_main_repair_retains_contract(conflict: Option<&str>) {
         assert_eq!(tokio::fs::read(proof_path).await.unwrap(), proof_before);
     } else {
         result.expect("a compatible interrupted Main creation remains repairable");
-        let restored = storage.load_session(&caller.id).await.unwrap().unwrap();
+        let restored = storage.expect_session(&caller.id).await;
         assert!(restored.execution_compatibility().execution_allowed);
         assert_eq!(
             serde_json::to_value(&restored.messages).unwrap(),
@@ -664,13 +647,13 @@ async fn session_version_task_single_cas_preflights_retained_main_and_side() {
     for id in ["tx-child", "tx-root"] {
         for conflict in TASK_CONTRACT_CONFLICTS {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             let (child, child_updated, root, root_updated) =
                 super::tests::seed_runtime_task_transaction_pair(&storage)
                     .await
                     .unwrap();
             task_future_contract(&storage, id, conflict).await;
-            let readable = storage.load_session(id).await.unwrap().unwrap();
+            let readable = storage.expect_session(id).await;
             assert!(!readable.execution_compatibility().execution_allowed);
             assert_eq!(readable.messages.len(), 1);
             let before = task_contract_bytes(home.path()).await;
@@ -702,7 +685,7 @@ async fn session_version_task_pair_preflights_both_members_before_journal() {
     for id in ["tx-child", "tx-root"] {
         for conflict in TASK_CONTRACT_CONFLICTS {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             let (child, child_updated, root, root_updated) =
                 super::tests::seed_runtime_task_transaction_pair(&storage)
                     .await
@@ -732,7 +715,7 @@ async fn session_version_task_cas_refuses_future_incoming_snapshots() {
     for paired in [false, true] {
         for conflict in ["session", "runtime", "context"] {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             let (child, child_updated, mut root, mut root_updated) =
                 super::tests::seed_runtime_task_transaction_pair(&storage)
                     .await
@@ -845,7 +828,7 @@ async fn session_version_task_recovery_preflights_all_members_before_undo() {
         for id in ["tx-child", "tx-root"] {
             for conflict in TASK_CONTRACT_CONFLICTS {
                 let home = tempfile::tempdir().unwrap();
-                let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+                let storage = SessionStoreV2::for_test(home.path()).await;
                 seed_task_undo(&storage, marker).await;
                 task_future_contract(&storage, id, conflict).await;
                 let before = task_contract_bytes(home.path()).await;
@@ -873,7 +856,7 @@ async fn session_version_task_orphan_recovery_retains_both_members_on_conflict()
         for id in ["tx-child", "tx-root"] {
             for conflict in TASK_CONTRACT_CONFLICTS {
                 let home = tempfile::tempdir().unwrap();
-                let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+                let storage = SessionStoreV2::for_test(home.path()).await;
                 seed_task_undo(&storage, marker).await;
                 task_future_contract(&storage, id, conflict).await;
                 let before = task_contract_bytes(home.path()).await;
@@ -898,7 +881,7 @@ async fn session_version_task_legacy_stamps_keep_cas_and_undo_usable() {
     for missing_main in [false, true] {
         for operation in ["single", "pair", "prepared", "committing"] {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             let mut staged = None;
             if operation == "single" || operation == "pair" {
                 staged = Some(
@@ -968,7 +951,7 @@ async fn session_version_task_legacy_stamps_keep_cas_and_undo_usable() {
                 .unwrap()
                 .is_empty());
             for id in ["tx-child", "tx-root"] {
-                let loaded = storage.load_session(id).await.unwrap().unwrap();
+                let loaded = storage.expect_session(id).await;
                 assert!(loaded.execution_compatibility().execution_allowed);
                 assert_eq!(
                     loaded.session_version,
@@ -1021,19 +1004,19 @@ async fn session_version_task_committed_marker_only_cleans_up_future_history() {
     for id in ["tx-child", "tx-root"] {
         for conflict in TASK_CONTRACT_CONFLICTS {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             let journal = seed_task_undo(&storage, Committed).await;
             task_future_contract(&storage, id, conflict).await;
             let mut expected = task_contract_bytes(home.path()).await;
             expected.remove(&journal);
             drop(storage);
-            let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let reopened = SessionStoreV2::for_test(home.path()).await;
             assert_eq!(
                 reopened.take_runtime_task_durability_events(),
                 vec![Event::JournalDeactivated]
             );
             assert_eq!(task_contract_bytes(home.path()).await, expected);
-            let loaded = reopened.load_session(id).await.unwrap().unwrap();
+            let loaded = reopened.expect_session(id).await;
             assert!(!loaded.execution_compatibility().execution_allowed);
             assert_eq!(loaded.task_list_version_meta().as_deref(), Some("2"));
             assert_eq!(loaded.messages.len(), 1);
@@ -1043,12 +1026,9 @@ async fn session_version_task_committed_marker_only_cleans_up_future_history() {
 
 #[tokio::test]
 async fn session_version_task_rejection_does_not_publish_locked_store_callback() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
     let home = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(home.path()).await;
     let (_, _, _, updated) = super::tests::seed_runtime_task_transaction_pair(&storage)
         .await
         .unwrap();
@@ -1151,7 +1131,7 @@ async fn session_version_writer_clear_rejects_future_root_and_child_without_rewr
     for id in ["tx-root", "tx-child"] {
         for conflict in TASK_CONTRACT_CONFLICTS {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             super::tests::seed_runtime_task_transaction_pair(&storage)
                 .await
                 .unwrap();
@@ -1163,7 +1143,7 @@ async fn session_version_writer_clear_rejects_future_root_and_child_without_rewr
             .await
             .unwrap();
             writer_future_contract(&directory, conflict).await;
-            let loaded = storage.load_session(id).await.unwrap().unwrap();
+            let loaded = storage.expect_session(id).await;
             assert!(!loaded.execution_compatibility().execution_allowed);
             assert_eq!(loaded.messages.len(), 1);
             let before = writer_contract_bytes(&storage, &directory);
@@ -1173,14 +1153,7 @@ async fn session_version_writer_clear_rejects_future_root_and_child_without_rewr
                     && error.to_string().contains("session_execution_incompatible")
             });
             let retained = writer_contract_bytes(&storage, &directory) == before;
-            let readable = storage
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-                .len()
-                == 1;
+            let readable = storage.expect_session(id).await.messages.len() == 1;
             eprintln!("clear contract {id}/{conflict}: refused={refused} retained={retained} readable={readable}");
             if !refused || !retained || !readable {
                 failures.push(format!(
@@ -1197,7 +1170,7 @@ async fn session_version_writer_clear_compatible_none_v1_preserves_main_stamp() 
     for id in ["tx-root", "tx-child"] {
         for (main, side) in [(None, Some(1)), (Some(1), None)] {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             super::tests::seed_runtime_task_transaction_pair(&storage)
                 .await
                 .unwrap();
@@ -1216,7 +1189,7 @@ async fn session_version_writer_clear_compatible_none_v1_preserves_main_stamp() 
             .await
             .unwrap();
             assert!(storage.clear_session(id).await.unwrap());
-            let loaded = storage.load_session(id).await.unwrap().unwrap();
+            let loaded = storage.expect_session(id).await;
             assert_eq!(loaded.session_version, main);
             assert!(loaded.execution_compatibility().execution_allowed);
             assert!(loaded.messages.is_empty());
@@ -1251,7 +1224,7 @@ async fn session_version_copied_root_selects_current_contract_without_changing_s
             "current", "v1", "legacy", "main", "session", "runtime", "context",
         ] {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             super::tests::seed_runtime_task_transaction_pair(&storage)
                 .await
                 .unwrap();
@@ -1269,7 +1242,7 @@ async fn session_version_copied_root_selects_current_contract_without_changing_s
             } else if contract != "current" {
                 writer_future_contract(&directory, contract).await;
             }
-            let source = storage.load_session(id).await.unwrap().unwrap();
+            let source = storage.expect_session(id).await;
             let mut before = writer_contract_bytes(&storage, &directory);
             // The new independent Root legitimately adds its own index entry.
             // Only the source lifetime/files must remain byte-for-byte intact.
@@ -1279,8 +1252,8 @@ async fn session_version_copied_root_selects_current_contract_without_changing_s
                 .await
                 .unwrap()
                 .unwrap();
-            let fresh = SessionStoreV2::new(home.path().into()).await.unwrap();
-            let reopened = fresh.load_session(&copied.id).await.unwrap().unwrap();
+            let fresh = SessionStoreV2::for_test(home.path()).await;
+            let reopened = fresh.expect_session(&copied.id).await;
             let mut after = writer_contract_bytes(&storage, &directory);
             let _ = after.pop();
             let current = copied.session_version == Some(bamboo_domain::CURRENT_SESSION_VERSION)
@@ -1343,7 +1316,7 @@ async fn versioned_spawn_known_contract_mismatch_survives_reopen_and_refuses_bot
         (Some(2), None),
     ] {
         let home = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let storage = SessionStoreV2::for_test(home.path()).await;
         let mut session = Session::new("known-version-pair", "model");
         session.add_message(Message::user(
             "retain goal and history for explicit continuation",
@@ -1356,8 +1329,8 @@ async fn versioned_spawn_known_contract_mismatch_survives_reopen_and_refuses_bot
         change_stamp(home.path(), &session.id, main, runtime).await;
         let before = pair(home.path(), &session.id).await;
         drop(storage);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let loaded = reopened.load_session(&session.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let loaded = reopened.expect_session(&session.id).await;
         let report = loaded.execution_compatibility();
         assert!(report.history_readable && !report.execution_allowed);
         assert!(report
@@ -1384,7 +1357,7 @@ async fn versioned_spawn_runtime_checkpoint_cannot_reinterpret_a_known_contract(
         (None, Some(2)),
     ] {
         let home = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let storage = SessionStoreV2::for_test(home.path()).await;
         let mut session = Session::new("immutable-contract", "model");
         session.session_version = retained;
         session.add_message(Message::user("Keep the original instruction and contract"));
@@ -1407,8 +1380,8 @@ async fn versioned_spawn_runtime_checkpoint_cannot_reinterpret_a_known_contract(
             "{error}"
         );
         assert_eq!(pair(home.path(), &session.id).await, before);
-        let fresh = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let loaded = fresh.load_session(&session.id).await.unwrap().unwrap();
+        let fresh = SessionStoreV2::for_test(home.path()).await;
+        let loaded = fresh.expect_session(&session.id).await;
         assert_eq!(loaded.session_version, retained);
         assert!(loaded.execution_compatibility().execution_allowed);
     }
@@ -1418,7 +1391,7 @@ async fn versioned_spawn_runtime_checkpoint_cannot_reinterpret_a_known_contract(
 async fn versioned_spawn_legacy_full_checkpoint_uses_the_current_sidecar_control_schema() {
     for version in [None, Some(1), Some(2)] {
         let home = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let storage = SessionStoreV2::for_test(home.path()).await;
         let mut session = Session::new("canonical-sidecar-control", "model");
         session.session_version = version;
         session.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new(&session.id));
@@ -1433,8 +1406,8 @@ async fn versioned_spawn_legacy_full_checkpoint_uses_the_current_sidecar_control
         )
         .await
         .unwrap();
-        let fresh = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let mut loaded = fresh.load_session(&session.id).await.unwrap().unwrap();
+        let fresh = SessionStoreV2::for_test(home.path()).await;
+        let mut loaded = fresh.expect_session(&session.id).await;
         assert!(
             loaded.execution_compatibility().execution_allowed,
             "{version:?}"
@@ -1449,8 +1422,8 @@ async fn versioned_spawn_legacy_full_checkpoint_uses_the_current_sidecar_control
             .save_session(&loaded)
             .await
             .expect("a supported v1 Main is not fresher control authority than its valid sidecar");
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let final_session = reopened.load_session(&session.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let final_session = reopened.expect_session(&session.id).await;
         assert_eq!(final_session.session_version, version);
         assert_eq!(final_session.title, "current canonical control");
         assert_eq!(
@@ -1475,7 +1448,7 @@ async fn versioned_spawn_runtime_checkpoint_without_sidecar_refuses_root_and_chi
             (Some(2), Some(2)),
         ] {
             let home = tempfile::tempdir().unwrap();
-            let storage = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let storage = SessionStoreV2::for_test(home.path()).await;
             let parent = Session::new("sidecar-parent", "model");
             storage.save_session(&parent).await.unwrap();
             let mut original = if child {
@@ -1510,10 +1483,7 @@ async fn versioned_spawn_runtime_checkpoint_without_sidecar_refuses_root_and_chi
             } else {
                 "Root context changed or unavailable: canonical runtime file is missing"
             };
-            for store in [
-                storage,
-                SessionStoreV2::new(home.path().into()).await.unwrap(),
-            ] {
+            for store in [storage, SessionStoreV2::for_test(home.path()).await] {
                 let error = store.save_runtime_state(&checkpoint).await.expect_err(
                     "missing runtime authority must refuse before contract comparison or publication",
                 );

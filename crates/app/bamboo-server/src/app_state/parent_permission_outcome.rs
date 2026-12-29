@@ -164,10 +164,7 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
     let end = terminal_id(request).to_string();
     let mut found = State::Missing;
     for message in &session.messages {
-        let marker = message
-            .metadata
-            .as_ref()
-            .and_then(|v| v.get("session_message"));
+        let marker = message.metadata_value("session_message");
         if let Some(marker) = marker {
             let same_request = marker.pointer("/body/data/request_generation")
                 == data.get("request_generation")

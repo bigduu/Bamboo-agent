@@ -21,10 +21,7 @@ pub(in crate::handlers::agent::metrics) struct ChatTimelineFilter {
 pub(in crate::handlers::agent::metrics) fn normalize_model_filter(
     model: Option<&str>,
 ) -> Option<String> {
-    model
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+    model.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 pub(in crate::handlers::agent::metrics) fn build_summary_filter(

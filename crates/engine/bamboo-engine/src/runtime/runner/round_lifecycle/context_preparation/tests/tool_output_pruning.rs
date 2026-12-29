@@ -18,14 +18,11 @@ pub(super) fn add_batch(
     content: String,
 ) {
     let mut assistant = Message::assistant("", None);
-    assistant.tool_calls = Some(vec![ToolCall {
-        id: format!("call-{id}"),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: tool.into(),
-            arguments: args.to_string(),
-        },
-    }]);
+    assistant.tool_calls = Some(vec![ToolCall::function(
+        format!("call-{id}"),
+        tool,
+        args.to_string(),
+    )]);
     let mut output = Message::tool_result(format!("call-{id}"), content);
     output.id = id.into();
     output.tool_success = Some(true);

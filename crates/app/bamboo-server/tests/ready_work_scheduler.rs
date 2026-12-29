@@ -1,7 +1,7 @@
 //! Host-only Ready eligibility reaches the assembled native Child runner.
 //! The provider is an in-process gate; no model service is contacted.
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{Message, ProjectId, Role, Session, SessionKind, WorkspaceBinding};
 use bamboo_engine::{execution::AgentStatus, ticket_runtime};
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream};
@@ -12,7 +12,7 @@ use bamboo_server::AppState;
 use bamboo_storage::SessionStoreV2;
 use bamboo_tickets::{
     AssignmentState, Contract, ExecutionWorkspace, Operation, Principal, ProjectContextSnapshot,
-    Snapshot, StepStatus, TicketKind, WorkState,
+    Snapshot, StepStatus, WorkState,
 };
 use serde_json::json;
 use std::{
@@ -109,30 +109,24 @@ impl LLMProvider for ControlledProvider {
             .await
             .map_err(|_| LLMError::Api("test provider gate closed".into()))?
         {
-            Reply::Task => LLMChunk::ToolCalls(vec![ToolCall {
-                id: TASK_CALL.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Task".into(),
-                    arguments: json!({"tasks":[{
-                        "id":"ready-result", "content":"Produce the bounded result",
-                        "status":"completed"
-                    }]})
-                    .to_string(),
-                },
-            }]),
-            Reply::LoopTask(round) => LLMChunk::ToolCalls(vec![ToolCall {
-                id: format!("ready-work-loop-{round}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Task".into(),
-                    arguments: json!({"tasks":[{
-                        "id":"bounded-loop", "content":"Keep the bounded plan in progress",
-                        "status":"in_progress"
-                    }]})
-                    .to_string(),
-                },
-            }]),
+            Reply::Task => LLMChunk::ToolCalls(vec![ToolCall::function(
+                TASK_CALL,
+                "Task",
+                json!({"tasks":[{
+                    "id":"ready-result", "content":"Produce the bounded result",
+                    "status":"completed"
+                }]})
+                .to_string(),
+            )]),
+            Reply::LoopTask(round) => LLMChunk::ToolCalls(vec![ToolCall::function(
+                format!("ready-work-loop-{round}"),
+                "Task",
+                json!({"tasks":[{
+                    "id":"bounded-loop", "content":"Keep the bounded plan in progress",
+                    "status":"in_progress"
+                }]})
+                .to_string(),
+            )]),
             Reply::File(call) => LLMChunk::ToolCalls(vec![call]),
             Reply::Complete => LLMChunk::Token(RESULT.into()),
         };
@@ -146,7 +140,7 @@ impl LLMProvider for ControlledProvider {
 async fn wait_native_terminal(state: &AppState, child_id: &str) -> Session {
     let terminal = tokio::time::timeout(WAIT, async {
         loop {
-            let child = state.storage.load_session(child_id).await.unwrap().unwrap();
+            let child = state.storage.expect_session(child_id).await;
             let stopped = child
                 .metadata
                 .get("runtime.local_task.state")
@@ -175,7 +169,7 @@ async fn wait_native_terminal(state: &AppState, child_id: &str) -> Session {
     match terminal {
         Ok(child) => child,
         Err(_) => {
-            let child = state.storage.load_session(child_id).await.unwrap().unwrap();
+            let child = state.storage.expect_session(child_id).await;
             let runner = state
                 .agent_runners
                 .read()
@@ -306,7 +300,7 @@ impl Fixture {
         let physical_root = root.path().canonicalize().unwrap();
         if explicit {
             use bamboo_domain::Storage;
-            let storage = SessionStoreV2::new(physical_root.clone()).await.unwrap();
+            let storage = SessionStoreV2::for_test(physical_root.clone()).await;
             storage
                 .get_or_create_default_supervisor(MODEL)
                 .await
@@ -385,11 +379,7 @@ impl Fixture {
                 .bind_workspace(
                     &manifest.id,
                     manifest.revision,
-                    WorkspaceBinding {
-                        path: workspace.repo.clone(),
-                        label: None,
-                        git_common_dir: None,
-                    },
+                    WorkspaceBinding::path_only(workspace.repo.clone()),
                 )
                 .unwrap();
         }
@@ -412,13 +402,7 @@ impl Fixture {
                     &authority,
                     &format!("fixture-create-{index}"),
                     vec![
-                        Operation::Create {
-                            temp_id: "work".into(),
-                            kind: TicketKind::Work,
-                            parent: None,
-                            contract,
-                            depends_on: BTreeSet::new(),
-                        },
+                        Operation::create_work("work".into(), contract),
                         Operation::AssociateProject {
                             ticket_id: "work".into(),
                             project_id: manifest.id.clone(),
@@ -519,10 +503,8 @@ impl Fixture {
         let supervisor = self
             .state
             .storage
-            .load_root_authority(&snapshot.binding.supervisor_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&snapshot.binding.supervisor_session_id)
+            .await;
         assert!(supervisor.supervisor_incarnation_id().is_some());
         assert!(supervisor.model_orchestration_only_enabled());
         // This is the canonical Session predicate consumed by both the runtime
@@ -649,13 +631,7 @@ async fn policy_wake_runs_real_child_task_and_submits_once_without_auto_acceptan
     let dispatch_key = assignment.dispatch_key.clone();
     let patrol_assignment_id = assignment.id.clone();
     let child_id = assignment.runtime.as_ref().unwrap().session_id.clone();
-    let child = fixture
-        .state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = fixture.state.storage.expect_session(&child_id).await;
     assert_eq!(child.kind, SessionKind::Child);
     assert_eq!(
         child.parent_session_id.as_deref(),
@@ -984,13 +960,7 @@ async fn sprint_carry_over_preserves_real_worker_identity_and_dispatch_budget() 
         .current_run_id(&child_id)
         .await
         .expect("the held provider request still has its real run owner");
-    let child = fixture
-        .state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = fixture.state.storage.expect_session(&child_id).await;
     let dispatch = ticket_runtime::read_dispatch(&child).unwrap().unwrap();
     assert_eq!(dispatch.max_rounds, Some(MAX_ROUNDS));
     let spent_round = child.agent_runtime_state.as_ref().unwrap().round.clone();
@@ -1067,13 +1037,7 @@ async fn sprint_carry_over_preserves_real_worker_identity_and_dispatch_budget() 
             .await,
         Some(logical_run)
     );
-    let live_child = fixture
-        .state
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let live_child = fixture.state.storage.expect_session(&child_id).await;
     assert_eq!(
         ticket_runtime::read_dispatch(&live_child).unwrap().unwrap(),
         dispatch
@@ -1495,10 +1459,8 @@ async fn source_change_requires_explicit_adoption_and_a_new_native_start() {
     let old_child = fixture
         .state
         .storage
-        .load_session(&first_receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&first_receipt.session_id)
+        .await;
     assert_eq!(
         ticket_runtime::read_dispatch(&old_child).unwrap().unwrap(),
         first_dispatch
@@ -2111,7 +2073,7 @@ async fn policy_fixture() -> (
     TicketApplication,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = Arc::new(RwLock::new(
         serde_json::from_value(json!({
             "provider":PROVIDER,

@@ -200,8 +200,8 @@ impl RunningSessionDirectory for ProjectRunningSessionDirectory {
 }
 
 fn authority_unavailable() -> ToolError {
-    ToolError::Execution(
-        "running_session_directory_unavailable: caller scope could not be verified".into(),
+    ToolError::execution(
+        "running_session_directory_unavailable: caller scope could not be verified",
     )
 }
 
@@ -239,9 +239,7 @@ fn task_brief(session: &Session) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::{
-        with_executing_session_caller, FunctionCall, ToolCall, ToolExecutionContext,
-    };
+    use bamboo_agent_core::tools::{with_executing_session_caller, ToolCall, ToolExecutionContext};
     use bamboo_domain::{
         session::{TaskItem, TaskList},
         HostScopeSessionObservation, HostSessionScopeBinding, HostSessionTargetScope, Message,
@@ -257,15 +255,11 @@ mod tests {
         query: Option<&str>,
         plan_read_only: bool,
     ) -> Value {
-        let call = ToolCall {
-            id: "coordination-list".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_coordination".into(),
-                arguments: json!({ "action": "list_running", "query": query, "limit": 1 })
-                    .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "coordination-list",
+            "session_coordination",
+            json!({ "action": "list_running", "query": query, "limit": 1 }).to_string(),
+        );
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&caller.id);
         ctx.plan_read_only = plan_read_only;
@@ -320,19 +314,17 @@ mod tests {
         let mut child = Session::new_child_of("coordination-child", &caller, "model", "Child");
         child.set_project_id_meta("coordination-project");
         peer.add_message(Message::user("private transcript must never be listed"));
-        peer.set_task_list(TaskList {
-            session_id: peer.id.clone(),
-            title: "Migration".into(),
-            items: vec![TaskItem {
+        peer.set_task_list(TaskList::for_test(
+            peer.id.clone(),
+            "Migration".into(),
+            vec![TaskItem {
                 id: "active".into(),
                 description: "Prepare the database migration".into(),
                 active_form: Some("Validating the database migration".into()),
                 status: TaskItemStatus::InProgress,
                 ..Default::default()
             }],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
+        ));
         for session in [&caller, &peer, &unrelated, &idle, &child, &tracked] {
             state.storage.save_session(session).await.unwrap();
         }

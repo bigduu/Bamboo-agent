@@ -29,8 +29,7 @@ impl SessionStoreV2 {
         let path = self.sessions_dir.join(root_id).join("children");
         match fs::symlink_metadata(&path).await {
             Ok(metadata) if metadata.is_dir() => Ok(Some(fs::read_dir(path).await?)),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            Ok(_) => Err(crate::invalid_data(
                 "Root Child collection is not a directory",
             )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -195,10 +194,7 @@ async fn next_durable_child(directory: &mut fs::ReadDir) -> io::Result<Option<(S
         match fs::symlink_metadata(path.join("session.json")).await {
             Ok(metadata) if metadata.is_file() => return Ok(Some((id, path))),
             Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Root Child has an invalid Main file",
-                ));
+                return Err(crate::invalid_data("Root Child has an invalid Main file"));
             }
             // A directory prepared by another writer before it reaches the
             // tree lock does not represent a committed Child yet.

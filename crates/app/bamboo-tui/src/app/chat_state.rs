@@ -319,9 +319,7 @@ pub(super) fn subagent_block_id(turn_id: &str, child_session_id: &str) -> String
 /// Ratatui can wrap a single logical line into hundreds of rows, so counting
 /// only `str::lines()` would make the supposedly bounded inspector flood the
 /// transcript and leave j/k unable to reach the hidden portions.
-pub(crate) fn inspector_lines(value: &str, width: usize) -> Vec<String> {
-    crate::text::hard_wrap(value, width)
-}
+pub(crate) use crate::text::hard_wrap as inspector_lines;
 
 #[derive(Debug)]
 struct InspectorCacheEntry {

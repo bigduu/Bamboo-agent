@@ -53,9 +53,7 @@ fn skipped(reason: &'static str) -> Inspection {
     Inspection::Finished(Outcome::Skipped { reason })
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
+use crate::invalid_data as invalid;
 
 async fn regular_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
     let metadata = fs::symlink_metadata(path).await?;
@@ -342,7 +340,7 @@ mod tests {
         use SessionArchiveOperation::{Archive, Preview, Restore};
 
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let now = Utc::now();
         let boundary = cutoff(now);
         let id = "archive-round-trip";
@@ -388,8 +386,8 @@ mod tests {
         assert_eq!(fs::read(&side).await.unwrap(), runtime);
         drop(store);
 
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let session = reopened.load_session(id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let session = reopened.expect_session(id).await;
         assert_eq!(
             session.root_mode_birth_token(),
             source.root_mode_birth_token()
@@ -434,12 +432,12 @@ mod tests {
             .maintain_session_archive(id, boundary, Archive)
             .await
             .unwrap();
-        let mut loaded = reopened.load_session(id).await.unwrap().unwrap();
+        let mut loaded = reopened.expect_session(id).await;
         loaded.add_message(Message::user("continue from the original history"));
         reopened.save_session(&loaded).await.unwrap();
         let written = fs::read(&main).await.unwrap();
         assert!(!cold_main::is_archived(&written));
-        let continued = reopened.load_session(id).await.unwrap().unwrap();
+        let continued = reopened.expect_session(id).await;
         assert_eq!(continued.id, id);
         assert_eq!(continued.messages[0].id, source.messages[0].id);
         assert_eq!(
@@ -451,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn archive_skips_recent_pinned_and_waiting_sessions() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let boundary = cutoff(Utc::now());
         for (id, recent, pinned, waiting, expected) in [
             ("recent", true, false, false, "recent_main"),
@@ -499,8 +497,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_restores_are_idempotent_and_corruption_is_preserved() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let peer = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
+        let peer = SessionStoreV2::for_test(home.path()).await;
         let boundary = cutoff(Utc::now());
         let id = "archived-with-peers";
         let (_, main) = seed(&store, id, boundary).await;
@@ -567,7 +565,7 @@ mod tests {
         };
         if let Some(home) = std::env::var_os(HOME) {
             let home = PathBuf::from(home);
-            let store = Arc::new(SessionStoreV2::new(home.clone()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.clone()).await;
             let hook = default_actor_context_tests::DefaultWriteHook::install(
                 &store,
                 "session.json",
@@ -596,7 +594,7 @@ mod tests {
 
         for after in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let store = SessionStoreV2::for_test(home.path()).await;
             let (source, main) = seed(&store, ID, cutoff(Utc::now()) - TimeDelta::seconds(1)).await;
             let plain = cold_main::read(&main).await.unwrap();
             drop(store);
@@ -626,8 +624,8 @@ mod tests {
             child.kill().await.unwrap();
             assert_eq!(child.wait().await.unwrap().signal(), Some(9));
 
-            let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-            let loaded = reopened.load_session(ID).await.unwrap().unwrap();
+            let reopened = SessionStoreV2::for_test(home.path()).await;
+            let loaded = reopened.expect_session(ID).await;
             assert_eq!(
                 loaded.root_mode_birth_token(),
                 source.root_mode_birth_token()

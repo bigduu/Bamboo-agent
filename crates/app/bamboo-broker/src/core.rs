@@ -992,17 +992,12 @@ mod tests {
     use tempfile::TempDir;
 
     fn msg(seq: u32) -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "from".into(),
-                role: None,
-            },
-            kind: InboxKind::Ask,
-            body: serde_json::json!({ "seq": seq }),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("from"),
+            InboxKind::Ask,
+            serde_json::json!({ "seq": seq }),
+        )
     }
 
     fn core() -> (TempDir, BrokerCore) {
@@ -1111,17 +1106,13 @@ mod tests {
             EventPublishOutcome::Published
         );
         let durable_batch = event_batch(2, ActorEventQos::Durable);
-        let durable_message = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "worker".into(),
-                role: None,
-            },
-            kind: InboxKind::Event,
-            body: serde_json::to_value(durable_batch).unwrap(),
-            created_at: Utc::now(),
-            correlation_id: Some(correlation_id),
-        };
+        let durable_message = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("worker"),
+            InboxKind::Event,
+            serde_json::to_value(durable_batch).unwrap(),
+        )
+        .with_correlation_id(correlation_id);
         c.deliver("parent", &durable_message).await.unwrap();
 
         assert!(matches!(
@@ -1418,20 +1409,16 @@ mod tests {
             }
         }))
         .unwrap();
-        InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef {
                 session_id: "parent".into(),
                 role: Some("host".into()),
             },
-            kind: InboxKind::FencedRun,
-            body: serde_json::to_value(
-                FencedRunEnvelope::for_observation(run, observation).unwrap(),
-            )
-            .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+            InboxKind::FencedRun,
+            serde_json::to_value(FencedRunEnvelope::for_observation(run, observation).unwrap())
+                .unwrap(),
+        )
     }
 
     #[tokio::test]

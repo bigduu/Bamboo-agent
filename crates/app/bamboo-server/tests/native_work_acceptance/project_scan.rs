@@ -473,11 +473,7 @@ async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
             "Text-only scan Manager",
             None,
             workspace.repo,
-            vec![WorkspaceBinding {
-                path: workspace.worktree,
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(workspace.worktree)],
         )
         .unwrap();
     let (service, owner) = state
@@ -503,12 +499,7 @@ async fn project_scan_starts_work_when_the_manager_responds_without_tools() {
     assert!(enabled["model"].is_null());
     tokio::time::timeout(WAIT, async {
         loop {
-            let session = state
-                .storage
-                .load_session(manager_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let session = state.storage.expect_session(manager_id).await;
             if session
                 .messages
                 .iter()
@@ -656,11 +647,7 @@ async fn project_scan_refills_three_slots_before_the_periodic_scan() {
             workspace.repo,
             worktree_paths
                 .iter()
-                .map(|path| WorkspaceBinding {
-                    path: path.clone(),
-                    label: None,
-                    git_common_dir: None,
-                })
+                .map(|path| WorkspaceBinding::path_only(path.clone()))
                 .collect(),
         )
         .unwrap();
@@ -877,11 +864,7 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
                 "Scan fixture",
                 None,
                 workspace.repo.clone(),
-                vec![WorkspaceBinding {
-                    path: workspace.worktree.clone(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![WorkspaceBinding::path_only(workspace.worktree.clone())],
             )
             .unwrap();
         let project = state
@@ -1009,12 +992,7 @@ async fn background_project_scan_isolated_restartable_and_routes_the_original_ca
     assert_eq!(submitted.tickets[&draft].state, WorkState::Draft);
     assert_eq!(submitted.assignments.len(), 1);
     let worker_id = &facts.assignment.runtime.as_ref().unwrap().session_id;
-    let worker = state
-        .storage
-        .load_session(worker_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let worker = state.storage.expect_session(worker_id).await;
     assert_eq!(worker.kind, SessionKind::Root);
     assert_eq!(
         worker.project_id_meta().as_deref(),
@@ -1088,11 +1066,7 @@ async fn project_scan_recovers_a_completed_legacy_start_after_restart() {
                 "Legacy notified Work",
                 None,
                 workspace.repo,
-                vec![WorkspaceBinding {
-                    path: workspace.worktree,
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![WorkspaceBinding::path_only(workspace.worktree)],
             )
             .unwrap();
         let project = state

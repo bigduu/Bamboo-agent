@@ -222,7 +222,7 @@ fn change_server(
     set_enabled: bool,
 ) -> Result<(), AppError> {
     let index = mcp.servers.iter().position(|s| s.id == id);
-    let conflict = || AppError::BadRequest("Server exists, missing or needs Settings".into());
+    let conflict = || AppError::bad_request("Server exists, missing or needs Settings");
     if action == "add" {
         if index.is_some() {
             return Err(conflict());

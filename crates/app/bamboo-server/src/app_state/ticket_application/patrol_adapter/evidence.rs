@@ -177,13 +177,13 @@ fn native_pin(
         let id = key
             .strip_prefix(&prefix)
             .filter(|id| !id.is_empty() && id.len() <= 256)
-            .ok_or_else(|| Error::ScopeDenied("foreign or invalid adopted source".into()))?;
+            .ok_or_else(|| Error::denied("foreign or invalid adopted source"))?;
         let pin: ProjectMemoryRef = serde_json::from_value(
             serde_json::json!({"project_id":project,"memory_id":id,"content_version":version}),
         )
-        .map_err(|_| Error::ScopeDenied("invalid adopted Jiandu source".into()))?;
+        .map_err(|_| Error::denied("invalid adopted Jiandu source"))?;
         if pin.source_key() != key {
-            return Err(Error::ScopeDenied("invalid adopted source key".into()));
+            return Err(Error::denied("invalid adopted source key"));
         }
         Some(pin)
     } else {
@@ -216,9 +216,7 @@ fn authorized(
             .as_deref()
             != Some(&scope.assignment_id)
     {
-        return Err(Error::ScopeDenied(
-            "current patrol evidence scope required".into(),
-        ));
+        return Err(Error::denied("current patrol evidence scope required"));
     }
     if service.published()?.0 != expected {
         return Err(Error::RevisionConflict);
@@ -357,9 +355,7 @@ impl EvidenceReader<'_> {
                             )
                         })
                         .await
-                        .map_err(|_| {
-                            Error::AuthorityUnavailable("patrol prompt meter stopped".into())
-                        })?
+                        .map_err(|_| Error::unavailable("patrol prompt meter stopped"))?
                     }
                 },
             )
@@ -420,7 +416,7 @@ impl EvidenceReader<'_> {
         let project: bamboo_domain::ProjectId = scope
             .project_id
             .parse()
-            .map_err(|_| Error::ScopeDenied("invalid Project selector".into()))?;
+            .map_err(|_| Error::denied("invalid Project selector"))?;
         self.read_evidence_with(
             scope,
             expected_ticket_commit,
@@ -528,7 +524,7 @@ async fn read_project(
 ) -> Result<ProjectManifest> {
     tokio::task::spawn_blocking(move || read_project_manifest(&projects, &root, &project))
         .await
-        .map_err(|_| Error::AuthorityUnavailable("Project evidence reader stopped".into()))?
+        .map_err(|_| Error::unavailable("Project evidence reader stopped"))?
 }
 
 pub(super) fn read_project_manifest(
@@ -537,13 +533,11 @@ pub(super) fn read_project_manifest(
     project: &bamboo_domain::ProjectId,
 ) -> Result<ProjectManifest> {
     if projects.paths().data_dir().canonicalize()? != root.canonicalize()? {
-        return Err(Error::ScopeDenied(
-            "Project store is outside the current Host".into(),
-        ));
+        return Err(Error::denied("Project store is outside the current Host"));
     }
     projects
         .get_read_only(project)
-        .map_err(|_| Error::AuthorityUnavailable("Project read-only proof unavailable".into()))
+        .map_err(|_| Error::unavailable("Project read-only proof unavailable"))
 }
 
 pub(super) fn current_project_manifest(

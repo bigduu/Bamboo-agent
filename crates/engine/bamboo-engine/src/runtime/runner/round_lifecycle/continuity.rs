@@ -500,17 +500,16 @@ mod tests {
         use bamboo_domain::{TaskEvidence, TaskItem, TaskItemStatus, TaskList};
         let mut session = Session::new("source", "chat");
         let now = chrono::Utc::now();
-        session.set_task_list(TaskList {
-            session_id: session.id.clone(),
-            title: "Work".into(),
-            created_at: now,
-            updated_at: now,
-            items: vec![TaskItem {
+        session.set_task_list(TaskList::at(
+            session.id.clone(),
+            "Work".into(),
+            vec![TaskItem {
                 id: "step-7".into(),
                 description: "Build".into(),
                 ..Default::default()
             }],
-        });
+            now,
+        ));
         let mut selected = String::new();
         for cycle in 1..=50 {
             let text = match cycle {

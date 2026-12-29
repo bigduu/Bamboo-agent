@@ -102,8 +102,8 @@ impl RemoteSessionMessageTool {
         ctx: &ToolCtx,
     ) -> Result<Option<RemotePeerSendRequest>, ToolError> {
         if ctx.session_id() != Some(self.session_id.as_str()) {
-            return Err(ToolError::Execution(
-                "session_message requires the active Worker Session".into(),
+            return Err(ToolError::execution(
+                "session_message requires the active Worker Session",
             ));
         }
         match serde_json::from_value(args.clone()) {
@@ -125,8 +125,8 @@ impl RemoteSessionMessageTool {
                     .map_err(|error| ToolError::InvalidArguments(error.into()))?;
                 Ok(Some(request))
             }
-            _ => Err(ToolError::InvalidArguments(
-                "unsupported remote session_message arguments".into(),
+            _ => Err(ToolError::invalid_arguments(
+                "unsupported remote session_message arguments",
             )),
         }
     }
@@ -274,10 +274,10 @@ impl Tool for SessionMessageTool {
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         let caller = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("session_message requires a runtime session identity".into())
+            ToolError::execution("session_message requires a runtime session identity")
         })?;
         let args: SessionMessageArgs = serde_json::from_value(args)
-            .map_err(|_| ToolError::InvalidArguments("invalid session_message arguments".into()))?;
+            .map_err(|_| ToolError::invalid_arguments("invalid session_message arguments"))?;
         if matches!(args, SessionMessageArgs::ListTargets) {
             let listing = self
                 .messenger
@@ -287,13 +287,13 @@ impl Tool for SessionMessageTool {
             return Ok(ToolOutcome::Completed(ToolResult::text(
                 true,
                 serde_json::to_string(&listing).map_err(|_| {
-                    ToolError::Execution("could not format session_message targets".into())
+                    ToolError::execution("could not format session_message targets")
                 })?,
             )));
         }
         if ctx.plan_read_only {
-            return Err(ToolError::Execution(
-                "session_message send/reply/steer is unavailable in Plan/read-only mode".into(),
+            return Err(ToolError::execution(
+                "session_message send/reply/steer is unavailable in Plan/read-only mode",
             ));
         }
         let delivery = match args {
@@ -327,8 +327,8 @@ impl Tool for SessionMessageTool {
                     };
                 }
                 if target_ref.is_some() {
-                    return Err(ToolError::Execution(
-                        "current-user target sending requires the canonical Host adapter".into(),
+                    return Err(ToolError::execution(
+                        "current-user target sending requires the canonical Host adapter",
                     ));
                 }
                 match delivery_intent {
@@ -395,27 +395,13 @@ impl Tool for SessionMessageTool {
 
 fn scoped_send_error(error: ScopedSessionSendError) -> ToolError {
     match error {
-        ScopedSessionSendError::InvalidRequest => ToolError::InvalidArguments(
-            "scoped_session_send_invalid_request: use a valid target/operation ID and 1..=16384 UTF-8 message bytes without NUL".into(),
-        ),
-        ScopedSessionSendError::AuthorityUnavailable => ToolError::Execution(
-            "scoped_session_send_authority_unavailable: this Host cannot establish the original caller and its sending scope; no alternate identity or delivery route was used".into(),
-        ),
-        ScopedSessionSendError::OriginalCallerChanged => ToolError::Execution(
-            "scoped_session_send_caller_changed: the original Session lifetime or authority changed; do not reconstruct the caller from its current ID".into(),
-        ),
-        ScopedSessionSendError::PlanReadOnly => ToolError::Execution(
-            "scoped_session_send_read_only: sending is unavailable in Plan/read-only mode".into(),
-        ),
-        ScopedSessionSendError::UnsupportedDeliveryIntent => ToolError::Execution(
-            "scoped_session_send_intent_unsupported: this canonical Supervisor adapter supports only explicit trigger_turn followup; queue_only or omitted intent was not converted to activation".into(),
-        ),
-        ScopedSessionSendError::TargetReferenceRequired => ToolError::InvalidArguments(
-            "scoped_session_send_target_reference_required: copy the unchanged current_user_target from session_history list/inspect; no manual Project authorization or attachment is required".into(),
-        ),
-        ScopedSessionSendError::OutcomeUncertain => ToolError::Execution(
-            "scoped_session_send_outcome_uncertain: delivery publication is unconfirmed; retain the identical operation_id, target, message and intent for recovery".into(),
-        ),
+        ScopedSessionSendError::InvalidRequest => ToolError::invalid_arguments("scoped_session_send_invalid_request: use a valid target/operation ID and 1..=16384 UTF-8 message bytes without NUL"),
+        ScopedSessionSendError::AuthorityUnavailable => ToolError::execution("scoped_session_send_authority_unavailable: this Host cannot establish the original caller and its sending scope; no alternate identity or delivery route was used"),
+        ScopedSessionSendError::OriginalCallerChanged => ToolError::execution("scoped_session_send_caller_changed: the original Session lifetime or authority changed; do not reconstruct the caller from its current ID"),
+        ScopedSessionSendError::PlanReadOnly => ToolError::execution("scoped_session_send_read_only: sending is unavailable in Plan/read-only mode"),
+        ScopedSessionSendError::UnsupportedDeliveryIntent => ToolError::execution("scoped_session_send_intent_unsupported: this canonical Supervisor adapter supports only explicit trigger_turn followup; queue_only or omitted intent was not converted to activation"),
+        ScopedSessionSendError::TargetReferenceRequired => ToolError::invalid_arguments("scoped_session_send_target_reference_required: copy the unchanged current_user_target from session_history list/inspect; no manual Project authorization or attachment is required"),
+        ScopedSessionSendError::OutcomeUncertain => ToolError::execution("scoped_session_send_outcome_uncertain: delivery publication is unconfirmed; retain the identical operation_id, target, message and intent for recovery"),
         ScopedSessionSendError::Delivery(error) => peer_error(error),
     }
 }
@@ -429,7 +415,7 @@ fn peer_error(error: SessionMessengerError) -> ToolError {
         ) => ToolError::Execution(error.to_string()),
         // Missing, forbidden and failed canonical reads must not reveal whether
         // an arbitrary target exists, nor expose its private storage diagnostics.
-        _ => ToolError::Execution("peer target is unavailable".into()),
+        _ => ToolError::execution("peer target is unavailable"),
     }
 }
 
@@ -569,7 +555,7 @@ mod tests {
     impl Fixture {
         async fn new(fail_activation: bool) -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.path()).await;
             let root = Session::new("peer-root", "model");
             let sender = Session::new_child_of("peer-sender", &root, "model", "sender task");
             let recipient = Session::new_child_of("peer-recipient", &root, "model", "private task");
@@ -648,14 +634,11 @@ mod tests {
             json!({"action":"reply", "reply_to":"private-received-id",
                 "operation_id":"private-operation", "message":"private-message"})
         };
-        ToolCall {
-            id: format!("permission-{action}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "default::session_message".into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(
+            format!("permission-{action}"),
+            "default::session_message",
+            args.to_string(),
+        )
     }
 
     #[tokio::test]
@@ -769,14 +752,11 @@ mod tests {
                     .is_none());
             }
         }
-        let call = ToolCall {
-            id: "plan-discovery".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "default::session_message".into(),
-                arguments: json!({"action":"list_targets"}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "plan-discovery",
+            "default::session_message",
+            json!({"action":"list_targets"}).to_string(),
+        );
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&fixture.sender.id);
         ctx.event_tx = Some(&tx);
@@ -944,12 +924,7 @@ mod tests {
         for root in [&foreign, &foreign_project] {
             fixture.store.save_session(root).await.unwrap();
         }
-        let root = fixture
-            .store
-            .load_session("peer-root")
-            .await
-            .unwrap()
-            .unwrap();
+        let root = fixture.store.expect_session("peer-root").await;
         let deleted = Session::new_child_of("deleted-peer", &root, "model", "deleted task");
         fixture.store.save_session(&deleted).await.unwrap();
         assert!(fixture.store.delete_session(&deleted.id).await.unwrap());

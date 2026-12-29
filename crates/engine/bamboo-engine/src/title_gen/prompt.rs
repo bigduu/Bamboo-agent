@@ -157,11 +157,7 @@ pub(crate) fn is_human_title_input(message: &Message) -> bool {
     if message.role != Role::User || !visible(message) {
         return false;
     }
-    let Some(envelope) = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("session_message"))
-    else {
+    let Some(envelope) = message.metadata_value("session_message") else {
         // Older interactive and directly submitted User turns have no Inbox envelope.
         return true;
     };

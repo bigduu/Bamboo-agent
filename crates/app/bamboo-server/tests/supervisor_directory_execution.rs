@@ -3,7 +3,7 @@
 
 use bamboo_agent_core::tools::ExecutingSupervisorObservation;
 use bamboo_agent_core::tools::{
-    with_executing_session_caller, FunctionCall, ToolCall, ToolError, ToolExecutionContext,
+    with_executing_session_caller, ToolCall, ToolError, ToolExecutionContext,
     ToolExecutionSessionFlags, ToolOutcome,
 };
 use bamboo_domain::{Message, SessionCallerReference};
@@ -182,14 +182,11 @@ impl Assembly {
 }
 
 fn tool_call(args: Value) -> ToolCall {
-    ToolCall {
-        id: "directory-assembly-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: args.to_string(),
-        },
-    }
+    ToolCall::function(
+        "directory-assembly-call",
+        "session_control",
+        args.to_string(),
+    )
 }
 
 fn args_is_directory(call: &ToolCall) -> bool {
@@ -226,9 +223,7 @@ async fn directory_assembled_standard_and_ultra_preserve_read_only_pagination() 
     ];
     let mut before = Vec::new();
     for id in targets {
-        before.push(
-            serde_json::to_value(f.state.storage.load_session(id).await.unwrap().unwrap()).unwrap(),
-        );
+        before.push(serde_json::to_value(f.state.storage.expect_session(id).await).unwrap());
     }
     let permissions = serde_json::to_value(
         f.state
@@ -333,7 +328,7 @@ async fn directory_assembled_standard_and_ultra_preserve_read_only_pagination() 
     }
     for (id, original) in targets.into_iter().zip(before) {
         assert_eq!(
-            serde_json::to_value(f.state.storage.load_session(id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(f.state.storage.expect_session(id).await).unwrap(),
             original
         );
     }

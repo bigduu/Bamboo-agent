@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 use super::storage::{
     ensure_unique_preset_id, load_store, normalize_content, normalize_name,
@@ -26,9 +27,7 @@ fn default_preset_item() -> PromptPresetItem {
 }
 
 fn bad_request(message: &str) -> HttpResponse {
-    HttpResponse::BadRequest().json(serde_json::json!({
-        "error": crate::error::error_value(message)
-    }))
+    json_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn not_found(preset_id: &str) -> HttpResponse {
@@ -40,8 +39,7 @@ fn not_found(preset_id: &str) -> HttpResponse {
 
 fn normalize_requested_id(value: Option<&str>) -> Option<String> {
     value
-        .map(str::trim)
-        .filter(|candidate| !candidate.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .map(str::to_ascii_lowercase)
 }
 

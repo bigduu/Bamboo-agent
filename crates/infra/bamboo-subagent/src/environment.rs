@@ -487,25 +487,15 @@ mod tests {
 
     fn run() -> RunSpec {
         RunSpec {
-            assignment: "bounded task".into(),
             logical_session: Some(LogicalSessionIdentity {
                 session_id: "child".into(),
                 parent_session_id: Some("root".into()),
                 root_session_id: "root".into(),
                 creation: None,
             }),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
             activation_run_id: Some("activation".into()),
             execution_epoch: 7,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: vec![],
-            secrets: Default::default(),
+            ..RunSpec::new("bounded task")
         }
     }
 

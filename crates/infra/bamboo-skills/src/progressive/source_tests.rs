@@ -38,10 +38,7 @@ fn bundle(base: &Path) -> std::path::PathBuf {
 }
 
 fn store(base: &Path) -> SkillStore {
-    SkillStore::new(SkillStoreConfig {
-        skills_dir: base.into(),
-        ..Default::default()
-    })
+    SkillStore::new(SkillStoreConfig::for_directory(base.into()))
 }
 
 async fn row(store: &SkillStore) -> crate::WorkflowCatalogEntry {
@@ -675,10 +672,7 @@ async fn default_mode_project_workspace_publications_share_budget_and_preserve_w
     )
     .unwrap();
     let store = SkillStore::new_with_source_limits(
-        SkillStoreConfig {
-            skills_dir: base,
-            ..Default::default()
-        },
+        SkillStoreConfig::for_directory(base),
         SourceLimits {
             roots: 4,
             temporary: 8,
@@ -782,10 +776,7 @@ async fn exhausted_root_or_index_budget_defers_publication_without_evicting_old_
         let base = temp.path().join("skills");
         bundle(&base);
         let store = SkillStore::new_with_source_limits(
-            SkillStoreConfig {
-                skills_dir: base.clone(),
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(base.clone()),
             SourceLimits {
                 roots,
                 temporary: 8,
@@ -982,10 +973,7 @@ budgets:
         )
         .unwrap();
         let store = SkillStore::new_with_source_limits(
-            SkillStoreConfig {
-                skills_dir: temp.path().into(),
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(temp.path().into()),
             limits,
         );
         store.reload().await.unwrap();
@@ -1168,10 +1156,7 @@ async fn linked_skill_catalog_admits_only_opted_in_direct_links_and_tracks_updat
 
     let configured = Arc::new(
         SkillStore::with_linked_library_root(
-            SkillStoreConfig {
-                skills_dir: install.clone(),
-                ..Default::default()
-            },
+            SkillStoreConfig::for_directory(install.clone()),
             &approved,
         )
         .unwrap(),

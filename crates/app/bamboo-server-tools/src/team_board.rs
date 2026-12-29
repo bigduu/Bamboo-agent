@@ -69,11 +69,9 @@ impl Tool for TeamBoard {
         let caller = ctx
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))
-            .ok_or_else(|| ToolError::Execution("A bound Session is required".into()))?;
+            .ok_or_else(|| ToolError::execution("A bound Session is required"))?;
         if ctx.plan_read_only && !read_only(&args) {
-            return Err(ToolError::Execution(
-                "Team updates require write mode".into(),
-            ));
+            return Err(ToolError::execution("Team updates require write mode"));
         }
         let usage = match args["action"].as_str() {
             Some("receive") => "Receive once with key and optional kind, after, seconds.",
@@ -87,7 +85,7 @@ impl Tool for TeamBoard {
             .0
             .team_board(caller, action)
             .await
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            .map_err(ToolError::execution)?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
             result.to_string(),
@@ -104,20 +102,17 @@ mod tests {
         use crate::sub_agent::{subagent_parameters_schema, subagent_tool_description};
         use bamboo_compression::TiktokenTokenCounter;
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().to_owned()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let store = Arc::new(store);
         let board = TeamBoard(store.clone()).to_schema();
         let history = crate::session_inspector::SessionInspectorTool::current(store.clone(), store)
             .to_schema();
         let tasks = bamboo_tools::TaskTool::new().to_schema();
-        let agent = bamboo_agent_core::tools::ToolSchema {
-            schema_type: "function".into(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: "SubAgent".into(),
-                description: subagent_tool_description().into(),
-                parameters: subagent_parameters_schema(),
-            },
-        };
+        let agent = bamboo_agent_core::tools::ToolSchema::function(
+            "SubAgent",
+            subagent_tool_description(),
+            subagent_parameters_schema(),
+        );
         let fields = &agent.function.parameters["properties"];
         for (field, required) in [
             ("message", ["unchanged next_cursor", "message_id"]),
@@ -168,7 +163,7 @@ mod tests {
     async fn team_board_typed_handoff_needs_one_post_and_one_receive() {
         use bamboo_domain::{Session, SessionCallerReference, Storage};
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().to_owned()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("parent", "m");
         let producer = Session::new_child_of("producer", &root, "m", "provide");
         let consumer = Session::new_child_of("consumer", &root, "m", "receive");
@@ -211,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn team_board_receive_is_an_exact_read_and_does_not_accept_post_fields() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().to_owned()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let board = TeamBoard(Arc::new(store));
         let description = board.description();
         assert!(description.contains("kind=finding with key and text"));

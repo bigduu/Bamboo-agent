@@ -7,7 +7,7 @@ use std::sync::{
 
 use super::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
 use crate::gold_auto_answer::format_recent_messages;
-use bamboo_agent_core::tools::{FunctionSchema, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentError, AgentEvent, GoldCheckpoint, GoldConfidence, GoldDecision};
 use bamboo_agent_core::{Message, Session};
 use bamboo_domain::ReasoningEffort;
@@ -358,11 +358,8 @@ where
     let request_options = LLMRequestOptions {
         session_id: Some(session_id.to_string()),
         reasoning_effort,
-        parallel_tool_calls: None,
-        required_tool: None,
-        responses: None,
         request_purpose: Some("gold_evaluation".to_string()),
-        cache: None,
+        ..Default::default()
     };
 
     let cancel_token = CancellationToken::new();
@@ -455,8 +452,7 @@ pub fn build_gold_messages(
     if let Some(extra) = config
         .evaluation_prompt
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
     {
         system_prompt.push_str("\n\nAdditional instructions:\n");
         system_prompt.push_str(extra);
@@ -537,41 +533,38 @@ pub fn build_gold_messages(
 }
 
 pub fn get_gold_evaluation_tools() -> Vec<ToolSchema> {
-    vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "report_gold_evaluation".to_string(),
-            description: "Report the current Gold evaluation decision for the session".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "decision": {
-                        "type": "string",
-                        "enum": ["continue", "achieved", "blocked", "need_input", "exhausted"]
-                    },
-                    "confidence": {
-                        "type": "string",
-                        "enum": ["low", "medium", "high"]
-                    },
-                    "reasoning": {
-                        "type": "string",
-                        "description": "Short concrete reasoning for the decision"
-                    },
-                    "missing_information": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "For need_input, list what only the user can provide. For blocked, list the specific external prerequisites for further work."
-                    },
-                    "next_action": {
-                        "type": "string",
-                        "description": "The most useful independent step the agent can take. Provide only when decision is continue."
-                    }
+    vec![ToolSchema::function(
+        "report_gold_evaluation",
+        "Report the current Gold evaluation decision for the session",
+        json!({
+            "type": "object",
+            "properties": {
+                "decision": {
+                    "type": "string",
+                    "enum": ["continue", "achieved", "blocked", "need_input", "exhausted"]
                 },
-                "required": ["decision", "confidence", "reasoning"],
-                "additionalProperties": false
-            }),
-        },
-    }]
+                "confidence": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"]
+                },
+                "reasoning": {
+                    "type": "string",
+                    "description": "Short concrete reasoning for the decision"
+                },
+                "missing_information": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For need_input, list what only the user can provide. For blocked, list the specific external prerequisites for further work."
+                },
+                "next_action": {
+                    "type": "string",
+                    "description": "The most useful independent step the agent can take. Provide only when decision is continue."
+                }
+            },
+            "required": ["decision", "confidence", "reasoning"],
+            "additionalProperties": false
+        }),
+    )]
 }
 
 pub fn parse_gold_evaluation(
@@ -650,8 +643,7 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
         let reasoning = args
             .get("reasoning")
             .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .unwrap_or("Gold evaluation produced no reasoning")
             .to_string();
 
@@ -662,9 +654,7 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
                 items
                     .iter()
                     .filter_map(|item| item.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
+                    .filter_map(bamboo_domain::trim_nonempty_owned)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -672,9 +662,7 @@ fn parse_gold_result_from_tool_calls(tool_calls: &[ToolCall]) -> Option<ParsedGo
         let next_action = args
             .get("next_action")
             .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .and_then(bamboo_domain::trim_nonempty_owned);
 
         return Some(ParsedGoldResult {
             decision,
@@ -748,7 +736,6 @@ pub(crate) fn apply_gold_evaluation_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
 
     // This witness supports both the old return shape and the corrected one,
     // allowing the same assertions to run as a RED test on the baseline.
@@ -1185,14 +1172,7 @@ mod tests {
     }
 
     fn report_call(arguments: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "report_gold_evaluation".to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        ToolCall::function("call-1", "report_gold_evaluation", arguments.to_string())
     }
 
     #[test]
@@ -1221,14 +1201,8 @@ mod tests {
 
     #[test]
     fn parse_gold_result_from_tool_calls_ignores_other_tools() {
-        let parsed = parse_gold_result_from_tool_calls(&[ToolCall {
-            id: "call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "other_tool".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        let parsed =
+            parse_gold_result_from_tool_calls(&[ToolCall::function("call-1", "other_tool", "{}")]);
 
         assert!(parsed.is_none());
     }

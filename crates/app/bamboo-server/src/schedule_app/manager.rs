@@ -1282,7 +1282,7 @@ async fn dispatch_scheduled_workflow(
 }
 
 fn schedule_override(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
+    value.and_then(bamboo_domain::trim_nonempty)
 }
 
 fn schedule_workspace_source(
@@ -1673,21 +1673,9 @@ mod build_context_tests {
     use bamboo_config::{OpenAIConfig, ProviderConfigs};
     use bamboo_domain::{ProviderModelRef, ScheduleRunConfig};
     use bamboo_llm::{Config, ProviderRegistry};
-    use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
-    macro_rules! test_config {
-        (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };
-        (@assign $config:ident, memory, $value:expr) => { *$config.memory_mut() = $value; };
-        (@assign $config:ident, subagents, $value:expr) => { *$config.subagents_mut() = $value; };
-        (@assign $config:ident, $field:ident, $value:expr) => { $config.$field = $value; };
-        ($($field:ident: $value:expr),* $(,)?) => {{
-            let mut config = Config::default();
-            $(test_config!(@assign config, $field, $value);)*
-            config
-        }};
-    }
     fn test_job() -> ScheduleRunJob {
         ScheduleRunJob {
             run_id: "run-1".to_string(),
@@ -1743,30 +1731,22 @@ mod build_context_tests {
 
     #[test]
     fn resolve_run_config_from_config_prefers_fast_model() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            defaults: None,
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: false,
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.defaults = None;
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: false,
+            ..Default::default()
+        };
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                fast_model: Some("gpt-4o-mini".to_string()),
+                extra: Default::default(),
                 ..Default::default()
-            },
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: Some("gpt-4o-mini".to_string()),
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+            }),
+            ..ProviderConfigs::default()
         };
 
         let registry = Arc::new(ProviderRegistry::new(
@@ -1784,27 +1764,16 @@ mod build_context_tests {
 
     #[test]
     fn resolve_run_config_from_config_falls_back_to_default_model_when_fast_missing() {
-        let config = test_config! {
-            provider: "openai".to_string(),
-            defaults: Some(DefaultsConfig {
-                chat: ProviderModelRef::new("openai", "gpt-chat"),
-                fast: None,
-                task_summary: None,
-                vision: None,
-                memory_background: None,
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: None,
-                subagent_models: HashMap::new(),
-            }),
-            features: bamboo_config::FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            providers: ProviderConfigs::default(),
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.defaults = Some(DefaultsConfig::for_chat(ProviderModelRef::new(
+            "openai", "gpt-chat",
+        )));
+        config.features = bamboo_config::FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
         };
+        *config.providers_mut() = ProviderConfigs::default();
 
         let registry = Arc::new(ProviderRegistry::new(
             Default::default(),
@@ -1833,9 +1802,8 @@ mod build_context_tests {
             }],
             ..Default::default()
         };
-        let config = test_config! {
-            lifecycle_hooks: lifecycle_hooks.clone(),
-        };
+        let mut config = Config::default();
+        config.lifecycle_hooks = lifecycle_hooks.clone();
         let registry = Arc::new(ProviderRegistry::new(
             Default::default(),
             "openai".to_string(),
@@ -1998,11 +1966,7 @@ mod notify_outcome_tests {
         let relay_fired = deps.notification_service.notify(
             "sess-1",
             &AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             },
         );
         assert!(relay_fired.is_some());
@@ -2044,11 +2008,7 @@ mod notify_outcome_tests {
         let relay_fired = deps.notification_service.notify(
             "sess-2",
             &AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             },
         );
         assert!(
@@ -2061,15 +2021,17 @@ mod notify_outcome_tests {
 #[cfg(test)]
 mod scheduled_workflow_tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{
         http::{header, StatusCode},
-        test, web, App,
+        test, web,
     };
     use async_trait::async_trait;
     use bamboo_agent_core::tools::{
         ToolCall, ToolExecutionContext, ToolOutcome, ToolResult, ToolSchema,
     };
     use bamboo_domain::{ScheduleTrigger, WorkflowRunStatus};
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_llm::{LLMError, LLMProvider, LLMStream};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2779,11 +2741,7 @@ budgets:
     async fn final_host_owner_retires_schedule_queue_with_a_retained_manager() {
         for graceful in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let host = web::Data::new(
-                crate::AppState::new(dir.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let host = crate::AppState::test_data(dir.path()).await;
             let client = host.clone();
             let manager = host.schedule_manager.clone();
             drop(host);
@@ -2857,12 +2815,7 @@ budgets:
         state.wait_for_boot_reconcile_services().await;
         let at = Utc::now() + chrono::Duration::hours(1);
         let schedule = managed_read_schedule(&dir, &state, at).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for (case, run_now) in [true, false].into_iter().enumerate() {
             let run_id = if run_now {
                 let response = test::call_service(
@@ -2901,9 +2854,7 @@ budgets:
                 running.session_id.as_deref().unwrap(),
                 running.workflow_run_id.as_deref().unwrap(),
             );
-            let response =
-                test::call_service(&app, test::TestRequest::get().uri(&status_url).to_request())
-                    .await;
+            let response = app.get(&status_url).await;
             assert_eq!(response.status(), StatusCode::OK);
             let status: Value = test::read_body_json(response).await;
             assert_eq!(status["status"], "running");
@@ -2932,7 +2883,7 @@ budgets:
             })
             .await
             .expect("managed update can prepare after the Schedule has physically settled");
-            tokio::time::timeout(Duration::from_secs(30), async {
+            within_secs(30, async {
                 while !matches!(
                     preparation.observe().await.unwrap(),
                     HostUpdateReadiness::Ready
@@ -2940,8 +2891,7 @@ budgets:
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
         }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         assert_eq!(tools.calls.load(Ordering::SeqCst), 2);
@@ -2955,12 +2905,7 @@ budgets:
             state.wait_for_boot_reconcile_services().await;
             let at = Utc::now() + chrono::Duration::hours(1);
             let schedule = managed_read_schedule(&dir, &state, at).await;
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(crate::routes::configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
             let url = format!("/api/v1/schedules/{}", schedule.id);
             let response = test::call_service(
                 &app,
@@ -3066,12 +3011,7 @@ budgets:
             devices: vec![device],
             ..Default::default()
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let at = Utc::now() + chrono::Duration::hours(1);
         let body = json!({"name":"Read once","enabled":true,"trigger":{"type":"once","at":at},
             "run_config":{"project_id":project.id,"auto_execute":true,"model":"bookkeeping-model",
@@ -3506,13 +3446,12 @@ budgets:
             other => panic!("unexpected correlation outcome: {other:?}"),
         }
         tools.release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(30), async {
+        within_secs(30, async {
             while access.is_run_active(&runs[0].run_id) {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_ne!(
             access
                 .progress_for_session(&session.id, &runs[0].run_id, u64::MAX)
@@ -3568,7 +3507,7 @@ budgets:
             .await
             .unwrap();
         manager.enqueue_run_now(job(&claim)).await.unwrap();
-        let record = tokio::time::timeout(Duration::from_secs(30), async {
+        let record = within_secs(30, async {
             loop {
                 let record = state
                     .schedule_store
@@ -3581,8 +3520,7 @@ budgets:
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(record.status, ScheduleRunStatus::Running);
         assert!(record.workflow_run_id.is_none());
         assert!(record
@@ -3590,7 +3528,7 @@ budgets:
             .as_deref()
             .unwrap()
             .contains("not retried"));
-        let refusal = tokio::time::timeout(Duration::from_secs(30), async {
+        let refusal = within_secs(30, async {
             loop {
                 let error = manager
                     .try_hold_for_planned_update()
@@ -3602,8 +3540,7 @@ budgets:
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
         manager.enqueue_run_now(job(&claim)).await.unwrap();
         assert_eq!(

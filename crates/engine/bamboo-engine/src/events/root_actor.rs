@@ -228,9 +228,5 @@ async fn authority_conflict(
         .publish_root_actor_runtime_event(owner, Box::new(|check_current| check_current()))
         .await
         .err()
-        .filter(|error| {
-            error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<SessionAuthorityConflict>())
-        })
+        .filter(SessionAuthorityConflict::is_cause_of)
 }

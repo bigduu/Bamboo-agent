@@ -134,7 +134,7 @@ pub struct ClusterUpsertRequest {
 
 fn validate_node(req: &NodeUpsertRequest) -> Result<(), AppError> {
     if req.label.trim().is_empty() {
-        return Err(AppError::BadRequest("Node label is required".into()));
+        return Err(AppError::bad_request("Node label is required"));
     }
     if let NodePlacementRequest::Ssh {
         host,
@@ -144,13 +144,13 @@ fn validate_node(req: &NodeUpsertRequest) -> Result<(), AppError> {
     } = &req.placement
     {
         if host.trim().is_empty() {
-            return Err(AppError::BadRequest("SSH host is required".into()));
+            return Err(AppError::bad_request("SSH host is required"));
         }
         if username.trim().is_empty() {
-            return Err(AppError::BadRequest("SSH username is required".into()));
+            return Err(AppError::bad_request("SSH username is required"));
         }
         if *port == 0 {
-            return Err(AppError::BadRequest("SSH port must be non-zero".into()));
+            return Err(AppError::bad_request("SSH port must be non-zero"));
         }
     }
     validate_credential_actions(&req.placement, &req.credential_changes)?;
@@ -175,8 +175,8 @@ fn validate_credential_actions(
                 || !is_clear(&changes.private_key)
                 || !is_clear(&changes.passphrase)
             {
-                return Err(AppError::BadRequest(
-                    "this placement requires clearing all stored SSH credentials".to_string(),
+                return Err(AppError::bad_request(
+                    "this placement requires clearing all stored SSH credentials",
                 ));
             }
         }
@@ -185,13 +185,13 @@ fn validate_credential_actions(
             ..
         } => {
             if is_clear(&changes.password) {
-                return Err(AppError::BadRequest(
-                    "password authentication requires keep or replace".to_string(),
+                return Err(AppError::bad_request(
+                    "password authentication requires keep or replace",
                 ));
             }
             if !is_clear(&changes.private_key) || !is_clear(&changes.passphrase) {
-                return Err(AppError::BadRequest(
-                    "password authentication requires clearing private-key credentials".to_string(),
+                return Err(AppError::bad_request(
+                    "password authentication requires clearing private-key credentials",
                 ));
             }
         }
@@ -200,23 +200,21 @@ fn validate_credential_actions(
             ..
         } => {
             if !is_clear(&changes.password) {
-                return Err(AppError::BadRequest(
-                    "private-key authentication requires clearing the password credential"
-                        .to_string(),
+                return Err(AppError::bad_request(
+                    "private-key authentication requires clearing the password credential",
                 ));
             }
             let uses_path = private_key_path
                 .as_deref()
                 .is_some_and(|path| !path.trim().is_empty());
             if uses_path && !is_clear(&changes.private_key) {
-                return Err(AppError::BadRequest(
-                    "private-key-path authentication requires clearing the inline private key"
-                        .to_string(),
+                return Err(AppError::bad_request(
+                    "private-key-path authentication requires clearing the inline private key",
                 ));
             }
             if !uses_path && is_clear(&changes.private_key) {
-                return Err(AppError::BadRequest(
-                    "private-key authentication requires an inline key or key path".to_string(),
+                return Err(AppError::bad_request(
+                    "private-key authentication requires an inline key or key path",
                 ));
             }
         }
@@ -370,13 +368,10 @@ fn project_cluster_section(
             ),
         );
     }
-    let mut data = serde_json::to_value(&fabric)
-        .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
-    let object = data.as_object_mut().ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "cluster section projection is not an object"
-        ))
-    })?;
+    let mut data = serde_json::to_value(&fabric).map_err(|error| anyhow::anyhow!(error))?;
+    let object = data
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("cluster section projection is not an object"))?;
     object.remove("credential_refs");
     object.insert(
         "nodes".to_string(),
@@ -384,8 +379,7 @@ fn project_cluster_section(
     );
     object.insert(
         "credential_status".to_string(),
-        serde_json::to_value(credential_status)
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?,
+        serde_json::to_value(credential_status).map_err(|error| anyhow::anyhow!(error))?,
     );
     envelope.data = data;
     if envelope.last_error.is_some() {
@@ -398,18 +392,14 @@ async fn cluster_section_envelope(
     app_state: &AppState,
 ) -> Result<SectionEnvelope<Value>, AppError> {
     app_state.config_facade.as_ref().ok_or_else(|| {
-        AppError::BadRequest(
-            "cluster settings require the modular configuration facade".to_string(),
-        )
+        AppError::bad_request("cluster settings require the modular configuration facade")
     })?;
     let data_dir = app_state.app_data_dir.clone();
     let exact = tokio::task::spawn_blocking(move || {
         bamboo_config::read_exact_cluster_fabric_snapshot(&data_dir, None)
     })
     .await
-    .map_err(|error| {
-        AppError::InternalError(anyhow::anyhow!("cluster snapshot task failed: {error}"))
-    })?
+    .map_err(|error| anyhow::anyhow!("cluster snapshot task failed: {error}"))?
     .map_err(|error| match error {
         ConfigStoreError::Io(error) => AppError::StorageError(error),
         ConfigStoreError::Json(_)
@@ -467,13 +457,13 @@ fn replace_node_membership(
     for name in &membership.cluster_names {
         let name = name.trim();
         if name.is_empty() {
-            return Err(AppError::BadRequest(
-                "Cluster membership names must be nonempty".to_string(),
+            return Err(AppError::bad_request(
+                "Cluster membership names must be nonempty",
             ));
         }
         if !names.insert(name.to_string()) {
-            return Err(AppError::BadRequest(
-                "Cluster membership names must be unique".to_string(),
+            return Err(AppError::bad_request(
+                "Cluster membership names must be unique",
             ));
         }
     }
@@ -647,8 +637,8 @@ pub async fn update_node(
                 (NodePlacement::Ssh(old), NodePlacement::Ssh(new))
                     if old.host == new.host && old.port == new.port && old.username == new.username)
             {
-                return Err(AppError::BadRequest(
-                    "Changing the SSH destination requires fresh credentials".into(),
+                return Err(AppError::bad_request(
+                    "Changing the SSH destination requires fresh credentials",
                 ));
             }
             let node = Node {
@@ -717,7 +707,7 @@ pub async fn create_cluster(
 ) -> Result<HttpResponse, AppError> {
     let req = payload.into_inner();
     if req.name.trim().is_empty() {
-        return Err(AppError::BadRequest("Cluster name is required".into()));
+        return Err(AppError::bad_request("Cluster name is required"));
     }
     let expected_revision = req.expected_revision;
 
@@ -750,7 +740,7 @@ pub async fn update_cluster(
     let name = path.into_inner();
     let req = payload.into_inner();
     if req.name.trim().is_empty() {
-        return Err(AppError::BadRequest("Cluster name is required".into()));
+        return Err(AppError::bad_request("Cluster name is required"));
     }
     let expected_revision = req.expected_revision;
 
@@ -958,14 +948,15 @@ pub async fn node_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{test, App};
     use bamboo_config::{credential_ref, CredentialRef};
 
     fn pw_node(password: &str, encrypted: Option<&str>) -> Node {
-        Node {
-            id: "n1".into(),
-            label: "n1".into(),
-            placement: NodePlacement::Ssh(SshTarget {
+        Node::trusted_for_test(
+            "n1".into(),
+            "n1".into(),
+            NodePlacement::Ssh(SshTarget {
                 host: "h".into(),
                 port: 22,
                 username: "u".into(),
@@ -975,11 +966,7 @@ mod tests {
                 },
                 host_key_fingerprint: None,
             }),
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        }
+        )
     }
 
     #[::core::prelude::v1::test]
@@ -1068,15 +1055,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn membership_replacement_creates_missing_cluster_in_candidate() {
-        let node = Node {
-            id: "n1".to_string(),
-            label: "n1".to_string(),
-            placement: NodePlacement::Local,
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        };
+        let node = Node::trusted_for_test("n1".to_string(), "n1".to_string(), NodePlacement::Local);
         let mut fabric = ClusterFabricConfig {
             nodes: vec![node],
             clusters: vec![Cluster {
@@ -1133,7 +1112,7 @@ mod tests {
     async fn delayed_mutation_response_stays_bound_to_its_own_commit_snapshot() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x73; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let first = state
             .update_cluster_fabric_credentials(
                 0,
@@ -1142,15 +1121,11 @@ mod tests {
                     ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(Node {
-                        id: "race-node".to_string(),
-                        label: "first-commit".to_string(),
-                        placement: NodePlacement::Local,
-                        trust_level: TrustLevel::Trusted,
-                        deploy: DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config.cluster_fabric.nodes.push(Node::trusted_for_test(
+                        "race-node".to_string(),
+                        "first-commit".to_string(),
+                        NodePlacement::Local,
+                    ));
                     Ok(())
                 },
             )
@@ -1199,7 +1174,7 @@ mod tests {
         // Credential hydration runs on the blocking pool, so use the stable
         // key-file path instead of the test-only thread-local key override.
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -1208,15 +1183,11 @@ mod tests {
                     ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(Node {
-                        id: "coherent-node".to_string(),
-                        label: "generation-one".to_string(),
-                        placement: NodePlacement::Local,
-                        trust_level: TrustLevel::Trusted,
-                        deploy: DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config.cluster_fabric.nodes.push(Node::trusted_for_test(
+                        "coherent-node".to_string(),
+                        "generation-one".to_string(),
+                        NodePlacement::Local,
+                    ));
                     Ok(())
                 },
             )
@@ -1380,13 +1351,8 @@ mod tests {
     #[actix_web::test]
     async fn placement_decision_is_owner_only_and_never_guessed_from_inventory() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(state)
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state, crate::routes::configure_routes).await;
         for (addr, expected) in [
             ("203.0.113.9:1234", StatusCode::UNAUTHORIZED),
             ("127.0.0.1:1234", StatusCode::OK),
@@ -1410,7 +1376,7 @@ mod tests {
     async fn node_api_returns_one_redacted_section_revision_and_canonical_conflicts() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x72; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -1423,11 +1389,10 @@ mod tests {
         )
         .await;
         let create_secret = "create-request-only-secret";
-        let created = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/nodes")
-                .set_json(json!({
+        let created = app
+            .post_json(
+                "/nodes",
+                json!({
                     "expected_revision": 0,
                     "label": "node",
                     "placement": {
@@ -1442,10 +1407,9 @@ mod tests {
                         "passphrase": {"action": "clear"}
                     },
                     "membership": {"cluster_names": ["created-with-node"]}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(created.status(), StatusCode::CREATED);
         let created_body = String::from_utf8(test::read_body(created).await.to_vec()).unwrap();
         assert!(!created_body.contains(create_secret));
@@ -1474,11 +1438,10 @@ mod tests {
                 credential_revision,
             )
             .unwrap();
-        let updated = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri(&format!("/nodes/{node_id}"))
-                .set_json(json!({
+        let updated = app
+            .put_json(
+                &format!("/nodes/{node_id}"),
+                json!({
                     "expected_revision": 1,
                     "label": "updated",
                     "placement": {
@@ -1493,10 +1456,9 @@ mod tests {
                         "passphrase": {"action": "clear"}
                     },
                     "membership": {"cluster_names": ["created-with-node"]}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(
             updated.status(),
             StatusCode::OK,
@@ -1515,11 +1477,10 @@ mod tests {
             "unrelated-secret"
         );
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri(&format!("/nodes/{node_id}"))
-                .set_json(json!({
+        let stale = app
+            .put_json(
+                &format!("/nodes/{node_id}"),
+                json!({
                     "expected_revision": 1,
                     "label": "stale",
                     "placement": {
@@ -1533,10 +1494,9 @@ mod tests {
                         "private_key": {"action": "clear"},
                         "passphrase": {"action": "clear"}
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         let stale: Value = test::read_body_json(stale).await;
         assert_eq!(stale["error"]["code"], "config_revision_conflict");
@@ -1556,18 +1516,16 @@ mod tests {
             "updated"
         );
 
-        let stale_create = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/clusters")
-                .set_json(json!({
+        let stale_create = app
+            .post_json(
+                "/clusters",
+                json!({
                     "expected_revision": 1,
                     "name": "crud-cluster",
                     "node_ids": [node_id]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale_create.status(), StatusCode::CONFLICT);
         let stale_create: Value = test::read_body_json(stale_create).await;
         assert_eq!(
@@ -1575,18 +1533,16 @@ mod tests {
             "Configuration revision conflict: expected 1, actual 2"
         );
 
-        let created_cluster = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/clusters")
-                .set_json(json!({
+        let created_cluster = app
+            .post_json(
+                "/clusters",
+                json!({
                     "expected_revision": 2,
                     "name": "crud-cluster",
                     "node_ids": [node_id]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(created_cluster.status(), StatusCode::CREATED);
         let created_cluster: Value = test::read_body_json(created_cluster).await;
         assert_eq!(created_cluster["revision"], 3);
@@ -1596,19 +1552,17 @@ mod tests {
             .iter()
             .any(|cluster| cluster["name"] == "crud-cluster"));
 
-        let stale_update = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/clusters/crud-cluster")
-                .set_json(json!({
+        let stale_update = app
+            .put_json(
+                "/clusters/crud-cluster",
+                json!({
                     "expected_revision": 2,
                     "name": "crud-cluster",
                     "description": "stale",
                     "node_ids": [node_id]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale_update.status(), StatusCode::CONFLICT);
         let stale_update: Value = test::read_body_json(stale_update).await;
         assert_eq!(
@@ -1616,19 +1570,17 @@ mod tests {
             "Configuration revision conflict: expected 2, actual 3"
         );
 
-        let updated_cluster = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/clusters/crud-cluster")
-                .set_json(json!({
+        let updated_cluster = app
+            .put_json(
+                "/clusters/crud-cluster",
+                json!({
                     "expected_revision": 3,
                     "name": "crud-cluster",
                     "description": "updated",
                     "node_ids": [node_id]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(updated_cluster.status(), StatusCode::OK);
         let updated_cluster: Value = test::read_body_json(updated_cluster).await;
         assert_eq!(updated_cluster["revision"], 4);

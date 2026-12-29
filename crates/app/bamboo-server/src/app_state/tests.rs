@@ -1,7 +1,7 @@
 use super::{AppState, UnconfiguredProvider, DEFAULT_BASE_PROMPT};
 use crate::tools::ToolSurface;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolError};
+use bamboo_agent_core::tools::{ToolCall, ToolError};
 use bamboo_agent_core::{Session, ToolExecutionContext};
 use bamboo_domain::{AgentRuntimeState, AgentStatusState};
 use bamboo_llm::{Config, LLMProvider};
@@ -14,14 +14,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn make_tool_call(name: &str, args: serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: format!("call_{name}"),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: args.to_string(),
-        },
-    }
+    ToolCall::function(format!("call_{name}"), name.to_string(), args.to_string())
 }
 
 async fn persist_assigned_project_session(state: &AppState, session_id: &str) {
@@ -59,9 +52,7 @@ fn default_base_prompt_prefers_using_injected_context_before_reasking() {
 #[tokio::test]
 async fn test_app_state_creation() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     // Verify basic fields
     assert!(state.sessions.is_empty());
@@ -73,7 +64,7 @@ async fn test_app_state_creation() {
 async fn final_host_owner_releases_child_dispatch_while_executor_stays_live() {
     for graceful in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let host = Arc::new(AppState::new(home.path().to_owned()).await.unwrap());
+        let host = Arc::new(AppState::for_test(home.path()).await);
         let client = host.clone();
         let shutdown = host.mcp_proxy_shutdown.clone();
         let coordinator = Arc::downgrade(&host.child_completion_coordinator);
@@ -112,7 +103,7 @@ async fn child_inbox_reservation_keeps_its_scheduler_across_final_host_drop() {
 
     for begin_before_drop in [true, false] {
         let home = tempfile::tempdir().unwrap();
-        let host = AppState::new(home.path().to_owned()).await.unwrap();
+        let host = AppState::for_test(home.path()).await;
         let parent = Session::new("activation-parent", "model");
         let mut child = Session::new_child_of("activation-child", &parent, "model", "Child");
         let mut suspended = AgentRuntimeState::new("previous-run");
@@ -151,7 +142,7 @@ async fn child_inbox_reservation_keeps_its_scheduler_across_final_host_drop() {
         drop(guard);
 
         let outcome = reservation.await;
-        let saved = store.load_session(&child.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&child.id).await;
         if begin_before_drop {
             assert!(
                 matches!(outcome, Ok(SessionActivationReserveOutcome::Reserved(_))),
@@ -212,18 +203,9 @@ async fn injected_tool_event_publishers_are_isolated_between_app_states() {
         .execute_with_context(
             &call_a,
             ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("state-a-session"),
                 root_session_id: Some("state-a-root-session"),
-                tool_call_id: &call_a.id,
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call_a.id)
             },
         )
         .await
@@ -240,18 +222,9 @@ async fn injected_tool_event_publishers_are_isolated_between_app_states() {
         .execute_with_context(
             &call_b,
             ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("state-b-session"),
                 root_session_id: Some("state-b-root-session"),
-                tool_call_id: &call_b.id,
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call_b.id)
             },
         )
         .await
@@ -304,9 +277,7 @@ async fn app_state_creation_reconciles_stale_running_metrics_from_durable_sessio
         .await
         .expect("session start metrics should save");
 
-    let state = AppState::new(data_dir)
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(data_dir).await;
 
     let sessions = state
         .metrics_service
@@ -333,9 +304,7 @@ async fn app_state_creation_reconciles_stale_running_metrics_from_durable_sessio
 #[tokio::test]
 async fn root_tools_include_server_overlays_and_memory() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let names: std::collections::HashSet<String> = state
         .get_all_tool_schemas()
         .into_iter()
@@ -414,9 +383,7 @@ async fn root_tools_include_server_overlays_and_memory() {
 #[tokio::test]
 async fn root_catalog_keeps_only_current_history_in_the_core_functions() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     // Work and loop definitions stay resident for filtering at provider
     // dispatch. Registration does not grant the execution's scope.
@@ -471,9 +438,7 @@ async fn root_catalog_keeps_only_current_history_in_the_core_functions() {
 #[tokio::test]
 async fn shared_base_history_keeps_host_scopes_separate_from_current_history() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let tools = state.tools_for(ToolSurface::Child).list_tools();
     let names = tools
         .iter()
@@ -727,9 +692,7 @@ async fn current_history_survives_app_state_restart_with_archived_messages() {
 #[tokio::test]
 async fn overlay_tools_require_session_context() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     let schedule_result = state
         .tools_for(ToolSurface::Root)
@@ -790,9 +753,7 @@ async fn overlay_tools_require_session_context() {
 async fn memory_tool_merge_action_updates_existing_project_memory() {
     let temp_dir = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     bamboo_tools::tools::workspace_state::ensure_session_workspace(
         "session-merge",
@@ -816,18 +777,8 @@ async fn memory_tool_merge_action_updates_existing_project_memory() {
         .execute_with_context(
             &write_target,
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-merge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-target",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-target")
             },
         )
         .await
@@ -851,18 +802,8 @@ async fn memory_tool_merge_action_updates_existing_project_memory() {
         .execute_with_context(
             &write_source,
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-merge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-source",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-source")
             },
         )
         .await
@@ -885,18 +826,8 @@ async fn memory_tool_merge_action_updates_existing_project_memory() {
         .execute_with_context(
             &merge_call,
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-merge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-merge",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-merge")
             },
         )
         .await
@@ -914,9 +845,7 @@ async fn memory_tool_merge_action_updates_existing_project_memory() {
 async fn memory_tool_write_merges_near_identical_restatement_when_enabled() {
     let temp_dir = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     bamboo_tools::tools::workspace_state::ensure_session_workspace(
         "session-heuristic-merge",
@@ -939,20 +868,7 @@ async fn memory_tool_write_merges_near_identical_restatement_when_enabled() {
                     "options": { "allow_merge_if_similar": false }
                 }),
             ),
-            bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
-                session_id: Some("session-heuristic-merge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-heuristic-original",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
-            },
+            bamboo_agent_core::tools::ToolExecutionContext { session_id: Some("session-heuristic-merge"), ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-heuristic-original") },
         )
         .await
         .expect("original write should succeed");
@@ -974,20 +890,7 @@ async fn memory_tool_write_merges_near_identical_restatement_when_enabled() {
                     "options": { "allow_merge_if_similar": true }
                 }),
             ),
-            bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
-                session_id: Some("session-heuristic-merge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-heuristic-merge",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
-            },
+            bamboo_agent_core::tools::ToolExecutionContext { session_id: Some("session-heuristic-merge"), ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-heuristic-merge") },
         )
         .await
         .expect("heuristic merge write should succeed");
@@ -1006,18 +909,10 @@ async fn memory_tool_write_merges_near_identical_restatement_when_enabled() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-heuristic-merge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-inspect-heuristic-merge",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none(
+                    "tool-call-inspect-heuristic-merge",
+                )
             },
         )
         .await
@@ -1030,9 +925,7 @@ async fn memory_tool_write_merges_near_identical_restatement_when_enabled() {
 async fn memory_tool_merge_mode_contradict_marks_memory_contradicted() {
     let temp_dir = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     bamboo_tools::tools::workspace_state::ensure_session_workspace(
         "session-contradict",
@@ -1054,18 +947,10 @@ async fn memory_tool_merge_mode_contradict_marks_memory_contradicted() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-contradict"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-contradict-target",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none(
+                    "tool-call-write-contradict-target",
+                )
             },
         )
         .await
@@ -1087,18 +972,10 @@ async fn memory_tool_merge_mode_contradict_marks_memory_contradicted() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-contradict"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-contradict-source",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none(
+                    "tool-call-write-contradict-source",
+                )
             },
         )
         .await
@@ -1121,18 +998,8 @@ async fn memory_tool_merge_mode_contradict_marks_memory_contradicted() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-contradict"),
-                root_session_id: None,
-                tool_call_id: "tool-call-contradict",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-contradict")
             },
         )
         .await
@@ -1152,9 +1019,7 @@ async fn memory_tool_merge_mode_contradict_marks_memory_contradicted() {
 async fn memory_tool_batch_purge_archives_filtered_items() {
     let temp_dir = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     bamboo_tools::tools::workspace_state::ensure_session_workspace(
         "session-batch-purge",
@@ -1176,18 +1041,8 @@ async fn memory_tool_batch_purge_archives_filtered_items() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-batch-purge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-stale",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-stale")
             },
         )
         .await
@@ -1208,18 +1063,8 @@ async fn memory_tool_batch_purge_archives_filtered_items() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-batch-purge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-mark-stale",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-mark-stale")
             },
         )
         .await
@@ -1239,18 +1084,8 @@ async fn memory_tool_batch_purge_archives_filtered_items() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-batch-purge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-active",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-active")
             },
         )
         .await
@@ -1273,18 +1108,8 @@ async fn memory_tool_batch_purge_archives_filtered_items() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-batch-purge"),
-                root_session_id: None,
-                tool_call_id: "tool-call-batch-purge",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-batch-purge")
             },
         )
         .await
@@ -1298,9 +1123,7 @@ async fn memory_tool_batch_purge_archives_filtered_items() {
 async fn app_state_session_note_and_prompt_share_the_injected_jiandu_store() {
     let temp_dir = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     state
         .tools_for(ToolSurface::Root)
@@ -1313,18 +1136,10 @@ async fn app_state_session_note_and_prompt_share_the_injected_jiandu_store() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-note-injected-store"),
-                root_session_id: None,
-                tool_call_id: "tool-call-session-note-injected-store",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none(
+                    "tool-call-session-note-injected-store",
+                )
             },
         )
         .await
@@ -1345,9 +1160,7 @@ async fn app_state_session_note_and_prompt_share_the_injected_jiandu_store() {
 async fn memory_tool_inspect_and_rebuild_expose_observability_fields() {
     let temp_dir = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     bamboo_tools::tools::workspace_state::ensure_session_workspace(
         "session-inspect",
@@ -1369,18 +1182,8 @@ async fn memory_tool_inspect_and_rebuild_expose_observability_fields() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-inspect"),
-                root_session_id: None,
-                tool_call_id: "tool-call-write-inspect",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-write-inspect")
             },
         )
         .await
@@ -1397,18 +1200,8 @@ async fn memory_tool_inspect_and_rebuild_expose_observability_fields() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-inspect"),
-                root_session_id: None,
-                tool_call_id: "tool-call-inspect",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-inspect")
             },
         )
         .await
@@ -1435,18 +1228,8 @@ async fn memory_tool_inspect_and_rebuild_expose_observability_fields() {
                 }),
             ),
             bamboo_agent_core::tools::ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("session-inspect"),
-                root_session_id: None,
-                tool_call_id: "tool-call-rebuild",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..bamboo_agent_core::tools::ToolExecutionContext::none("tool-call-rebuild")
             },
         )
         .await
@@ -1472,9 +1255,7 @@ async fn app_state_uses_persisted_permission_config_in_data_dir() {
     config.add_rule(PermissionRule::new(PermissionType::WriteFile, "*", false));
     storage.save(&config).await.unwrap();
 
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let target = temp_dir.path().join("blocked.txt");
     let call = make_tool_call(
         "Write",
@@ -1538,9 +1319,7 @@ mod config_recovery_gate {
         let corrupt_bytes = "}}} broken";
         std::fs::write(temp_dir.path().join("config.json"), corrupt_bytes).unwrap();
 
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let resolved = state
             .confirm_config_recovery(false)
@@ -1578,9 +1357,7 @@ mod config_recovery_gate {
         )
         .unwrap();
 
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         assert!(state.config.read().await.recovery_status().is_some());
 
         let resolved = state
@@ -1618,9 +1395,7 @@ mod config_recovery_gate {
     #[tokio::test]
     async fn confirm_config_recovery_errors_when_nothing_pending() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let result = state.confirm_config_recovery(true).await;
         assert!(matches!(result, Err(AppError::BadRequest(_))));

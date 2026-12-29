@@ -12,7 +12,7 @@ pub(super) fn role_str_to_openai_role(role: &str) -> Role {
     }
 }
 
-pub(super) fn responses_input_to_chat_messages(
+pub(in crate::handlers::openai) fn responses_input_to_chat_messages(
     input: serde_json::Value,
 ) -> Result<Vec<ChatMessage>, AppError> {
     if input.is_null() {
@@ -30,8 +30,8 @@ pub(super) fn responses_input_to_chat_messages(
     }
 
     let Some(items) = input.as_array() else {
-        return Err(AppError::BadRequest(
-            "Invalid `input`: expected string or array".to_string(),
+        return Err(AppError::bad_request(
+            "Invalid `input`: expected string or array",
         ));
     };
 
@@ -159,9 +159,7 @@ pub(super) fn responses_input_to_chat_messages(
         let phase = if matches!(role, Role::Assistant) {
             obj.get("phase")
                 .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
+                .and_then(bamboo_domain::trim_nonempty_owned)
         } else {
             None
         };

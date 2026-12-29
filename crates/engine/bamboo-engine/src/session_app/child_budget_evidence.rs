@@ -55,9 +55,7 @@ pub(super) fn supplement(
             .as_ref()
             .and_then(|s| s.result_message_id.as_ref())
             == Some(&m.id)
-            && m.metadata
-                .as_ref()
-                .and_then(|v| v.get("output_truncated"))
+            && m.metadata_value("output_truncated")
                 .is_none_or(|flag| flag == false)
     }) else {
         return;

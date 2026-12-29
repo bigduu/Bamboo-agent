@@ -511,10 +511,7 @@ mod tests {
     }
 
     fn agent(id: &str) -> AgentRef {
-        AgentRef {
-            session_id: id.into(),
-            role: None,
-        }
+        AgentRef::session(id)
     }
 
     async fn mux(endpoint: &str, id: &str) -> MultiplexedClient {

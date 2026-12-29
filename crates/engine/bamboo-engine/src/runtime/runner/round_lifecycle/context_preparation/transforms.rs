@@ -175,9 +175,7 @@ fn normalize_tool_chains(messages: &mut Vec<Message>, session_id: &str) {
             message
                 .tool_call_id
                 .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
+                .and_then(bamboo_domain::trim_nonempty_owned)
         })
         .collect();
 
@@ -375,14 +373,10 @@ mod vision_tests {
     async fn tool_image_overflow_preserves_attachment_reference_on_native_and_legacy_vision() {
         use bamboo_agent_core::storage::{AttachmentReader, Storage};
         use bamboo_agent_core::Session;
-        use bamboo_domain::{FunctionCall, ImageUrlRef, MessagePart, ToolCall, ToolResultImage};
+        use bamboo_domain::{ImageUrlRef, MessagePart, ToolCall, ToolResultImage};
 
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let mut session = Session::new("tool-image-overflow", "vision");
         store.save_session(&session).await.unwrap();
         let png = [
@@ -398,14 +392,7 @@ mod vision_tests {
         let call_id = "screenshots";
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "screenshot".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(call_id, "screenshot", "{}")]),
         ));
         let remaining = reference.len() + 1;
         let mut tool_result = Message::tool_result_with_images(
@@ -444,21 +431,16 @@ mod vision_tests {
         };
         let llm: Arc<dyn LLMProvider> = Arc::new(SwitchingProvider);
         for (model, expected_vision_call) in [("image", false), ("old", true)] {
-            let mut prepared = PreparedContext {
-                messages: session.messages.clone(),
-                token_usage: bamboo_domain::TokenUsageBreakdown {
+            let mut prepared = PreparedContext::unmodified(
+                session.messages.clone(),
+                bamboo_domain::TokenUsageBreakdown {
                     system_tokens: 0,
                     summary_tokens: 0,
                     window_tokens: 0,
                     total_tokens: 0,
                     budget_limit: 1000,
                 },
-                truncation_occurred: false,
-                segments_removed: 0,
-                compressed_message_ids: vec![],
-                prompt_cached_tool_outputs: 0,
-                prompt_cached_tool_tokens_saved: 0,
-            };
+            );
             apply_message_transforms(&config, &mut prepared, &llm, &session.id, model)
                 .await
                 .unwrap();
@@ -507,20 +489,17 @@ mod vision_tests {
                 },
             }],
         );
-        let prepared = || PreparedContext {
-            messages: vec![image.clone()],
-            token_usage: bamboo_domain::TokenUsageBreakdown {
-                system_tokens: 0,
-                summary_tokens: 0,
-                window_tokens: 0,
-                total_tokens: 0,
-                budget_limit: 1000,
-            },
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: vec![],
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
+        let prepared = || {
+            PreparedContext::unmodified(
+                vec![image.clone()],
+                bamboo_domain::TokenUsageBreakdown {
+                    system_tokens: 0,
+                    summary_tokens: 0,
+                    window_tokens: 0,
+                    total_tokens: 0,
+                    budget_limit: 1000,
+                },
+            )
         };
         let config = AgentLoopConfig {
             image_fallback: Some(crate::runtime::config::ImageFallbackConfig {

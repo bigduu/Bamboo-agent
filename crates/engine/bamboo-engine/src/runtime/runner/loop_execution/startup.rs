@@ -166,8 +166,28 @@ pub(super) struct LoopRunState {
     pub(super) runtime_state: AgentRuntimeState,
 }
 
-pub(super) fn resolve_auxiliary_models(config: &AgentLoopConfig) -> AuxiliaryModelConfig {
-    config.resolve_auxiliary_models()
+impl LoopRunState {
+    pub(super) fn evaluation_model(&self) -> &str {
+        self.auxiliary_models
+            .fast_model_name
+            .as_deref()
+            .unwrap_or(&self.model_name)
+    }
+
+    pub(super) fn log_evaluation_queue(&self, kind: &str, round: usize, queued: bool) {
+        if queued {
+            tracing::debug!(
+                "[{}] Queued latest async {kind} evaluation for round {}",
+                self.session_id,
+                round
+            );
+        } else {
+            tracing::warn!(
+                "[{}] Could not bind the queued {kind} evaluation to a stable provider",
+                self.session_id
+            );
+        }
+    }
 }
 
 pub(super) async fn initialize_loop_state(
@@ -221,7 +241,7 @@ pub(super) async fn initialize_loop_state(
         }),
     );
 
-    let auxiliary_models = resolve_auxiliary_models(config);
+    let auxiliary_models = config.resolve_auxiliary_models();
 
     let must_resume_pinned_activation = session
         .agent_runtime_state
@@ -286,11 +306,7 @@ pub(super) async fn initialize_loop_state(
     // Permission mode is a per-session sticky posture (set via PATCH /sessions
     // and persisted in runtime.json). Each run rebuilds a fresh runtime state,
     // so carry the exact typed mode forward instead of resetting it.
-    let permission_mode = session
-        .agent_runtime_state
-        .as_ref()
-        .map(|prev| prev.effective_permission_mode())
-        .unwrap_or_default();
+    let permission_mode = session.runtime_permission_mode();
     runtime_state.set_permission_mode(permission_mode);
     // #73: "no interactive human approver" (headless / scheduled / deployed) is
     // likewise a sticky per-session flag; carry it forward so every run — and the
@@ -408,11 +424,7 @@ mod tests {
         use bamboo_agent_core::storage::Storage;
         use bamboo_domain::{RuntimeSessionPersistence, SessionInboxPort};
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence: Arc<dyn RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -547,11 +559,11 @@ mod tests {
         }
     }
 
-    use super::{initialize_loop_state, resolve_auxiliary_models, OverflowRecoveryState};
+    use super::{initialize_loop_state, OverflowRecoveryState};
     use crate::runtime::config::{AgentLoopConfig, AuxiliaryModelConfig};
     use async_trait::async_trait;
     use bamboo_agent_core::tools::{
-        FunctionSchema, ToolCall, ToolExecutionSessionFlags, ToolExecutor, ToolResult, ToolSchema,
+        ToolCall, ToolExecutionSessionFlags, ToolExecutor, ToolResult, ToolSchema,
     };
     use bamboo_agent_core::Session;
     use bamboo_domain::{
@@ -578,23 +590,18 @@ mod tests {
             _call: &ToolCall,
         ) -> bamboo_agent_core::tools::executor::Result<ToolResult> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(ToolResult {
-                success: true,
-                result: serde_json::json!({"instructions": "pinned"}).to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(
+                true,
+                serde_json::json!({"instructions": "pinned"}).to_string(),
+            ))
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "load_skill".to_string(),
-                    description: "load".to_string(),
-                    parameters: serde_json::json!({"type": "object"}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "load_skill",
+                "load",
+                serde_json::json!({"type": "object"}),
+            )]
         }
     }
 
@@ -639,8 +646,8 @@ mod tests {
             ..Default::default()
         };
 
-        let first = resolve_auxiliary_models(&config);
-        let second = resolve_auxiliary_models(&config);
+        let first = config.resolve_auxiliary_models();
+        let second = config.resolve_auxiliary_models();
 
         assert_eq!(first.fast_model_name.as_deref(), Some("fast-1"));
         assert_eq!(first.background_model_name.as_deref(), Some("bg-1"));
@@ -666,8 +673,8 @@ mod tests {
             ..Default::default()
         };
 
-        let first = resolve_auxiliary_models(&config);
-        let second = resolve_auxiliary_models(&config);
+        let first = config.resolve_auxiliary_models();
+        let second = config.resolve_auxiliary_models();
 
         assert_eq!(first.summarization_model_name.as_deref(), Some("sum-1"));
         assert_eq!(second.summarization_model_name.as_deref(), Some("sum-2"));
@@ -810,16 +817,13 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let skills_dir = directory.path().join("skills");
             std::fs::create_dir_all(&skills_dir).unwrap();
-            let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+            let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
                 skills_dir,
-                ..Default::default()
-            }));
+            )));
             manager.initialize().await.unwrap();
-            let storage = Arc::new(
-                bamboo_storage::SessionStoreV2::new(directory.path().join("sessions"))
-                    .await
-                    .unwrap(),
-            );
+            let storage =
+                bamboo_storage::SessionStoreV2::shared_for_test(directory.path().join("sessions"))
+                    .await;
             let locked = Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
             let repo = Arc::new(crate::SessionRepository::new(
                 Arc::default(),
@@ -868,7 +872,7 @@ mod tests {
                     .map(String::as_str),
                 Some("auto")
             );
-            let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+            let saved = storage.expect_session(&session.id).await;
             let expected = (tagged || prepared_interrupt).then_some(&wait);
             for runtime in [
                 &state.runtime_state,
@@ -906,10 +910,9 @@ mod tests {
             .await
             .expect("skill definition");
         }
-        let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-            skills_dir: skills_dir.clone(),
-            ..Default::default()
-        }));
+        let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+            skills_dir.clone(),
+        )));
         manager.initialize().await.expect("initialize");
         let tools = SuccessfulLoadSkill::default();
         let review_config = AgentLoopConfig {

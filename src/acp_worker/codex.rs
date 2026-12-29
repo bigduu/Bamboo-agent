@@ -685,8 +685,7 @@ fn validate_codex_base_url(mode: CodexAuthMode, raw: Option<&str>) -> Result<(),
     match mode {
         CodexAuthMode::Custom | CodexAuthMode::Bamboo => {
             let raw = raw
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
                 .ok_or_else(|| format!("Codex auth mode '{mode:?}' requires codex_base_url"))?;
             let parsed = url::Url::parse(raw)
                 .map_err(|error| format!("invalid Codex base URL '{raw}': {error}"))?;
@@ -796,7 +795,7 @@ impl CodexProfile {
         let state = state_dir.ok_or("Codex requires stable Worker storage")?;
         // An explicit CLI must pass preflight and must never silently fall
         // back. The default CLI is resolved at activation, after admission.
-        let explicit_cli = match binary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let explicit_cli = match binary.as_deref().and_then(bamboo_domain::trim_nonempty) {
             Some(value) => Some(discover_codex_app_server(Some(value)).await?),
             None => None,
         };

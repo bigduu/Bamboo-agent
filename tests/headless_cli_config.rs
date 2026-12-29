@@ -456,8 +456,8 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
     ];
     let first = single_json_result(&run(launch().args(["-p", prompts[0], "--json"])).await);
     let id = first["session_id"].as_str().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
-    let before = store.load_session(id).await.unwrap().unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(data).await;
+    let before = store.expect_session(id).await;
     assert!(store.root_actor_input_required(&before).await.unwrap());
     // Invalid flags must leave no queued work or settings for the next process.
     for flag in ["--skill-mode", "--reasoning-effort"] {
@@ -482,7 +482,7 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
             .unwrap()
             .contains(&format!("invalid {flag}")));
     }
-    let unchanged = store.load_session(id).await.unwrap().unwrap();
+    let unchanged = store.expect_session(id).await;
     assert_eq!(unchanged.model_ref, before.model_ref);
     assert_eq!(
         unchanged
@@ -536,7 +536,7 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
         }
         assert_eq!(history.matches(ANSWER).count(), index);
     }
-    let saved = store.load_session(id).await.unwrap().unwrap();
+    let saved = store.expect_session(id).await;
     assert_eq!(saved.model, alternate);
     assert_eq!(
         saved
@@ -668,9 +668,8 @@ async fn check_headless_result_usage(output_flag: &str) {
     previous.round.total_prompt_tokens = 312;
     previous.round.total_completion_tokens = 46;
     session.agent_runtime_state = Some(previous);
-    bamboo_storage::SessionStoreV2::new(data)
+    bamboo_storage::SessionStoreV2::for_test(data)
         .await
-        .unwrap()
         .save_session(&session)
         .await
         .unwrap();

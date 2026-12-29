@@ -145,7 +145,7 @@ async fn fixture(home: &Path, child: bool, start: bool) -> Fixture {
             .await
             .unwrap();
     }
-    let current = store.load_session(ID).await.unwrap().unwrap();
+    let current = store.expect_session(ID).await;
     // Constructor recovery is not allowed to race the parked publication.
     let other = Arc::new(SessionStoreV2::new(home.into()).await.unwrap());
     Fixture {
@@ -240,7 +240,7 @@ fn release_locks(f: &Fixture) {
 #[tokio::test]
 async fn unowned_actor_claim_seed_then_confirmation_preserves_cursor_and_ack_order() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(temp.path()).await;
     let parent = Session::new("seed-parent", "model");
     let mut child = Session::new_child_of("seed-child", &parent, "model", "task");
     child.add_message(Message::user("initial task"));
@@ -324,8 +324,8 @@ async fn unowned_actor_claim_seed_then_confirmation_preserves_cursor_and_ack_ord
         .finish_activation(&fence, Utc::now(), ActorActivationFinish::Succeeded)
         .await
         .unwrap();
-    let reopened = SessionStoreV2::new(temp.path().into()).await.unwrap();
-    let durable = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let reopened = SessionStoreV2::for_test(temp.path()).await;
+    let durable = reopened.expect_session(&child.id).await;
     assert_eq!(durable.messages.len(), 2);
     assert!(durable
         .session_inbox_admission()
@@ -346,7 +346,7 @@ struct UnownedFixture {
 }
 
 async fn unowned_fixture(home: &tempfile::TempDir) -> UnownedFixture {
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("readback-parent", "model");
     let mut child = Session::new_child_of("readback-child", &parent, "model", "task");
     child.add_message(Message::user("original task"));
@@ -370,15 +370,13 @@ async fn unowned_fixture(home: &tempfile::TempDir) -> UnownedFixture {
         .remove(0);
     let now = Utc::now();
     let activation = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: "readback-run".into(),
-            lease_owner: "local-worker".into(),
-            lease_expires_at: now + LeaseDuration::seconds(80),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            child.id.clone(),
+            "readback-run".into(),
+            "local-worker".into(),
             now,
-        })
+            LeaseDuration::seconds(80),
+        ))
         .await
         .unwrap();
     let fence = activation.fence();
@@ -844,7 +842,7 @@ async fn check_claim_readback(fail_first_readback: bool) {
             assert_eq!(fields["ancestors_changed"], "false");
             assert_eq!(fields["ancestor_files_changed"], "0");
             assert_eq!(std::fs::read(&f.path).unwrap() != original, write);
-            current = f.store.load_session(&f.child.id).await.unwrap().unwrap();
+            current = f.store.expect_session(&f.child.id).await;
             assert_eq!(current.messages.len(), f.child.messages.len() + 1);
             assert_eq!(
                 current
@@ -908,8 +906,8 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
         "{error:?}"
     );
 
-    let reopened = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-    let durable = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let reopened = SessionStoreV2::shared_for_test(home.path()).await;
+    let durable = reopened.expect_session(&child.id).await;
     let inbox = crate::FileSessionInbox::new(reopened.clone(), SessionInboxLimits::default());
     let replay = reopened
         .seed_actor_claim_context(inbox.clone(), request(&durable))
@@ -940,7 +938,7 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
         ActorInputCheckpointError::OutcomeUnconfirmed(cause)
             if cause.to_string() == "injected transcript readback failure"
     ));
-    let confirmed = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let confirmed = reopened.expect_session(&child.id).await;
     assert!(confirmed
         .session_inbox_admission()
         .is_some_and(|cursor| cursor.contains(&envelope.id)));
@@ -972,7 +970,7 @@ async fn unowned_actor_claim_errors_follow_the_write_phase() {
 #[tokio::test]
 async fn unowned_actor_claim_context_keeps_expected_run_at_seed_and_confirmation() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("seed-parent", "model");
     let mut child = Session::new_child_of("seed-child", &parent, "model", "task");
     child.add_message(Message::user("original task"));
@@ -996,15 +994,13 @@ async fn unowned_actor_claim_context_keeps_expected_run_at_seed_and_confirmation
         .remove(0);
     let now = Utc::now();
     let activation = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: "warm-run".into(),
-            lease_owner: "remote-host".into(),
-            lease_expires_at: now + LeaseDuration::seconds(80),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            child.id.clone(),
+            "warm-run".into(),
+            "remote-host".into(),
             now,
-        })
+            LeaseDuration::seconds(80),
+        ))
         .await
         .unwrap();
     let fence = activation.fence();
@@ -1153,8 +1149,8 @@ async fn actor_input_root_child_cold_new_already_and_complete_prefix() {
             reject_unchanged(&f, f.request.clone()).await,
             ActorInputCheckpointError::PrefixConflict
         ));
-        let cold = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-        let current = cold.load_session(ID).await.unwrap().unwrap();
+        let cold = SessionStoreV2::shared_for_test(home.path()).await;
+        let current = cold.expect_session(ID).await;
         let req = f.request_from(&current);
         let inbox = crate::FileSessionInbox::new(cold, SessionInboxLimits::default());
         let recovered = inbox.checkpoint_actor_input(req).await.unwrap();
@@ -1217,8 +1213,8 @@ async fn actor_input_expected_run_intent_checks_actual_actor_fence_before_checkp
                 .unwrap();
             assert_eq!(committed.status, ActorInputCheckpointStatus::NewCheckpoint);
             assert_eq!(protected(&f), before);
-            let cold = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-            let current = cold.load_session(ID).await.unwrap().unwrap();
+            let cold = SessionStoreV2::shared_for_test(home.path()).await;
+            let current = cold.expect_session(ID).await;
             let retry = crate::FileSessionInbox::new(cold, SessionInboxLimits::default())
                 .checkpoint_actor_input(f.request_from(&current))
                 .await
@@ -1289,7 +1285,7 @@ async fn actor_input_reserved_and_current_authority_prefix_claim_rejections() {
         .get_or_insert_with(Default::default)
         .session_inbox_admission = Some(Default::default());
     std::fs::write(&runtime, serde_json::to_vec(&side).unwrap()).unwrap();
-    let current = f.store.load_session(ID).await.unwrap().unwrap();
+    let current = f.store.expect_session(ID).await;
     assert!(current.session_inbox_admission().is_none());
     assert!(matches!(
         reject_unchanged(&f, f.request_from(&current)).await,
@@ -1457,7 +1453,7 @@ async fn actor_input_dedupe_raw_closed_record_missing_duplicate_and_same_id_conf
         let replacement = serde_json::to_string(&value["messages"]).unwrap();
         let changed = splice(&original, vec![(messages, replacement)]).unwrap();
         std::fs::write(&main, changed).unwrap();
-        let current = f.store.load_session(ID).await.unwrap().unwrap();
+        let current = f.store.expect_session(ID).await;
         assert!(matches!(
             reject_unchanged(&f, f.request_from(&current)).await,
             ActorInputCheckpointError::Unsupported
@@ -1466,7 +1462,7 @@ async fn actor_input_dedupe_raw_closed_record_missing_duplicate_and_same_id_conf
     let duplicate = original.replacen("\"generation\":1", "\"generation\":1,\"generation\":1", 1);
     assert_ne!(duplicate, original);
     std::fs::write(&main, duplicate).unwrap();
-    let current = f.store.load_session(ID).await.unwrap().unwrap();
+    let current = f.store.expect_session(ID).await;
     assert!(matches!(
         reject_unchanged(&f, f.request_from(&current)).await,
         ActorInputCheckpointError::Unsupported
@@ -1505,7 +1501,7 @@ async fn actor_input_mixed_staged_immediate_never_promotes_sibling_or_prefix() {
     let next = f.inbox.claim_owned(ID, 10, None, &lease).await.unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].claim.envelope, immediate);
-    let current = f.store.load_session(ID).await.unwrap().unwrap();
+    let current = f.store.expect_session(ID).await;
     let mut req = request(&current, f.request.fence.clone(), next[0].clone());
     let dir = f.directory.join("inbox");
     let act = std::fs::read(dir.join("activation-generation")).unwrap();
@@ -1646,8 +1642,8 @@ async fn actor_input_before_fault_unchanged_after_rename_unconfirmed_requires_re
                 reject_unchanged(&f, f.request.clone()).await,
                 ActorInputCheckpointError::PrefixConflict
             ));
-            let cold = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-            let current = cold.load_session(ID).await.unwrap().unwrap();
+            let cold = SessionStoreV2::shared_for_test(home.path()).await;
+            let current = cold.expect_session(ID).await;
             let inbox = crate::FileSessionInbox::new(cold, SessionInboxLimits::default());
             assert_eq!(
                 inbox
@@ -1726,7 +1722,7 @@ fn actor_input_started_job_abort_and_whole_runtime_hold_joint_physical_locks() {
 #[tokio::test]
 async fn actor_input_actual_sealed_supervisor_is_unsupported_without_mutation() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let receipt = store
         .get_or_create_default_supervisor("model")
         .await
@@ -1756,7 +1752,7 @@ async fn actor_input_actual_sealed_supervisor_is_unsupported_without_mutation() 
         .start_activation(&activation.fence(), Utc::now())
         .await
         .unwrap();
-    let session = store.load_session(&id).await.unwrap().unwrap();
+    let session = store.expect_session(&id).await;
     let dir = home.path().join("sessions").join(&id);
     let before = std::fs::read(dir.join("session.json")).unwrap();
     std::fs::remove_dir_all(dir.join("inbox")).unwrap();

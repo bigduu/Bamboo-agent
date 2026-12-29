@@ -7,14 +7,7 @@ use serde_json::json;
 use std::io::{Read, Seek};
 
 fn proposal(name: &str, args: serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: format!("private-call-{name}"),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    }
+    ToolCall::function(format!("private-call-{name}"), name, args.to_string())
 }
 
 fn input(root: &mut Session, n: u64) {
@@ -155,19 +148,12 @@ async fn team_timing_is_opt_in_and_does_not_modify_the_dispatched_request() {
             &provider,
             &browser_history_prepared(&baseline),
             &[],
-            &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id: &baseline.id,
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(400_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
-            },
+            &LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                &baseline.id,
+                &TokenBudget::new(400_000, 128, Default::default()),
+            ),
         )
         .await
         .unwrap();

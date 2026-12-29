@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_web::{http::Method, test, web, App};
+use actix_web::{http::Method, test, web};
 use bamboo_agent_core::tools::ToolSchema;
 use bamboo_domain::{Message, Session};
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
@@ -336,12 +336,7 @@ async fn exercise_archive_recovery(mount: &Path) {
     let runtime = fs::read(directory.join("runtime.json")).unwrap();
     let attachment = b"synthetic attachment bytes";
     fs::write(directory.join("attachments/fixture.bin"), attachment).unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
     let filler = fill_volume(mount);
     let preview: Value =
@@ -413,12 +408,7 @@ async fn exercise_archive_recovery(mount: &Path) {
         HashMap::from([(PROVIDER.into(), provider)]),
         PROVIDER.into(),
     ));
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
     for (uri, body) in [
         (
@@ -442,7 +432,7 @@ async fn exercise_archive_recovery(mount: &Path) {
     }
     let continued = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let current = state.storage.load_session(ID).await.unwrap().unwrap();
+            let current = state.storage.expect_session(ID).await;
             let finished = state
                 .agent_runners
                 .read()

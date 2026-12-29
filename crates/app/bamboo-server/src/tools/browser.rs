@@ -32,13 +32,13 @@ fn profile_mode_arg(args: &Value) -> Result<Option<BrowserProfileMode>, ToolErro
         return Ok(None);
     };
     if args.get("action").and_then(Value::as_str) != Some("tabs") {
-        return Err(ToolError::InvalidArguments(
-            "browser profile_mode is only accepted with tabs".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser profile_mode is only accepted with tabs",
         ));
     }
     serde_json::from_value(value.clone())
         .map(Some)
-        .map_err(|_| ToolError::InvalidArguments("profile_mode must be shared or clean".into()))
+        .map_err(|_| ToolError::invalid_arguments("profile_mode must be shared or clean"))
 }
 
 fn tab_id_arg(args: &Value) -> Result<&str, ToolError> {
@@ -48,8 +48,8 @@ fn tab_id_arg(args: &Value) -> Result<&str, ToolError> {
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(ToolError::InvalidArguments(
-            "browser tab_id must be a 24-character lowercase hex ID".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser tab_id must be a 24-character lowercase hex ID",
         ));
     }
     Ok(tab_id)
@@ -62,8 +62,8 @@ fn dialog_id_arg(args: &Value) -> Result<&str, ToolError> {
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return Err(ToolError::InvalidArguments(
-            "browser dialog_id must be a 24-character lowercase hex ID".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser dialog_id must be a 24-character lowercase hex ID",
         ));
     }
     Ok(dialog_id)
@@ -73,19 +73,19 @@ fn dialog_response_args(args: &Value, epoch: u64) -> Result<Value, ToolError> {
     let accept = args
         .get("accept")
         .and_then(Value::as_bool)
-        .ok_or_else(|| ToolError::InvalidArguments("browser dialog requires accept".into()))?;
+        .ok_or_else(|| ToolError::invalid_arguments("browser dialog requires accept"))?;
     let text = match args.get("text") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
             value
                 .as_str()
                 .filter(|text| text.encode_utf16().count() <= 4096)
-                .ok_or_else(|| ToolError::InvalidArguments("invalid browser dialog text".into()))?,
+                .ok_or_else(|| ToolError::invalid_arguments("invalid browser dialog text"))?,
         ),
     };
     if !accept && text.is_some() {
-        return Err(ToolError::InvalidArguments(
-            "dismissed browser dialog cannot include text".into(),
+        return Err(ToolError::invalid_arguments(
+            "dismissed browser dialog cannot include text",
         ));
     }
     Ok(json!({
@@ -122,12 +122,12 @@ fn pointer_button(args: &Value) -> Result<&str, ToolError> {
     let button = match args.get("button") {
         None => "left",
         Some(value) => value.as_str().ok_or_else(|| {
-            ToolError::InvalidArguments("browser button must be left, right, or middle".into())
+            ToolError::invalid_arguments("browser button must be left, right, or middle")
         })?,
     };
     if !matches!(button, "left" | "right" | "middle") {
-        return Err(ToolError::InvalidArguments(
-            "browser button must be left, right, or middle".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser button must be left, right, or middle",
         ));
     }
     Ok(button)
@@ -139,7 +139,7 @@ fn pointer_request(
     epoch: u64,
 ) -> Result<(&'static str, Value), ToolError> {
     let invalid =
-        || ToolError::InvalidArguments("browser pointer target is ambiguous or incomplete".into());
+        || ToolError::invalid_arguments("browser pointer target is ambiguous or incomplete");
     match action {
         "hover" => {
             if args.get("target").is_some_and(|value| !value.is_null())
@@ -208,8 +208,8 @@ fn pointer_request(
                 ))
             }
         }
-        _ => Err(ToolError::InvalidArguments(
-            "unknown browser pointer action".into(),
+        _ => Err(ToolError::invalid_arguments(
+            "unknown browser pointer action",
         )),
     }
 }
@@ -224,7 +224,7 @@ fn viewport_arg(args: &Value, name: &str, min: u64, max: u64) -> Result<u64, Too
 }
 
 fn semantic_target(target: &Value) -> Result<(), ToolError> {
-    let invalid = || ToolError::InvalidArguments("invalid browser semantic target".into());
+    let invalid = || ToolError::invalid_arguments("invalid browser semantic target");
     let object = target.as_object().ok_or_else(invalid)?;
     let kind = object
         .get("kind")
@@ -272,8 +272,8 @@ fn locator_request(args: &Value, epoch: u64, allow_focused: bool) -> Result<Valu
     let selector = args.get("selector").filter(|value| !value.is_null());
     let target = args.get("target").filter(|value| !value.is_null());
     match (selector, target) {
-        (Some(_), Some(_)) => Err(ToolError::InvalidArguments(
-            "browser selector and target are mutually exclusive".into(),
+        (Some(_), Some(_)) => Err(ToolError::invalid_arguments(
+            "browser selector and target are mutually exclusive",
         )),
         (Some(_), None) => Ok(json!({
             "selector":text_arg(args, "selector")?,
@@ -284,22 +284,22 @@ fn locator_request(args: &Value, epoch: u64, allow_focused: bool) -> Result<Valu
             Ok(json!({"target":target,"expected_epoch":epoch}))
         }
         (None, None) if allow_focused => Ok(json!({"expected_epoch":epoch})),
-        (None, None) => Err(ToolError::InvalidArguments(
-            "browser requires selector or target".into(),
+        (None, None) => Err(ToolError::invalid_arguments(
+            "browser requires selector or target",
         )),
     }
 }
 
 fn select_option_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
     if args.get("target").is_some_and(|value| !value.is_null()) {
-        return Err(ToolError::InvalidArguments(
-            "browser select_option accepts only a CSS selector".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser select_option accepts only a CSS selector",
         ));
     }
     let selector = text_arg(args, "selector")?;
     if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
-        return Err(ToolError::InvalidArguments(
-            "browser select requires a bounded CSS selector".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser select requires a bounded CSS selector",
         ));
     }
     let values = args
@@ -307,14 +307,14 @@ fn select_option_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
         .and_then(Value::as_array)
         .filter(|values| (1..=16).contains(&values.len()))
         .ok_or_else(|| {
-            ToolError::InvalidArguments("browser select requires 1..16 option values".into())
+            ToolError::invalid_arguments("browser select requires 1..16 option values")
         })?;
     if values
         .iter()
         .any(|value| value.as_str().is_none_or(|value| value.len() > 512))
     {
-        return Err(ToolError::InvalidArguments(
-            "browser select option values must be strings of at most 512 bytes".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser select option values must be strings of at most 512 bytes",
         ));
     }
     Ok(json!({"selector":selector,"values":values,"expected_epoch":epoch}))
@@ -322,8 +322,8 @@ fn select_option_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
 
 fn download_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
     let fields = args.as_object().ok_or_else(|| {
-        ToolError::InvalidArguments(
-            "browser download accepts only a CSS selector and expected_epoch".into(),
+        ToolError::invalid_arguments(
+            "browser download accepts only a CSS selector and expected_epoch",
         )
     })?;
     if fields.keys().any(|key| {
@@ -332,8 +332,8 @@ fn download_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
             "action" | "instance" | "selector" | "expected_epoch"
         )
     }) {
-        return Err(ToolError::InvalidArguments(
-            "browser download accepts only a CSS selector and expected_epoch".into(),
+        return Err(ToolError::invalid_arguments(
+            "browser download accepts only a CSS selector and expected_epoch",
         ));
     }
     Ok(json!({"selector":pointer_selector(args,"selector")?,"expected_epoch":epoch}))
@@ -347,27 +347,23 @@ fn input_request(action: &str, args: &Value, epoch: u64) -> Result<Value, ToolEr
             let button = match args.get("button") {
                 None => "left",
                 Some(value) => value.as_str().ok_or_else(|| {
-                    ToolError::InvalidArguments(
-                        "browser button must be left, right, or middle".into(),
-                    )
+                    ToolError::invalid_arguments("browser button must be left, right, or middle")
                 })?,
             };
             if !matches!(button, "left" | "right" | "middle") {
-                return Err(ToolError::InvalidArguments(
-                    "browser button must be left, right, or middle".into(),
+                return Err(ToolError::invalid_arguments(
+                    "browser button must be left, right, or middle",
                 ));
             }
             Ok(json!({"kind":"click","x":x,"y":y,"button":button,"expected_epoch":epoch}))
         }
         "type" => Ok(json!({
             "kind":"type",
-            "text":args.get("text").and_then(Value::as_str).ok_or_else(|| ToolError::InvalidArguments("browser requires text for type".into()))?,
+            "text":args.get("text").and_then(Value::as_str).ok_or_else(|| ToolError::invalid_arguments("browser requires text for type"))?,
             "expected_epoch":epoch,
         })),
         "key" => Ok(json!({"kind":"key","key":text_arg(args,"key")?,"expected_epoch":epoch})),
-        _ => Err(ToolError::InvalidArguments(
-            "unknown browser input action".into(),
-        )),
+        _ => Err(ToolError::invalid_arguments("unknown browser input action")),
     }
 }
 
@@ -437,21 +433,19 @@ impl Tool for BrowserTool {
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         if args.get("session_id").is_some() {
-            return Err(ToolError::InvalidArguments(
-                "browser session is bound to the current chat".into(),
+            return Err(ToolError::invalid_arguments(
+                "browser session is bound to the current chat",
             ));
         }
         let session_id = ctx
             .session_id()
-            .ok_or_else(|| ToolError::Execution("browser requires a chat session".into()))?;
+            .ok_or_else(|| ToolError::execution("browser requires a chat session"))?;
         let isolated = bamboo_tools::permission::tool_permissions::isolated_browser_request(&args)
-            .map_err(|_| {
-                ToolError::InvalidArguments("invalid browser instance or page epoch".into())
-            })?;
+            .map_err(|_| ToolError::invalid_arguments("invalid browser instance or page epoch"))?;
         let action = text_arg(&args, "action")?;
         if action != "set_file_input" && args.get("data_base64").is_some() {
-            return Err(ToolError::InvalidArguments(
-                "browser file bytes require set_file_input".into(),
+            return Err(ToolError::invalid_arguments(
+                "browser file bytes require set_file_input",
             ));
         }
         if matches!(
@@ -476,8 +470,8 @@ impl Tool for BrowserTool {
                 | "download"
         ) && args.get("expected_epoch").and_then(Value::as_u64).is_none()
         {
-            return Err(ToolError::InvalidArguments(
-                "browser interaction requires expected_epoch from a snapshot".into(),
+            return Err(ToolError::invalid_arguments(
+                "browser interaction requires expected_epoch from a snapshot",
             ));
         }
         if matches!(action, "activate_tab" | "close_tab") {
@@ -490,7 +484,7 @@ impl Tool for BrowserTool {
             // The model's bytes and path-shaped extras must be rejected before
             // an invalid request can start a Chromium session.
             bamboo_tools::permission::validate_browser_file_input(&args).map_err(|_| {
-                ToolError::InvalidArguments("invalid browser in-memory file input".into())
+                ToolError::invalid_arguments("invalid browser in-memory file input")
             })?;
         }
         if action == "close_isolated" {
@@ -499,8 +493,8 @@ impl Tool for BrowserTool {
                 .and_then(Value::as_u64)
                 .filter(|_| isolated)
                 .ok_or_else(|| {
-                    ToolError::InvalidArguments(
-                        "close_isolated requires instance=isolated and expected_epoch".into(),
+                    ToolError::invalid_arguments(
+                        "close_isolated requires instance=isolated and expected_epoch",
                     )
                 })?;
             self.browser
@@ -521,7 +515,7 @@ impl Tool for BrowserTool {
             .get("expected_epoch")
             .and_then(Value::as_u64)
             .or_else(|| state.get("page_epoch").and_then(Value::as_u64))
-            .ok_or_else(|| ToolError::Execution("browser page epoch missing".into()))?;
+            .ok_or_else(|| ToolError::execution("browser page epoch missing"))?;
         let mut result = match action {
             "tabs" => state,
             "new_tab" => target.command("tab_create", json!({"expected_epoch":epoch})).await.map_err(browser_error)?,
@@ -529,16 +523,16 @@ impl Tool for BrowserTool {
             "close_tab" => target.command("tab_close", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
             "navigate" => {
                 let url = text_arg(&args, "url")?;
-                let parsed = url::Url::parse(url).map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+                let parsed = url::Url::parse(url).map_err(ToolError::invalid_arguments)?;
                 if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
-                    return Err(ToolError::InvalidArguments("browser requires an http(s) URL without credentials".into()));
+                    return Err(ToolError::invalid_arguments("browser requires an http(s) URL without credentials"));
                 }
                 target.command("navigate", json!({"url":parsed.as_str(),"expected_epoch":epoch})).await.map_err(browser_error)?
             }
             "history" => {
                 let direction = text_arg(&args, "direction")?;
                 if !matches!(direction, "back" | "forward" | "reload") {
-                    return Err(ToolError::InvalidArguments("browser history direction must be back, forward, or reload".into()));
+                    return Err(ToolError::invalid_arguments("browser history direction must be back, forward, or reload"));
                 }
                 target.command("history", json!({"direction":direction,"expected_epoch":epoch})).await.map_err(browser_error)?
             }
@@ -555,7 +549,7 @@ impl Tool for BrowserTool {
             },
             "fill" => {
                 let mut request = locator_request(&args, epoch, false)?;
-                request["text"] = json!(args.get("text").and_then(Value::as_str).ok_or_else(|| ToolError::InvalidArguments("browser requires text for fill".into()))?);
+                request["text"] = json!(args.get("text").and_then(Value::as_str).ok_or_else(|| ToolError::invalid_arguments("browser requires text for fill"))?);
                 target.command("fill_selector", request).await.map_err(browser_error)?
             },
             "select_option" => target.command("select_option", select_option_request(&args, epoch)?).await.map_err(browser_error)?,
@@ -588,7 +582,7 @@ impl Tool for BrowserTool {
             }
             "screenshot" => {
                 let image = target.command("screenshot", json!({})).await.map_err(browser_error)?;
-                let data = image.get("data").and_then(Value::as_str).ok_or_else(|| ToolError::Execution("browser screenshot missing data".into()))?;
+                let data = image.get("data").and_then(Value::as_str).ok_or_else(|| ToolError::execution("browser screenshot missing data"))?;
                 return Ok(ToolOutcome::Completed(ToolResult {
                     success: true,
                     result: format!("{}Screenshot of {} (tab {}, page_epoch {})", if isolated { "Isolated browser · " } else { "" }, image["url"].as_str().unwrap_or(""), image["active_tab_id"].as_str().unwrap_or(""), image["page_epoch"]),
@@ -596,7 +590,7 @@ impl Tool for BrowserTool {
                     images: vec![ToolResultImage { mime_type: "image/jpeg".into(), data: data.into() }],
                 }));
             }
-            _ => return Err(ToolError::InvalidArguments("unknown browser action".into())),
+            _ => return Err(ToolError::invalid_arguments("unknown browser action")),
         };
         // Desktop compositor metadata is never a model-facing target.
         if let Some(state) = result.as_object_mut() {

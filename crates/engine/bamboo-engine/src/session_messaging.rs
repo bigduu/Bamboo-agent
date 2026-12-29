@@ -2323,6 +2323,7 @@ mod tests {
         SessionActivationDisposition, SessionInboxLimits, SessionMessageBody,
         SessionMessageContent, SessionMessageId, SessionMessageKind,
     };
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_storage::{FileSessionInbox, SessionStoreV2};
     use chrono::Utc;
     use std::time::Duration;
@@ -2411,7 +2412,7 @@ mod tests {
         };
         assert!(gate.is_committed());
         gate.cancel_if_pending();
-        let restarted_store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let restarted_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let restarted = Arc::new(FileSessionInbox::new(
             restarted_store.clone(),
             SessionInboxLimits::default(),
@@ -2533,11 +2534,7 @@ mod tests {
         SessionMessenger,
     ) {
         let temp = TempDir::new().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let activation = Arc::new(RecordingActivation {
             calls: tokio::sync::Mutex::new(Vec::new()),
         });
@@ -2755,22 +2752,17 @@ mod tests {
                             .await
                     }
                 });
-                tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-                    .await
-                    .unwrap();
-                let old = store.load_session(replaced_id).await.unwrap().unwrap();
+                within_secs(5, entered.notified()).await;
+                let old = store.expect_session(replaced_id).await;
                 assert!(store.delete_session(replaced_id).await.unwrap());
-                let root = store.load_session("peer-root").await.unwrap().unwrap();
+                let root = store.expect_session("peer-root").await;
                 let mut replacement =
                     Session::new_child_of(replaced_id, &root, "model", "Replacement");
                 replacement.created_at = old.created_at + chrono::Duration::seconds(1);
                 replacement.set_project_id_meta("peer-project");
                 store.save_session(&replacement).await.unwrap();
                 release.notify_one();
-                let result = tokio::time::timeout(std::time::Duration::from_secs(5), sending)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let result = within_secs(5, sending).await.unwrap();
                 assert!(result.is_err(), "reply={reply}, replaced={replaced_id}");
                 let backlog = inbox.inspect(target).await.unwrap();
                 assert_eq!(backlog.generation, 0);
@@ -2815,14 +2807,11 @@ mod tests {
         };
         envelope.kind = bamboo_domain::SessionMessageKind::RuntimeInstruction;
         envelope.body = bamboo_domain::SessionMessageBody::RuntimeInstruction(
-            bamboo_domain::SessionRuntimeInstruction {
-                instruction: "background_exec_completed".into(),
-                content: Some(bamboo_domain::SessionMessageContent::text(
-                    "old command result",
-                )),
-                data: None,
-                provider_message: None,
-            },
+            bamboo_domain::SessionRuntimeInstruction::with_content(
+                "background_exec_completed".into(),
+                bamboo_domain::SessionMessageContent::text("old command result"),
+                None,
+            ),
         );
         let birth = old.created_at;
         let sending = tokio::spawn(async move {
@@ -2835,9 +2824,7 @@ mod tests {
                 Err(_) => false,
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
+        within_secs(5, entered.notified()).await;
         store.delete_session(&old.id).await.unwrap();
         let replacement = store.recreate_root_session(&old.id, "model").await.unwrap();
         assert_ne!(replacement.created_at, birth);
@@ -2860,13 +2847,13 @@ mod tests {
             subsystem: "background_exec".into(),
         };
         envelope.kind = SessionMessageKind::RuntimeInstruction;
-        envelope.body =
-            SessionMessageBody::RuntimeInstruction(bamboo_domain::SessionRuntimeInstruction {
-                instruction: "background_exec_completed".into(),
-                content: Some(SessionMessageContent::text("old result")),
-                data: None,
-                provider_message: None,
-            });
+        envelope.body = SessionMessageBody::RuntimeInstruction(
+            bamboo_domain::SessionRuntimeInstruction::with_content(
+                "background_exec_completed".into(),
+                SessionMessageContent::text("old result"),
+                None,
+            ),
+        );
         let admission = messenger
             .admit_runtime_for_target(envelope, old.created_at)
             .await
@@ -2907,7 +2894,7 @@ mod tests {
                 .unwrap();
             admit_peer_for_test(store.as_ref(), messenger.inbox().as_ref(), "peer-right").await;
             activation.calls.lock().await.clear();
-            let before = store.load_session("peer-right").await.unwrap().unwrap();
+            let before = store.expect_session("peer-right").await;
             let received_id = incoming.delivery.id.to_string();
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
@@ -2930,9 +2917,7 @@ mod tests {
                     .reply_peer("peer-right", &old_id, "racing-proof", "reply")
                     .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-                .await
-                .unwrap();
+            within_secs(5, entered.notified()).await;
             if clear {
                 assert!(store.clear_session("peer-right").await.unwrap());
             } else {
@@ -2940,7 +2925,7 @@ mod tests {
                 changed.messages.retain(|message| message.id != received_id);
                 store.save_session(&changed).await.unwrap();
             }
-            let after = store.load_session("peer-right").await.unwrap().unwrap();
+            let after = store.expect_session("peer-right").await;
             assert_eq!(before.created_at, after.created_at);
             assert_eq!(before.root_session_id, after.root_session_id);
             assert_eq!(before.project_id_meta(), after.project_id_meta());
@@ -2949,10 +2934,7 @@ mod tests {
                 .iter()
                 .any(|message| message.id == received_id));
             release.notify_one();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(5), replying)
-                .await
-                .unwrap()
-                .unwrap();
+            let result = within_secs(5, replying).await.unwrap();
             assert!(
                 result.is_err(),
                 "clear={clear}: removed proof must not admit a reply"
@@ -3047,7 +3029,7 @@ mod tests {
         let claims = inbox.claim(target, 16).await.unwrap();
         assert_eq!(claims.len(), 1);
         let claim = &claims[0];
-        let mut session = store.load_session(target).await.unwrap().unwrap();
+        let mut session = store.expect_session(target).await;
         session.add_message(claim.envelope.to_provider_message().unwrap());
         store.save_session(&session).await.unwrap();
         inbox.ack(target, claim).await.unwrap();
@@ -3169,7 +3151,7 @@ mod tests {
             messenger.inbox().clone(),
             activation.clone(),
         );
-        let original = memory.load_session("peer-right").await.unwrap().unwrap();
+        let original = memory.expect_session("peer-right").await;
         for defect in [
             "project",
             "missing_project",
@@ -3248,11 +3230,7 @@ mod tests {
         assert_eq!(page.targets.len(), MAX_PEER_TARGETS);
         assert!(page.truncated);
         for index in 0..MAX_PEER_TARGETS + 2 {
-            let mut child = memory
-                .load_session(&format!("peer-{index:03}"))
-                .await
-                .unwrap()
-                .unwrap();
+            let mut child = memory.expect_session(&format!("peer-{index:03}")).await;
             child.title = "界".repeat(1000);
             child.set_last_run_status("\0".repeat(1000));
             memory.save_session(&child).await.unwrap();
@@ -3370,7 +3348,7 @@ mod tests {
         admit_peer_for_test(store.as_ref(), messenger.inbox().as_ref(), "peer-right").await;
         drop(messenger);
         drop(store);
-        let reopened = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let reopened = SessionStoreV2::shared_for_test(temp.path()).await;
         let inbox = Arc::new(FileSessionInbox::new(
             reopened.clone(),
             SessionInboxLimits::default(),
@@ -3409,7 +3387,7 @@ mod tests {
         .await;
         drop(messenger);
         drop(store);
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let inbox = Arc::new(FileSessionInbox::new(
             store.clone(),
             SessionInboxLimits::default(),
@@ -3482,12 +3460,12 @@ mod tests {
     async fn peer_api_reply_rejects_missing_forged_legacy_and_recreated_source() {
         let (_temp, store, activation, messenger) = fixture().await;
         seed_peer_tree(store.as_ref()).await;
-        let mut receiver = store.load_session("peer-right").await.unwrap().unwrap();
+        let mut receiver = store.expect_session("peer-right").await;
         let legacy = peer("peer-left", "peer-right", "legacy-correction");
         receiver.add_message(legacy.to_provider_message().unwrap());
         let user = SessionMessageEnvelope::user_input("peer-right", "ordinary input");
         receiver.add_message(user.to_provider_message().unwrap());
-        let sender = store.load_session("peer-left").await.unwrap().unwrap();
+        let sender = store.expect_session("peer-left").await;
         let mut forged = SessionMessenger::peer_envelope(
             &sender,
             &receiver,
@@ -3521,7 +3499,7 @@ mod tests {
         let memory = Arc::new(PeerMemoryStorage::default());
         // Retain the actual saved receiver while replacing the sender's birth.
         for id in ["peer-root", "peer-left", "peer-right"] {
-            let mut session = store.load_session(id).await.unwrap().unwrap();
+            let mut session = store.expect_session(id).await;
             if id == "peer-left" {
                 session.created_at += chrono::Duration::seconds(1);
             }
@@ -3584,11 +3562,7 @@ mod tests {
     #[tokio::test]
     async fn staged_delivery_without_watermark_reports_exact_retry_required() {
         let temp = TempDir::new().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let root = Session::new("root", "model");
         let mut child = Session::new("child", "model");
         child.kind = bamboo_domain::SessionKind::Child;
@@ -3691,11 +3665,7 @@ mod tests {
     #[tokio::test]
     async fn limit_rejections_have_distinct_metrics() {
         let temp = TempDir::new().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         store
             .save_session(&Session::new("target", "model"))
             .await

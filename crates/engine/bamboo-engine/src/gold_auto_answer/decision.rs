@@ -35,12 +35,7 @@ pub(crate) fn should_attempt_gold_auto_answer(pending: &PendingQuestion) -> bool
 }
 
 pub(crate) fn session_is_awaiting_clarification(session: &Session) -> bool {
-    if session
-        .metadata
-        .get("runtime.suspend_reason")
-        .map(String::as_str)
-        == Some("awaiting_clarification")
-    {
+    if session.suspend_reason() == Some("awaiting_clarification") {
         return true;
     }
 
@@ -92,9 +87,7 @@ pub(crate) fn parse_gold_auto_answer_decision(
         let answer = args
             .get("answer")
             .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned);
+            .and_then(bamboo_domain::trim_nonempty_owned);
         let confidence = match args.get("confidence").and_then(|value| value.as_str()) {
             Some("high") => GoldConfidence::High,
             Some("medium") => GoldConfidence::Medium,
@@ -103,8 +96,7 @@ pub(crate) fn parse_gold_auto_answer_decision(
         let reasoning = args
             .get("reasoning")
             .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .unwrap_or("Gold auto-answer produced no reasoning")
             .to_string();
 

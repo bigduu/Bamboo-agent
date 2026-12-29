@@ -170,12 +170,8 @@ async fn buffered_results_keep_submission_order_through_exhaustion() {
         });
     }
     let mut window = super::super::admitted::Admitted::new(pending, true);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        window.while_applying(ready.notified()),
-    )
-    .await
-    .unwrap();
+    bamboo_infrastructure::test_support::within_secs(2, window.while_applying(ready.notified()))
+        .await;
     for i in 0..3 {
         assert_eq!(window.next().await, Some(i));
     }

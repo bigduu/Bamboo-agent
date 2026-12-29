@@ -27,21 +27,13 @@ struct Fixture {
 impl Fixture {
     async fn new(ultra: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let receipt = store
             .get_or_create_default_supervisor("fixture-model")
             .await
             .unwrap();
         let reference: SupervisorReference = (&receipt).into();
-        let mut supervisor = store
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut supervisor = store.expect_session(&receipt.session_id).await;
         supervisor.set_root_orchestration_only(ultra).unwrap();
         store.save_session(&supervisor).await.unwrap();
         let mut fixture = Self {
@@ -173,11 +165,7 @@ async fn directory_authorizes_before_paging_and_recovers_same_cursor_after_resta
             );
         }
         let cursor = page["next_cursor"].as_str().unwrap().to_owned();
-        fixture.store = Arc::new(
-            SessionStoreV2::new(fixture.home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        fixture.store = SessionStoreV2::shared_for_test(fixture.home.path()).await;
         let next = fixture
             .invoke(json!({"action":"list","limit":1,"cursor":cursor}))
             .await;

@@ -399,9 +399,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_child_index_follows_confirmed_worker_across_activations() {
         let home = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("parent", "model");
         store.save_session(&root).await.unwrap();
         let mut child = Session::new_child_of("child", &root, "model", "child");
@@ -422,7 +420,7 @@ mod tests {
                 drop(attempt);
             }
             store.save_session(&child).await.unwrap();
-            child = store.load_session(&child.id).await.unwrap().unwrap();
+            child = store.expect_session(&child.id).await;
             let indexed = store
                 .get_index_entry(&child.id)
                 .await

@@ -30,9 +30,8 @@ use tokio_util::sync::CancellationToken;
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session, SessionKind};
 use bamboo_domain::{
     ParentQuestion, ParentQuestionCheckpointV1, PendingQuestionSource, SessionInboxLimits,
-    SessionInboxPort, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
-    SessionMessageId, SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
-    PARENT_QUESTION_CHECKPOINT_ACTION,
+    SessionInboxPort, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
+    SessionRuntimeInstruction, PARENT_QUESTION_CHECKPOINT_ACTION,
 };
 
 /// Built only from the worker's persisted execution snapshot after the engine
@@ -60,11 +59,7 @@ fn persisted_parent_question_checkpoint(
         || pending.question != *question
         || pending.tool_call_id != *tool_call_id
         || pending.tool_name != *tool_name
-        || durable
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            != Some("awaiting_clarification")
+        || durable.suspend_reason() != Some("awaiting_clarification")
         || durable.messages.len() < prefix.len()
         || serde_json::to_value(&durable.messages[..prefix.len()]).ok()
             != serde_json::to_value(prefix).ok()
@@ -1050,7 +1045,7 @@ async fn worker_storage_dir(spec: &ProvisionSpec) -> Result<PathBuf, String> {
 
 pub(crate) async fn default_worker_storage_dir(workspace: Option<&str>, child_id: &str) -> PathBuf {
     let child_component = safe_child_storage_component(child_id);
-    if let Some(workspace) = workspace.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(workspace) = workspace.and_then(bamboo_domain::trim_nonempty) {
         if let Ok(project_root) =
             crate::project_worktree::git_project_root(Path::new(workspace)).await
         {
@@ -1746,8 +1741,9 @@ mod tests {
     use bamboo_agent_core::storage::Storage;
     use bamboo_agent_core::tools::{ToolCall, ToolCtx, ToolError, ToolResult, ToolSchema};
     use bamboo_agent_core::Tool;
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_subagent::executor::ExecutorControl;
-    use bamboo_subagent::proto::{LogicalSessionIdentity, RunSecrets, SessionMessageDelivery};
+    use bamboo_subagent::proto::{LogicalSessionIdentity, SessionMessageDelivery};
     use bamboo_subagent::provision::{ChildIdentity, ModelRefSpec, ScopedCredential};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1758,14 +1754,11 @@ mod tests {
         let lookup = |id: &str| {
             let mut assistant = Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: id.into(),
-                    tool_type: "function".into(),
-                    function: bamboo_domain::FunctionCall {
-                        name: bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.into(),
-                        arguments: r#"{"query":"Glob"}"#.into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    id,
+                    bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                    r#"{"query":"Glob"}"#,
+                )]),
             );
             assistant.never_compress = true;
             assistant.metadata = Some(serde_json::json!({
@@ -1940,11 +1933,7 @@ mod tests {
         Arc<dyn SessionInboxPort>,
     ) {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
             store.clone(),
             bamboo_domain::SessionInboxLimits::default(),
@@ -2027,18 +2016,15 @@ mod tests {
             let chunks: Vec<bamboo_llm::provider::Result<LLMChunk>> =
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                     vec![
-                        Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                            id: "question-call".into(),
-                            tool_type: "function".into(),
-                            function: bamboo_domain::FunctionCall {
-                                name: "SubAgent".into(),
-                                arguments: serde_json::json!({
-                                    "intent":"ask_parent",
-                                    "message":"Which option?"
-                                })
-                                .to_string(),
-                            },
-                        }])),
+                        Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                            "question-call",
+                            "SubAgent",
+                            serde_json::json!({
+                                "intent":"ask_parent",
+                                "message":"Which option?"
+                            })
+                            .to_string(),
+                        )])),
                         Ok(LLMChunk::Done),
                     ]
                 } else {
@@ -2077,10 +2063,7 @@ mod tests {
                 ["Task"]
             );
             let chunks = if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                vec![Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                    id:"ticket-task-call".into(), tool_type:"function".into(),
-                    function:bamboo_domain::FunctionCall { name:"Task".into(), arguments:serde_json::json!({"tasks":[{"id":"owned-step","content":"Own native step","status":"in_progress"}]}).to_string() }
-                }])), Ok(LLMChunk::Done)]
+                vec![Ok(LLMChunk::ToolCalls(vec![ToolCall::function("ticket-task-call", "Task", serde_json::json!({"tasks":[{"id":"owned-step","content":"Own native step","status":"in_progress"}]}).to_string())])), Ok(LLMChunk::Done)]
             } else {
                 assert!(
                     messages
@@ -2127,11 +2110,9 @@ mod tests {
                 &supervisor,
                 "create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: Contract {
+                    Operation::create_work(
+                        "work".into(),
+                        Contract {
                             title: "Native plan".into(),
                             objective: "Record own steps".into(),
                             constraints: vec!["No root changes".into()],
@@ -2139,8 +2120,7 @@ mod tests {
                             user_acceptance_required: true,
                             allowed_tools: BTreeSet::from(["Task".into()]),
                         },
-                        depends_on: BTreeSet::new(),
-                    },
+                    ),
                     Operation::Ready {
                         work_id: "work".into(),
                     },
@@ -2193,11 +2173,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .created_at;
-        let store = Arc::new(
-            SessionStoreV2::new(temp.path().join("worker-cache"))
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(temp.path().join("worker-cache")).await;
         // A real SessionStore requires a canonical Root context. Keep a Root
         // plan here to prove the Worker updates neither it nor its messages.
         let mut root = Session::new("parent", "test-model");
@@ -2281,7 +2257,7 @@ mod tests {
         let plan = &service.published().unwrap().1.assignments[&assignment].plan;
         assert_eq!(plan.plan_revision, 1, "Worker events: {observed:?}");
         assert_eq!(plan.steps[0].id, "owned-step");
-        let root_after = store.load_session("parent").await.unwrap().unwrap();
+        let root_after = store.expect_session("parent").await;
         assert_eq!(
             serde_json::to_value(root_after.task_list).unwrap(),
             root_plan
@@ -2292,10 +2268,8 @@ mod tests {
         );
         assert_eq!(
             store
-                .load_session("ticket-fixture-child")
+                .expect_session("ticket-fixture-child")
                 .await
-                .unwrap()
-                .unwrap()
                 .task_list
                 .as_ref()
                 .unwrap()
@@ -2321,14 +2295,11 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".into(),
-                function: bamboo_domain::FunctionSchema {
-                    name: "SubAgent".into(),
-                    description: "Ask the direct parent a bounded question".into(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "SubAgent",
+                "Ask the direct parent a bounded question",
+                serde_json::json!({"type":"object"}),
+            )]
         }
     }
 
@@ -2336,7 +2307,7 @@ mod tests {
     async fn real_worker_tool_checkpoints_question_before_suspending() {
         use bamboo_subagent::executor::HostRequestKind;
         let temp = tempfile::tempdir().unwrap();
-        let host_store = Arc::new(SessionStoreV2::new(temp.path().join("host")).await.unwrap());
+        let host_store = SessionStoreV2::shared_for_test(temp.path().join("host")).await;
         let mut parent = Session::new("parent", "test-model");
         parent.created_at = "2026-09-25T00:00:00Z".parse().unwrap();
         host_store.save_session(&parent).await.unwrap();
@@ -2359,11 +2330,7 @@ mod tests {
             .unwrap();
         child.set_last_run_status("running");
         host_store.save_session(&child).await.unwrap();
-        let worker_store = Arc::new(
-            SessionStoreV2::new(temp.path().join("worker"))
-                .await
-                .unwrap(),
-        );
+        let worker_store = SessionStoreV2::shared_for_test(temp.path().join("worker")).await;
         let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
             worker_store.clone(),
             SessionInboxLimits::default(),
@@ -2380,10 +2347,7 @@ mod tests {
         let parent_for_rpc = parent.clone();
         let child_for_rpc = child.clone();
         let responder = tokio::spawn(async move {
-            let ask = tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let ask = within_secs(10, requests.recv()).await.unwrap();
             assert_eq!(ask.kind, HostRequestKind::SubAgent);
             assert_eq!(ask.body["args"]["intent"], "ask_parent");
             assert_eq!(ask.body["args"]["message"], "Which option?");
@@ -2398,10 +2362,7 @@ mod tests {
                 .send(serde_json::json!({"result":ToolResult::text(true, agentic)}))
                 .unwrap();
 
-            let request = tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let request = within_secs(10, requests.recv()).await.unwrap();
             assert_eq!(request.kind, HostRequestKind::SubAgent);
             let args = &request.body["args"];
             let checkpoint: ParentQuestionCheckpointV1 =
@@ -2418,8 +2379,8 @@ mod tests {
                 .unwrap();
         });
         let (events, mut receiver) = EventSink::channel();
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+        let outcome = within_secs(
+            15,
             executor.run(
                 run,
                 events.with_host_bridge(bridge),
@@ -2427,8 +2388,7 @@ mod tests {
                 CancellationToken::new(),
             ),
         )
-        .await
-        .unwrap();
+        .await;
         responder.await.unwrap();
         assert_eq!(outcome.status, bamboo_subagent::TerminalStatus::Suspended);
         while let Ok(value) = receiver.try_recv() {
@@ -2438,8 +2398,8 @@ mod tests {
                 "the Host-owned durable request is the only question projection"
             );
         }
-        let reopened = SessionStoreV2::new(temp.path().join("host")).await.unwrap();
-        let durable = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(temp.path().join("host")).await;
+        let durable = reopened.expect_session(&child.id).await;
         assert_eq!(
             durable.pending_question.as_ref().unwrap().source,
             PendingQuestionSource::DirectParent
@@ -2490,14 +2450,11 @@ mod tests {
                 if self.0.calls.lock().unwrap().len() != 1 {
                     return vec![];
                 }
-                vec![ToolSchema {
-                    schema_type: "function".into(),
-                    function: bamboo_domain::FunctionSchema {
-                        name: "test_lookup".into(),
-                        description: "Test lookup".into(),
-                        parameters: serde_json::json!({"type": "object"}),
-                    },
-                }]
+                vec![ToolSchema::function(
+                    "test_lookup",
+                    "Test lookup",
+                    serde_json::json!({"type": "object"}),
+                )]
             }
         }
 
@@ -2524,10 +2481,7 @@ mod tests {
         let _service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             bamboo_broker::serve_mcp_proxy(
                 &endpoint,
-                bamboo_subagent::AgentRef {
-                    session_id: "test-host".into(),
-                    role: None,
-                },
+                bamboo_subagent::AgentRef::session("test-host"),
                 "turn-fixture",
                 host,
                 Default::default(),
@@ -2604,12 +2558,7 @@ mod tests {
                 )
                 .await
         });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            provider.started.notified(),
-        )
-        .await
-        .unwrap();
+        within_secs(3, provider.started.notified()).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(runner.0.lock().unwrap().is_none());
@@ -2623,7 +2572,6 @@ mod tests {
         deliveries: Vec<SessionMessageDelivery>,
     ) -> RunSpec {
         RunSpec {
-            assignment: "base task".to_string(),
             logical_session: Some(LogicalSessionIdentity {
                 creation: Some(bamboo_subagent::proto::ChildCreationIdentity {
                     created_at: "2026-09-26T00:00:00Z".parse().unwrap(),
@@ -2633,21 +2581,14 @@ mod tests {
                 parent_session_id: Some("parent".to_string()),
                 root_session_id: "parent".to_string(),
             }),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
             messages: vec![
                 serde_json::to_value(Message::system("system")).unwrap(),
                 serde_json::to_value(Message::user("base task")).unwrap(),
             ],
             activation_run_id: Some(activation_run_id.to_string()),
             execution_epoch: 1,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
             initial_session_messages: deliveries,
-            secrets: RunSecrets::default(),
+            ..RunSpec::new("base task")
         }
     }
 
@@ -2689,7 +2630,7 @@ mod tests {
             "pre-ack-recovery",
         ] {
             let host_temp = tempfile::tempdir().unwrap();
-            let host = Arc::new(SessionStoreV2::new(host_temp.path().into()).await.unwrap());
+            let host = SessionStoreV2::shared_for_test(host_temp.path()).await;
             let parent = Session::new("release-parent", "model");
             host.save_session(&parent).await.unwrap();
             let mut child = Session::new_child_of("release-child", &parent, "model", "base task");
@@ -2803,10 +2744,7 @@ mod tests {
             let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 bamboo_broker::serve::serve_executor(
                     &worker_endpoint,
-                    bamboo_subagent::AgentRef {
-                        session_id: "release-physical-worker".into(),
-                        role: None,
-                    },
+                    bamboo_subagent::AgentRef::session("release-physical-worker"),
                     "release-test-token",
                     Arc::new(executor),
                 )
@@ -2814,10 +2752,7 @@ mod tests {
             }));
             let mut link = bamboo_broker::BrokerChildLink::connect(
                 &endpoint,
-                bamboo_subagent::AgentRef {
-                    session_id: "release-host".into(),
-                    role: None,
-                },
+                bamboo_subagent::AgentRef::session("release-host"),
                 "release-test-token",
                 "release-physical-worker",
             )
@@ -2897,10 +2832,8 @@ mod tests {
                 .await
                 .unwrap());
             assert!(worker_store
-                .load_session(&child.id)
+                .expect_session(&child.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .messages
                 .iter()
                 .any(|m| m.id == envelope.id.as_str()));
@@ -2991,13 +2924,9 @@ mod tests {
                         next_executor.child_creation_identity = true;
                         let next_endpoint = endpoint.clone();
                         let next_worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                            bamboo_broker::serve::serve_executor(&next_endpoint, bamboo_subagent::AgentRef {
-                                session_id: "replacement-physical-worker".into(), role: None,
-                            }, "release-test-token", Arc::new(next_executor)).await
+                            bamboo_broker::serve::serve_executor(&next_endpoint, bamboo_subagent::AgentRef::session("replacement-physical-worker"), "release-test-token", Arc::new(next_executor)).await
                         }));
-                        let mut next_link = bamboo_broker::BrokerChildLink::connect(&endpoint, bamboo_subagent::AgentRef {
-                            session_id: "replacement-host".into(), role: None,
-                        }, "release-test-token", "replacement-physical-worker").await.unwrap();
+                        let mut next_link = bamboo_broker::BrokerChildLink::connect(&endpoint, bamboo_subagent::AgentRef::session("replacement-host"), "release-test-token", "replacement-physical-worker").await.unwrap();
                         next_link.send(ParentFrame::Run(new_run.clone())).await.unwrap();
                         let next_request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                             loop {
@@ -3089,13 +3018,10 @@ mod tests {
             } else if case != "cancel" {
                 assert_ne!(status.unwrap(), bamboo_subagent::TerminalStatus::Completed);
             }
-            let cold = SessionStoreV2::new(host_temp.path().into())
+            let cold = SessionStoreV2::for_test(host_temp.path())
                 .await
-                .unwrap()
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&child.id)
+                .await;
             assert_eq!(
                 cold.messages
                     .iter()
@@ -3219,14 +3145,11 @@ mod tests {
                         chunks.push(Ok(LLMChunk::ReasoningToken(LOCAL_HISTORY_REASONING.into())));
                     }
                     chunks.push(Ok(LLMChunk::Token("Reading the bounded fixture.".into())));
-                    chunks.push(Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                        id: "local-history-read".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_domain::FunctionCall {
-                            name: "Read".into(),
-                            arguments: serde_json::json!({"file_path": self.file_path}).to_string(),
-                        },
-                    }])));
+                    chunks.push(Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                        "local-history-read",
+                        "Read",
+                        serde_json::json!({"file_path": self.file_path}).to_string(),
+                    )])));
                 }
                 1 => chunks.push(Ok(LLMChunk::Token(LOCAL_HISTORY_REPORT.into()))),
                 _ => panic!("local history fixture unexpectedly requested round {round}"),
@@ -3292,11 +3215,7 @@ mod tests {
         tokio::fs::write(&file_path, LOCAL_HISTORY_READ_TEXT)
             .await
             .unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(temp.path().join("worker"))
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(temp.path().join("worker")).await;
         let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
             store.clone(),
             bamboo_domain::SessionInboxLimits::default(),
@@ -3372,15 +3291,11 @@ mod tests {
         );
         let denied_path = temp.path().join("denied.txt");
         let denied = tools
-            .execute(&ToolCall {
-                id: "denied-write".into(),
-                tool_type: "function".into(),
-                function: bamboo_domain::FunctionCall {
-                    name: "Write".into(),
-                    arguments: serde_json::json!({"file_path":denied_path,"content":"forbidden"})
-                        .to_string(),
-                },
-            })
+            .execute(&ToolCall::function(
+                "denied-write",
+                "Write",
+                serde_json::json!({"file_path":denied_path,"content":"forbidden"}).to_string(),
+            ))
             .await
             .unwrap_err();
         assert!(denied.to_string().contains("native_tool_ceiling_denied"));
@@ -3473,10 +3388,7 @@ mod tests {
             let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                 bamboo_broker::serve::serve_executor_with_shutdown(
                     &worker_endpoint,
-                    bamboo_subagent::AgentRef {
-                        session_id: "history-worker".into(),
-                        role: None,
-                    },
+                    bamboo_subagent::AgentRef::session("history-worker"),
                     "history-fixture",
                     Arc::new(executor),
                     stop,
@@ -3486,10 +3398,7 @@ mod tests {
             }));
             let link = bamboo_broker::BrokerChildLink::connect(
                 &endpoint,
-                bamboo_subagent::AgentRef {
-                    session_id: "history-host".into(),
-                    role: None,
-                },
+                bamboo_subagent::AgentRef::session("history-host"),
                 "history-fixture",
                 "history-worker",
             )
@@ -3546,10 +3455,8 @@ mod tests {
             .expect("finished history worker drains")
             .unwrap();
         drop(broker_task);
-        let cold_store = SessionStoreV2::new(temp.path().join("worker"))
-            .await
-            .unwrap();
-        let saved = cold_store.load_session(&id).await.unwrap().unwrap();
+        let cold_store = SessionStoreV2::for_test(temp.path().join("worker")).await;
+        let saved = cold_store.expect_session(&id).await;
         assert_eq!(saved.kind, SessionKind::Child);
         assert_eq!(
             saved.root_thinking_mode(),
@@ -3689,7 +3596,7 @@ mod tests {
         let assignment = run.assignment.clone();
         let (outcome, _) = execute_protocol_run(&executor, run).await;
         assert_eq!(outcome.status, bamboo_subagent::TerminalStatus::Completed);
-        let saved = store.load_session("packet-child").await.unwrap().unwrap();
+        let saved = store.expect_session("packet-child").await;
         assert_eq!(
             saved.token_budget.as_ref().unwrap().max_context_tokens,
             32_000
@@ -3755,7 +3662,7 @@ mod tests {
                 outcome.error
             );
             assert_eq!(*provider.efforts.lock().unwrap().last().unwrap(), effort);
-            let saved = store.load_session(&session_id).await.unwrap().unwrap();
+            let saved = store.expect_session(&session_id).await;
             assert_eq!(saved.reasoning_effort, effort);
             assert_eq!(saved.kind, SessionKind::Child);
             assert_eq!(
@@ -3797,7 +3704,7 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(confirmations.len(), 1);
-        let before = store.load_session(id).await.unwrap().unwrap();
+        let before = store.expect_session(id).await;
         let before_json = serde_json::to_value(&before).unwrap();
         let calls = provider.calls.lock().unwrap().len();
         for damage in 0..7 {
@@ -3827,7 +3734,7 @@ mod tests {
             assert!(confirmation.is_empty());
             assert_eq!(provider.calls.lock().unwrap().len(), calls);
             assert_eq!(
-                serde_json::to_value(store.load_session(id).await.unwrap().unwrap()).unwrap(),
+                serde_json::to_value(store.expect_session(id).await).unwrap(),
                 before_json
             );
             assert!(inbox.was_admitted(id, &admitted.envelope.id).await.unwrap());
@@ -4117,7 +4024,7 @@ mod tests {
             assert!(!error.contains("/private/internal-inbox-path"));
             assert!(confirmations.is_empty());
             assert!(provider.calls.lock().unwrap().is_empty());
-            let durable = store.load_session(&id).await.unwrap().unwrap();
+            let durable = store.expect_session(&id).await;
             assert_eq!(
                 durable
                     .messages
@@ -4147,11 +4054,7 @@ mod tests {
 
             // Reopen the actual filesystem store and run the real checked worker
             // startup again with the same envelope and a new activation owner.
-            let reopened = Arc::new(
-                SessionStoreV2::new(temp.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let reopened = SessionStoreV2::shared_for_test(temp.path()).await;
             let inbox: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
                 reopened.clone(),
                 bamboo_domain::SessionInboxLimits::default(),
@@ -4188,7 +4091,7 @@ mod tests {
                     1
                 );
             }
-            let durable = reopened.load_session(&id).await.unwrap().unwrap();
+            let durable = reopened.expect_session(&id).await;
             assert_eq!(
                 durable
                     .messages
@@ -4253,7 +4156,7 @@ mod tests {
             2
         );
         drop(calls);
-        let durable = store.load_session(session_id).await.unwrap().unwrap();
+        let durable = store.expect_session(session_id).await;
         for expected in [&first.envelope, &second.envelope] {
             assert_eq!(
                 durable
@@ -4321,7 +4224,7 @@ mod tests {
             "warm transcript reconciliation must happen before provider execution"
         );
         drop(calls);
-        let durable = store.load_session(session_id).await.unwrap().unwrap();
+        let durable = store.expect_session(session_id).await;
         assert_eq!(
             durable
                 .messages
@@ -4351,7 +4254,7 @@ mod tests {
             bamboo_subagent::proto::TerminalStatus::Completed,
             "{first_outcome:?}"
         );
-        let original = store.load_session(session_id).await.unwrap().unwrap();
+        let original = store.expect_session(session_id).await;
 
         let mut rebind = protocol_run(session_id, "activation-two", Vec::new());
         rebind.project_id = Some(bamboo_domain::ProjectId::parse("project-b").unwrap());
@@ -4368,7 +4271,7 @@ mod tests {
         );
         assert!(confirmations.is_empty());
         assert_eq!(provider.calls.lock().unwrap().len(), 1);
-        let durable = store.load_session(session_id).await.unwrap().unwrap();
+        let durable = store.expect_session(session_id).await;
         assert_eq!(durable.created_at, original.created_at);
         assert_eq!(durable.project_id_meta(), original.project_id_meta());
     }
@@ -4652,26 +4555,17 @@ mod tests {
                 .save_session(&session)
                 .await
                 .unwrap();
-            let call = ToolCall {
-                id: "assembly-worker-load".into(),
-                tool_type: "function".into(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "load_skill".into(),
-                    arguments: serde_json::json!({"skill_id": "assembly-worker"}).to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                "assembly-worker-load",
+                "load_skill",
+                serde_json::json!({"skill_id": "assembly-worker"}).to_string(),
+            );
             let mut ctx = bamboo_agent_core::ToolExecutionContext::none(&call.id);
             ctx.session_id = Some(&session.id);
             if strict {
                 assert_eq!(names, ["Read"]);
                 assert!(tools.execute_with_context(&call, ctx).await.is_err());
-                let saved = runtime
-                    .agent
-                    .storage()
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let saved = runtime.agent.storage().expect_session(&session.id).await;
                 assert!(!saved
                     .metadata
                     .contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY));
@@ -4695,13 +4589,7 @@ mod tests {
             assert!(result.success);
             let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
             assert_eq!(receipt["activation_status"], "active");
-            let saved = runtime
-                .agent
-                .storage()
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = runtime.agent.storage().expect_session(&session.id).await;
             let active: bamboo_skills::ActiveWorkflow =
                 serde_json::from_str(&saved.metadata[bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY])
                     .unwrap();
@@ -4714,12 +4602,7 @@ mod tests {
                 "typed_authority_unavailable"
             );
             assert!(active.dynamic_context[0].content.is_empty());
-            let read = ToolCall {
-                id: "assembly-worker-read".into(), tool_type: "function".into(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "read_skill_resource".into(), arguments: serde_json::json!({"skill_id": "assembly-worker", "resource_path": "references/proof.txt"}).to_string(),
-                },
-            };
+            let read = ToolCall::function("assembly-worker-read", "read_skill_resource", serde_json::json!({"skill_id": "assembly-worker", "resource_path": "references/proof.txt"}).to_string());
             let mut ctx = bamboo_agent_core::ToolExecutionContext::none(&read.id);
             ctx.session_id = Some(&session.id);
             let result = tools.execute_with_context(&read, ctx).await.unwrap();
@@ -4891,25 +4774,18 @@ mod tests {
             .or_insert_with(|| tokio::sync::broadcast::channel(32).0)
             .subscribe();
 
-        let envelope = SessionMessageEnvelope {
-            id: SessionMessageId::parse("nested-idle-message").unwrap(),
-            source: SessionMessageSource::Runtime {
-                subsystem: "worker-wiring-test".to_string(),
-            },
-            target_session_id: child.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "continue".to_string(),
-                content: Some(SessionMessageContent::text("continue nested work")),
-                data: None,
-                provider_message: None,
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::parse("nested-idle-message").unwrap(),
+            "worker-wiring-test".to_string(),
+            child.id.clone(),
+            SessionRuntimeInstruction::with_content(
+                "continue".to_string(),
+                SessionMessageContent::text("continue nested work"),
+                None,
+            ),
+            Utc::now(),
+            None,
+        );
         let messenger = runtime.agent.session_messenger().expect("worker messenger");
         let admission = messenger
             .admit(envelope)

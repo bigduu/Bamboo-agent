@@ -194,7 +194,7 @@ pub async fn get_magpie_handoff(
     let revision = state
         .config_facade
         .as_ref()
-        .ok_or_else(|| AppError::BadRequest("Provider settings are unavailable".into()))?
+        .ok_or_else(|| AppError::bad_request("Provider settings are unavailable"))?
         .registry()
         .providers
         .snapshot()
@@ -281,8 +281,8 @@ pub async fn apply_magpie_handoff(
     let request = request.into_inner();
     check_incarnation(&state, request.host_incarnation)?;
     if request.follow_model && !request.use_for_chat {
-        return Err(AppError::BadRequest(
-            "Following Magpie requires making it the chat default".into(),
+        return Err(AppError::bad_request(
+            "Following Magpie requires making it the chat default",
         ));
     }
     let path = handoff_path(&http).ok_or(AppError::MagpieHandoffChanged)?;
@@ -296,12 +296,12 @@ pub async fn apply_magpie_handoff(
     } else if request.allow_translation {
         Routing::AllowGatewayTranslation
     } else {
-        return Err(AppError::BadRequest("This protocol was not reported as native; explicitly allow Magpie translation to use it".into()));
+        return Err(AppError::bad_request("This protocol was not reported as native; explicitly allow Magpie translation to use it"));
     };
     if let (Some(limit), Some(chosen)) = (selection.output_cap, request.max_output_tokens) {
         if chosen > limit {
-            return Err(AppError::BadRequest(
-                "Output cap cannot exceed Magpie's reported maximum".into(),
+            return Err(AppError::bad_request(
+                "Output cap cannot exceed Magpie's reported maximum",
             ));
         }
     }
@@ -329,8 +329,8 @@ pub async fn apply_magpie_handoff(
     };
     plan(&connect).map_err(map_mutation_error)?;
     if !gateway_is_magpie(&connect.gateway_origin).await {
-        return Err(AppError::BadRequest(
-            "The selected loopback gateway did not identify itself as Magpie".into(),
+        return Err(AppError::bad_request(
+            "The selected loopback gateway did not identify itself as Magpie",
         ));
     }
     connect_magpie_guarded(state, connect, Some(review), move |current| {
@@ -512,7 +512,7 @@ mod tests {
         let mut config = serde_json::to_value(super::super::tests::fixture()).unwrap();
         config["provider_instances"]["user-provider"]["api_key"] = json!("existing-fixture-key");
         write_selection(&config_path, &config);
-        let mut state = AppState::new(home.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(home.path()).await;
         state.stop_config_watcher_for_test();
         (home, web::Data::new(state))
     }

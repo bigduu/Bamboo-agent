@@ -967,10 +967,7 @@ fn checked_user_envelope(
     id: &str,
     message: &bamboo_agent_core::Message,
 ) -> Option<SessionMessageEnvelope> {
-    let proof = message
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("session_message"))?;
+    let proof = message.metadata_value("session_message")?;
     if proof
         .get("source")
         .and_then(|s| s.get("type"))
@@ -1013,10 +1010,7 @@ async fn recover_user_handoff(
             &user,
             needs_user_handoff,
             |saved| {
-                state.sessions.insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                );
+                state.sessions.publish(saved.clone());
             },
         ))
         .await
@@ -1201,7 +1195,7 @@ mod skill_request_tests {
     #[actix_web::test]
     async fn skill_request_programmatic_depth_rejects_before_attachment_or_session_writes() {
         let root = tempfile::tempdir().unwrap();
-        let state = AppState::new(root.path().into()).await.unwrap();
+        let state = AppState::for_test(root.path()).await;
         let session = Session::new("preclone-deep-skill", "test-model");
         let mut request: ChatRequest = serde_json::from_value(serde_json::json!({
             "message":"ordinary", "message_id":"preclone-id", "workflow_selection":{"id":"review", "source":"builtin", "revision":1},

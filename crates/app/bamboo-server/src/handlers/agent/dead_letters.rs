@@ -217,7 +217,7 @@ pub async fn retry(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use actix_web::{http::StatusCode, test, App};
+    use actix_web::{http::StatusCode, test};
     use bamboo_domain::{
         Session, SessionActivationPolicy, SessionInboxConsumerId, SessionInboxFailureOutcome,
         SessionInboxFailureReport, SessionInboxLeaseRequest, SessionMessageEnvelope, Storage,
@@ -229,7 +229,7 @@ mod tests {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x5a; 32]);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home).await.unwrap());
+        let state = AppState::test_data(home).await;
         let session = Session::new("dead-letter-target", "model");
         state.session_store.save_session(&session).await.unwrap();
         let envelope = SessionMessageEnvelope::user_input(&session.id, "private poison payload");
@@ -286,12 +286,7 @@ mod tests {
             }
         }
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         let listing_uri = "/api/v1/sessions/dead-letter-target/dead-letters?limit=1";
         let local_get = || {
             test::TestRequest::get()
@@ -399,15 +394,10 @@ mod tests {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x5b; 32]);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home).await.unwrap());
+        let state = AppState::test_data(home).await;
         let session = Session::new("dead-letter-validation", "model");
         state.session_store.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         for suffix in ["?limit=0", "?limit=101", "?limit=1&requesterId=owner"] {
             let response = test::call_service(
                 &app,

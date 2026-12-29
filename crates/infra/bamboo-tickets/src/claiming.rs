@@ -69,9 +69,7 @@ impl TicketService {
             authority.principal(),
             Principal::Supervisor { .. } | Principal::User { .. }
         ) {
-            return Err(Error::ScopeDenied(
-                "Supervisor/User claim authority required".into(),
-            ));
+            return Err(Error::denied("Supervisor/User claim authority required"));
         }
         if observed.commit != commit
             || observed.seq != snapshot.seq
@@ -89,9 +87,7 @@ impl TicketService {
                 .len()
                 != candidates.len()
         {
-            return Err(Error::InvalidTransition(
-                "invalid claim id or candidate bound".into(),
-            ));
+            return Err(Error::invalid("invalid claim id or candidate bound"));
         }
         // A logical claim ID cannot be repurposed after a successful/unknown ACK.
         // Replay the exact command instead, using execute's persisted receipt.

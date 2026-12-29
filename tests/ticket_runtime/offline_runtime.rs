@@ -31,12 +31,12 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
     .await;
     // This reader loads the Host-created Root's current derived index. A
     // reader initialized before /chat would retain an empty cached index.
-    let storage = SessionStoreV2::new(f.data.clone()).await.unwrap();
+    let storage = SessionStoreV2::for_test(f.data.clone()).await;
     let directory = f.data.join("sessions").join(id);
     let actor_path = directory.join("actor-authority.json");
     let (mut finished, actor) = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
-            let session = storage.load_session(id).await.unwrap().unwrap();
+            let session = storage.expect_session(id).await;
             let actor = std::fs::read(&actor_path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ActorDirectoryEntry>(&bytes).ok());
@@ -80,7 +80,7 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
         }],"created_at":chrono::Utc::now(),"updated_at":chrono::Utc::now()
     })).unwrap());
     storage.save_session(&finished).await.unwrap();
-    finished = storage.load_session(id).await.unwrap().unwrap();
+    finished = storage.expect_session(id).await;
     let live_preview = ticket_cli::preview(&f.data, id).await.unwrap();
     assert_eq!(
         live_preview["source_snapshot_format"],
@@ -275,7 +275,7 @@ async fn actual_completed_plain_root_import_preserves_full_proof_and_replays_wit
     assert_eq!(preserved, original_actor);
     drop(service);
     assert_eq!(
-        canonical_bytes(&storage.load_session(id).await.unwrap().unwrap()).unwrap(),
+        canonical_bytes(&storage.expect_session(id).await).unwrap(),
         canonical_bytes(&finished).unwrap()
     );
     assert_eq!(std::fs::read(&actor_path).unwrap(), original_actor);
@@ -598,13 +598,12 @@ async fn actual_feature_rollback_keeps_inflight_result_and_records() {
         post(&f.client, &f.base, "/tickets/dispatch", &start).await["errors"],
         json!([])
     );
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bamboo_infrastructure::test_support::within_secs(30, async {
         while f.probe.held.load(Ordering::SeqCst) != 1 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     post(
         &f.client,
         &f.base,

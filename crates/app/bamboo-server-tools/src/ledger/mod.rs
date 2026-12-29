@@ -151,8 +151,7 @@ fn parse_priority(raw: &str) -> Result<TaskPriority, ToolError> {
 }
 
 fn parse_kind(raw: &str) -> Result<RecordKind, ToolError> {
-    RecordKind::parse(raw)
-        .ok_or_else(|| ToolError::InvalidArguments("kind cannot be empty".to_string()))
+    RecordKind::parse(raw).ok_or_else(|| ToolError::invalid_arguments("kind cannot be empty"))
 }
 
 impl LedgerArgs {
@@ -186,12 +185,7 @@ fn record_json(doc: &LedgerRecordDocument) -> serde_json::Value {
 }
 
 fn json_result(value: serde_json::Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        result: value.to_string(),
-        display_preference: Some("json".to_string()),
-        images: Vec::new(),
-    }
+    ToolResult::text(true, value.to_string()).with_display_preference("json")
 }
 
 impl LedgerTool {
@@ -226,11 +220,11 @@ impl LedgerTool {
         explicit: Option<&str>,
         session_id: &str,
     ) -> Result<Option<String>, ToolError> {
-        let explicit = explicit.map(str::trim).filter(|value| !value.is_empty());
+        let explicit = explicit.and_then(bamboo_domain::trim_nonempty);
         let Some(session) = self.session_repo.load(session_id).await else {
             if explicit.is_some() {
-                return Err(ToolError::InvalidArguments(
-                    "A missing session cannot select an arbitrary project_key".to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "A missing session cannot select an arbitrary project_key",
                 ));
             }
             return Ok(None);
@@ -244,9 +238,7 @@ impl LedgerTool {
                     )));
                 }
                 let project_store = self.project_store.as_ref().ok_or_else(|| {
-                    ToolError::Execution(
-                        "Assigned Project ledger resolution is unavailable".to_string(),
-                    )
+                    ToolError::execution("Assigned Project ledger resolution is unavailable")
                 })?;
                 project_store.get(&project_id).map_err(|error| {
                     ToolError::Execution(format!("Assigned Project is unavailable: {error}"))
@@ -257,8 +249,8 @@ impl LedgerTool {
                 "Session '{session_id}' has invalid Project identity '{raw}': {message}"
             ))),
             SessionProjectIdentity::Unassigned if explicit.is_some() => {
-                Err(ToolError::InvalidArguments(
-                    "Unassigned sessions cannot select an arbitrary project_key".to_string(),
+                Err(ToolError::invalid_arguments(
+                    "Unassigned sessions cannot select an arbitrary project_key",
                 ))
             }
             SessionProjectIdentity::Unassigned => Ok(None),
@@ -362,12 +354,7 @@ impl LedgerTool {
             .await?;
         let project_key = project_key.as_deref();
 
-        let existing = match args
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
+        let existing = match args.id.as_deref().and_then(bamboo_domain::trim_nonempty) {
             Some(id) => self.locate_record(id, explicit_scope, project_key).await?,
             None => None,
         };
@@ -378,19 +365,14 @@ impl LedgerTool {
                 let title = args
                     .title
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
+                    .and_then(bamboo_domain::trim_nonempty)
                     .ok_or_else(|| {
-                        ToolError::InvalidArguments(
-                            "creating a record requires a title".to_string(),
-                        )
+                        ToolError::invalid_arguments("creating a record requires a title")
                     })?;
                 let id = args
                     .id
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(ToString::to_string)
+                    .and_then(bamboo_domain::trim_nonempty_owned)
                     .unwrap_or_else(new_record_id);
                 let kind = match args.kind.as_deref() {
                     Some(raw) => parse_kind(raw)?,
@@ -404,8 +386,8 @@ impl LedgerTool {
                         record.scope = LedgerScope::Project;
                         record.project_key =
                             Some(project_key.map(ToString::to_string).ok_or_else(|| {
-                                ToolError::InvalidArguments(
-                                    "project scope requires an assigned Project".to_string(),
+                                ToolError::invalid_arguments(
+                                    "project scope requires an assigned Project",
                                 )
                             })?);
                     }
@@ -416,12 +398,7 @@ impl LedgerTool {
         };
         // Field updates apply to both paths; on update, absent args leave the
         // existing value untouched.
-        if let Some(title) = args
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(title) = args.title.as_deref().and_then(bamboo_domain::trim_nonempty) {
             record.title = title.to_string();
         }
         if existing.is_some() {
@@ -472,9 +449,7 @@ impl LedgerTool {
             .write_if_current(record, body, existing.map(|d| d.record.updated_at))
             .await
             .map_err(|error| ToolError::Execution(format!("Failed to write record: {error}")))?
-            .ok_or_else(|| {
-                ToolError::Execution("Ledger record changed. Reload before editing.".into())
-            })?;
+            .ok_or_else(|| ToolError::execution("Ledger record changed. Reload before editing."))?;
         let (doc, warnings) = self.sync_schedules(doc).await;
 
         Ok(json!({
@@ -493,12 +468,13 @@ impl LedgerTool {
         let id = args
             .id
             .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| ToolError::InvalidArguments("transition requires an id".to_string()))?;
-        let status = parse_status(args.status.as_deref().ok_or_else(|| {
-            ToolError::InvalidArguments("transition requires a status".to_string())
-        })?)?;
+            .and_then(bamboo_domain::trim_nonempty)
+            .ok_or_else(|| ToolError::invalid_arguments("transition requires an id"))?;
+        let status = parse_status(
+            args.status
+                .as_deref()
+                .ok_or_else(|| ToolError::invalid_arguments("transition requires a status"))?,
+        )?;
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -542,9 +518,8 @@ impl LedgerTool {
         let id = args
             .id
             .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| ToolError::InvalidArguments("get requires an id".to_string()))?;
+            .and_then(bamboo_domain::trim_nonempty)
+            .ok_or_else(|| ToolError::invalid_arguments("get requires an id"))?;
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -646,8 +621,8 @@ impl LedgerTool {
         let mut records = Vec::new();
         for (scope, key) in &scopes {
             if *scope == LedgerScope::Project && key.is_none() {
-                return Err(ToolError::InvalidArguments(
-                    "project scope requires an assigned Project".to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "project scope requires an assigned Project",
                 ));
             }
             let docs = self
@@ -705,19 +680,14 @@ impl LedgerTool {
             .parent_id
             .as_deref()
             .or(args.id.as_deref())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| {
-                ToolError::InvalidArguments("decompose requires a parent_id".to_string())
-            })?;
+            .and_then(bamboo_domain::trim_nonempty)
+            .ok_or_else(|| ToolError::invalid_arguments("decompose requires a parent_id"))?;
         let children = args
             .children
             .as_ref()
             .filter(|c| !c.is_empty())
             .ok_or_else(|| {
-                ToolError::InvalidArguments(
-                    "decompose requires a non-empty children array".to_string(),
-                )
+                ToolError::invalid_arguments("decompose requires a non-empty children array")
             })?;
         if children.len() > MAX_DECOMPOSE_CHILDREN {
             return Err(ToolError::InvalidArguments(format!(
@@ -797,8 +767,8 @@ impl LedgerTool {
             .as_ref()
             .filter(|list| !list.items.is_empty())
         else {
-            return Err(ToolError::Execution(
-                "the session has no task list to promote".to_string(),
+            return Err(ToolError::execution(
+                "the session has no task list to promote",
             ));
         };
 
@@ -818,9 +788,7 @@ impl LedgerTool {
                 .collect(),
         };
         if selected.is_empty() {
-            return Err(ToolError::Execution(
-                "no matching task items to promote".to_string(),
-            ));
+            return Err(ToolError::execution("no matching task items to promote"));
         }
 
         // Task-item ids are session-local; co-promoted parents/dependencies are
@@ -967,9 +935,9 @@ impl Tool for LedgerTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("ledger requires a session_id in tool context".to_string())
-        })?;
+        let session_id = ctx
+            .session_id()
+            .ok_or_else(|| ToolError::execution("ledger requires a session_id in tool context"))?;
         let parsed: LedgerArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid ledger args: {error}"))
         })?;

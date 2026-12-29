@@ -194,19 +194,12 @@ impl ToolCallRuntime {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use bamboo_agent_core::{FunctionCall, ToolSchema};
+    use bamboo_agent_core::ToolSchema;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     fn make_call(name: &str) -> ToolCall {
-        ToolCall {
-            id: format!("call_{}", name),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function(format!("call_{}", name), name.to_string(), "{}")
     }
 
     struct CountingExecutor {
@@ -256,12 +249,7 @@ mod tests {
 
             self.current_concurrent.fetch_sub(1, Ordering::SeqCst);
 
-            Ok(ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(true, "ok"))
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {

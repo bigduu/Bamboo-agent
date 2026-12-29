@@ -189,13 +189,13 @@ impl Tool for BambooDiagnosticsTool {
     }
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         if !args.as_object().is_some_and(|args| args.is_empty()) {
-            return Err(ToolError::InvalidArguments(
-                "bamboo_diagnostics takes no arguments".into(),
+            return Err(ToolError::invalid_arguments(
+                "bamboo_diagnostics takes no arguments",
             ));
         }
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("bamboo_diagnostics requires a current session".into())
-        })?;
+        let session_id = ctx
+            .session_id()
+            .ok_or_else(|| ToolError::execution("bamboo_diagnostics requires a current session"))?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
             self.snapshot(session_id).await.to_string(),

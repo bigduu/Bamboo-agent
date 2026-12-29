@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::runtime::task_context::{TaskLoopContext, TaskLoopItem, ToolCallRecord};
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentEvent, Message};
 use bamboo_domain::ReasoningEffort;
 use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
@@ -16,20 +16,15 @@ use super::{build_task_evaluation_messages, evaluate_task_progress};
 
 fn create_test_context() -> TaskLoopContext {
     let mut session = bamboo_agent_core::Session::new("test", "test-model");
-    let task_list = TaskList {
-        session_id: "test".to_string(),
-        title: "Test Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "1".to_string(),
-            description: "Fix bug in authentication".to_string(),
-            status: TaskItemStatus::InProgress,
-            depends_on: Vec::new(),
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test(
+        "test".to_string(),
+        "Test Tasks".to_string(),
+        vec![TaskItem::new(
+            "1".to_string(),
+            "Fix bug in authentication".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    );
     session.set_task_list(task_list);
 
     let mut context =
@@ -130,14 +125,11 @@ impl LLMProvider for EvaluationReply {
         let mut chunks = vec![LLMChunk::Token("NO_CHANGE".into())];
         if self.with_update {
             assert!(messages[1].content.contains("write_file"));
-            chunks.push(LLMChunk::ToolCalls(vec![ToolCall {
-                id: "update".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "update_task_item".into(),
-                    arguments: r#"{"item_id":"1","status":"completed","notes":"Verified","criteria_met":["c1"]}"#.into(),
-                },
-            }]));
+            chunks.push(LLMChunk::ToolCalls(vec![ToolCall::function(
+                "update",
+                "update_task_item",
+                r#"{"item_id":"1","status":"completed","notes":"Verified","criteria_met":["c1"]}"#,
+            )]));
         } else {
             assert!(messages[1].content.contains("No tool executions yet."));
         }

@@ -53,19 +53,21 @@ impl Batch<'_> {
         let intent = snapshot
             .intents
             .get(&a.dispatch_key)
-            .ok_or_else(|| invalid("missing intent"))?;
+            .ok_or_else(|| Error::invalid("missing intent"))?;
         if receipt.dispatch_key != a.dispatch_key
             || receipt.spec_hash != intent.spec_hash
             || receipt.run_id.is_empty()
             || receipt.session_id.is_empty()
         {
-            return Err(invalid("Runtime receipt does not match immutable dispatch"));
+            return Err(Error::invalid(
+                "Runtime receipt does not match immutable dispatch",
+            ));
         }
         match (&intent.immutable_spec.managed_root, managed) {
             (None, None) => {}
             (Some(target), Some(admission)) if target.matches_admission(receipt, admission) => {}
             _ => {
-                return Err(invalid(
+                return Err(Error::invalid(
                     "Runtime receipt lacks its exact managed Root input",
                 ))
             }
@@ -79,7 +81,7 @@ impl Batch<'_> {
         if a.state != AssignmentState::DispatchPending
             || ticket(snapshot, &a.work_id)?.state == WorkState::Cancelled
         {
-            return Err(invalid("assignment is not dispatchable"));
+            return Err(Error::invalid("assignment is not dispatchable"));
         }
         for other in snapshot
             .assignments
@@ -91,18 +93,14 @@ impl Batch<'_> {
                 .zip(other.workspace.as_ref())
                 .is_some_and(|(a, b)| !a.claims.is_disjoint(&b.claims))
             {
-                return Err(Error::ResourceBlocked(
-                    "workspace claim already owned".into(),
-                ));
+                return Err(Error::blocked("workspace claim already owned"));
             }
             if other
                 .runtime
                 .as_ref()
                 .is_some_and(|r| r.session_id == receipt.session_id)
             {
-                return Err(Error::ResourceBlocked(
-                    "Session already has a writable Assignment".into(),
-                ));
+                return Err(Error::blocked("Session already has a writable Assignment"));
             }
         }
         let a = snapshot
@@ -123,7 +121,7 @@ impl Batch<'_> {
         self.authority.runtime()?;
         let a = assignment(snapshot, assignment_id)?;
         if a.state != AssignmentState::Admitted {
-            return Err(invalid("running requires admitted"));
+            return Err(Error::invalid("running requires admitted"));
         }
         active_permit(snapshot, a)?;
         let a = snapshot
@@ -169,14 +167,12 @@ fn validate_start(
         || work.state != WorkState::Ready
         || work.active_assignment.is_some()
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "start requires ready Work without an active Assignment",
         ));
     }
     if !snapshot.objective_open(work) {
-        return Err(Error::ResourceBlocked(
-            "Work or its enclosing Goal is inactive".into(),
-        ));
+        return Err(Error::blocked("Work or its enclosing Goal is inactive"));
     }
     if let Some(check) = work_start_check {
         check(snapshot)?;
@@ -189,7 +185,7 @@ fn validate_start(
         .any(|tool| matches!(tool.as_str(), "Read" | "Write"))
         && workspace.is_none_or(|w| w.write_roots.is_empty())
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "file tools require nonempty canonical workspace write roots",
         ));
     }
@@ -200,7 +196,7 @@ fn validate_start(
             .to_string_lossy()
             .into_owned();
         if !workspace.claims.contains(&format!("worktree:{canonical}")) {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "code Assignment requires canonical worktree resource claim",
             ));
         }
@@ -212,8 +208,8 @@ fn validate_start(
             .filter_map(|a| a.workspace.as_ref())
             .any(|other| workspace.overlaps(other))
         {
-            return Err(Error::ResourceBlocked(
-                "workspace has an unconfirmed or active owner".into(),
+            return Err(Error::blocked(
+                "workspace has an unconfirmed or active owner",
             ));
         }
     }
@@ -228,23 +224,21 @@ fn select_managed_root(
     no_required_files: bool,
 ) -> Result<ManagedWorkRoot> {
     if spec.contract.allowed_tools.contains("Write") && no_required_files {
-        return Err(Error::ScopeDenied(
-            "Managed Write requires explicit required_new_files on this Ticket".into(),
+        return Err(Error::denied(
+            "Managed Write requires explicit required_new_files on this Ticket",
         ));
     }
     let target = select_root(spec)?;
     let source = target
         .supervisor()
-        .ok_or_else(|| invalid("managed Root source"))?;
+        .ok_or_else(|| Error::invalid("managed Root source"))?;
     let same_supervisor = matches!(
         authority.principal(), Principal::Supervisor { session_id }
             if *session_id == source.session_id
                 && snapshot.binding.scope_id == format!("supervisor/{}", source.incarnation_id)
     );
     if !same_supervisor || target.session_id().is_err() {
-        return Err(Error::ScopeDenied(
-            "managed Root source differs from Work scope".into(),
-        ));
+        return Err(Error::denied("managed Root source differs from Work scope"));
     }
     if snapshot
         .project
@@ -252,8 +246,8 @@ fn select_managed_root(
         .get(&spec.work_id)
         .is_some_and(|project_id| project_id != &target.project_id)
     {
-        return Err(Error::ScopeDenied(
-            "managed Root Project differs from the Work Project".into(),
+        return Err(Error::denied(
+            "managed Root Project differs from the Work Project",
         ));
     }
     Ok(target)

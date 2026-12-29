@@ -118,10 +118,7 @@ fn retain_legacy_plan_exit(
     session: &Session,
     catalog: &mut std::collections::BTreeMap<String, ClassifiedToolSchema>,
 ) {
-    let legacy_plan_active = session
-        .agent_runtime_state
-        .as_ref()
-        .is_some_and(|state| state.plan_mode.is_some());
+    let legacy_plan_active = session.has_plan_overlay();
     if !legacy_plan_active {
         catalog.remove("ExitPlanMode");
     }
@@ -543,22 +540,13 @@ pub(crate) fn offers_standalone_supervisor_spawn(
 #[cfg(test)]
 mod live_disabled_tests {
     use super::*;
-    use bamboo_agent_core::tools::{
-        FunctionSchema, ToolCall, ToolError, ToolExecutionContext, ToolResult,
-    };
+    use bamboo_agent_core::tools::{ToolCall, ToolError, ToolResult};
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     fn schema(name: &str) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: name.into(),
-                description: String::new(),
-                parameters: serde_json::json!({ "type": "object" }),
-            },
-        }
+        ToolSchema::function(name, String::new(), serde_json::json!({ "type": "object" }))
     }
 
     fn plan_catalog() -> std::collections::BTreeMap<String, ClassifiedToolSchema> {
@@ -610,13 +598,6 @@ mod live_disabled_tests {
     impl ToolExecutor for TwoTools {
         async fn execute(&self, _call: &ToolCall) -> Result<ToolResult, ToolError> {
             unreachable!("not invoked in this test")
-        }
-        async fn execute_with_context(
-            &self,
-            call: &ToolCall,
-            _ctx: ToolExecutionContext<'_>,
-        ) -> Result<ToolResult, ToolError> {
-            self.execute(call).await
         }
         fn list_tools(&self) -> Vec<ToolSchema> {
             [

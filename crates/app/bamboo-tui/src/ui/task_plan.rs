@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::api::types::{PlanModeStatus, TaskItem, TaskItemStatus};
@@ -23,15 +23,12 @@ pub fn render(f: &mut Frame, app: &App) {
 
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::brand()))
-                .title(match overlay.pane {
-                    TaskPlanPane::Tasks => " Tasks / Plan · Tasks ",
-                    TaskPlanPane::Plan => " Tasks / Plan · Plan ",
-                }),
-        ),
+        Paragraph::new(lines).block(crate::theme::bordered(colors::brand()).title(
+            match overlay.pane {
+                TaskPlanPane::Tasks => " Tasks / Plan · Tasks ",
+                TaskPlanPane::Plan => " Tasks / Plan · Plan ",
+            },
+        )),
         area,
     );
 }
@@ -77,7 +74,7 @@ fn task_plan_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>>
                 "  session {}",
                 short_session(app.chat.session_id.as_deref())
             ),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         ),
     ])];
 
@@ -85,19 +82,19 @@ fn task_plan_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>>
     if connection == ConnectionStatus::Offline {
         lines.push(Line::from(Span::styled(
             " ○ Offline — showing the last authoritative snapshot; refresh will retry",
-            Style::default().fg(colors::warning()),
+            colors::warning(),
         )));
     }
     if app.chat.task_progress.loading {
         lines.push(Line::from(Span::styled(
             " ◌ Synchronizing task and plan state...",
-            Style::default().fg(colors::inactive()),
+            colors::inactive(),
         )));
     }
     if let Some(error) = &app.chat.task_progress.error {
         lines.push(Line::from(Span::styled(
             format!(" ! {}", clip_cells(error, width.saturating_sub(3))),
-            Style::default().fg(colors::error()),
+            colors::error(),
         )));
     }
 
@@ -136,7 +133,7 @@ fn task_lines(
 ) -> Vec<Line<'static>> {
     let ordered = state.ordered_items();
     let mut lines = vec![Line::from(vec![
-        Span::styled(" Progress ", Style::default().fg(colors::subtle())),
+        Span::styled(" Progress ", colors::subtle()),
         Span::styled(
             format!(
                 "{}/{} · {}% · version {}",
@@ -164,13 +161,13 @@ fn task_lines(
                 " Completion: {}",
                 clip_cells(completion, width.saturating_sub(13))
             ),
-            Style::default().fg(colors::success()),
+            colors::success(),
         )));
     }
     if ordered.is_empty() {
         lines.push(Line::from(Span::styled(
             " No task list has been created for this session.",
-            Style::default().fg(colors::inactive()),
+            colors::inactive(),
         )));
         return lines;
     }
@@ -216,7 +213,7 @@ fn task_lines(
     }
     lines.push(Line::from(Span::styled(
         " ─ Selected task ─",
-        Style::default().fg(colors::subtle()),
+        colors::subtle(),
     )));
     lines.extend(task_detail_lines(ordered[selected].1, width, detail_budget));
     lines
@@ -397,9 +394,7 @@ fn plan_status_label(status: PlanModeStatus) -> &'static str {
 
 fn pane_style(active: bool) -> Style {
     if active {
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD)
+        crate::theme::bold(colors::brand())
     } else {
         Style::default().fg(colors::inactive())
     }

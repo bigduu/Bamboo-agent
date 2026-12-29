@@ -204,8 +204,7 @@ impl CompositionExecutor {
             return Ok(failure);
         }
 
-        Err(last_error
-            .unwrap_or_else(|| ToolError::Execution("no parallel branch succeeded".to_string())))
+        Err(last_error.unwrap_or_else(|| ToolError::execution("no parallel branch succeeded")))
     }
 
     fn resolve_parallel_n(
@@ -279,8 +278,7 @@ impl CompositionExecutor {
             }
         }
 
-        Err(last_error
-            .unwrap_or_else(|| ToolError::Execution("retry attempts exhausted".to_string())))
+        Err(last_error.unwrap_or_else(|| ToolError::execution("retry attempts exhausted")))
     }
 
     async fn execute_let(
@@ -368,12 +366,7 @@ impl CompositionExecutor {
     }
 
     fn default_result(result: impl Into<String>, success: bool) -> ToolResult {
-        ToolResult {
-            success,
-            result: result.into(),
-            display_preference: None,
-            images: Vec::new(),
-        }
+        ToolResult::text(success, result)
     }
 }
 
@@ -406,12 +399,10 @@ mod tests {
             args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: args.to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                args.to_string(),
+            )))
         }
     }
 
@@ -440,12 +431,10 @@ mod tests {
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: self.success,
-                result: self.result.to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                self.success,
+                self.result.to_string(),
+            )))
         }
     }
 
@@ -505,12 +494,10 @@ mod tests {
                 return Err(ToolError::Execution("transient failure".to_string()));
             }
 
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: format!("attempt-{attempt}"),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                format!("attempt-{attempt}"),
+            )))
         }
     }
 
@@ -655,12 +642,7 @@ mod tests {
     #[test]
     fn evaluates_nested_conditions() {
         let executor = CompositionExecutor::new(Arc::new(ToolRegistry::new()));
-        let result = ToolResult {
-            success: true,
-            result: r#"{"status":"ready","email":"agent@example.com"}"#.to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        let result = ToolResult::text(true, r#"{"status":"ready","email":"agent@example.com"}"#);
 
         let condition = Condition::And {
             conditions: vec![

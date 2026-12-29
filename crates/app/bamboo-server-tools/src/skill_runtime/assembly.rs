@@ -50,20 +50,16 @@ pub fn assemble_legacy_skill_tools(
 mod tests {
     use super::*;
     use bamboo_agent_core::storage::Storage;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
     use bamboo_agent_core::Session;
     use serde_json::json;
 
     fn call(name: &str, skill_id: &str) -> ToolCall {
-        ToolCall {
-            id: format!("assembly-{name}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({"skill_id": skill_id, "resource_path": "references/proof.txt"})
-                    .to_string(),
-            },
-        }
+        ToolCall::function(
+            format!("assembly-{name}"),
+            name,
+            json!({"skill_id": skill_id, "resource_path": "references/proof.txt"}).to_string(),
+        )
     }
 
     #[tokio::test]
@@ -84,17 +80,13 @@ mod tests {
                 std::fs::write(home.path().join("provider.txt"), "SUPPLIED_BASE_PROVIDER\n")
                     .unwrap();
             }
-            let manager = Arc::new(SkillManager::with_config(bamboo_skills::SkillStoreConfig {
-                skills_dir: home.path().join("skills"),
-                ..Default::default()
-            }));
+            let manager = Arc::new(SkillManager::with_config(
+                bamboo_skills::SkillStoreConfig::for_directory(home.path().join("skills")),
+            ));
             manager.initialize().await.unwrap();
             let config = Arc::new(RwLock::new(Config::default()));
-            let storage: Arc<dyn Storage> = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().join("sessions"))
-                    .await
-                    .unwrap(),
-            );
+            let storage: Arc<dyn Storage> =
+                bamboo_storage::SessionStoreV2::shared_for_test(home.path().join("sessions")).await;
             let repo = bamboo_engine::SessionRepository::new(
                 Default::default(),
                 storage.clone(),
@@ -193,7 +185,7 @@ mod tests {
                 let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
                 assert_eq!(receipt["activation_status"], "active");
                 receipts.push(receipt);
-                let saved = storage.load_session(id).await.unwrap().unwrap();
+                let saved = storage.expect_session(id).await;
                 assert_eq!(saved.metadata["external"], "retained");
                 assert!(saved.metadata
                     [bamboo_skills::runtime_metadata::LAST_LOADED_SKILL_SUMMARY_METADATA_KEY]
@@ -227,7 +219,7 @@ mod tests {
                 ctx.session_id = Some(id);
                 let result = tools.execute_with_context(&read, ctx).await.unwrap();
                 assert!(result.success && result.result.contains("ASSEMBLY_RESOURCE"));
-                let saved = storage.load_session(id).await.unwrap().unwrap();
+                let saved = storage.expect_session(id).await;
                 assert!(saved.metadata
                     [bamboo_skills::runtime_metadata::LAST_RESOURCE_READ_SUMMARY_METADATA_KEY]
                     .contains("references/proof.txt"));

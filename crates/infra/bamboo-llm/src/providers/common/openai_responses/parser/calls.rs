@@ -1,5 +1,5 @@
 use crate::types::LLMChunk;
-use bamboo_domain::{FunctionCall, ToolCall};
+use bamboo_domain::ToolCall;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -77,14 +77,7 @@ impl Calls {
         } else {
             self.pending.remove(&key)?
         };
-        let call = ToolCall {
-            id: entry.call_id?,
-            tool_type: "function".to_owned(),
-            function: FunctionCall {
-                name: entry.name?,
-                arguments: entry.arguments,
-            },
-        };
+        let call = ToolCall::function(entry.call_id?, entry.name?, entry.arguments);
         self.emitted_items.insert(key);
         if !call.id.is_empty() {
             self.emitted_calls.insert(call.id.clone());

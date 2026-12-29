@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    canonical_tool_name, FunctionSchema, Message, Role, ToolSchema, DISCOVER_CAPABILITY_NAME,
+    canonical_tool_name, Message, Role, ToolSchema, DISCOVER_CAPABILITY_NAME,
     MAX_DISCOVERY_QUERY_CHARS, MAX_DISCOVERY_RESULTS,
 };
 
@@ -140,12 +140,7 @@ pub fn is_sticky_discovery_pair(assistant: &Message, result: &Message) -> bool {
 /// This schema is synthesized after ordinary catalog classification because
 /// its reserved name must never be accepted as an executor-backed tool.
 pub fn discovery_control_fallback_schema() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
-            description: "Call this tool by itself, then use any loaded tools in a later round. Search eligible Deferred tools by name, description, and parameter metadata to load their definitions. Explicit kinds may request the legacy Skill/Workflow catalog.".to_string(),
-            parameters: serde_json::json!({
+    ToolSchema::function(DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(), "Call this tool by itself, then use any loaded tools in a later round. Search eligible Deferred tools by name, description, and parameter metadata to load their definitions. Explicit kinds may request the legacy Skill/Workflow catalog.", serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
@@ -172,9 +167,7 @@ pub fn discovery_control_fallback_schema() -> ToolSchema {
                     }
                 },
                 "required": ["query"]
-            }),
-        },
-    }
+            }))
 }
 
 /// Trusted marker for Bamboo's separate, always-resident discovery gateway.
@@ -562,20 +555,16 @@ impl EffectiveCallableSet {
 mod tests {
     use super::*;
     use crate::{
-        FunctionSchema, BUILTIN_TOOL_ALIASES, BUILTIN_TOOL_NAMES, LEGACY_TOOL_NAME_ALIASES,
-        SERVER_CAPABILITY_NAMES,
+        BUILTIN_TOOL_ALIASES, BUILTIN_TOOL_NAMES, LEGACY_TOOL_NAME_ALIASES, SERVER_CAPABILITY_NAMES,
     };
     use serde_json::json;
 
     fn schema(name: &str) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: name.to_string(),
-                description: format!("{name} description"),
-                parameters: json!({"type": "object"}),
-            },
-        }
+        ToolSchema::function(
+            name.to_string(),
+            format!("{name} description"),
+            json!({"type": "object"}),
+        )
     }
 
     #[test]

@@ -5,9 +5,7 @@ use std::time::Duration;
 use actix_web::{dev::ServerHandle, web, App, HttpServer};
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{Tool, ToolCtx, ToolSchema};
-use bamboo_domain::{
-    FunctionCall, Message as ChatMessage, ProviderModelRef, SessionPermissionMode, ToolCall,
-};
+use bamboo_domain::{Message as ChatMessage, ProviderModelRef, SessionPermissionMode, ToolCall};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -24,14 +22,11 @@ struct Reviewer {
 }
 
 fn discussion_call(tool: &ToolSchema, id: &str, args: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: tool.function.name.clone(),
-            arguments: args.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![ToolCall::function(
+        id,
+        tool.function.name.clone(),
+        args.to_string(),
+    )])
 }
 
 #[async_trait]
@@ -576,13 +571,7 @@ async fn exercise_proactive_participation() {
     host.state.discussions.poll().await.unwrap();
     let page = response_json(client.get(&room)).await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 4);
-    let history = host
-        .state
-        .storage
-        .load_session("reviewer")
-        .await
-        .unwrap()
-        .unwrap();
+    let history = host.state.storage.expect_session("reviewer").await;
     let notices: Vec<_> = history
         .messages
         .iter()
@@ -760,12 +749,7 @@ async fn exercise_discussion() {
         created
     );
 
-    let app = actix_web::test::init_service(
-        App::new()
-            .app_data(host.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(host.state.clone(), crate::routes::configure_routes).await;
     let remote_request = actix_web::test::TestRequest::get()
         .uri(&format!("/api/v1/discussions/{group}"))
         .peer_addr("203.0.113.9:1234".parse().unwrap())
@@ -874,13 +858,7 @@ async fn exercise_discussion() {
     })
     .await;
     if reply.is_err() {
-        let history = host
-            .state
-            .storage
-            .load_session("reviewer")
-            .await
-            .unwrap()
-            .unwrap();
+        let history = host.state.storage.expect_session("reviewer").await;
         let backlog = host.state.session_inbox.inspect("reviewer").await.unwrap();
         panic!("a mention must wake the reviewer and let its tool post a reply: {backlog:?}; messages: {:?}",
             history.messages.iter().map(|message| (&message.role, &message.content)).collect::<Vec<_>>());
@@ -986,13 +964,7 @@ async fn exercise_discussion() {
     assert_eq!(page["members"].as_array().unwrap().len(), 1);
     assert_eq!(page["messages"][1]["mention_name"], "Reviewer");
     assert_eq!(page["messages"][2]["author"]["id"], reviewer_id);
-    let private_history = host
-        .state
-        .storage
-        .load_session("reviewer")
-        .await
-        .unwrap()
-        .unwrap();
+    let private_history = host.state.storage.expect_session("reviewer").await;
     assert!(private_history
         .messages
         .iter()

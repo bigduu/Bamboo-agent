@@ -5,6 +5,7 @@
 //! only a real SessionInbox enqueue receipt permits advancing the producer
 //! cursor. Consumer admission/ACK stays exclusively in the existing Inbox.
 
+use crate::is_lowercase_hex_64;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
@@ -40,7 +41,7 @@ pub fn observer_filtered_fingerprint(
         .map(|kind| {
             let value = values
                 .get(kind)
-                .filter(|value| digest_shape(value))
+                .filter(|value| is_lowercase_hex_64(value))
                 .ok_or("missing Observer fingerprint")?;
             Ok((kind, value))
         })
@@ -127,13 +128,6 @@ pub struct ObserverChangeRead {
     pub shard_directory: std::path::PathBuf,
 }
 
-fn digest_shape(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 impl ObserverViewChange {
     fn validate(&self) -> Result<(), &'static str> {
         crate::validate_supervisor_target_id(&self.target_session_id)?;
@@ -144,8 +138,8 @@ impl ObserverViewChange {
                 .root_outcome
                 .as_ref()
                 .is_some_and(|position| position.sequence == 0)
-            || !digest_shape(&self.view_revision)
-            || !digest_shape(&self.source_fingerprint)
+            || !is_lowercase_hex_64(&self.view_revision)
+            || !is_lowercase_hex_64(&self.source_fingerprint)
             || canonical_json_bytes(&serde_json::to_value(self).map_err(|_| "change encoding")?)
                 .len()
                 > MAX_OBSERVER_CHANGE_BYTES
@@ -204,7 +198,7 @@ impl ObserverSubscriptionWindow {
         }
         for (target, fingerprint) in &self.enqueued_fingerprints {
             crate::validate_supervisor_target_id(target)?;
-            if !digest_shape(fingerprint) {
+            if !is_lowercase_hex_64(fingerprint) {
                 return Err("invalid Observer source fingerprint");
             }
         }

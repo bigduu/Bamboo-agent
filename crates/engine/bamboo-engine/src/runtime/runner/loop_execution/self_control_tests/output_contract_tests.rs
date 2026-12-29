@@ -155,12 +155,7 @@ impl LLMProvider for OutputProvider {
         assert!(tools
             .iter()
             .any(|tool| tool.function.name == "loop_control"));
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         self.seen.lock().unwrap().push(OutputObservation {
             messages: messages.to_vec(),
             durable,
@@ -273,12 +268,7 @@ async fn run_large_status_case(with_feedback: bool) {
         1
     );
 
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     let seen = provider.seen.lock().unwrap().clone();
     for id in ["start", "update", STATUS_CALL] {
         let emitted = completed_result(&events, id);
@@ -507,12 +497,7 @@ async fn tiny_output_caps_reject_start_without_installing_a_generation() {
         assert!(policy.active_counted().is_none());
         assert!(read_loop_state(&fixture.session).unwrap().is_none());
         assert!(admitted_objectives(&fixture.session.messages).is_empty());
-        let durable = fixture
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = fixture.storage.expect_session(SESSION_ID).await;
         assert!(read_loop_state(&durable).unwrap().is_none());
         for session in [&fixture.session, &durable] {
             let pair = result_pair(&session.messages, "start");

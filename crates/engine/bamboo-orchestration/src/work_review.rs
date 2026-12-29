@@ -135,7 +135,7 @@ impl WorkReviewEvidence {
         assignment_id: &str,
         mode: WorkReviewMode,
     ) -> Result<Self> {
-        let unavailable = |_| Error::ScopeDenied("current Work review attempt unavailable".into());
+        let unavailable = |_| Error::denied("current Work review attempt unavailable");
         let (commit, snapshot) = service.published()?;
         let scope =
             host::scope_for_assignment(service, authority, project_id, work_id, assignment_id)
@@ -279,7 +279,7 @@ impl PreparedWorkReview {
                 .scope
                 .project_id
                 .parse()
-                .map_err(|_| Error::ScopeDenied("invalid Work review Project".into()))?,
+                .map_err(|_| Error::denied("invalid Work review Project"))?,
             work_id: evidence.scope.work_id.clone(),
             purpose: ExecutionBudgetPurpose::SupervisorDecision,
             request_hash,
@@ -449,9 +449,7 @@ impl WorkReviewAdmission {
     pub fn while_open<T>(&self, effect: impl FnOnce() -> Result<T>) -> Result<T> {
         let _guard = self.gate.lock().map_err(|_| Error::RevisionConflict)?;
         if self.shutdown.is_cancelled() {
-            return Err(Error::AuthorityUnavailable(
-                "Work Review admission closed".into(),
-            ));
+            return Err(Error::unavailable("Work Review admission closed"));
         }
         effect()
     }
@@ -640,9 +638,7 @@ pub fn settle_review(
     if request.purpose != ExecutionBudgetPurpose::SupervisorDecision
         || !request.operation_id.starts_with("work-review/")
     {
-        return Err(Error::ScopeDenied(
-            "exact Work Review receipt required".into(),
-        ));
+        return Err(Error::denied("exact Work Review receipt required"));
     }
     let usage = match usage {
         WorkReviewUsage::Observed(usage)

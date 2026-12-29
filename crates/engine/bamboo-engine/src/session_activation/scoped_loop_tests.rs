@@ -10,11 +10,7 @@ async fn install_inbox(
     target: &Session,
 ) -> tempfile::TempDir {
     let directory = tempfile::TempDir::new().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     store.save_session(target).await.unwrap();
     router.set_inbox(Arc::new(bamboo_storage::FileSessionInbox::new(
         store,

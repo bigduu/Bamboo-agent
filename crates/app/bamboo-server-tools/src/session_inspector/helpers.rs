@@ -1,7 +1,7 @@
 //! Pure formatting / matching helpers for the session inspector tool.
 
+use bamboo_agent_core::Message;
 use bamboo_agent_core::MessagePart;
-use bamboo_agent_core::{Message, Role};
 use bamboo_storage::SessionIndexEntry;
 use serde_json::json;
 
@@ -112,13 +112,4 @@ pub(super) fn extract_image_urls(msg: &Message) -> Vec<String> {
         }
     }
     out
-}
-
-pub(super) fn role_to_str(role: &Role) -> &'static str {
-    match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
 }

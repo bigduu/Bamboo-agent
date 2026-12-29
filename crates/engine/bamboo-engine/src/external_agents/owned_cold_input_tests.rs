@@ -13,11 +13,7 @@ async fn completed_plain_inputs_fixture(
 ) {
     use bamboo_domain::{SessionMessageDeliveryIntent, SessionMessageKind, SessionMessageSource};
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
     let parent = Session::new("cold-input-parent", "model");
     store.save_session(&parent).await.unwrap();
     let mut child = Session::new_child_of("cold-input-child", &parent, "model", "initial task");
@@ -32,15 +28,13 @@ async fn completed_plain_inputs_fixture(
     bind_local_control_plane(store.as_ref(), &child.id, policy.as_ref()).await;
     let now = chrono::Utc::now();
     let old = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: "cold-input-old-run".into(),
-            lease_owner: "cold-input-old-owner".into(),
-            lease_expires_at: now + chrono::Duration::minutes(1),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            child.id.clone(),
+            "cold-input-old-run".into(),
+            "cold-input-old-owner".into(),
             now,
-        })
+            chrono::Duration::minutes(1),
+        ))
         .await
         .unwrap();
     store.start_activation(&old.fence(), now).await.unwrap();
@@ -107,7 +101,7 @@ async fn completed_plain_queue_then_followup_checkpoints_both_before_dispatch() 
         .await
         .expect("completed zero-tool Child must admit QueueOnly plus followup");
         assert!(prepared.is_some());
-        let canonical = store.load_session(&child.id).await.unwrap().unwrap();
+        let canonical = store.expect_session(&child.id).await;
         let ids = envelopes
             .iter()
             .map(|envelope| envelope.id.as_str())
@@ -164,7 +158,7 @@ async fn completed_plain_batch_keeps_unsupported_backlogs_and_identity_unchanged
             case == "queue-only",
         )
         .await;
-        let before = store.load_session(&child.id).await.unwrap().unwrap();
+        let before = store.expect_session(&child.id).await;
         let _owner = binding
             .router
             .register_run(&child.id, "cold-input-new-run")
@@ -202,7 +196,7 @@ async fn completed_plain_batch_keeps_unsupported_backlogs_and_identity_unchanged
             1,
             "{case}"
         );
-        let actual = store.load_session(&child.id).await.unwrap().unwrap();
+        let actual = store.expect_session(&child.id).await;
         assert_eq!(
             serde_json::to_value(&actual.messages).unwrap(),
             serde_json::to_value(&before.messages).unwrap(),
@@ -259,7 +253,6 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
             assert_eq!(deliveries.len(), count);
             let revision = policy.policy_revision();
             let run = RunSpec {
-                assignment: "initial task".into(),
                 logical_session: Some(LogicalSessionIdentity {
                     session_id: child.id.clone(),
                     parent_session_id: child.parent_session_id.clone(),
@@ -269,8 +262,6 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
                         spawn_depth: child.spawn_depth,
                     }),
                 }),
-                project_id: None,
-                reasoning_effort: None,
                 permission_policy: Some(bamboo_subagent::proto::PermissionPolicyContext {
                     revision,
                     requested_mode: "default".into(),
@@ -286,12 +277,8 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
                 messages: prefix,
                 activation_run_id: Some("cold-input-new-run".into()),
                 execution_epoch: 7,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
                 initial_session_messages: deliveries,
-                secrets: Default::default(),
+                ..RunSpec::new("initial task")
             };
             let requests = run
                 .initial_session_messages
@@ -341,43 +328,25 @@ async fn completed_plain_batch_release_preserves_order_exact_retry_and_partial_a
             let (_delivery_tx, mut delivery_rx) = mpsc::unbounded_channel();
             let epochs = AtomicU64::new(7);
             let result = drive(ActorDriveContext {
-                client: &mut link,
-                parent_session_id: "cold-input-parent",
-                child_session_id: "cold-input-child",
                 child_attempt: 1,
-                approval_registry: None,
-                approval_decider: None,
-                approval_reviewer: None,
-                escalation_bridge: None,
-                event_tx: &events,
-                cancel_token: &cancel,
-                live_rx: &mut live_rx,
-                delivery_rx: &mut delivery_rx,
-                logical_session: &mut child,
                 expected_permission_posture: Some(expected_default_permission_posture(revision)),
-                expected_creation: None,
                 session_inbox_runtime: Some(&binding),
-                actor_directory_store: None,
-                canonical_subagent_tool: None,
-                ticket_service: None,
                 activation_run_id: Some("cold-input-new-run"),
                 execution_epoch: 7,
-                expected_source_actor_id: "cold-input-child",
-                initial_inflight_claims: VecDeque::new(),
                 first_frame_timeout: Some(Duration::from_secs(1)),
                 plain_actor: true,
-                remote_environment_lease: false,
-                session_peer_discovery: false,
-                peer_send_permission: None,
-                readonly_output: None,
-                local_history_tools: None,
-                local_history_read_only: false,
-                strict_history_output: None,
                 plain_input: Some(&activation),
-                canonical_activation: None,
-                canonical_placement_ref: None,
-                actor_event_observer: None,
                 plain_run: Some((&run, &epochs)),
+                ..ActorDriveContext::for_test(
+                    &mut link,
+                    "cold-input-parent",
+                    "cold-input-child",
+                    &events,
+                    &cancel,
+                    &mut live_rx,
+                    &mut delivery_rx,
+                    &mut child,
+                )
             })
             .await;
             assert_eq!(result.is_ok(), case == "accepted", "{case}: {result:?}");
@@ -438,11 +407,7 @@ async fn completed_plain_batch_rejects_unsupported_member_before_any_checkpoint(
     use bamboo_domain::{SessionMessageDeliveryIntent, SessionMessageKind, SessionMessageSource};
     let (_temp, store, policy, binding, mut child, _) =
         completed_plain_inputs_fixture(0, false).await;
-    let parent = store
-        .load_session("cold-input-parent")
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.expect_session("cold-input-parent").await;
     let source = bamboo_domain::ActorSession::from_session(&parent).unwrap();
     let target = bamboo_domain::ActorSession::from_session(&child).unwrap();
     let before = serde_json::to_value(&child.messages).unwrap();
@@ -495,7 +460,7 @@ async fn completed_plain_batch_rejects_unsupported_member_before_any_checkpoint(
     )
     .await
     .is_err());
-    let canonical = store.load_session(&child.id).await.unwrap().unwrap();
+    let canonical = store.expect_session(&child.id).await;
     assert_eq!(serde_json::to_value(&canonical.messages).unwrap(), before);
     for envelope in inputs {
         assert!(!binding
@@ -514,11 +479,7 @@ async fn completed_plain_batch_rejects_unsupported_member_before_any_checkpoint(
     let backlog = binding.inbox.inspect(&child.id).await.unwrap();
     assert_eq!((backlog.pending, backlog.claimed), (0, 3));
     drop(_owner);
-    let reopened = Arc::new(
-        bamboo_storage::SessionStoreV2::new(_temp.path().into())
-            .await
-            .unwrap(),
-    );
+    let reopened = bamboo_storage::SessionStoreV2::shared_for_test(_temp.path()).await;
     let reopened_inbox: Arc<dyn SessionInboxPort> = Arc::new(
         bamboo_storage::FileSessionInbox::new(reopened.clone(), Default::default()),
     );
@@ -532,7 +493,7 @@ async fn completed_plain_batch_rejects_unsupported_member_before_any_checkpoint(
         .register_run(&child.id, "cold-input-retry-run")
         .await
         .unwrap();
-    let mut retry = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let mut retry = reopened.expect_session(&child.id).await;
     assert!(PlainActorActivation::start_and_prepare(
         reopened.clone(),
         &mut retry,
@@ -555,15 +516,7 @@ async fn completed_plain_batch_rejects_unsupported_member_before_any_checkpoint(
         "reopen cannot invent multi-claim recovery"
     );
     assert_eq!(
-        serde_json::to_value(
-            &reopened
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-        )
-        .unwrap(),
+        serde_json::to_value(&reopened.expect_session(&child.id).await.messages).unwrap(),
         before
     );
     let after_retry = retry_binding.inbox.inspect(&child.id).await.unwrap();

@@ -338,8 +338,7 @@ fn windows_executable_extensions() -> Vec<String> {
         .map(|value| {
             value
                 .split(';')
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
+                .filter_map(bamboo_domain::trim_nonempty)
                 .map(|part| part.to_ascii_lowercase())
                 .collect::<Vec<_>>()
         })
@@ -627,10 +626,7 @@ fn python_candidate_sequence(
     env: &HashMap<String, String>,
     configured: Option<&str>,
 ) -> (Vec<PythonCandidate>, Option<String>) {
-    let configured = configured
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let configured = configured.and_then(bamboo_domain::trim_nonempty_owned);
 
     let mut candidates = Vec::new();
     if let Some(configured_path) = configured.clone() {

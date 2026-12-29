@@ -156,6 +156,10 @@ pub(crate) fn json_error_with_code(status: StatusCode, code: &str, message: &str
 }
 
 impl AppError {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::BadRequest(message.into())
+    }
+
     fn status_and_code(&self) -> (StatusCode, Option<&'static str>) {
         match self {
             Self::BadRequest(_) | Self::ToolExecutionError(_) => (StatusCode::BAD_REQUEST, None),

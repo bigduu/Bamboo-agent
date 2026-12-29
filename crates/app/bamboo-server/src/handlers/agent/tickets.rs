@@ -38,7 +38,7 @@ pub(crate) async fn user(state: &AppState, req: &HttpRequest) -> Result<Principa
         || bootstrap_access_snapshot(&config, req).request_state
             == BootstrapRequestState::Unauthenticated
     {
-        return Err(Error::ScopeDenied("verified owner access required".into()));
+        return Err(Error::denied("verified owner access required"));
     }
     Ok(Principal::User {
         user_id: "host-owner".into(),
@@ -55,7 +55,7 @@ pub(crate) async fn require_supervisor_owner(
         .storage
         .load_root_authority(session_id)
         .await
-        .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+        .map_err(Error::unavailable)?;
     if authority.is_some_and(|session| {
         matches!(
             session.authority_identity,
@@ -116,7 +116,7 @@ pub async fn inspect_ingress(
     let resolution = service.message_resolution(&authority, &message_id)?;
     let ingress = resolution
         .ingress
-        .ok_or_else(|| Error::ScopeDenied("canonical Host Human ingress missing".into()))?;
+        .ok_or_else(|| Error::denied("canonical Host Human ingress missing"))?;
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "message_id": resolution.message_id,
         "text": ingress.text,
@@ -152,7 +152,7 @@ pub async fn project_board(
     state
         .project_store
         .get(&body.project_id)
-        .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+        .map_err(Error::invalid)?;
     #[derive(Serialize)]
     struct BoardResponse {
         #[serde(flatten)]
@@ -257,13 +257,11 @@ impl InspectRequest {
     ) -> Result<Value> {
         if let Some(submission_id) = &self.submission_id {
             let [work_id] = self.ids.as_slice() else {
-                return Err(Error::InvalidTransition(
-                    "handoff requires one Work ID".into(),
-                ));
+                return Err(Error::invalid("handoff requires one Work ID"));
             };
             if self.depth != 0 || self.sections.as_ref().is_some_and(|s| !s.is_empty()) {
-                return Err(Error::InvalidTransition(
-                    "handoff requires depth 0 and no history sections".into(),
+                return Err(Error::invalid(
+                    "handoff requires depth 0 and no history sections",
                 ));
             }
             return app
@@ -281,9 +279,7 @@ impl InspectRequest {
                 .await;
         }
         if self.source_path.is_some() {
-            return Err(Error::InvalidTransition(
-                "source_path requires submission_id".into(),
-            ));
+            return Err(Error::invalid("source_path requires submission_id"));
         }
         Ok(serde_json::to_value(service.work_inspect_sections(
             authority,
@@ -479,7 +475,7 @@ pub async fn respond(
     let q = snapshot
         .requests
         .get(&body.target.request_id)
-        .ok_or_else(|| Error::ScopeDenied("request not in this scope".into()))?;
+        .ok_or_else(|| Error::denied("request not in this scope"))?;
     let t = &body.target;
     if q.work_id != t.work_id
         || q.assignment_id != t.assignment_id
@@ -510,12 +506,7 @@ pub async fn respond(
             fingerprint: fingerprint.clone(),
             approve: *approve,
         },
-        _ => {
-            return Err(Error::ScopeDenied(
-                "decision kind or exact action fingerprint changed".into(),
-            )
-            .into())
-        }
+        _ => return Err(Error::denied("decision kind or exact action fingerprint changed").into()),
     };
     let command = Command {
         operation_id: body.operation_id.clone(),
@@ -552,7 +543,7 @@ mod tests {
         use actix_web::{test, App};
         use std::sync::Arc;
         let root = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(root.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(root.path()).await;
         *state.config.write().await = serde_json::from_value(serde_json::json!({
             "provider":"openai", "features":{"ticket_mutation":true},
             "providers":{"openai":{"api_key":"fixture","model":"fixture-model"}}
@@ -663,7 +654,7 @@ mod tests {
     async fn submitted_work(root: &tempfile::TempDir) -> (AppState, Artifact, String) {
         use std::{collections::BTreeSet, sync::Arc};
 
-        let mut state = AppState::new(root.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(root.path()).await;
         {
             let mut config = state.config.write().await;
             *config = serde_json::from_value(serde_json::json!({
@@ -693,11 +684,9 @@ mod tests {
                 &user,
                 "binary-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: Contract {
+                    Operation::create_work(
+                        "work".into(),
+                        Contract {
                             title: "binary result".into(),
                             objective: "preserve bytes".into(),
                             constraints: vec![],
@@ -705,8 +694,7 @@ mod tests {
                             user_acceptance_required: true,
                             allowed_tools: BTreeSet::from(["Task".into()]),
                         },
-                        depends_on: BTreeSet::new(),
-                    },
+                    ),
                     Operation::Ready {
                         work_id: "work".into(),
                     },
@@ -771,7 +759,7 @@ mod tests {
 
     #[actix_web::test]
     async fn objective_world_http_checks_owner_and_returns_only_current_summary() {
-        use actix_web::{test, App};
+        use actix_web::test;
         use serde_json::json;
         let root = tempfile::tempdir().unwrap();
         let (state, artifact, id) = submitted_work(&root).await;
@@ -781,12 +769,8 @@ mod tests {
             state.tickets.status().await["capabilities"]["objective_world_v1"],
             true
         );
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(state))
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app =
+            crate::test_http::app(web::Data::new(state), crate::routes::configure_routes).await;
         let request = |commit: &str| {
             test::TestRequest::post()
                 .uri("/api/v1/tickets/world")
@@ -1067,10 +1051,10 @@ mod tests {
     }
     #[actix_web::test]
     async fn scope_initialize_http_requires_owner_and_returns_fresh_scope_on_conflict() {
-        use actix_web::{test, App};
+        use actix_web::test;
         use std::sync::Arc;
         let root = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(root.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(root.path()).await;
         *state.config.write().await = serde_json::from_value(serde_json::json!({
             "provider":"openai","features":{"ticket_mutation":true},
             "providers":{"openai":{"api_key":"fixture","model":"fixture-model"}}
@@ -1090,10 +1074,8 @@ mod tests {
             .unwrap();
         let mut supervisor = state
             .storage
-            .load_session(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         supervisor.set_root_orchestration_only(true).unwrap();
         state.storage.save_session(&supervisor).await.unwrap();
         state.tickets = Arc::new(
@@ -1113,12 +1095,7 @@ mod tests {
                 .unwrap();
         let mut body = serde_json::json!({"supervisor_session_id":supervisor.id,"incarnation_id":supervisor.supervisor_incarnation_id().unwrap(),"binding_revision":supervisor.root_tool_authority_revision});
         let state = web::Data::new(state);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -1206,12 +1183,7 @@ mod tests {
             } else if code == "scope_binding_mismatch" {
                 request_body["incarnation_id"] = serde_json::json!(uuid::Uuid::new_v4());
             } else if code == "scope_requires_recovery" {
-                supervisor = state
-                    .storage
-                    .load_session(&supervisor.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                supervisor = state.storage.expect_session(&supervisor.id).await;
                 supervisor.set_root_orchestration_only(true).unwrap();
                 state.storage.save_session(&supervisor).await.unwrap();
                 body["binding_revision"] =

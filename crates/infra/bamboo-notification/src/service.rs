@@ -413,11 +413,7 @@ mod tests {
             .notify(
                 "sess-1",
                 &AgentEvent::Complete {
-                    usage: bamboo_agent_core::TokenUsage {
-                        prompt_tokens: 10,
-                        completion_tokens: 5,
-                        total_tokens: 15,
-                    },
+                    usage: bamboo_agent_core::TokenUsage::from_counts(10, 5),
                 },
             )
             .unwrap();
@@ -497,11 +493,7 @@ mod tests {
         let first = svc.notify(
             "sess-1",
             &AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             },
         );
         assert!(first.is_some());
@@ -523,11 +515,7 @@ mod tests {
         let second = svc.notify(
             "sess-2",
             &AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             },
         );
         assert!(second.is_none());

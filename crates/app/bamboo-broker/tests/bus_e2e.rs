@@ -59,10 +59,7 @@ async fn runner_style_child_run_over_the_bus_with_a_real_subprocess() {
     // 4. Drive it exactly like ActorChildRunner does: BrokerChildLink + Run.
     let mut link = BrokerChildLink::connect(
         &endpoint,
-        AgentRef {
-            session_id: "p-child-e2e".into(),
-            role: None,
-        },
+        AgentRef::session("p-child-e2e"),
         token,
         "child-e2e",
     )
@@ -70,25 +67,15 @@ async fn runner_style_child_run_over_the_bus_with_a_real_subprocess() {
     .expect("connect child link");
 
     link.send(ParentFrame::Run(RunSpec {
-        assignment: "ping pong".into(),
         logical_session: Some(LogicalSessionIdentity {
             creation: None,
             session_id: "session-child-e2e".into(),
             parent_session_id: Some("session-parent-e2e".into()),
             root_session_id: "session-parent-e2e".into(),
         }),
-        project_id: None,
-        reasoning_effort: None,
-        permission_policy: None,
-        messages: vec![],
         activation_run_id: Some("activation-child-e2e".into()),
         execution_epoch: 7,
-        forwarded_idle_drafts: false,
-        forwarded_parent_work: false,
-        session_peer_discovery: false,
-        session_peer_send: false,
-        initial_session_messages: Vec::new(),
-        secrets: Default::default(),
+        ..RunSpec::new("ping pong")
     }))
     .await
     .expect("send run");
@@ -200,34 +187,16 @@ async fn one_warm_worker_serves_two_sequential_runs() {
     for (i, word) in [(0u8, "alpha"), (1, "beta")].iter().map(|(i, w)| (*i, *w)) {
         let mut link = BrokerChildLink::connect(
             &endpoint,
-            AgentRef {
-                session_id: format!("p-child-{i}"),
-                role: None,
-            },
+            AgentRef::session(format!("p-child-{i}")),
             token,
             "warm-worker",
         )
         .await
         .expect("connect link");
 
-        link.send(ParentFrame::Run(RunSpec {
-            assignment: word.to_string(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
-        }))
-        .await
-        .expect("send run");
+        link.send(ParentFrame::Run(RunSpec::new(word.to_string())))
+            .await
+            .expect("send run");
 
         let mut legacy_events = 0usize;
         let mut modern_batches = 0usize;
@@ -321,10 +290,7 @@ async fn one_cluster_worker_multiplexes_200_concurrent_runs_end_to_end() {
         .map(|run| {
             BrokerChildLink::connect(
                 &endpoint,
-                AgentRef {
-                    session_id: format!("parallel-parent-{run}"),
-                    role: None,
-                },
+                AgentRef::session(format!("parallel-parent-{run}")),
                 token,
                 worker_id,
             )
@@ -349,25 +315,15 @@ async fn one_cluster_worker_multiplexes_200_concurrent_runs_end_to_end() {
             let expected_result = format!("echo: payload-{run}");
 
             link.send(ParentFrame::Run(RunSpec {
-                assignment,
                 logical_session: Some(LogicalSessionIdentity {
                     creation: None,
                     session_id: session_id.clone(),
                     parent_session_id: Some("parallel-root".into()),
                     root_session_id: "parallel-root".into(),
                 }),
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
                 activation_run_id: Some(activation_id.clone()),
                 execution_epoch: run + 1,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..RunSpec::new(assignment)
             }))
             .await
             .expect("send parallel run");

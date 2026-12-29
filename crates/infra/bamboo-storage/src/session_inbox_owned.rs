@@ -581,8 +581,8 @@ impl OwnedFilesystem {
                                 &expected.expected_run_id,
                             )
                         }) {
-                            *conflict.borrow_mut() = Some(SessionInboxError::InvalidClaim(
-                                "Loop owner stopped before delivery publication".into(),
+                            *conflict.borrow_mut() = Some(SessionInboxError::invalid_claim(
+                                "Loop owner stopped before delivery publication",
                             ));
                             return Err(std::io::Error::other("expected run publication stopped"));
                         }
@@ -649,8 +649,7 @@ impl OwnedFilesystem {
             // remain live until this synchronous job returns.
             Ok(Ok((committed, notified)))
         })
-        .await
-        .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+        .await?
     }
 
     pub(super) async fn cancel(&self, dir: &Path, path: &Path, name: &str) -> std::io::Result<()> {
@@ -838,8 +837,7 @@ impl FileSessionInbox {
         let current = self
             .sessions
             .load_session_unlocked(target)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
             .ok_or_else(|| SessionInboxError::TargetNotFound(target.to_owned()))?;
         if current.id != target || !principal.authorizes(&current) {
             return Err(invalid(
@@ -873,21 +871,12 @@ impl FileSessionInbox {
                 ));
             }
             let dead_dir = dir.join(DEAD_LETTER_DIR);
-            filesystem
-                .create_dir(&dead_dir)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.create_dir(&dead_dir).await?;
             let destination = dead_dir.join(name);
-            if tokio::fs::try_exists(&destination)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            {
+            if tokio::fs::try_exists(&destination).await? {
                 return Err(invalid("Inbox dead-letter incarnation already exists"));
             }
-            filesystem
-                .rotate(&path, &destination)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.rotate(&path, &destination).await?;
         }
         Ok(())
     }
@@ -1076,9 +1065,7 @@ impl FileSessionInbox {
         if Self::watermark_version(dir, ACTIVATION_GENERATION_FILE).await? != 3 {
             return Ok(None);
         }
-        let bytes = tokio::fs::read(dir.join(ACTIVATION_GENERATION_FILE))
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let bytes = tokio::fs::read(dir.join(ACTIVATION_GENERATION_FILE)).await?;
         let header: VersionedActivationWatermark =
             serde_json::from_slice(&bytes).map_err(|_| invalid("invalid owned watermark"))?;
         header
@@ -1121,10 +1108,7 @@ impl FileSessionInbox {
                 interrupt_snapshot: (file == ACTIVATION_GENERATION_FILE).then_some(interrupt),
             })
             .map_err(|_| invalid("encode Inbox watermark"))?;
-            filesystem
-                .write(&dir.join(file), &bytes)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.write(&dir.join(file), &bytes).await?;
             #[cfg(test)]
             if file == ACTIVATION_GENERATION_FILE && self.owned_after_header_failure {
                 return Err(invalid("injected Inbox header upgrade failure"));
@@ -1176,24 +1160,13 @@ impl FileSessionInbox {
         &self,
         path: &Path,
     ) -> Result<(InboxMessage, Option<StoredLease>), SessionInboxError> {
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let file = tokio::fs::File::open(path).await?;
         let limit = self.max_transport_bytes();
-        if file
-            .metadata()
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            .len()
-            > limit as u64
-        {
+        if file.metadata().await?.len() > limit as u64 {
             return Err(invalid("Inbox lease transport exceeds byte limit"));
         }
         let mut bytes = Vec::new();
-        file.take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
         if bytes.len() > limit {
             return Err(invalid("Inbox lease transport exceeds byte limit"));
         }
@@ -1656,10 +1629,7 @@ impl FileSessionInbox {
             (filesystem, None)
         };
         for queue in ["new", "cur", "corrupt", DEAD_LETTER_DIR] {
-            filesystem
-                .create_dir(&dir.join(queue))
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.create_dir(&dir.join(queue)).await?;
         }
         self.ensure_owned_format(&dir, &filesystem).await?;
         self.recover_dead_letter_rotations(&dir, target, &filesystem)
@@ -1759,10 +1729,7 @@ impl FileSessionInbox {
                 } else {
                     filesystem.clone()
                 };
-                terminal_filesystem
-                    .remove(&path)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                terminal_filesystem.remove(&path).await?;
                 continue;
             }
             if let Some(handle) = envelope.background_exec_completion_handle() {
@@ -1905,10 +1872,7 @@ impl FileSessionInbox {
                     RootLeasePhase::ClaimMove,
                 )
                 .await;
-                if tokio::fs::try_exists(&canonical)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-                {
+                if tokio::fs::try_exists(&canonical).await? {
                     return Err(invalid("Inbox lease incarnation already exists"));
                 }
                 lease_filesystem
@@ -2327,21 +2291,12 @@ impl FileSessionInbox {
             .await?;
         if matches!(outcome, SessionInboxFailureOutcome::DeadLettered { .. }) {
             let dead_dir = dir.join(DEAD_LETTER_DIR);
-            filesystem
-                .create_dir(&dead_dir)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.create_dir(&dead_dir).await?;
             let destination = dead_dir.join(&claim.claim.claim_id);
-            if tokio::fs::try_exists(&destination)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            {
+            if tokio::fs::try_exists(&destination).await? {
                 return Err(invalid("Inbox dead-letter incarnation already exists"));
             }
-            filesystem
-                .rotate(&path, &destination)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.rotate(&path, &destination).await?;
         }
         Ok(outcome)
     }
@@ -2449,16 +2404,10 @@ impl FileSessionInbox {
                 .await?;
         }
         let destination = dir.join("new").join(name);
-        if tokio::fs::try_exists(&destination)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-        {
+        if tokio::fs::try_exists(&destination).await? {
             return Err(invalid("Inbox retry incarnation already exists"));
         }
-        filesystem
-            .rotate(&path, &destination)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        filesystem.rotate(&path, &destination).await?;
         Ok(SessionInboxReceipt {
             id: id.clone(),
             generation,
@@ -2530,8 +2479,7 @@ impl FileSessionInbox {
         let target = self
             .sessions
             .background_exec_completion_target_under_lifecycle(envelope, handle, generation)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            .await?;
         if target.is_none() {
             let name = path
                 .file_name()
@@ -2539,10 +2487,7 @@ impl FileSessionInbox {
                 .ok_or_else(|| invalid("invalid background exec receipt filename"))?;
             // Retain the result bytes as an existing Inbox tombstone while
             // retiring this receipt from scheduling and model admission.
-            filesystem
-                .cancel_if_absent(dir, path, name)
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.cancel_if_absent(dir, path, name).await?;
         }
         Ok(target)
     }
@@ -2558,8 +2503,7 @@ impl FileSessionInbox {
         if self
             .sessions
             .mcp_task_conversation_is_current(target, &completion.conversation)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?
+            .await?
         {
             return Ok(Some(completion.conversation.session_created_at()));
         }
@@ -2567,10 +2511,7 @@ impl FileSessionInbox {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| invalid("invalid MCP task completion receipt filename"))?;
-        filesystem
-            .cancel_if_absent(dir, path, name)
-            .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        filesystem.cancel_if_absent(dir, path, name).await?;
         Ok(None)
     }
 
@@ -2696,10 +2637,7 @@ impl FileSessionInbox {
     ) -> Result<SessionInboxWakeReadiness, SessionInboxError> {
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         for queue in ["new", "cur", "corrupt", DEAD_LETTER_DIR] {
-            filesystem
-                .create_dir(&dir.join(queue))
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+            filesystem.create_dir(&dir.join(queue)).await?;
         }
         // Readiness is a scheduling hint, not a consumer. Upgrading a legacy
         // queue here fences the ordinary Root turn's claim_for_turn before a

@@ -14,10 +14,7 @@ pub(super) fn token_chunk_bytes(token: String) -> Result<Bytes, ActixError> {
                 role: "model".to_string(),
                 parts: vec![GeminiPart {
                     text: Some(token),
-                    inline_data: None,
-                    file_data: None,
-                    function_call: None,
-                    function_response: None,
+                    ..Default::default()
                 }],
             },
             finish_reason: None,
@@ -33,15 +30,12 @@ pub(super) fn tool_call_chunk_bytes(tool_call: ToolCall) -> Result<Bytes, ActixE
             content: GeminiContent {
                 role: "model".to_string(),
                 parts: vec![GeminiPart {
-                    text: None,
-                    inline_data: None,
-                    file_data: None,
                     function_call: Some(GeminiFunctionCall {
                         id: Some(tool_call.id),
                         name: tool_call.function.name,
                         args,
                     }),
-                    function_response: None,
+                    ..Default::default()
                 }],
             },
             finish_reason: None,

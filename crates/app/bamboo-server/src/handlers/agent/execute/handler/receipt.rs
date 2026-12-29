@@ -153,7 +153,7 @@ mod tests {
     #[actix_web::test]
     async fn receipt_run_dropped_startup_reservation_releases_actual_actor_and_registry() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let id = "receipt-drop-before-admission";
         state
             .storage
@@ -169,13 +169,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let created_at = state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at;
+        let created_at = state.storage.expect_session(id).await.created_at;
         let reservation = reserve(
             &state,
             id,
@@ -193,7 +187,7 @@ mod tests {
             .root_inbox_receipt()
             .is_some());
         drop(reservation);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        bamboo_infrastructure::test_support::within_secs(10, async {
             loop {
                 let running = state.agent_runners.read().await.get(id).is_some_and(|r| {
                     matches!(
@@ -214,8 +208,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(!state
             .session_inbox
             .was_admitted(id, &receipt.id)

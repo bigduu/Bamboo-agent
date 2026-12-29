@@ -178,7 +178,7 @@ async fn run(samples: usize) {
             .into_iter()
             .map(|item| item["id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
-        assert_eq!(shown, [id.clone()]);
+        assert_eq!(shown, std::slice::from_ref(id));
     }
     times.sort_unstable();
     println!(

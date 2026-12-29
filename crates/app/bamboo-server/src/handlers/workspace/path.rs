@@ -27,14 +27,12 @@ pub(super) fn validate_workspace_path(input_path: &str) -> Result<PathBuf, AppEr
     let trimmed = input_path.trim();
 
     if trimmed.is_empty() {
-        return Err(AppError::BadRequest("Path cannot be empty".to_string()));
+        return Err(AppError::bad_request("Path cannot be empty"));
     }
 
     // Basic path traversal check before canonicalization.
     if trimmed.contains("..") {
-        return Err(AppError::BadRequest(
-            "Path cannot contain '..' sequences".to_string(),
-        ));
+        return Err(AppError::bad_request("Path cannot contain '..' sequences"));
     }
 
     let path = PathBuf::from(trimmed);
@@ -64,8 +62,8 @@ pub(super) fn resolve_workspace_folder(
     root: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
     if !path.is_absolute() {
-        return Err(AppError::BadRequest(
-            "Select an existing absolute directory".to_string(),
+        return Err(AppError::bad_request(
+            "Select an existing absolute directory",
         ));
     }
     let path = path.canonicalize().map_err(scoped_folder_error)?;
@@ -88,7 +86,7 @@ pub(super) fn scoped_folder_error(error: io::Error) -> AppError {
 pub(super) fn home_dir() -> Result<PathBuf, AppError> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .ok_or_else(|| AppError::InternalError(anyhow::anyhow!("HOME not set")))?;
+        .ok_or_else(|| anyhow::anyhow!("HOME not set"))?;
     Ok(PathBuf::from(home))
 }
 

@@ -64,8 +64,7 @@ pub(super) fn read_bytes(directory: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(&path) {
         Ok(file) if file.is_file() => {}
         Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "Session metadata must be a regular file",
             ));
         }
@@ -83,14 +82,12 @@ impl Presentation {
             return Ok(());
         };
         if self.id != session.id || self.created_at != session.created_at {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "Session metadata identity does not match its canonical files",
             ));
         }
         if session.metadata_version < base || self.metadata_version <= base {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "Session metadata revision does not match its canonical history",
             ));
         }

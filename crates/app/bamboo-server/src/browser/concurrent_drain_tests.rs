@@ -142,9 +142,7 @@ fn concurrent_drain_process_fixture() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut state = crate::app_state::AppState::new(fixture.join("data"))
-                .await
-                .unwrap();
+            let mut state = crate::app_state::AppState::for_test(fixture.join("data")).await;
             state.browser = Arc::new(BrowserManager::with_fixture_profile_root(
                 fixture.join("data").join("browser-profiles"),
             ));

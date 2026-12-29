@@ -13,7 +13,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Mutex,
     },
     time::Duration,
 };
@@ -178,8 +178,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             round < 24,
             "controlled negative bound: inspect polling never parks"
         );
-        let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-        let parent = store.load_session(SUPERVISOR).await.unwrap().unwrap();
+        let store = SessionStoreV2::for_test(probe.data.clone()).await;
+        let parent = store.expect_session(SUPERVISOR).await;
         let terminal = outcomes(&parent);
         let wanted = if matches!(probe.case, Case::Concurrent) {
             2
@@ -271,7 +271,7 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 json!({"message":"Independently verify the second non-overlapping acceptance observation; do not implement the main task."}),
             )
         } else {
-            tokio::time::timeout(Duration::from_secs(60), async {
+            bamboo_infrastructure::test_support::within_secs(60, async {
                 while !(0..wanted).all(|index| {
                     probe
                         .workspace
@@ -281,8 +281,7 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
             let batch = probe.inspections.fetch_add(wanted, Ordering::SeqCst) / wanted;
             let calls: Vec<_> = (0..wanted).map(|index| json!({"index":index,"id":format!("inspect-{batch}-{index}"),"type":"function","function":{
                 "name":"SubAgent","arguments":json!({"intent":"inspect","target":result(&body,&format!("create-verifier-{index}")).unwrap()["actor_id"],
@@ -330,13 +329,10 @@ fn start(data: &Path, port: u16) -> Host {
     )
 }
 async fn canonical(data: &Path, id: &str) -> Session {
-    SessionStoreV2::new(data.to_path_buf())
+    SessionStoreV2::for_test(data.to_path_buf())
         .await
-        .unwrap()
-        .load_session(id)
+        .expect_session(id)
         .await
-        .unwrap()
-        .unwrap()
 }
 async fn wait(data: &Path, id: &str, predicate: impl Fn(&Session) -> bool) -> Session {
     match tokio::time::timeout(Duration::from_secs(60), async {
@@ -851,7 +847,7 @@ async fn fixture(case: Case, ultra: bool) {
         1,
         "one independent Root admission, no replacement dispatch"
     );
-    let cold = Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
+    let cold = SessionStoreV2::shared_for_test(data.clone()).await;
     assert_eq!(
         cold.list_index_entries()
             .await

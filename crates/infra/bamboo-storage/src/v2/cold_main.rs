@@ -14,9 +14,7 @@ const LENGTH_BYTES: usize = size_of::<u64>();
 const DIGEST_BYTES: usize = 32;
 const ZSTD_LEVEL: i32 = 3;
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
+use crate::invalid_data as invalid;
 
 fn authority_end(bytes: &[u8]) -> Option<usize> {
     let end = compact_main::section_length(bytes.get(..compact_main::HEADER_BYTES)?).ok()?;
@@ -145,6 +143,5 @@ pub(super) async fn read_state_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub(super) async fn read_text(path: impl AsRef<Path>) -> io::Result<String> {
-    String::from_utf8(read(path).await?)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    String::from_utf8(read(path).await?).map_err(crate::invalid_data)
 }
