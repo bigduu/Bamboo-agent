@@ -4,7 +4,7 @@
 //! connection identity before this adapter publishes durable capacity.
 //! ActorDirectory admission remains a separate step.
 
-use bamboo_broker::BrokerClient;
+use bamboo_broker::{proto::WorkerHostObservation, BrokerClient};
 use bamboo_domain::{
     ActorPlacementClass, HostPlacementRequest, HostRegistryError, RegisteredWorkerHost,
     WorkerHostRegistration, WorkerRunReservation, WorkerSlotLease,
@@ -152,7 +152,10 @@ impl PlacementScheduler {
             });
             return Ok(Vec::new());
         }
-        let mut eligible = Vec::new();
+        // Snapshot before observing the broker so a delayed response cannot
+        // replace a generation another parent discovered in the meantime.
+        let generations = self.registry.observed_generations().await?;
+        let mut registrations = Vec::with_capacity(candidates.len());
         for mailbox in candidates {
             let Some(observed) = query.observe_host_capacity(&mailbox, pool_id).await? else {
                 attempt.reject(PlacementBlocker::RouteUnavailable);
@@ -162,20 +165,29 @@ impl PlacementScheduler {
                 attempt.reject(PlacementBlocker::Environment);
                 continue;
             }
-            let Ok(host) = self
-                .observe_scoped_host(
-                    query,
-                    &observed.host_ref,
-                    &mailbox,
-                    pool_id,
-                    Duration::seconds(110),
-                )
-                .await
-            else {
-                attempt.reject(PlacementBlocker::RouteUnavailable);
-                continue;
-            };
-            request.now = Utc::now();
+            let previous = generations.get(&observed.host_ref).cloned();
+            match registration(
+                observed,
+                &mailbox,
+                pool_id,
+                previous,
+                Duration::seconds(110),
+            ) {
+                Ok(host) => registrations.push(host),
+                Err(_) => attempt.reject(PlacementBlocker::RouteUnavailable),
+            }
+        }
+        let count = registrations.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let hosts = self.registry.observe_pool_hosts(registrations).await?;
+        if hosts.len() < count {
+            attempt.reject(PlacementBlocker::RouteUnavailable);
+        }
+        request.now = Utc::now();
+        let mut eligible = Vec::with_capacity(hosts.len());
+        for host in hosts {
             if attempt.eligible(request, &host) {
                 eligible.push(host);
             }
@@ -204,43 +216,16 @@ impl PlacementScheduler {
                 .observe_host_capacity(mailbox, role)
                 .await?
                 .ok_or(PlacementSchedulerError::Unavailable)?;
-            if observed.host_ref != expected_host_ref
-                || observed.mailbox != mailbox
-                || observed.role.as_deref() != Some(role)
-            {
+            if observed.host_ref != expected_host_ref {
                 return Err(PlacementSchedulerError::Unavailable);
             }
-            let capabilities = observed
-                .host_capabilities
-                .ok_or(PlacementSchedulerError::Unavailable)?;
-            let max_slots = observed
-                .max_slots
-                .ok_or(PlacementSchedulerError::Unavailable)?;
-            // This worker opt-in is only a wire-version check. The trusted
-            // capability grant above comes from PeerPolicy, and each remote
-            // Run must still validate its own EnvironmentLease.
-            if capabilities.placement_class != ActorPlacementClass::Local
-                && !observed.environment_lease_v1
-            {
-                return Err(PlacementSchedulerError::Unavailable);
-            }
-            let now = Utc::now();
-            let expires_at = (now + ttl).min(observed.credential_expires_at);
-            if expires_at <= now {
-                return Err(PlacementSchedulerError::Unavailable);
-            }
-            let registration = WorkerHostRegistration {
-                host_ref: observed.host_ref,
-                mailbox: observed.mailbox,
-                role: observed.role,
-                connection_generation: observed.connection_generation,
-                credential_expires_at: observed.credential_expires_at,
-                observed_at: now,
-                lease_expires_at: expires_at,
-                expected_connection_generation: previous.map(|host| host.connection_generation),
-                max_slots,
-                capabilities,
-            };
+            let registration = registration(
+                observed,
+                mailbox,
+                role,
+                previous.map(|host| host.connection_generation),
+                ttl,
+            )?;
             match self.registry.observe_host(registration).await {
                 Err(HostRegistryError::StaleGeneration) => continue,
                 result => return result.map_err(Into::into),
@@ -260,6 +245,50 @@ impl PlacementScheduler {
             .await
             .map_err(Into::into)
     }
+}
+
+fn registration(
+    observed: WorkerHostObservation,
+    mailbox: &str,
+    role: &str,
+    expected_connection_generation: Option<String>,
+    ttl: Duration,
+) -> Result<WorkerHostRegistration, PlacementSchedulerError> {
+    if observed.mailbox != mailbox || observed.role.as_deref() != Some(role) {
+        return Err(PlacementSchedulerError::Unavailable);
+    }
+    let capabilities = observed
+        .host_capabilities
+        .ok_or(PlacementSchedulerError::Unavailable)?;
+    let max_slots = observed
+        .max_slots
+        .ok_or(PlacementSchedulerError::Unavailable)?;
+    // This worker opt-in is only a wire-version check. The trusted
+    // capability grant above comes from PeerPolicy, and each remote
+    // Run must still validate its own EnvironmentLease.
+    if capabilities.placement_class != ActorPlacementClass::Local && !observed.environment_lease_v1
+    {
+        return Err(PlacementSchedulerError::Unavailable);
+    }
+    let now = Utc::now();
+    let expires_at = (now + ttl).min(observed.credential_expires_at);
+    if expires_at <= now {
+        return Err(PlacementSchedulerError::Unavailable);
+    }
+    let registration = WorkerHostRegistration {
+        host_ref: observed.host_ref,
+        mailbox: observed.mailbox,
+        role: observed.role,
+        connection_generation: observed.connection_generation,
+        credential_expires_at: observed.credential_expires_at,
+        observed_at: now,
+        lease_expires_at: expires_at,
+        expected_connection_generation,
+        max_slots,
+        capabilities,
+    };
+    registration.validate()?;
+    Ok(registration)
 }
 
 #[cfg(test)]

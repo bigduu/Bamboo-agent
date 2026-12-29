@@ -15,6 +15,10 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Restrict scheduled Workers to an operator-managed cluster. The Host checks
+  current membership before sending work and batches capacity observations
+  across the pool. Clearing the last member now persists across Host restarts
+  (#5275).
 - Give each Project Manager a goal, acceptance criteria and optional Ready Work
   dispatch. Receive progress and blockers in Personal Bot. Quitting the Host
   stops automatic checks until the owner resumes each project (#5194).
