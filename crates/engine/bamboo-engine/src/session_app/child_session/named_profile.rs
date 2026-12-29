@@ -481,6 +481,9 @@ pub(crate) fn is_ticket_creator(session: &Session) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_explorer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bamboo_domain::Message;
@@ -535,9 +538,7 @@ mod tests {
         child
     }
 
-    #[test]
-    fn direct_read_requires_the_exact_default_builtin_packet() {
-        let parent = Session::new("parent", "model");
+    fn builtin(parent: &Session, name: &str, task: &str) -> Session {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
@@ -546,47 +547,64 @@ mod tests {
             NamedAgentLimits::default(),
         )
         .unwrap();
-        for name in ["implementer", "explorer", "reviewer"] {
-            let id = catalog
-                .metadata()
-                .entries
-                .iter()
-                .find_map(|row| row.identity.as_ref().filter(|id| id.name == name))
-                .unwrap()
-                .clone();
-            let profile = ResolvedChildProfile::from_catalog(
-                id.clone(),
-                catalog.get(&id).unwrap(),
-                &parent,
-                "openai",
-            )
+        let id = catalog
+            .metadata()
+            .entries
+            .iter()
+            .find_map(|row| row.identity.as_ref().filter(|id| id.name == name))
+            .unwrap()
+            .clone();
+        let profile = ResolvedChildProfile::from_catalog(
+            id.clone(),
+            catalog.get(&id).unwrap(),
+            parent,
+            "openai",
+        )
+        .unwrap();
+        let mut child = bound(profile, parent);
+        child.set_subagent_type(name);
+        child
+            .metadata
+            .insert("assignment_prompt".into(), task.into());
+        child
+            .metadata
+            .insert("responsibility".into(), "check".into());
+        child
+    }
+
+    fn install_context(
+        parent: &Session,
+        mut child: Session,
+        context: bamboo_domain::ChildContextPacket,
+    ) -> Session {
+        let data = context
+            .resolve(parent, &child.metadata["assignment_prompt"])
             .unwrap();
-            let mut child = bound(profile, &parent);
-            child.set_subagent_type(name);
-            child
-                .metadata
-                .insert("assignment_prompt".into(), "Read ledger.log".into());
-            child
-                .metadata
-                .insert("responsibility".into(), "check".into());
+        let assignment = super::super::helpers::format_child_assignment(
+            &child.title,
+            "check",
+            &child.subagent_type().unwrap(),
+            &data.required_brief,
+        );
+        let mut binding =
+            bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, data).unwrap();
+        binding.bind_host_budget(&child).unwrap();
+        binding.install(&mut child).unwrap();
+        child.add_message(binding.assignment_message());
+        child
+    }
+
+    pub(crate) fn test_explorer(parent: &Session, task: &str) -> Session {
+        install_context(parent, builtin(parent, "explorer", task), default_context())
+    }
+
+    #[test]
+    fn direct_read_requires_the_exact_default_builtin_packet() {
+        let parent = Session::new("parent", "model");
+        for name in ["implementer", "explorer", "reviewer"] {
+            let child = builtin(&parent, name, "Read ledger.log");
             assert!(default_read_context(&parent, &child).is_none());
-            let install = |context: bamboo_domain::ChildContextPacket| {
-                let mut child = child.clone();
-                let data = context.resolve(&parent, "Read ledger.log").unwrap();
-                let assignment = super::super::helpers::format_child_assignment(
-                    &child.title,
-                    "check",
-                    name,
-                    &data.required_brief,
-                );
-                let mut binding =
-                    bamboo_domain::ChildContextBinding::new(&parent, &child.id, assignment, data)
-                        .unwrap();
-                binding.bind_host_budget(&child).unwrap();
-                binding.install(&mut child).unwrap();
-                child.add_message(binding.assignment_message());
-                child
-            };
+            let install = |context| install_context(&parent, child.clone(), context);
             let member = install(default_context());
             assert_eq!(
                 default_read_context(&parent, &member).unwrap(),
