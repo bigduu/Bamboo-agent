@@ -112,6 +112,7 @@ async fn session_content_search_navigates_committed_matches_within_scope() {
         vec![listener],
         1,
         None,
+        None,
     )
     .unwrap();
     let handle = server.handle();

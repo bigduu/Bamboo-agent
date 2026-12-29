@@ -44,7 +44,52 @@ fn fixture(text: &str) -> (Session, Session) {
 fn current(parent: &Session, child: &Session) -> Option<Value> {
     let messages = current_request(parent);
     let l = (0..messages.len()).find_map(|index| launch(messages, index));
-    observation(parent, child, l.as_ref())
+    observation(parent, child, l.as_ref(), true)
+}
+
+#[test]
+fn scoped_prior_address_is_for_handoff_only_in_the_first_batch() {
+    let (parent, _) = fixture("result");
+    let mut rows = parent.messages[1..].to_vec();
+    let address = "prior/0123456789abcdef";
+    let send = |target: &str| json!({"target":target,"message":"next"});
+    let queued =
+        json!({"actor_id":"west","observed_status":"queued","delivery_message_id":"delivery"});
+    let mut read = rows[0].tool_calls.as_ref().unwrap()[0].clone();
+    read.id = "local".into();
+    read.function.name = "Read".into();
+    read.function.arguments = json!({"file_path":"local"}).to_string();
+    rows[0].tool_calls.as_mut().unwrap().insert(0, read.clone());
+    rows.insert(1, Message::tool_result("local", "{}"));
+    rows[2].content = queued.to_string();
+    for malformed in ["prior/", "prior/abcd", "prior/0123456789abcdeF", "other"] {
+        rows[0].tool_calls.as_mut().unwrap()[1].function.arguments = send(malformed).to_string();
+        assert!(handoff_receipt(&rows, 2).is_none());
+    }
+    let mut role = send(address);
+    role["role"] = json!("explorer");
+    rows[0].tool_calls.as_mut().unwrap()[1].function.arguments = role.to_string();
+    assert!(handoff_receipt(&rows, 2).is_none());
+    rows[0].tool_calls.as_mut().unwrap()[1].function.arguments = send(address).to_string();
+    for (key, value) in [
+        ("actor_id", address),
+        ("delivery_message_id", ""),
+        ("delivery_message_id", "invalid/id"),
+        ("observed_status", "running_in_background"),
+    ] {
+        let mut bad = queued.clone();
+        bad[key] = json!(value);
+        rows[2].content = bad.to_string();
+        assert!(handoff_receipt(&rows, 2).is_none());
+    }
+    rows[2].content = queued.to_string();
+    assert!(review_receipt(&rows, 2).is_none());
+    assert!(
+        matches!(handoff_receipt(&rows, 2), Some(ReviewReceipt::Dispatch(_, id, true)) if id=="west")
+    );
+    rows.insert(0, Message::tool_result("local", "{}"));
+    rows.insert(0, Message::assistant("", Some(vec![read])));
+    assert!(handoff_receipt(&rows, 4).is_none());
 }
 
 #[test]
@@ -318,4 +363,390 @@ fn batch_position_uses_the_launch_pair_even_when_receipts_arrive_out_of_order() 
         }
         assert_eq!(batch_position(&copy, &actor), None, "{case}");
     }
+}
+
+#[test]
+fn an_inline_completion_shares_the_notices_source_key_only_for_a_declared_review() {
+    let (mut parent, child) = fixture("WEST_OK 170");
+    assert!(current(&parent, &child)
+        .unwrap()
+        .get("child_completion_source_sha256")
+        .is_none());
+    parent.messages[0].content =
+        "Bamboo-Team-Review: {\"owner\":\"west\",\"review\":\"audit\",\"followup\":\"fix\"}\nCompare bills.".into();
+    let source = ChildCompletionSource::from_committed_session(&child).unwrap();
+    let row = current(&parent, &child).unwrap();
+    assert_eq!(row["untrusted_text"], "WEST_OK 170");
+    assert_eq!(
+        row["child_completion_source_sha256"],
+        hex::encode(Sha256::digest(serde_json::to_vec(&source).unwrap()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
+    use super::super::delivery::assigned_local_read;
+    let (mut saved, mut child) = fixture("OLD");
+    saved.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.".into();
+    child.messages.pop();
+    child
+        .metadata
+        .insert("spawned_by".into(), "SubAgent".into());
+    child.set_host_run_id("run");
+    child.set_last_run_status("running");
+    let mut earlier = saved.clone();
+    earlier.messages.pop();
+    assert!(assigned_local_read(&saved, &child, || async { panic!("unnecessary reload") }).await);
+    assert!(
+        assigned_local_read(&earlier, &child, || std::future::ready(Some(saved.clone()))).await
+    );
+    assert!(!assigned_local_read(&earlier, &child, || async { None }).await);
+    for mode in [
+        "actor",
+        "request",
+        "edit",
+        "request_time",
+        "failure",
+        "generation",
+    ] {
+        let mut changed = saved.clone();
+        match mode {
+            "actor" => {
+                changed.messages.last_mut().unwrap().content =
+                    json!({"actor_id":"other","observed_status":"running_in_background"})
+                        .to_string()
+            }
+            "request" => changed.messages[0].id = "other".into(),
+            "edit" => changed.messages[0].content.push(' '),
+            "request_time" => changed.messages[0].created_at -= chrono::Duration::seconds(1),
+            "failure" => changed.messages.last_mut().unwrap().tool_success = Some(false),
+            "generation" => changed.created_at += chrono::Duration::seconds(1),
+            _ => unreachable!(),
+        }
+        let mut sequence = [changed, saved.clone()].into_iter();
+        assert!(
+            !assigned_local_read(&earlier, &child, || std::future::ready(sequence.next())).await,
+            "{mode}"
+        );
+        assert_eq!(sequence.len(), 1, "{mode}");
+    }
+    let mut empty = earlier.clone();
+    empty.messages.pop();
+    let mut views = [
+        empty.clone(),
+        earlier.clone(),
+        earlier.clone(),
+        saved.clone(),
+    ]
+    .into_iter();
+    assert!(assigned_local_read(&empty, &child, || std::future::ready(views.next())).await);
+    assert_eq!(views.len(), 0);
+    let mut reads = 0;
+    assert!(
+        !assigned_local_read(&earlier, &child, || {
+            reads += 1;
+            std::future::ready(Some(earlier.clone()))
+        })
+        .await
+    );
+    assert_eq!(reads, 4);
+    let start = tokio::time::Instant::now();
+    let mut first = true;
+    assert!(
+        !assigned_local_read(&earlier, &child, || {
+            let immediate = std::mem::take(&mut first);
+            let snapshot = if immediate {
+                earlier.clone()
+            } else {
+                saved.clone()
+            };
+            async move {
+                if !immediate {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Some(snapshot)
+            }
+        })
+        .await
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(32));
+    child.add_message(Message::assistant("", None));
+    child.add_message(Message::user("different task"));
+    assert!(
+        !assigned_local_read(&earlier, &child, || async { panic!("not a fresh launch") }).await
+    );
+}
+
+#[tokio::test]
+async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
+    use super::super::{delivery::first_read, helpers::format_child_assignment};
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let path = work.join("ledger.log");
+    let (mut root, mut member) = fixture("OLD");
+    root.set_workspace_path_meta(work.to_str().unwrap());
+    member.set_workspace_path_meta(work.to_str().unwrap());
+    let task = "Read ledger.log";
+    root.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Each must read ledger.log separately. Reply in one line DATA=<filename>.log:<result> with one integer.".into();
+    root.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = json!({"message":task}).to_string();
+    member.messages.pop();
+    member
+        .metadata
+        .insert("responsibility".into(), "Audit".into());
+    member
+        .metadata
+        .insert("assignment_prompt".into(), task.into());
+    member
+        .metadata
+        .insert("spawned_by".into(), "SubAgent".into());
+    member.messages[0].content = format_child_assignment("West", "Audit", "worker", task);
+    member.set_host_run_id("run");
+    member.set_last_run_status("running");
+    assert!(first_read(&root, &member).await.is_none());
+    std::fs::create_dir(&path).unwrap();
+    assert!(first_read(&root, &member).await.is_none());
+    std::fs::remove_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        let other = work.join("other.log");
+        std::fs::write(&other, b"x").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(first_read(&root, &member).await.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::write(&path, b"1").unwrap();
+    let call = first_read(&root, &member).await.expect("authorized");
+    assert_eq!(call.function.name, "Read");
+    assert_eq!(
+        serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+        json!({"file_path":path})
+    );
+    let mut changed = root.clone();
+    changed.messages[0]
+        .content
+        .push_str(" Do not read ledger.log.");
+    assert!(first_read(&changed, &member).await.is_none());
+    let mut changed = root.clone();
+    changed.messages.pop();
+    assert!(first_read(&changed, &member).await.is_none());
+    let mut changed = member.clone();
+    changed.messages[0].content.push_str(" Edit.");
+    assert!(first_read(&root, &changed).await.is_none());
+    member.add_message(Message::user("Read ledger.log"));
+    assert!(first_read(&root, &member).await.is_none());
+}
+
+fn subagent_call(id: &str, args: Value) -> Message {
+    Message::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: args.to_string(),
+            },
+        }]),
+    )
+}
+
+fn clarified() -> (Session, Session) {
+    use bamboo_domain::{
+        ParentQuestion, ParentQuestionResolution, PendingQuestionSource,
+        PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY,
+    };
+    let (mut parent, mut child) = fixture("replace");
+    child.messages.pop();
+    child.add_message(subagent_call(
+        "ask",
+        json!({"intent":"ask_parent","message":"Which date?"}),
+    ));
+    child.add_message(Message::tool_result(
+        "ask",
+        "Clarification needed: Which date?",
+    ));
+    child.set_pending_question_with_source(
+        "ask".into(),
+        "SubAgent".into(),
+        "Which date?".into(),
+        vec![],
+        true,
+        PendingQuestionSource::DirectParent,
+    );
+    child.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "awaiting_clarification".into(),
+    );
+    let question = ParentQuestion::issue_at(&parent, &child, chrono::Utc::now()).unwrap();
+    child.metadata.insert(
+        PARENT_QUESTION_REQUEST_KEY.into(),
+        serde_json::to_string(&question).unwrap(),
+    );
+    parent
+        .session_inbox_admission_mut()
+        .record(question.id.clone(), 1);
+    parent.add_message(question.envelope().to_provider_message().unwrap());
+    parent.add_message(subagent_call(
+        "respond",
+        json!({"intent":"chat","message":"Monday","reply_to":question.id}),
+    ));
+    let resolution =
+        ParentQuestionResolution::answered(&question, chrono::Utc::now(), "Monday").unwrap();
+    child.metadata.insert(
+        PARENT_QUESTION_RESOLUTION_KEY.into(),
+        serde_json::to_string(&resolution).unwrap(),
+    );
+    child.metadata.remove("runtime.suspend_reason");
+    child.pending_question = None;
+    child.messages.last_mut().unwrap().content = "Monday".into();
+    parent.add_message(
+        resolution
+            .terminal_envelope()
+            .unwrap()
+            .to_provider_message()
+            .unwrap(),
+    );
+    parent.add_message(tool_receipt(
+        "respond",
+        json!({"state":"answer_recorded","answer":"Monday","request_id":question.id}),
+    ));
+    let wake = resolution.answer_wake_envelope().unwrap();
+    child.add_message(wake.to_provider_message().unwrap());
+    child.session_inbox_admission_mut().record(wake.id, 1);
+    child.add_message(Message::assistant("WEST_OK 170", None));
+    child.set_last_run_status("completed");
+    ChildCompletionSource::prepare(&mut child, "resumed", &Default::default());
+    assert_eq!(
+        ParentQuestionResolution::from_child(&parent, &child, &question.id),
+        Some(resolution)
+    );
+    (parent, child)
+}
+
+#[test]
+fn clarified_terminal_wait_regression() {
+    let (parent, child) = clarified();
+    let mut parent: Session = serde_json::from_value(json!(parent)).unwrap();
+    let child: Session = serde_json::from_value(json!(child)).unwrap();
+    assert!(read_assignment(&parent, &child).is_none());
+    assert_eq!(
+        observation(&parent, &child, None, false).unwrap()["inspect"],
+        "result"
+    );
+    let result = current(&parent, &child).unwrap();
+    assert_eq!(result["untrusted_text"], "WEST_OK 170");
+    parent.add_message(tool_receipt("wait", json!({"results":[result]})));
+    assert_eq!(
+        current(&parent, &child),
+        Some(json!({"already_delivered":true}))
+    );
+}
+
+#[test]
+fn clarified_wait_never_crosses_a_new_request_or_changed_receipt() {
+    let (parent, child) = clarified();
+    let reject = |p: &Session| {
+        assert!(clarification::answered_launch(p, &child).is_none());
+        assert_eq!(current(p, &child).unwrap()["inspect"], "result");
+    };
+    for i in 3..=parent.messages.len() {
+        let mut changed = parent.clone();
+        changed.messages.insert(i, Message::user("new task"));
+        reject(&changed);
+    }
+    for i in 2..=6 {
+        let mut changed = parent.clone();
+        changed.messages[i].compression_level = 1;
+        reject(&changed);
+    }
+    let mut changed = parent.clone();
+    changed.messages[6].tool_success = Some(false);
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages[6].content = "{}".into();
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages[4].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = "{}".into();
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages[5].content.push('!');
+    reject(&changed);
+    let mut changed = parent.clone();
+    changed.messages.push(parent.messages[6].clone());
+    reject(&changed);
+    let mut changed = parent.clone();
+    for _ in 0..HISTORY {
+        changed.add_message(Message::assistant("later", None));
+    }
+    reject(&changed);
+}
+
+#[test]
+fn clarified_wait_requires_the_original_child_and_answer() {
+    let (parent, child) = clarified();
+    let reject = |c: &Session| assert!(clarification::answered_launch(&parent, c).is_none());
+    let mut changed = child.clone();
+    changed.advance_child_launch_generation().unwrap();
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[2].content = "Friday".into();
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[2].metadata = Some(json!({"changed":true}));
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[3].content.push('!');
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages.swap(1, 2);
+    reject(&changed);
+    for i in 1..=child.messages.len() {
+        let mut changed = child.clone();
+        changed.messages.insert(i, Message::user("new assignment"));
+        reject(&changed);
+    }
+    let mut changed = child.clone();
+    changed.messages.insert(1, child.messages[1].clone());
+    reject(&changed);
+    let mut changed = child.clone();
+    changed.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = "{}".into();
+    reject(&changed);
+    let mut changed = child.clone();
+    changed
+        .metadata
+        .remove(bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY);
+    reject(&changed);
+}
+
+#[test]
+fn same_batch_read_before_question_still_requires_an_exact_pair() {
+    let (parent, mut child) = clarified();
+    let calls = child.messages[1].tool_calls.as_mut().unwrap();
+    calls.insert(
+        0,
+        ToolCall {
+            id: "read".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: "{}".into(),
+            },
+        },
+    );
+    child
+        .messages
+        .insert(2, Message::tool_result("read", "WEST"));
+    ChildCompletionSource::prepare(&mut child, "resumed", &Default::default());
+    assert_eq!(
+        current(&parent, &child).unwrap()["untrusted_text"],
+        "WEST_OK 170"
+    );
+    child.messages[2].tool_call_id = Some("another".into());
+    assert!(clarification::answered_launch(&parent, &child).is_none());
 }

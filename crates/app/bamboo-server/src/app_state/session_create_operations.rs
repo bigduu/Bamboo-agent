@@ -501,29 +501,10 @@ pub(crate) fn correlation_id(key_digest: &str) -> &str {
 pub(crate) fn payload_fingerprint<T: Serialize>(value: &T) -> io::Result<String> {
     let mut value = serde_json::to_value(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    canonicalize_json(&mut value);
+    value.sort_all_objects();
     let bytes = serde_json::to_vec(&value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(hex::encode(Sha256::digest(bytes)))
-}
-
-fn canonicalize_json(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-            for (key, mut child) in entries {
-                canonicalize_json(&mut child);
-                map.insert(key, child);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for child in values {
-                canonicalize_json(child);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn validate_digest(digest: &str) -> io::Result<()> {
@@ -581,13 +562,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_payload_hash_ignores_object_key_order() {
-        let left = serde_json::json!({"nested": {"b": 2, "a": 1}});
-        let right = serde_json::json!({"nested": {"a": 1, "b": 2}});
-        assert_eq!(
-            payload_fingerprint(&left).unwrap(),
-            payload_fingerprint(&right).unwrap()
-        );
+    fn canonical_payload_hash_sorts_nested_object_keys_but_preserves_array_order() {
+        let left = serde_json::json!({"nested": [{"b": 2, "a": 1}, 3]});
+        let right = serde_json::json!({"nested": [{"a": 1, "b": 2}, 3]});
+        let reordered = serde_json::json!({"nested": [3, {"a": 1, "b": 2}]});
+        let digest = payload_fingerprint(&left).unwrap();
+        assert_eq!(digest, payload_fingerprint(&right).unwrap());
+        assert_ne!(digest, payload_fingerprint(&reordered).unwrap());
     }
 
     #[tokio::test]

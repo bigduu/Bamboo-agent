@@ -578,6 +578,92 @@ fn bounded_run() -> bamboo_subagent::RunSpec {
 }
 
 #[tokio::test]
+async fn scoped_permission_modes_require_fenced_work_and_check_the_resolved_mode() {
+    use bamboo_broker::{BrokerClient, BrokerError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = cert(dir.path());
+    let mut policy = policy();
+    policy["peers"][0]["destinations"][0]["kinds"] = json!(["run", "ask", "task", "fenced_run"]);
+    policy["peers"][1]["max_slots"] = json!(1);
+    policy["peers"][1]["host_capabilities"] = json!({
+        "placement_class":"remote","project_ids":[],"allow_unscoped_project":true,
+        "trust_zone":"trusted","workspace_labels":[],"executors":["bamboo-runtime"],
+        "tools":[],"network_zones":[],"network_isolation":false,"allowed_permission_modes":["plan"]
+    });
+    let core = Arc::new(BrokerCore::new_scoped(dir.path()));
+    let (url, server) = listen(core, policy, &cert, &key, BrokerLimits::default()).await;
+    let tls = || Some(client_config_trusting_cert(&cert).unwrap());
+    let mut sender = BrokerClient::connect_with_tls(&url, agent("a"), A, tls())
+        .await
+        .unwrap();
+    let mailbox = bamboo_subagent::Mailbox::at(dir.path().join("scoped-peers-v1/mailboxes/b"));
+
+    // Even an explicitly authorized sender cannot queue unfenced work while
+    // the worker is offline. Rejections are correlated and keep the link live.
+    let mut plain = bounded_run();
+    plain.permission_policy.as_mut().unwrap().environment_lease = None;
+    for (kind, body) in [
+        (InboxKind::Run, serde_json::to_value(plain).unwrap()),
+        (InboxKind::Ask, json!({"question":"work","mode":"query"})),
+        (InboxKind::Task, json!({"assignment":"work"})),
+    ] {
+        let work = InboxMessage {
+            kind,
+            body,
+            ..message()
+        };
+        assert!(matches!(
+            sender.deliver("b", work).await,
+            Err(BrokerError::Rejected(reason)) if reason == "auth: scoped peer admission denied"
+        ));
+    }
+    assert_eq!(mailbox.pending_count().await.unwrap(), 0);
+
+    let mut worker = BrokerClient::connect_with_tls(&url, agent("b"), B, tls())
+        .await
+        .unwrap();
+    worker.subscribe_environment_lease_v1().await.unwrap();
+    // Keep the same ownership-only observation used by the strict ChildLink.
+    let observed = worker.observe_host("b", "worker").await.unwrap().unwrap();
+    assert!(observed.host_capabilities.is_none());
+    let fenced = |run| InboxMessage {
+        kind: InboxKind::FencedRun,
+        body: serde_json::to_value(FencedRunEnvelope::for_observation(run, &observed).unwrap())
+            .unwrap(),
+        ..message()
+    };
+    let mut run = bounded_run();
+    run.assignment = "private fixture assignment".into();
+    assert!(matches!(
+        sender.deliver("b", fenced(run.clone())).await,
+        Err(BrokerError::Rejected(reason)) if reason == "auth: scoped peer admission denied"
+    ));
+    let context = run.permission_policy.as_mut().unwrap();
+    context.requested_mode = "auto".into();
+    context.effective_mode = "plan".into();
+    // The effective mode is allowed, but a contradictory Auto flag is invalid.
+    assert!(matches!(
+        sender.deliver("b", fenced(run.clone())).await,
+        Err(BrokerError::Rejected(reason)) if reason == "auth: scoped peer admission denied"
+    ));
+    assert_eq!(mailbox.pending_count().await.unwrap(), 0);
+    run.permission_policy
+        .as_mut()
+        .unwrap()
+        .auto_approve_permissions = true;
+    let id = sender.deliver("b", fenced(run)).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), worker.next_message())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.id, id);
+    worker.ack_confirmed(id).await.unwrap();
+    assert_eq!(mailbox.pending_count().await.unwrap(), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn mixed_pool_discovers_only_admitted_run_destinations_in_either_order() {
     use bamboo_broker::BrokerClient;
     let dir = tempfile::tempdir().unwrap();

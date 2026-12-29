@@ -5,6 +5,7 @@
 //!
 //! "Round" is kept only as a counter for metrics compatibility.
 
+use super::team_check::TeamCheck;
 use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1054,58 +1055,46 @@ async fn ensure_discovery_allowed(
     Ok(())
 }
 
-async fn checkpoint_discovery(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    step: &str,
-) -> Result<(), AgentError> {
-    if let Some(persistence) = &config.persistence {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!("{step} checkpoint could not be persisted: {error}"))
-            })?;
-    }
-    Ok(())
-}
-
-// Ordinary, tool and discovery replies share the same visible identity.
-// A provider signature covers only its retained reasoning block. The split
-// recovery checkpoint has a different contract and is handled at that site.
-fn stream_assistant(
-    output: StreamHandlingOutput,
-    calls: Option<Vec<bamboo_domain::ToolCall>>,
-) -> (Message, Vec<ProviderTranscriptItem>) {
-    let reasoning =
-        (!output.reasoning_content.trim().is_empty()).then_some(output.reasoning_content);
-    let signature = reasoning.as_ref().and(output.reasoning_signature);
-    let assistant = Message::assistant_with_reasoning(output.content, calls, reasoning)
-        .with_reasoning_signature(signature);
-    (
-        assistant_with_visible_identity(assistant, output.visible_message),
-        output.provider_transcript_items,
-    )
-}
-
 async fn commit_sticky_fallback_discovery_round(
-    mut stream_output: StreamHandlingOutput,
+    stream_output: StreamHandlingOutput,
     session: &mut Session,
     config: &AgentLoopConfig,
     tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
 ) -> Result<Option<[u8; 32]>, AgentError> {
     ensure_discovery_allowed(session, config).await?;
-
-    let tool_calls = std::mem::take(&mut stream_output.tool_calls);
-    let (mut assistant, items) = stream_assistant(stream_output, Some(tool_calls.clone()));
+    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
+        .then_some(stream_output.reasoning_content);
+    let reasoning_signature = reasoning
+        .as_ref()
+        .and_then(|_| stream_output.reasoning_signature.clone());
+    let tool_calls = stream_output.tool_calls;
+    let mut assistant = assistant_with_visible_identity(
+        Message::assistant_with_reasoning(
+            stream_output.content,
+            Some(tool_calls.clone()),
+            reasoning,
+        )
+        .with_reasoning_signature(reasoning_signature),
+        stream_output.visible_message,
+    );
     assistant.never_compress = true;
     assistant.metadata = Some(serde_json::json!({
         "runtime_kind": STICKY_DISCOVERY_RUNTIME_KIND,
         "version": STICKY_DISCOVERY_RUNTIME_VERSION,
     }));
+    let mut native_items = Some(stream_output.provider_transcript_items);
+    commit_assistant_message(session, assistant, &mut native_items)?;
 
-    commit_assistant_message(session, assistant, &mut Some(items))?;
-    checkpoint_discovery(session, config, "sticky discovery assistant").await?;
+    if let Some(persistence) = config.persistence.as_ref() {
+        persistence
+            .save_runtime_session(session)
+            .await
+            .map_err(|error| {
+                AgentError::Tool(format!(
+                    "sticky discovery assistant checkpoint could not be persisted: {error}"
+                ))
+            })?;
+    }
 
     let discovery_is_alone = tool_calls.len() == 1
         && tool_calls[0].function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
@@ -1217,7 +1206,16 @@ async fn commit_sticky_fallback_discovery_round(
         session.add_message(result);
     }
 
-    checkpoint_discovery(session, config, "sticky discovery result").await?;
+    if let Some(persistence) = config.persistence.as_ref() {
+        persistence
+            .save_runtime_session(session)
+            .await
+            .map_err(|error| {
+                AgentError::Tool(format!(
+                    "sticky discovery result checkpoint could not be persisted: {error}"
+                ))
+            })?;
+    }
     Ok(fingerprint)
 }
 
@@ -1288,10 +1286,19 @@ async fn commit_openai_client_tool_search_round(
         &stream_output.provider_transcript_items,
     )
     .await?;
-
-    let (message, items) = stream_assistant(stream_output, None);
+    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
+        .then_some(stream_output.reasoning_content);
+    let reasoning_signature = reasoning
+        .as_ref()
+        .and_then(|_| stream_output.reasoning_signature.clone());
+    let message = assistant_with_visible_identity(
+        Message::assistant_with_reasoning(stream_output.content, None, reasoning)
+            .with_reasoning_signature(reasoning_signature),
+        stream_output.visible_message,
+    );
     let anchor = message.id.clone();
-    commit_assistant_message(session, message.clone(), &mut Some(items))?;
+    let mut provider_items = Some(stream_output.provider_transcript_items);
+    commit_assistant_message(session, message.clone(), &mut provider_items)?;
     let mut fingerprints = Vec::with_capacity(host_outputs.len());
     for ClientToolSearchOutput { item, fingerprint } in host_outputs {
         session
@@ -1303,8 +1310,16 @@ async fn commit_openai_client_tool_search_round(
             })?;
         fingerprints.push(fingerprint);
     }
-
-    checkpoint_discovery(session, config, "OpenAI client tool-search").await?;
+    if let Some(persistence) = config.persistence.as_ref() {
+        persistence
+            .save_runtime_session(session)
+            .await
+            .map_err(|error| {
+                AgentError::Tool(format!(
+                    "OpenAI client tool-search checkpoint could not be persisted: {error}"
+                ))
+            })?;
+    }
     Ok((message, fingerprints))
 }
 
@@ -1600,10 +1615,28 @@ async fn suspend_to_wait_for_children(
         wait_for,
         now,
     ));
+    state_bridge::write_runtime_state(session, runtime_state);
+    session.metadata.insert(
+        "runtime.suspend_reason".to_string(),
+        "waiting_for_children".to_string(),
+    );
+    session.updated_at = now;
 
-    boundary::DurableWait::Children
-        .suspend(session, runtime_state, persistence, now, count)
-        .await
+    if let Some(persistence) = persistence {
+        if let Err(error) = persistence.save_runtime_session(session).await {
+            tracing::warn!(
+                "[{}] suspend-to-wait failed to persist parent wait on {} child(ren): {}",
+                session.id,
+                count,
+                error
+            );
+        }
+    }
+
+    TurnOutcome {
+        should_break: true,
+        sent_complete: false,
+    }
 }
 
 /// End-of-turn safety net for the spawn/wait model.
@@ -1832,10 +1865,28 @@ async fn suspend_to_wait_for_bash(
     let now = Utc::now();
     let count = bash_ids.len();
     runtime_state.waiting_for_bash = Some(WaitingForBashState::for_bash(bash_ids, now));
+    state_bridge::write_runtime_state(session, runtime_state);
+    session.metadata.insert(
+        "runtime.suspend_reason".to_string(),
+        "waiting_for_bash".to_string(),
+    );
+    session.updated_at = now;
 
-    boundary::DurableWait::Bash
-        .suspend(session, runtime_state, persistence, now, count)
-        .await
+    if let Some(persistence) = persistence {
+        if let Err(error) = persistence.save_runtime_session(session).await {
+            tracing::warn!(
+                "[{}] suspend-to-wait-bash failed to persist bash wait on {} shell(s): {}",
+                session.id,
+                count,
+                error
+            );
+        }
+    }
+
+    TurnOutcome {
+        should_break: true,
+        sent_complete: false,
+    }
 }
 
 /// End-of-turn safety net for background Bash shells (issue #84 Phase 2b).
@@ -2214,20 +2265,6 @@ fn record_harvested_task_evaluation_metrics(
     );
 }
 
-impl InFlightTaskEvaluation {
-    fn record_stop(&self, state: &LoopRunState, status: MetricsRoundStatus, reason: String) {
-        record_task_evaluation_terminal_metrics(
-            state.metrics_collector.as_ref(),
-            &self.request.metrics_round_id,
-            self.metrics_started.as_ref(),
-            self.metrics_terminal.as_ref(),
-            Utc::now(),
-            status,
-            MetricsTokenUsage::default(),
-            Some(reason),
-        );
-    }
-}
 async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
     let finished = state
         .task_evaluation
@@ -2238,11 +2275,11 @@ async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
         return;
     }
 
-    let Some(mut in_flight) = state.task_evaluation.in_flight.take() else {
+    let Some(in_flight) = state.task_evaluation.in_flight.take() else {
         return;
     };
 
-    match (&mut in_flight.join_handle).await {
+    match in_flight.join_handle.await {
         Ok(Some(result)) => {
             state.task_evaluation.completed = Some(result);
         }
@@ -2255,10 +2292,15 @@ async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
                 state.session_id,
                 in_flight.request.round_number
             );
-            in_flight.record_stop(
-                state,
+            record_task_evaluation_terminal_metrics(
+                state.metrics_collector.as_ref(),
+                &in_flight.request.metrics_round_id,
+                in_flight.metrics_started.as_ref(),
+                in_flight.metrics_terminal.as_ref(),
+                Utc::now(),
                 MetricsRoundStatus::Cancelled,
-                "task evaluation cancelled".into(),
+                MetricsTokenUsage::default(),
+                Some("task evaluation cancelled".to_string()),
             );
         }
         Err(error) => {
@@ -2268,10 +2310,15 @@ async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
                 in_flight.request.round_number,
                 error
             );
-            in_flight.record_stop(
-                state,
+            record_task_evaluation_terminal_metrics(
+                state.metrics_collector.as_ref(),
+                &in_flight.request.metrics_round_id,
+                in_flight.metrics_started.as_ref(),
+                in_flight.metrics_terminal.as_ref(),
+                Utc::now(),
                 MetricsRoundStatus::Error,
-                format!("task evaluation join failed: {error}"),
+                MetricsTokenUsage::default(),
+                Some(format!("task evaluation join failed: {error}")),
             );
         }
     }
@@ -2459,38 +2506,69 @@ async fn abort_in_flight_evaluations(
     let mut task_was_cancelled = false;
     let mut task_generation = None;
     let mut gold_cancelled_terminal = None;
-    if let Some(mut in_flight) = state.task_evaluation.in_flight.take() {
+    if let Some(in_flight) = state.task_evaluation.in_flight.take() {
         task_generation = Some(in_flight.request.based_on_task_context_version);
         let was_finished = in_flight.join_handle.is_finished();
         if !was_finished {
             in_flight.join_handle.abort();
         }
+        let metrics_round_id = in_flight.request.metrics_round_id.clone();
+        let metrics_started = in_flight.metrics_started.clone();
+        let metrics_terminal = in_flight.metrics_terminal.clone();
         // Awaiting a handle that was already finished is an immediate harvest,
         // not a provider drain. For an active handle this wait only lets Tokio
         // observe the abort. In either case the actual join outcome wins the
         // is_finished/abort race: a completed result must never be rewritten as
         // Cancelled or followed by a duplicate cancellation event.
-
-        match (&mut in_flight.join_handle).await {
+        match in_flight.join_handle.await {
             Ok(Some(result)) => {
-                record_harvested_task_evaluation_metrics(state.metrics_collector.as_ref(), &result)
+                record_harvested_task_evaluation_metrics(state.metrics_collector.as_ref(), &result);
             }
-            Err(error) if !error.is_cancelled() => {
+            Ok(None) => {
+                task_was_cancelled = true;
+                record_task_evaluation_terminal_metrics(
+                    state.metrics_collector.as_ref(),
+                    &metrics_round_id,
+                    metrics_started.as_ref(),
+                    metrics_terminal.as_ref(),
+                    Utc::now(),
+                    MetricsRoundStatus::Cancelled,
+                    MetricsTokenUsage::default(),
+                    Some(reason.to_string()),
+                );
+            }
+            Err(error) if error.is_cancelled() => {
+                task_was_cancelled = true;
+                record_task_evaluation_terminal_metrics(
+                    state.metrics_collector.as_ref(),
+                    &metrics_round_id,
+                    metrics_started.as_ref(),
+                    metrics_terminal.as_ref(),
+                    Utc::now(),
+                    MetricsRoundStatus::Cancelled,
+                    MetricsTokenUsage::default(),
+                    Some(reason.to_string()),
+                );
+            }
+            Err(error) => {
                 tracing::warn!(
                     "[{}] Async task evaluation join failed during cleanup for round {}: {}",
                     state.session_id,
                     in_flight.request.round_number,
                     error
                 );
-                in_flight.record_stop(
-                    state,
+                record_task_evaluation_terminal_metrics(
+                    state.metrics_collector.as_ref(),
+                    &metrics_round_id,
+                    metrics_started.as_ref(),
+                    metrics_terminal.as_ref(),
+                    Utc::now(),
                     MetricsRoundStatus::Error,
-                    format!("task evaluation join failed: {error}"),
+                    MetricsTokenUsage::default(),
+                    Some(format!("task evaluation join failed: {error}")),
                 );
-            }
-            Ok(None) | Err(_) => {
-                task_was_cancelled = true;
-                in_flight.record_stop(state, MetricsRoundStatus::Cancelled, reason.to_owned());
+                // A panic/failure is harvested as Error and must not receive a
+                // fabricated cancellation lifecycle event.
             }
         }
     }
@@ -3583,7 +3661,7 @@ fn unloaded_fallback_batch(
 #[allow(clippy::too_many_arguments)]
 async fn handle_tool_calls_path(
     frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
-    mut stream_output: StreamHandlingOutput,
+    stream_output: StreamHandlingOutput,
     mut round_usage: MetricsTokenUsage,
     session: &mut Session,
     runtime_state: &mut AgentRuntimeState,
@@ -3615,11 +3693,16 @@ async fn handle_tool_calls_path(
             receipt.settle().await?;
         }
     }
-
-    let tool_calls = std::mem::take(&mut stream_output.tool_calls);
-    let mut usable = Vec::with_capacity(tool_calls.len());
+    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
+        .then_some(stream_output.reasoning_content);
+    // The signature only ever covers the reasoning text, so it rides along only
+    // when the reasoning itself is persisted (#520).
+    let reasoning_signature = reasoning
+        .as_ref()
+        .and_then(|_| stream_output.reasoning_signature.clone());
+    let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
     let mut rejected = Vec::new();
-    for call in &tool_calls {
+    for call in &stream_output.tool_calls {
         // Admission already checked the exact argument bytes for every sibling.
         if admission.is_some()
             || crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
@@ -3631,10 +3714,19 @@ async fn handle_tool_calls_path(
             rejected.push(call);
         }
     }
-
-    let (assistant, items) =
-        stream_assistant(stream_output, (!usable.is_empty()).then_some(usable));
-    let mut native_items = Some(items);
+    let mut native_items = Some(stream_output.provider_transcript_items);
+    let mut assistant = assistant_with_visible_identity(
+        Message::assistant_with_reasoning(
+            stream_output.content,
+            (!usable.is_empty()).then_some(usable),
+            reasoning,
+        )
+        .with_reasoning_signature(reasoning_signature),
+        stream_output.visible_message,
+    );
+    if let Some(origin) = tool_dispatch.host_tool_origin {
+        assistant.metadata = Some(serde_json::json!({"tool_origin":origin}));
+    }
     let hosted_anchor = if native_items.iter().flatten().any(|item| {
         item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
             && item.origin() == ProviderTranscriptOrigin::Provider
@@ -3650,7 +3742,7 @@ async fn handle_tool_calls_path(
     // the in-memory append. A durable write can adopt other control fields.
     let (boundary, recoverable) = if let Some((boundary, round)) = admission {
         tracing::debug!(target:"bamboo.session_persistence",phase="observation_intent_deferred",
-            calls=tool_calls.len(), "Deferring native observation until paired");
+            calls=stream_output.tool_calls.len(), "Deferring native observation until paired");
         (boundary, Some(round))
     } else {
         if let Some(persistence) = frame.config.persistence.as_ref() {
@@ -3679,7 +3771,13 @@ async fn handle_tool_calls_path(
             .any(|offered| offered.function.name == live.function.name)
     });
     if uses_sticky_fallback(tool_dispatch.mode) {
-        scope_sticky_dispatch(session, frame.config, &mut tool_schemas, &tool_calls).await;
+        scope_sticky_dispatch(
+            session,
+            frame.config,
+            &mut tool_schemas,
+            &stream_output.tool_calls,
+        )
+        .await;
     }
     let mut effective_callable_set = effective_callable_set_with_response(
         session,
@@ -3724,7 +3822,7 @@ async fn handle_tool_calls_path(
     // `execute_round_tool_calls` is left untouched — cancel is strictly an
     // additional early-exit, the timeout is preserved. (issue #30)
     use crate::runtime::runner::tool_execution::mcp_tasks::{dispatch_tool_round, McpTaskRound};
-    let mcp_round = if tool_calls.len() == 1 {
+    let mcp_round = if stream_output.tool_calls.len() == 1 {
         McpTaskRound::for_root(session, frame.config, cancel_token)
     } else {
         None
@@ -3733,7 +3831,7 @@ async fn handle_tool_calls_path(
     let dispatch = crate::runtime::runner::tool_execution::execute_admitted_tool_calls(
         boundary,
         crate::runtime::runner::tool_execution::RoundToolExecution {
-            tool_calls: &tool_calls,
+            tool_calls: &stream_output.tool_calls,
             frame,
             session,
             runtime_state,
@@ -3751,13 +3849,13 @@ async fn handle_tool_calls_path(
     let dispatch = bamboo_tools::tools::read::PreparedRead::scope(
         &tool_dispatch.reads,
         &caller,
-        &tool_calls,
+        &stream_output.tool_calls,
         dispatch,
     );
     let tool_execution = match dispatch_tool_round(mcp_round, cancel_token, dispatch).await {
         Err(error) => {
             if let Some(observation) = recoverable {
-                observation.discard_incomplete(session, &tool_calls);
+                observation.discard_incomplete(session, &stream_output.tool_calls);
             }
             return Err(error);
         }
@@ -3780,6 +3878,36 @@ async fn handle_tool_calls_path(
     }
     if tool_execution.waiting_for_children {
         waiting_for_children = true;
+    }
+
+    // A completed two-worker dispatch can register the same durable
+    // targeted wait as the end-of-turn gate without another model turn.
+    if round_status == MetricsRoundStatus::Success
+        && !awaiting_clarification
+        && !waiting_for_children
+        && !tool_execution.yield_supervisor_wait
+        && !cancel_token.is_cancelled()
+        && frame.config.persistence.is_some()
+        && frame.config.ticket_worker_plan.is_none()
+        && frame.config.paced_loop_turn.is_none()
+        && frame.config.effective_counted_loop().is_none()
+        && !frame.config.goal_loop_active()
+        && bamboo_agent_core::tools::suspension_allowed()
+        && !crate::runtime::loop_control::suspension::active(frame.config)
+        && !session.has_runtime_wait()
+        && session.pending_question.is_none()
+        && runtime_state.waiting_for_children.is_none()
+        && runtime_state.waiting_for_bash.is_none()
+    {
+        if let Some(targets) = crate::session_app::child_session::team_review::wait_targets(
+            session,
+            &stream_output.tool_calls,
+        ) {
+            waiting_for_children =
+                maybe_suspend_for_children(session, frame.config, runtime_state, Some(&targets))
+                    .await?
+                    .is_some();
+        }
     }
 
     let unchanged_targets = policy_guard.unchanged_child_inspection_targets();
@@ -3878,7 +4006,7 @@ async fn handle_tool_calls_path(
     // metadata for downstream consumers (subagents, scheduling, etc.).
     let _complexity = if frame.config.features_dynamic_model_routing {
         // Collect tool call names from this round for classification.
-        let round_tool_calls = &tool_calls;
+        let round_tool_calls = &stream_output.tool_calls;
 
         // Use the fast model for classification.
         let classifier_model = auxiliary_models
@@ -3936,7 +4064,7 @@ async fn handle_tool_calls_path(
 
     let unloaded =
         if rejected.is_empty() && !output_limit_recovery && tool_dispatch.fallback_discovery {
-            unloaded_fallback_batch(session, &effective_callable_set, &tool_calls)
+            unloaded_fallback_batch(session, &effective_callable_set, &stream_output.tool_calls)
         } else {
             None
         };
@@ -4222,9 +4350,2471 @@ fn boxed_pipeline_inner<'a>(
     ))
 }
 
-mod boundary;
-mod run;
-use run::run_pipeline_inner;
+async fn run_pipeline_inner(
+    session: &mut Session,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    mut llm: Arc<dyn LLMProvider>,
+    tools: Arc<dyn ToolExecutor>,
+    cancel_token: &CancellationToken,
+    config: &mut AgentLoopConfig,
+    state: &mut LoopRunState,
+    delivery: &mut DeliveryReplies,
+    receipt: &mut ObservationReceipt,
+) -> super::super::Result<bool> {
+    if config.run_budget.max_rounds == Some(0) {
+        return Err(AgentError::Budget(
+            "run_budget.max_rounds must be at least 1".to_string(),
+        ));
+    }
+
+    // A trusted Supervisor may journal one observation reasoning turn while
+    // its original work/Planner wait remains armed. A newly discovered or
+    // replaced wait must not inherit that intermediate-publication allowance.
+    let supervisor_inherited_wait = session
+        .supervisor_incarnation_id()
+        .and_then(|_| state.runtime_state.waiting_for_children.clone());
+    let opening_human_input =
+        session.supervisor_incarnation_id().is_some() && opening_has_human_input(session);
+    let ordinary_root = SessionCallerReference::from(&*session).is_ordinary_root();
+    let mut sent_complete = false;
+    let mut turn_counter: u32 = 0;
+    config.capability_observations.project_worker = false;
+    let mut worker_text_timeout_retried = false;
+    let mut acceptance = super::acceptance::AcceptanceReview::new(session);
+    let mut review_retried = false;
+    let mut report_retry = None;
+    let mut retry_read_pair = false;
+    let mut repeated_read_receipt = None;
+    let mut disconnect_retried = false;
+    let mut discovery_correction_used = false;
+    let mut discovery_correction_pending = None;
+    let mut last_unloaded = None;
+    // One-shot sentinel for the max_rounds summary turn (see the guard at the
+    // bottom of the loop). Cleared per-run. We also drop any stale
+    // `runtime.completion_reason` carried over from a previous run on this
+    // session, so a normal completion is never misread as exhaustion (mirrors
+    // how `runtime.suspend_reason` is cleared on resume).
+    let mut max_rounds_summary_used = false;
+    // One-shot sentinel for the run-budget summary turn (issue #221), mirroring
+    // `max_rounds_summary_used` above: the first guard hit grants one final
+    // summary round; the next hit stops unconditionally.
+    let mut budget_summary_used = false;
+    session.metadata.remove("runtime.completion_reason");
+    session.metadata.remove("runtime.final_evidence_check");
+    // Same hygiene for the budget-trip detail key (issue #221): without this,
+    // one tripped run would leave `budget_exceeded_kind` on the session
+    // forever, misleading clients on every later run that stops for an
+    // unrelated reason (or completes normally).
+    session.metadata.remove("runtime.budget_exceeded_kind");
+
+    let mut tool_policy_guard = crate::runtime::runner::tool_execution::ToolPolicyGuard::new(
+        config.max_tool_calls_per_round,
+        config.max_consecutive_failures_per_tool,
+    );
+
+    // Consecutive rounds that finished with no tool calls yet asked to keep
+    // going. Declared OUTSIDE the round loop: the whole point is to accumulate
+    // across rounds, so resetting it per iteration would make the guard unable
+    // to ever fire (#2425).
+    let mut no_tool_call_continuation_streak: u32 = 0;
+    let mut team_schedule = bamboo_orchestration::parent_work::TeamSchedule::default();
+    let mut mention_continuation_available = true;
+    // One runner-local handoff. No detached saves can outlive this owner.
+    let mut pending_observation = None;
+    let mut split_recovery: Option<SplitRecovery> = None;
+    let recovery_token_limit = config.run_budget.max_total_tokens;
+
+    loop {
+        let mut correction = discovery_correction_pending.take();
+        crate::runtime::goal_restart::disarm_before_round(session, config).await?;
+        if split_recovery.is_none()
+            && crate::runtime::planned_update::pause_before_model_round(
+                session,
+                config,
+                cancel_token,
+            )
+            .await?
+        {
+            crate::runtime::planned_update::mark_suspended(session, &mut state.runtime_state);
+            break;
+        }
+        if (split_recovery.is_some() || config.effective_counted_loop().is_some())
+            && cancel_token.is_cancelled()
+        {
+            return Err(AgentError::Cancelled);
+        }
+        // Startup has already admitted this run's input. A runtime-only wakeup
+        // cannot spend model calls while the Human progress question is pending,
+        // including auxiliary evaluations and prompt-memory work below.
+        if crate::session_app::no_progress::resume_after_user_message(
+            session,
+            &mut state.runtime_state,
+        ) {
+            tool_policy_guard.reset_observation_progress();
+        }
+        if crate::session_app::no_progress::retain_pending_pause(session, &mut state.runtime_state)
+        {
+            break;
+        }
+        boxed_for_debug(|| {
+            crate::runtime::loop_control::scoped::drain(session, config, turn_counter)
+        })
+        .await?;
+        if !boxed_for_debug(|| {
+            crate::runtime::counted_loop::before_round(session, config, &state.execution_id)
+        })
+        .await?
+        {
+            break;
+        }
+        if split_recovery.is_some()
+            && (check_run_budget_exceeded(&state.runtime_state.round, &config.run_budget).is_some()
+                || config
+                    .run_budget
+                    .max_rounds
+                    .is_some_and(|max| turn_counter >= max))
+        {
+            return Err(AgentError::Budget(
+                "output-limit task recovery reached the run budget; confirmed progress is in the session".into(),
+            ));
+        }
+        let split_request = split_recovery
+            .as_mut()
+            .map(SplitRecovery::next_request)
+            .transpose()?;
+        if let Some(message) = tool_policy_guard.delegation_failure_message() {
+            // The preceding round has already persisted every tool response and
+            // accounted for its usage. Stop before another model request rather
+            // than recording a phantom round or retrying a terminal tool error.
+            let error = if cancel_token.is_cancelled() {
+                AgentError::Cancelled
+            } else {
+                AgentError::Tool(message)
+            };
+            if let Some(metrics) = state.metrics_collector.as_ref() {
+                metrics.session_completed(
+                    state.session_id.clone(),
+                    map_turn_error_status(&error).1,
+                    Utc::now(),
+                );
+            }
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+            abort_in_flight_evaluations(state, event_tx, "delegation_failure_limit").await;
+            return Err(error);
+        }
+        if split_request.is_none() {
+            refresh_auxiliary_models_for_round(state, config);
+            poll_completed_task_evaluation(state).await;
+            apply_completed_task_evaluation(session, event_tx, config, state).await;
+            start_queued_task_evaluation_if_idle(
+                state,
+                session,
+                event_tx,
+                llm.clone(),
+                cancel_token.clone(),
+                config.auxiliary_evaluation_max_concurrency,
+            );
+            poll_completed_gold_evaluation(state).await;
+            apply_completed_gold_evaluation(session, config, state).await;
+            let gold_provider = select_gold_evaluation_provider(
+                config,
+                &llm,
+                state.auxiliary_models.fast_model_provider.as_ref(),
+            );
+            start_queued_gold_evaluation_if_idle(
+                state,
+                session,
+                event_tx,
+                gold_provider,
+                config,
+                cancel_token.clone(),
+                config.auxiliary_evaluation_max_concurrency,
+            );
+        }
+
+        state.runtime_state.round.current_round = turn_counter;
+
+        let round_id = crate::runtime::runner::round_prelude::build_round_id(
+            &state.session_id,
+            &state.execution_id,
+            turn_counter as usize,
+        );
+        state.runtime_state.round.last_round_id = Some(round_id.clone());
+        if config.effective_counted_loop().is_some() {
+            // A prelude may fail before normal round finalization mirrors this
+            // snapshot. Keep the Session on this owned round so the outer
+            // failure correction retains its exact run/round fence.
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+        }
+
+        if config
+            .hook_runner
+            .has_hooks_for(AgentHookPoint::BeforeRound)
+        {
+            let outcome = config
+                .hook_runner
+                .run_hooks(
+                    AgentHookPoint::BeforeRound,
+                    &HookPayload::Round {
+                        round: turn_counter + 1,
+                    },
+                    session,
+                    &mut state.runtime_state,
+                    Some(event_tx),
+                )
+                .await;
+            let hook_result = crate::runtime::hooks::apply_hook_outcome(
+                AgentHookPoint::BeforeRound,
+                outcome,
+                session,
+                &mut state.runtime_state,
+            );
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+            hook_result?;
+        }
+
+        // --- Turn-boundary refresh, cancellation, and prompt context ---
+        // Admit durable input and refresh the current Project and ledger before
+        // provider dispatch. The shared prelude checks cancellation first.
+        let (prompt_memory_exposure, observation, admitted_messages) = boxed_for_debug(|| {
+            crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation(
+                session,
+                &mut state.runtime_state,
+                config,
+                Some(event_tx),
+                cancel_token,
+                state.metrics_collector.as_ref(),
+                &state.execution_id,
+                turn_counter > 0
+                    || config.initial_untrusted_inputs().is_some()
+                    || state.current_inputs.is_some(),
+            )
+        })
+        .await?;
+        // Use this boundary's newly admitted inputs, never replayed history or
+        // hook-authored User text, to reset the unchanged-observation streak.
+        let fresh_human_input = observation.new_inputs().is_some_and(|batch| {
+            batch.records().iter().any(|input| {
+                (input.source == bamboo_domain::SessionMessageSource::User
+                    && input.kind == bamboo_domain::SessionMessageKind::UserInput)
+                    || input.wrapper.as_deref() == Some("root_chat_turn_v1")
+            })
+        });
+        let delivery_opening = turn_counter == 0 && !opening_human_input && !fresh_human_input;
+        delivery.observe_admission(session, delivery_opening, &admitted_messages);
+        if turn_counter == 0 || !admitted_messages.is_empty() {
+            let inputs = if turn_counter == 0 {
+                &session.messages
+            } else {
+                &admitted_messages
+            };
+            config.capability_observations.project_worker =
+                super::super::session_setup::capabilities::project_assignment(
+                    session, config, inputs,
+                )
+                .await;
+        }
+        if split_request.is_some() && fresh_human_input {
+            return Err(AgentError::LLMNonRetryable(
+                "output-limit task recovery stopped after new user input; confirmed progress is in the session".into(),
+            ));
+        }
+        observation.update_current(
+            &mut state.current_inputs,
+            &state.session_id,
+            &state.execution_id,
+        );
+
+        let resumed_progress_question = crate::session_app::no_progress::resume_after_user_message(
+            session,
+            &mut state.runtime_state,
+        );
+        if fresh_human_input || resumed_progress_question {
+            last_unloaded = None;
+            if matches!(correction, Some(DiscoveryCorrection::Unloaded(_))) {
+                correction = None;
+            }
+            acceptance = super::acceptance::AcceptanceReview::new(session);
+            review_retried = false;
+            report_retry = None;
+            retry_read_pair = false;
+            repeated_read_receipt = None;
+            tool_policy_guard.reset_observation_progress();
+        }
+        // Any intervening round breaks the streak, even one without tool calls.
+        let previous_unloaded = last_unloaded.take();
+        let standalone_discovery = correction.is_some();
+        // A completion or other new input may have resolved the dependency.
+        let child_batch_wait =
+            tool_policy_guard.take_child_batch_advice() && admitted_messages.is_empty();
+        for message in admitted_messages {
+            let Some(handle) =
+                tool_policy_guard.observe_background_exec_completion(&session.id, &message)
+            else {
+                continue;
+            };
+            if state
+                .runtime_state
+                .waiting_for_bash
+                .as_ref()
+                .is_some_and(|wait| matches!(wait.bash_ids.as_slice(), [id] if id == handle))
+            {
+                if let Some(saved) = session.agent_runtime_state.as_ref() {
+                    state
+                        .runtime_state
+                        .waiting_for_bash
+                        .clone_from(&saved.waiting_for_bash);
+                }
+            }
+        }
+        // Evaluate feedback after the real tool batch and any newly admitted
+        // Human input. Keep quiet-command feedback advisory.
+        // Existing waits are reconciled when the run exits.
+        let quiet_poll_active = !max_rounds_summary_used
+            && crate::runtime::runner::tool_execution::quiet_poll_guard_active(
+                session,
+                &state.runtime_state,
+                config,
+            );
+        let delivery_eligible = ordinary_root
+            && split_request.is_none()
+            && !max_rounds_summary_used
+            && !budget_summary_used
+            && !ToolExecutionSessionFlags::from_session_and_configured_mode(
+                session,
+                config.permission_mode.unwrap_or_default(),
+            )
+            .plan_read_only;
+        let acceptance_stage = acceptance.stage(
+            &session.id,
+            config,
+            delivery_eligible
+                && !delivery.private_reply
+                && !delivery.pending()
+                && !standalone_discovery
+                && session.pending_question.is_none()
+                && config.paced_loop_turn.is_none()
+                && !cancel_token.is_cancelled()
+                && session.allows_model_tool_execution("exec_command")
+                && can_extend_ordinary_run(
+                    session,
+                    config,
+                    &state.runtime_state,
+                    turn_counter,
+                    acceptance.rounds_to_reserve(),
+                ),
+        );
+        // The same provisional-answer path keeps a premature team answer
+        // out of both the stream and the provider's continuation history.
+        let pending_review = if ordinary_root {
+            match crate::session_app::child_session::team_review::Review::current(session) {
+                Some(Err(reason)) => return Err(AgentError::Tool(reason.to_owned())),
+                Some(Ok(review)) if !review.finished() => {
+                    if max_rounds_summary_used || budget_summary_used {
+                        return Err(AgentError::Tool(
+                            "team_review: budget exhausted before all receipts".into(),
+                        ));
+                    }
+                    (delivery_eligible
+                        && !delivery.private_reply
+                        && !delivery.pending()
+                        && !standalone_discovery
+                        && session.pending_question.is_none()
+                        && config.paced_loop_turn.is_none())
+                    .then_some(review)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let check_team = split_request.is_none()
+            && !max_rounds_summary_used
+            && !budget_summary_used
+            && !standalone_discovery
+            && !delivery.private_reply
+            && !delivery.pending()
+            && session.pending_question.is_none()
+            && config.paced_loop_turn.is_none()
+            && acceptance_stage != AcceptanceStage::Review;
+        // A fast first member can wake the parent during the second chat.
+        // Rejoin through the same serialized gate as the initial dispatch,
+        // before an implicit model wait can consume the peer's completion.
+        if check_team
+            && !fresh_human_input
+            && !resumed_progress_question
+            && !cancel_token.is_cancelled()
+            && config.persistence.is_some()
+            && config.ticket_worker_plan.is_none()
+            && config.effective_counted_loop().is_none()
+            && !config.goal_loop_active()
+            && bamboo_agent_core::tools::suspension_allowed()
+            && !crate::runtime::loop_control::suspension::active(config)
+            && !state.runtime_state.has_background_wait()
+            && !config
+                .hook_runner
+                .has_hooks_for(AgentHookPoint::BeforeRound)
+        {
+            if let Some(peer) = pending_review.as_ref().and_then(|review| {
+                review.pending_peer(session, state.runtime_state.waiting_for_children.as_ref())
+            }) {
+                receipt.settle().await?;
+                let targets = [peer.to_owned()];
+                if maybe_suspend_for_children(
+                    session,
+                    config,
+                    &mut state.runtime_state,
+                    Some(&targets),
+                )
+                .await?
+                .is_some()
+                {
+                    break;
+                }
+            }
+        }
+        let team_check =
+            if check_team && pending_review.is_none() && (!ordinary_root || delivery_eligible) {
+                TeamCheck::prepare(session, config, ordinary_root).await
+            } else {
+                None
+            };
+        if let Some(check) = team_check.as_ref().filter(|c| c.exhausted(session)) {
+            return Err(AgentError::Tool(check.rejection("").into()));
+        }
+        let acceptance_stage = if pending_review.is_some() || team_check.is_some() {
+            AcceptanceStage::Buffer
+        } else {
+            acceptance_stage
+        };
+        let buffer_acceptance = acceptance_stage.buffers_reply();
+        let reporting_only = acceptance_stage == AcceptanceStage::Review;
+        let observation_progress_hint = match &correction {
+            Some(DiscoveryCorrection::Unloaded(name)) => Some(format!(
+                "Two consecutive rounds requested the same unloaded tool. Call discover_capabilities alone with {}.",
+                serde_json::json!({"query": name}),
+            )),
+            _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
+        };
+
+        let report_hint = if team_check.is_none()
+            && !pending_review
+                .as_ref()
+                .is_some_and(|r| r.supplies_report_hint())
+            && delivery_eligible
+            && (turn_counter == 0 || retry_read_pair)
+            && !standalone_discovery
+        {
+            crate::session_app::child_session::team_review::dispatch_hint(session).map(|hint| {
+                if retry_read_pair {
+                    format!("Both calls selected the same assignment. Neither ran. Choose the first message once and the second once. {hint}")
+                } else {
+                    hint
+                }
+            })
+        } else {
+            None
+        };
+        let protocol_hint = team_check.as_ref().map(|c| {
+            c.next_hint(
+                session,
+                report_retry.as_ref(),
+                repeated_read_receipt.as_deref(),
+            )
+        });
+        let observation_progress_hint =
+            if pending_review.is_some() || report_hint.is_some() || protocol_hint.is_some() {
+                let parts = [
+                    protocol_hint,
+                    pending_review.as_ref().map(|r| r.dispatch_hint(session)),
+                    report_hint,
+                    observation_progress_hint,
+                ];
+                Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
+            } else {
+                observation_progress_hint
+            };
+
+        // --- Task round state ---
+        if let Some(ctx) = state.task_context.as_mut() {
+            ctx.current_round = turn_counter;
+            ctx.max_rounds = config.run_budget.max_rounds;
+        }
+
+        // --- Debug log ---
+        if state.debug_logger.enabled {
+            tracing::debug!(
+                "[{}] round_start: {}",
+                state.session_id,
+                serde_json::json!({
+                    "round": turn_counter + 1,
+                    "round_cap": config.run_budget.max_rounds,
+                    "message_count": session.messages.len(),
+                })
+            );
+        }
+
+        // --- Runner progress event ---
+        let _ = event_tx
+            .send(AgentEvent::RunnerProgress {
+                session_id: state.session_id.clone(),
+                round_count: turn_counter,
+            })
+            .await;
+
+        super::session_model::refresh(session, state, config, &mut llm).await?;
+
+        // --- Metrics: round started ---
+        crate::runtime::runner::metrics_lifecycle::record_round_started(
+            state.metrics_collector.as_ref(),
+            &round_id,
+            &state.session_id,
+            &state.model_name,
+        );
+
+        // --- LLM call with retry ---
+        let mut overflow_recovery_attempted = false;
+        let mut output_limit_recovery = split_recovery.as_ref().map(|split| split.retry);
+        let mut previous_prompt_tokens = split_recovery
+            .as_ref()
+            .map_or(0, |split| split.prompt_floor);
+        let mut turn_outcome: Option<TurnOutcome> = None;
+        // Whether this round produced any tool call. Per-round, so it belongs
+        // inside the loop; captured from the provider output rather than
+        // inferred from the last session message, because a committed tool
+        // *result* carries no `tool_calls` and would otherwise be
+        // indistinguishable from a round that did nothing at all.
+        let mut round_had_tool_calls = false;
+        let mut terminal_error: Option<AgentError> = None;
+        let mut hook_suspension: Option<AgentError> = None;
+        let interrupted_for_update = AtomicBool::new(false);
+
+        // Canonical usage + activity for THIS round, shared by runtime budget
+        // totals and durable metrics. Reset every round; accumulated across
+        // the retry attempts below (see
+        // `RoundActivity` for why it must sum, never overwrite); an attempt
+        // that errors before streaming contributes 0.
+        let mut round_activity = RoundActivity::default();
+
+        if let Some(host) = config.sdk_skill_execution_host.as_ref() {
+            host.observe_current_inputs(
+                &state.session_id,
+                &state.execution_id,
+                state.current_inputs.as_ref(),
+            )?;
+        }
+        let current_inputs = state.current_inputs.take();
+        let (round_result, current_inputs) =
+            crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
+        config.team_recheck = None;
+        // Observe eligible routes before deciding whether a planning receipt
+        // has renewed a target, even when the ready rows kept their IDs.
+        let mut tool_schemas = super::super::session_setup::capabilities::round_schemas(
+            session, config, tools.as_ref(),
+        ).await;
+        if delivery_eligible && !standalone_discovery && !buffer_acceptance && !reporting_only
+            && !delivery.private_reply && !delivery.pending() && session.pending_question.is_none()
+        {
+            if fresh_human_input {
+                team_schedule = Default::default();
+            }
+            config.team_recheck = super::super::session_setup::capabilities::reconsider_team(
+                session, &mut team_schedule, &config.prior_team,
+            );
+        }
+        let direct_dispatch = super::team_check::narrow_catalog(
+            session, config, team_check.as_ref(), delivery_eligible && check_team, &mut tool_schemas,
+        );
+
+        if let Some(host) = config.sdk_skill_execution_host.as_ref() {
+            // Decide after the capability filter. Only an exact built-in
+            // dispatch or preset-bound desktop call can omit suggestions.
+            // The host still checks the live input, owner and execution.
+            let direct = direct_dispatch || (delivery_eligible
+                && !buffer_acceptance
+                && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
+                && !session.metadata.contains_key("selected_skill_ids")
+                && !session.metadata.contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+                && super::super::desktop::eligible(session)
+                && super::super::desktop::Launch::immediate(
+                    session,
+                    &super::super::session_setup::tool_schemas::resolve_available_tool_schemas_for_session(
+                        config, tools.as_ref(), session,
+                    ),
+                ).is_some());
+            let context = if direct {
+                tracing::debug!(session_id=%session.id, direct_dispatch,"Direct tool prompt");
+                host.render_direct_tool_prompt(session, &state.execution_id).await?
+            } else {
+                host.render_skill_prompt(session, &state.execution_id).await?
+            };
+            if context.is_empty() {
+                session.metadata.remove("skill.context");
+            } else {
+                session.metadata.insert("skill.context".into(), context);
+            }
+            super::super::session_setup::refresh_prompt_snapshot(session);
+        }
+
+        if config.goal_loop_active() {
+            let goal = crate::runtime::goal_state::ensure_goal_state(
+                session,
+                config.active_goal().expect("active goal"),
+            );
+            crate::runtime::goal_state::write_goal_state(session, goal);
+        }
+        let extra_attempts = if config.goal_loop_active() {
+            config
+                .gold_config
+                .as_ref()
+                .map_or(0, |gold| gold.recovery.max_attempts.min(10)) as usize
+        } else {
+            0
+        };
+        let attempt_limit = if reporting_only || split_request.is_some() || standalone_discovery || max_rounds_summary_used {
+            1
+        } else {
+            MAX_LLM_TURN_ATTEMPTS + extra_attempts
+        };
+        // At most one private replacement across a verified direct member's
+        // opening and reporting rounds. The wire and consumer retain vetoes.
+        let disconnect = std::sync::OnceLock::new();
+        let may_resume = !disconnect_retried && attempt_limit > 1
+            && !budget_summary_used && !config.goal_loop_active()
+            && config.loop_control.is_none() && config.effective_counted_loop().is_none()
+            && if ordinary_root {
+                bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                    .is_none_or(|scope| scope.owns_live_root(&session.id))
+            } else {
+                report_retry.is_none()
+                    && team_check.as_ref().is_some_and(|c| c.may_resume_read(session, config, turn_counter))
+            };
+        for attempt in 1..=attempt_limit {
+            if attempt > 1 {
+                if let Err(error) = receipt.settle().await {
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
+            // Keep analytics ordered across attempts without blocking tool completion.
+            receipt.drain_diagnostic().await;
+            if config.goal_loop_active() && extra_attempts > 0 {
+                if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
+                    session,
+                    Utc::now().timestamp_millis(),
+                ) {
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => {
+                            terminal_error = Some(AgentError::Cancelled);
+                            break;
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                }
+            }
+            // Retry cleanup may remove only an interrupted record created by
+            // THIS attempt.  An older durable interrupted tail can legitimately
+            // be the session's starting point and must never be mistaken for a
+            // transient record when context preparation/provider dispatch fails
+            // before streaming starts.
+            let attempt_tail_message_id = session.messages.last().map(|message| message.id.clone());
+            let remaining_run_tokens = recovery_token_limit.map(|limit| {
+                let mut spent = state.runtime_state.round.clone();
+                round_activity.apply_to_round(&mut spent);
+                limit.saturating_sub(run_tokens_used(&spent))
+            });
+            let ordinary = attempt == 1
+                && split_request.is_none()
+                && output_limit_recovery.is_none()
+                && !standalone_discovery
+                && !max_rounds_summary_used
+                && !delivery.private_reply
+                && !reporting_only;
+            // Both consumers borrow the turn's policy guard. A foreground
+            // launch needs it exclusively to apply normal tool policy.
+            let (desktop, observation_tools) = if ordinary
+                && pending_observation.is_none()
+                && !buffer_acceptance
+                && super::super::desktop::eligible(session)
+            {
+                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%session.id,"Nova round admitted");
+                (Some((&tools, &mut tool_policy_guard, turn_counter as usize)), None)
+            } else {
+                (None, ordinary.then_some(super::super::round_lifecycle::ObservationPlan {
+                    tools: &tools,
+                    policy: &tool_policy_guard,
+                    receipt,
+                }))
+            };
+            let recovery_policy = RoundRecoveryPolicy {
+                desktop: None,
+                child_batch_wait: child_batch_wait && ordinary && delivery_eligible
+                    && !delivery.pending() && session.pending_question.is_none(),
+                observation_tools,
+                pending_observation,
+                acceptance: acceptance_stage,
+                disconnect: (may_resume && output_limit_recovery.is_none()
+                    && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
+                retry: output_limit_recovery,
+                remaining_run_tokens,
+                previous_prompt_tokens,
+                task_split: split_request.as_ref().map(|(stage, advisory)| TaskSplitPrompt {
+                    advisory,
+                    private_plan: *stage == SplitStage::Plan,
+                }),
+                standalone_discovery,
+                round_cap_summary: max_rounds_summary_used,
+                private_delivery_reply: delivery.private_reply,
+                immediate_update: (attempt == 1
+                    && split_recovery.is_none()
+                    && output_limit_recovery.is_none()
+                    && !standalone_discovery
+                    && !max_rounds_summary_used)
+                    .then_some(&interrupted_for_update),
+            };
+            let split_tools;
+            let request_tools = match split_request.as_ref() {
+                Some((SplitStage::Plan | SplitStage::Report, _)) => &[],
+                Some((SplitStage::Work, _)) => {
+                    split_tools = tool_schemas.iter()
+                        .filter(|schema| !super::output_limit_split::forbidden_tool(&schema.function.name))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    split_tools.as_slice()
+                }
+                None => tool_schemas.as_slice(),
+            };
+            let llm_output = match boxed_for_debug(|| super::session_model::execute(
+                session, state, config, &mut llm, event_tx, cancel_token,
+                request_tools,
+                (ordinary && pending_observation.is_none()
+                    && report_retry.is_none() && !cancel_token.is_cancelled()
+                    && ((turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                        || (direct_dispatch && pending_review.is_some() && !fresh_human_input
+                            && !resumed_progress_question)))
+                    .then_some(&tools),
+                observation_progress_hint.as_deref(),
+                Some(
+                    crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
+                        round_id: &round_id,
+                        provenance: &prompt_memory_exposure,
+                    },
+                ),
+                Some(recovery_policy),
+                desktop,
+            ))
+            .await
+            {
+                Ok(output) => output,
+                Err(AgentError::Cancelled) if interrupted_for_update.load(Ordering::Relaxed) => break,
+                Err(error) if reporting_only || output_limit_recovery.is_some() || standalone_discovery || max_rounds_summary_used => {
+                    terminal_error = Some(error);
+                    break;
+                }
+                Err(error) => {
+                    if let Some(retry) = disconnect.get() {
+                        if attempt != 1 {
+                            terminal_error = Some(error);
+                            break;
+                        }
+                        let usage = retry.usage;
+                        round_activity.absorb_usage(usage);
+                        let delay = Duration::from_millis(LLM_RETRY_BASE_DELAY_MS);
+                        let remaining = retry.permit.remaining();
+                        if remaining <= delay
+                            || config.run_deadline.is_some_and(|d| d.remaining() <= delay + d.delivery_reserve()) {
+                            let reason = if remaining <= delay { "connector_deadline" } else { "run_deadline" };
+                            tracing::warn!(
+                                "headless_stream_disconnect: denied reason={} managed_requests=1 connector_remaining_ms={}",
+                                reason, remaining.as_millis(),
+                            );
+                            terminal_error = Some(error);
+                            break;
+                        }
+                        disconnect_retried = true;
+                        previous_prompt_tokens = usage.prompt_tokens;
+                        tracing::warn!(turn = turn_counter + 1, turn_attempt = attempt, turn_attempt_limit = attempt_limit, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
+                            trigger = if matches!(error, AgentError::StreamTimeout(_)) { "no_semantic_output" } else { "private_disconnect" },
+                            "headless_stream_disconnect: retrying interrupted private inference managed_requests=1 connector_remaining_ms={}", remaining.as_millis());
+                        tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => {
+                                terminal_error = Some(AgentError::Cancelled);
+                                break;
+                            },
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
+                    let worker_timeout_usage =
+                        crate::runtime::runner::round_lifecycle::worker_timeout_usage(
+                            session, config, attempt_tail_message_id.as_deref(), &error,
+                        );
+                    if let Some(usage) = worker_timeout_usage {
+                        round_activity.absorb_usage(usage);
+                    }
+                    let recover_worker_timeout = attempt < MAX_LLM_TURN_ATTEMPTS
+                        && !worker_text_timeout_retried
+                        && worker_timeout_usage.is_some()
+                        && {
+                            let mut spent = state.runtime_state.round.clone();
+                            round_activity.apply_to_round(&mut spent);
+                            check_run_budget_exceeded(&spent, &config.run_budget).is_none()
+                        };
+                    if is_overflow_recoverable(&error) && !overflow_recovery_attempted {
+                        overflow_recovery_attempted = true;
+                        if !state.overflow_recovery.can_attempt_recovery() {
+                            let breaker_error = AgentError::LLMOverflow(format!(
+                                "overflow recovery circuit breaker opened after {} consecutive recoveries",
+                                state.overflow_recovery.consecutive_recoveries
+                            ));
+                            tracing::error!(
+                                "[{}] Turn {} overflow recovery skipped by circuit breaker: {}",
+                                state.session_id,
+                                turn_counter + 1,
+                                breaker_error,
+                            );
+                            terminal_error = Some(breaker_error);
+                            break;
+                        }
+
+                        tracing::warn!(
+                            "[{}] Turn {} detected overflow error (attempt {}/{}): {}. Trying forced overflow recovery.",
+                            state.session_id,
+                            turn_counter + 1,
+                            attempt,
+                            MAX_LLM_TURN_ATTEMPTS,
+                            error,
+                        );
+                        let recovered =
+                            match boxed_for_debug(|| crate::runtime::runner::round_lifecycle::force_overflow_context_recovery(
+                                session,
+                                config,
+                                &state.model_name,
+                                &state.session_id,
+                                &tool_schemas,
+                                &llm,
+                                Some(event_tx),
+                            ))
+                            .await
+                            {
+                                Ok(recovered) => recovered,
+                                Err(error) => {
+                                    // Route through the shared terminal path so
+                                    // any earlier billed retry attempt is retained
+                                    // in both runtime and durable usage.
+                                    terminal_error = Some(error);
+                                    break;
+                                }
+                            };
+                        if recovered {
+                            state
+                                .overflow_recovery
+                                .record_recovery(turn_counter as usize);
+                            tracing::info!(
+                                "[{}] Overflow recovery applied: total_recoveries={}, consecutive_recoveries={}, turn={}",
+                                state.session_id,
+                                state.overflow_recovery.total_recoveries,
+                                state.overflow_recovery.consecutive_recoveries,
+                                turn_counter + 1,
+                            );
+                            let tool_schemas_after_recovery =
+                                resolve_available_tool_schemas_for_session(
+                                    config,
+                                    tools.as_ref(),
+                                    session,
+                                );
+                            match boxed_for_debug(|| super::session_model::execute(
+                                session, state, config, &mut llm, event_tx, cancel_token,
+                                &tool_schemas_after_recovery,
+                                None,
+                                observation_progress_hint.as_deref(),
+                                Some(
+                                    crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
+                                        round_id: &round_id,
+                                        provenance: &prompt_memory_exposure,
+                                    },
+                                ),
+                                (pending_observation.is_some() || delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
+                                    pending_observation,
+                                    acceptance: acceptance_stage,
+                                    private_delivery_reply: delivery.private_reply,
+                                    ..Default::default()
+                                }),
+                                None,
+                            ))
+                            .await
+                            {
+                                Ok(output) => output,
+                                Err(recovery_error) => {
+                                    tracing::error!(
+                                        "[{}] Turn {} overflow recovery retry failed: {}",
+                                        state.session_id,
+                                        turn_counter + 1,
+                                        recovery_error,
+                                    );
+                                    terminal_error = Some(recovery_error);
+                                    break;
+                                }
+                            }
+                        } else {
+                            tracing::error!(
+                                "[{}] Turn {} overflow recovery was attempted but no compression was applied.",
+                                state.session_id,
+                                turn_counter + 1,
+                            );
+                            terminal_error = Some(error);
+                            break;
+                        }
+                    } else if attempt < MAX_LLM_TURN_ATTEMPTS
+                        && (recover_worker_timeout || should_retry_turn_error(&error))
+                    {
+                        worker_text_timeout_retried |= recover_worker_timeout;
+                        // A failed stream may have materialized already-visible
+                        // output as an interrupted transcript record.  Keep it
+                        // only when the error becomes terminal; a retry must not
+                        // feed the partial assistant turn back into the next
+                        // provider request or leave duplicate failed attempts in
+                        // the durable transcript.
+                        if let Some(message_id) = crate::runtime::runner::round_lifecycle::discard_latest_interrupted_assistant_output(
+                            session,
+                            attempt_tail_message_id.as_deref(),
+                        ) {
+                            if event_tx
+                                .send(AgentEvent::VisibleMessageDiscard { message_id })
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "[{}] event channel closed; visible retry rollback was not broadcast",
+                                    state.session_id,
+                                );
+                            }
+                        }
+                        let delay_ms = LLM_RETRY_BASE_DELAY_MS * (1u64 << (attempt - 1));
+                        tracing::warn!(
+                            turn_attempt = attempt,
+                            turn_attempt_limit = attempt_limit,
+                            "[{}] Turn {} LLM call failed: {}. Retrying in {}ms",
+                            state.session_id,
+                            turn_counter + 1,
+                            error,
+                            delay_ms
+                        );
+                        tokio::select! {
+                            _ = cancel_token.cancelled() => {
+                                terminal_error = Some(AgentError::Cancelled);
+                                break;
+                            },
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        }
+                        continue;
+                    } else {
+                        let mut recovery_budget_state = state.runtime_state.clone();
+                        round_activity.commit_to_runtime(&mut recovery_budget_state);
+                        let recovery_delay = if attempt >= MAX_LLM_TURN_ATTEMPTS
+                            && config.goal_loop_active()
+                            && state.runtime_state.suspension.is_none()
+                            && state.runtime_state.waiting_for_children.is_none()
+                            && !state.runtime_state.has_background_wait()
+                            && check_run_budget_exceeded(
+                                &recovery_budget_state.round,
+                                &config.run_budget,
+                            )
+                            .is_none()
+                            && config.persistence.is_some()
+                        {
+                            crate::runtime::goal_recovery::reserve_retry(
+                                session,
+                                &config
+                                    .gold_config
+                                    .as_ref()
+                                    .expect("active goal config")
+                                    .recovery,
+                                &error,
+                                Utc::now().timestamp_millis(),
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(delay_ms) = recovery_delay {
+                            // Persist billed activity with the retry reservation. The live
+                            // round accumulator is committed once at the terminal boundary.
+                            state_bridge::write_runtime_state(session, &recovery_budget_state);
+                            config
+                                .persistence
+                                .as_ref()
+                                .expect("checked persistence")
+                                .checkpoint_runtime_session(session)
+                                .await
+                                .map_err(|error| {
+                                    AgentError::LLM(format!(
+                                        "Goal recovery checkpoint failed: {error}"
+                                    ))
+                                })?;
+                            tokio::select! {
+                                _ = cancel_token.cancelled() => {
+                                    terminal_error = Some(AgentError::Cancelled);
+                                    break;
+                                },
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                            }
+                            continue;
+                        }
+                        if matches!(error, AgentError::Cancelled) {
+                            // The cancellation source (e.g. the child watchdog) owns the reason.
+                            tracing::info!(
+                                session_id = %state.session_id,
+                                turn = turn_counter + 1,
+                                "Turn cancelled during LLM call"
+                            );
+                        } else {
+                            tracing::error!(
+                                turn_attempt = attempt,
+                                turn_attempt_limit = attempt_limit,
+                                "[{}] Turn {} LLM call failed terminally: {}",
+                                state.session_id,
+                                turn_counter + 1,
+                                error,
+                            );
+                        }
+                        terminal_error = Some(error);
+                        break;
+                    }
+                }
+            };
+            pending_observation = None;
+
+            // --- Handle LLM output ---
+            let mut stream_output = llm_output.stream_output;
+            // Names alone do not establish ownership. A plugin can shadow Read.
+            // Resolve complete arguments before admission, approvals and persistence.
+            for call in &mut stream_output.tool_calls {
+                let name = &call.function.name;
+                if tools
+                    .exact_tool_owner(name)
+                    .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+                {
+                    llm_output.restore.tool_arguments(name, &mut call.function.arguments);
+                }
+            }
+            drop(llm_output.restore);
+            // Capture before any field is moved out of `stream_output` below.
+            round_had_tool_calls = round_counts_as_progress(
+                &stream_output.tool_calls,
+                &stream_output.provider_transcript_items,
+            );
+            // Every successful provider call is billed, including an explicit
+            // activation attempt that the fail-closed guard rejects below.
+            round_activity.absorb_attempt(&stream_output, llm_output.attempt_usage);
+            // Never dispatch or persist a tool action from a reporting-only review,
+            // even if a provider ignores the empty catalog.
+            if reporting_only {
+                if !stream_output.tool_calls.is_empty() {
+                    terminal_error = Some(AgentError::Tool(
+                        "Tool calls are disabled during final acceptance reporting".into(),
+                    ));
+                    break;
+                }
+                if llm_output.terminal_validation_error.is_some() {
+                    terminal_error = llm_output.terminal_validation_error;
+                    break;
+                }
+            }
+            let private_draft = if delivery.private_reply {
+                // Keep the provider's tool calls and native tool transcript.
+                // The public reply comes from the admitted Worker report.
+                let draft = stream_output.tool_calls.is_empty().then(|| {
+                    (
+                        std::mem::take(&mut stream_output.content),
+                        std::mem::take(&mut stream_output.reasoning_content),
+                        stream_output.reasoning_signature.take(),
+                    )
+                });
+                stream_output.content.clear();
+                stream_output.reasoning_content.clear();
+                stream_output.reasoning_signature = None;
+                stream_output.visible_message = None;
+                draft
+            } else {
+                None
+            };
+            if max_rounds_summary_used {
+                // A provider may disregard the empty catalog. Don't persist
+                // its tool calls or native items as unpaired transcript actions.
+                if !delivery.private_reply {
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                        break;
+                    }
+                    let content = if llm_output.terminal_validation_error.is_some()
+                        || stream_output.content.trim().is_empty()
+                    {
+                        "The round limit was reached before a complete progress summary was available. \
+                         Work completed so far remains available.".into()
+                    } else {
+                        stream_output.content
+                    };
+                    let mut message = Message::assistant(content, None);
+                    // Persist the stop reason on this exact answer. A later
+                    // run can clear the session-level reason before replay.
+                    message.metadata=Some(serde_json::json!({"round_limit_summary":true}));
+                    let answer_id = message.id.clone();
+                    publish_buffered_message(event_tx, &message).await;
+                    session.add_message(message);
+                    record_root_final_message_candidate(session, config, &answer_id);
+                    state.final_reply_id = Some(answer_id);
+                }
+                record_no_tool_calls_round_completed(
+                    state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                    session, round_activity.token_usage(),
+                );
+                turn_outcome = Some(TurnOutcome { should_break: true, sent_complete: false });
+                break;
+            }
+            if let Some(split) = split_recovery.as_mut() {
+                split.prompt_floor = split.prompt_floor.max(llm_output.attempt_usage.prompt_tokens);
+            }
+            let validation_error = llm_output.terminal_validation_error.or_else(|| {
+                output_limit_recovery?;
+                let limit = recovery_token_limit?;
+                let mut spent = state.runtime_state.round.clone();
+                round_activity.apply_to_round(&mut spent);
+                (run_tokens_used(&spent) > limit).then(|| AgentError::Budget(
+                    "output-limit recovery exceeded its token budget on reported usage".into(),
+                ))
+            });
+            if let Some(error) = validation_error {
+                let reasoning_repeated = matches!(error, AgentError::ReasoningRepetition { .. });
+                let response_rejected = reasoning_repeated
+                    || matches!(error, AgentError::OutputTokenLimit { .. });
+                if output_limit_recovery.is_some() || response_rejected || standalone_discovery {
+                    if let Some(visible) = stream_output.visible_message {
+                        let _ = event_tx
+                            .send(AgentEvent::VisibleMessageDiscard {
+                                message_id: visible.message_id,
+                            })
+                            .await;
+                    }
+                }
+                if standalone_discovery {
+                    terminal_error = Some(error);
+                    break;
+                }
+                if matches!(split_request.as_ref(), Some((SplitStage::Plan, _)))
+                    && llm_output.can_resume_truncated_messages
+                {
+                    // A truncated plan cannot be corrected as a complete response.
+                    // Try one bounded action using the existing checkpoint.
+                    split_recovery
+                        .as_mut()
+                        .expect("planning belongs to an active split")
+                        .continue_after_truncated_plan();
+                    crate::runtime::runner::metrics_lifecycle::record_round_completed(
+                        state.metrics_collector.as_ref(),
+                        &round_id,
+                        &state.session_id,
+                        session.messages.len() as u32,
+                        MetricsRoundStatus::Error,
+                        round_activity.token_usage(),
+                        0,
+                        0,
+                        Some(error.to_string()),
+                    );
+                    tracing::info!(session_id = %state.session_id, "Continuing with one action after the recovery plan was interrupted");
+                    turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    break;
+                }
+                if response_rejected && split_request.is_none() && disconnect.get().is_none() {
+                    let reasoning_only = reasoning_repeated
+                        || matches!(error, AgentError::OutputTokenLimit { reasoning_only: true, .. });
+                    let mut spent = state.runtime_state.round.clone();
+                    round_activity.apply_to_round(&mut spent);
+                    previous_prompt_tokens = previous_prompt_tokens.max(llm_output.attempt_usage.prompt_tokens);
+                    let next = llm_output.output_limit_recovery;
+                    let remaining_tokens = recovery_token_limit.map(|limit| limit.saturating_sub(run_tokens_used(&spent)));
+                    let split_candidate = next.filter(|candidate| reasoning_repeated || candidate.prefers_task_split())
+                        .or_else(|| output_limit_recovery.filter(|attempt| reasoning_only && attempt.is_convergence()))
+                        .filter(|candidate| candidate.allows_task_split());
+                    if let Some(candidate) = split_candidate {
+                        if super::output_limit_split::has_plan_budget(candidate, previous_prompt_tokens, remaining_tokens)
+                            && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
+                            && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
+                        {
+                            split_recovery = Some(SplitRecovery::new(
+                                candidate.for_task_split(), previous_prompt_tokens,
+                            ));
+                            crate::runtime::runner::metrics_lifecycle::record_round_completed(
+                                state.metrics_collector.as_ref(),
+                                &round_id,
+                                &state.session_id,
+                                session.messages.len() as u32,
+                                MetricsRoundStatus::Error,
+                                round_activity.token_usage(),
+                                0,
+                                0,
+                                Some(error.to_string()),
+                            );
+                            abort_in_flight_evaluations(state, event_tx, "output_limit_task_split").await;
+                            tracing::info!(session_id = %state.session_id, "Splitting unfinished work after an interrupted response");
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                            break;
+                        }
+                    }
+                    if let Some(recovery) = next.filter(|candidate| {
+                        !reasoning_repeated
+                            && (reasoning_only || candidate.is_truncated_client_tool_retry())
+                            && attempt + usize::from(overflow_recovery_attempted) < MAX_LLM_TURN_ATTEMPTS
+                    }) {
+                        if remaining_tokens.is_none_or(|remaining| {
+                            recovery.output_limit().is_some_and(|output| {
+                                previous_prompt_tokens.saturating_add(output) <= remaining
+                            })
+                        })
+                            && check_run_budget_exceeded(&spent, &config.run_budget).is_none()
+                        {
+                            output_limit_recovery = Some(recovery);
+                            tracing::info!(
+                                convergence = recovery.is_convergence(),
+                                truncated_client_tool = recovery.is_truncated_client_tool_retry(),
+                                "Retrying an output-limited response"
+                            );
+                            continue;
+                        }
+                    }
+                    tracing::warn!(
+                        session_id = %state.session_id,
+                        ?remaining_tokens,
+                        recovery_available = next.is_some() || split_candidate.is_some(),
+                        "Recovery could not start under the current request and run limits"
+                    );
+                }
+                terminal_error = Some(error);
+                break;
+            }
+            if let (Some((stage, _)), Some(split)) = (split_request.as_ref(), split_recovery.as_mut()) {
+                let max_tools = usize::from(*stage == SplitStage::Work);
+                let invalid_tool = stream_output.tool_calls.len() > max_tools
+                    || stream_output.tool_calls.iter().any(|call| {
+                        super::output_limit_split::forbidden_tool(&call.function.name)
+                    })
+                    || stream_output.provider_transcript_items.iter().any(|item| {
+                        item.kind().is_discovery()
+                            || (max_tools == 0 && matches!(item.kind(),
+                                ProviderTranscriptItemKind::AnthropicToolUse
+                                    | ProviderTranscriptItemKind::OpenAiFunctionCall))
+                    });
+                if invalid_tool {
+                    if let Some(visible) = stream_output.visible_message {
+                        let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                            message_id: visible.message_id,
+                        }).await;
+                    }
+                    terminal_error = Some(AgentError::LLMNonRetryable(
+                        "output-limit task recovery rejected a tool outside the current step".into(),
+                    ));
+                    break;
+                }
+
+                if *stage == SplitStage::Plan {
+                    let remaining = recovery_token_limit.map(|limit| {
+                        let mut spent = state.runtime_state.round.clone();
+                        round_activity.apply_to_round(&mut spent);
+                        limit.saturating_sub(run_tokens_used(&spent))
+                    });
+                    let can_correct = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 2)
+                        && super::output_limit_split::has_plan_budget(split.retry, split.prompt_floor, remaining);
+                    if let Err(error) = split.accept_plan(&stream_output.content, can_correct) {
+                        terminal_error = Some(error);
+                        break;
+                    }
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    break;
+                }
+
+                if *stage == SplitStage::Work && stream_output.tool_calls.is_empty() {
+                    let confirmed_checkpoint = stream_output.content.trim()
+                        .strip_prefix("CHECKPOINT:")
+                        .is_some_and(|evidence| !evidence.trim().is_empty());
+                    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
+                        .then_some(stream_output.reasoning_content);
+                    let mut checkpoint = assistant_with_visible_identity(
+                        Message::assistant_with_reasoning(stream_output.content, None, reasoning)
+                            .with_reasoning_signature(stream_output.reasoning_signature),
+                        stream_output.visible_message,
+                    );
+                    checkpoint.phase = Some(bamboo_domain::MessagePhase::Commentary);
+                    if let Err(error) = commit_assistant_message(
+                        session, checkpoint, &mut Some(stream_output.provider_transcript_items),
+                    ) {
+                        terminal_error = Some(error);
+                        break;
+                    }
+                    split.finish_step(confirmed_checkpoint);
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    break;
+                }
+            }
+            if standalone_discovery && stream_output.tool_calls.is_empty() {
+                if let Some(visible) = stream_output.visible_message {
+                    let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                        message_id: visible.message_id,
+                    }).await;
+                }
+                terminal_error = Some(AgentError::Tool(
+                    "Supervisor tool discovery correction returned no tool call".into(),
+                ));
+                break;
+            }
+            // A closed two-file assignment is a single batch. Never start
+            // either worker on a duplicate proposal or invent a replacement
+            // call. Charge the attempt and allow one fresh proposal.
+            if retry_read_pair || (direct_dispatch && turn_counter == 0
+                && pending_review.is_none() && team_check.is_none()
+                && stream_output.tool_calls.len() == 2) {
+                let coverage = if direct_dispatch && !llm_output.output_truncated {
+                    crate::session_app::child_session::dispatch_schema::opening_coverage(
+                        &tool_schemas, &stream_output.tool_calls,
+                    )
+                } else {
+                    None
+                };
+                if coverage == Some(false) || (retry_read_pair && coverage != Some(true)) {
+                    if let Some(visible) = stream_output.visible_message {
+                        let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                            message_id: visible.message_id,
+                        }).await;
+                    }
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    let room = config.run_budget.max_rounds
+                        .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                    } else if !retry_read_pair && room {
+                        retry_read_pair = true;
+                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    } else {
+                        terminal_error = Some(AgentError::Tool("Both distinct read assignments are required before dispatch".into()));
+                    }
+                    break;
+                }
+                retry_read_pair = false;
+            }
+            if !llm_output.output_truncated && !stream_output.tool_calls.is_empty() {
+                if let Some(check) = &team_check {
+                    // An interrupted report already has a committed receipt.
+                    // Do not let a replacement replay even a single Read.
+                    let replay = disconnect.get().is_some() && matches!(check, TeamCheck::Member { local: true, .. });
+                    // An unadvertised call on the answer-only path cannot execute,
+                    // even if a provider emits it despite the empty catalog.
+                    let answer_only = config.compact_read_context && tool_schemas.is_empty()
+                        && (direct_dispatch || matches!(check, TeamCheck::Member { local: true, .. }));
+                    if answer_only || replay || check.invalid_correction(session, &stream_output.tool_calls)
+                        || (stream_output.tool_calls.len() > 1
+                        && check.redundant_reads(session, config, &stream_output.tool_calls).await) {
+                        // Discard the whole private proposal before dispatch.
+                        // Never execute a selected subset of a tool batch.
+                        if let Some(visible) = stream_output.visible_message {
+                            let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                                message_id: visible.message_id,
+                            }).await;
+                        }
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                            session, round_activity.token_usage(),
+                        );
+                        let room = config.run_budget.max_rounds
+                            .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                        if cancel_token.is_cancelled() {
+                            terminal_error = Some(AgentError::Cancelled);
+                        } else if room && (check.reconsider_path(session, config, &stream_output.tool_calls, &mut repeated_read_receipt)
+                            || check.retry(session, config, "", &mut report_retry, false).await.is_some()) {
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        } else {
+                            terminal_error = Some(AgentError::Tool(check.rejection("").into()));
+                        }
+                        break;
+                    }
+                }
+            }
+            let activation_attempt =
+                match validate_explicit_activation_first_step(session, &stream_output.tool_calls) {
+                    Ok(attempt) => attempt,
+                    Err(error) => {
+                        terminal_error = Some(error);
+                        break;
+                    }
+                };
+
+            // Only a validated, accepted output can authorize its Gold route.
+            if let Some(attempt) = llm_output.host_gold_attempt.as_ref() {
+                attempt.accept();
+            }
+
+            if stream_output.tool_calls.is_empty() {
+                if crate::runtime::runner::round_lifecycle::is_openai_client_tool_search_boundary(
+                    &stream_output.provider_transcript_items,
+                ) {
+                    match commit_openai_client_tool_search_round(
+                        stream_output,
+                        session,
+                        config,
+                        &llm_output.tool_dispatch.catalog,
+                    )
+                    .await
+                    {
+                        Ok((message, fingerprints)) => {
+                            tool_policy_guard.begin_repeated_tool_round(turn_counter as usize);
+                            for fingerprint in fingerprints {
+                                tool_policy_guard.observe_repeated_call(
+                                    OPENAI_CLIENT_SEARCH_TOOL_NAME,
+                                    fingerprint,
+                                );
+                            }
+                            if config.features_final_evidence_check || buffer_acceptance {
+                                publish_buffered_message(event_tx, &message).await;
+                            }
+                            record_no_tool_calls_round_completed(
+                                state.metrics_collector.as_ref(),
+                                &round_id,
+                                &state.session_id,
+                                session,
+                                round_activity.token_usage(),
+                            );
+                            turn_outcome = Some(TurnOutcome {
+                                should_break: false,
+                                sent_complete: false,
+                            });
+                        }
+                        Err(error) => terminal_error = Some(error),
+                    }
+                    break;
+                }
+                // Safety net: if the model is about to finish but left background
+                // children running without waiting on them, suspend instead of
+                // completing so their results are collected.
+                let inherited_untagged_wait = state
+                    .runtime_state
+                    .waiting_for_children
+                    .as_ref()
+                    .is_some_and(|wait| wait.registered_by_tool_call_id.is_none());
+                match boxed_for_debug(|| maybe_suspend_for_orphaned_children(session, config, &mut state.runtime_state))
+                    .await
+                {
+                    Ok(Some(suspend)) => {
+                        let supervisor_reasoning_reply = supervisor_inherited_wait
+                            .as_ref()
+                            .is_some_and(|wait| {
+                                state.runtime_state.waiting_for_children.as_ref() == Some(wait)
+                            });
+                        if (inherited_untagged_wait || supervisor_reasoning_reply)
+                            && pending_review.is_none() && team_check.is_none()
+                            && !delivery.private_reply
+                        {
+                            // This safety-net wait can also survive a real user
+                            // input. Keep its answer as an intermediate message
+                            // while the remaining children still prevent Complete.
+                            // The Supervisor's tagged Planner wait has the same
+                            // bounded journal need; ordinary tagged/Guardian
+                            // final-message deferral remains unchanged.
+                            let reasoning = (!stream_output.reasoning_content.trim().is_empty())
+                                .then_some(stream_output.reasoning_content);
+                            let reasoning_signature = reasoning
+                                .as_ref()
+                                .and_then(|_| stream_output.reasoning_signature.clone());
+                            let message = assistant_with_visible_identity(
+                                Message::assistant_with_reasoning(
+                                    stream_output.content,
+                                    None,
+                                    reasoning,
+                                )
+                                .with_reasoning_signature(reasoning_signature),
+                                stream_output.visible_message,
+                            );
+                            let buffered_message = (config.features_final_evidence_check || buffer_acceptance)
+                                .then(|| message.clone());
+                            let mut native_items = Some(stream_output.provider_transcript_items);
+                            if let Err(error) =
+                                commit_assistant_message(session, message, &mut native_items)
+                            {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                            if let Some(message) = buffered_message.as_ref() {
+                                publish_buffered_message(event_tx, message).await;
+                            }
+                            record_no_tool_calls_round_completed(
+                                state.metrics_collector.as_ref(),
+                                &round_id,
+                                &state.session_id,
+                                session,
+                                round_activity.token_usage(),
+                            );
+                        }
+                        turn_outcome = Some(suspend);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        terminal_error = Some(error);
+                        break;
+                    }
+                }
+                // Safety net (issue #84 Phase 2b): if the model is about to finish
+                // but left a `run_in_background` Bash shell still running for this
+                // session, suspend instead of completing so background output is not
+                // silently dropped. Independent of the children gate; runs only when
+                // children did not already suspend this pass.
+                if crate::runtime::loop_control::suspension::active(config)
+                    && !bamboo_tools::tools::bash_runtime::running_shells_for_session(&session.id).is_empty()
+                {
+                    terminal_error = Some(AgentError::Tool(
+                        "managed loop cannot establish an asynchronous shell wait".into(),
+                    ));
+                    break;
+                }
+                if let Some(suspend) =
+                    maybe_suspend_for_outstanding_bash(session, config, &mut state.runtime_state)
+                        .await
+                {
+                    turn_outcome = Some(suspend);
+                    break;
+                }
+                if ordinary_root && !delivery.private_reply && cancel_token.is_cancelled() {
+                    terminal_error = Some(AgentError::Cancelled);
+                    break;
+                }
+                if let Some(review) = &pending_review {
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    if !review_retried && config.run_budget.max_total_tokens.is_none()
+                        && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1)
+                    {
+                        review_retried = true;
+                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    } else {
+                        terminal_error = Some(AgentError::Tool(format!("team_review: incomplete. {}", review.hint())));
+                    }
+                    break;
+                }
+                if acceptance_stage == AcceptanceStage::Buffer
+                    && acceptance.request(session, config)
+                {
+                    // Account for the draft, but do not publish, commit, run
+                    // completion hooks or carry native items into the review.
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(),
+                        &round_id,
+                        &state.session_id,
+                        session,
+                        round_activity.token_usage(),
+                    );
+                    turn_outcome = Some(TurnOutcome {
+                        should_break: false,
+                        sent_complete: false,
+                    });
+                    break;
+                }
+                // Account for a rejected draft once. A complete ACK only
+                // needs a corrected answer, not another copy of the data.
+                let mut team_proof = None;
+                if let Some(check) = &team_check {
+                    let draft = &stream_output.content;
+                    let Some((reply, proof)) = check.validate(draft, llm_output.output_truncated, report_retry.is_some()) else {
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                            session, round_activity.token_usage(),
+                        );
+                        let room = config.run_budget.max_rounds
+                            .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                        let extend = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1);
+                        if cancel_token.is_cancelled() {
+                            terminal_error = Some(AgentError::Cancelled);
+                        } else if room && (report_retry.is_none() || !llm_output.output_truncated)
+                            && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        } else {
+                            terminal_error = Some(AgentError::Tool(check.rejection(draft).into()));
+                        }
+                        break;
+                    };
+                    if reply != stream_output.content {
+                        stream_output.content = reply;
+                        stream_output.provider_transcript_items.clear();
+                        stream_output.reasoning_content.clear();
+                        stream_output.reasoning_signature = None;
+                    }
+                    let mut proof = proof;
+                    if let (Some(super::team_check::Retry::Parent(state)), Some(delivery)) =
+                        (&report_retry, proof.get_mut("team_delivery"))
+                    {
+                        delivery["first_retry_reason"] = serde_json::json!(state.first_reason());
+                        if state.final_pass() {
+                            delivery["late_correction"] = serde_json::json!(true);
+                        }
+                    }
+                    team_proof = Some(proof);
+                }
+                // Terminal handling for a no-tool-calls round. The Gold
+                // goal-continuation gate is evaluated FIRST inside
+                // `handle_no_tool_calls`; the adversarial guardian review gate
+                // only runs once Gold decides to STOP, so a premature terminal
+                // (goal not met) loops on a continuation without spending a
+                // guardian review on incomplete work (issue #343).
+                if let Some((content, reasoning, signature)) = private_draft {
+                    stream_output.content = content;
+                    stream_output.reasoning_content = reasoning;
+                    stream_output.reasoning_signature = signature;
+                }
+                let reasoning = (!stream_output.reasoning_content.trim().is_empty())
+                    .then_some(stream_output.reasoning_content);
+                let reasoning_signature = reasoning
+                    .as_ref()
+                    .and_then(|_| stream_output.reasoning_signature.clone());
+                let eval_model = state
+                    .auxiliary_models
+                    .fast_model_name
+                    .clone()
+                    .unwrap_or_else(|| state.model_name.clone());
+                let gold_provider = select_gold_evaluation_provider(
+                    config,
+                    &llm,
+                    state.auxiliary_models.fast_model_provider.as_ref(),
+                );
+                let mut assistant = assistant_with_visible_identity(
+                    Message::assistant_with_reasoning(stream_output.content, None, reasoning)
+                        .with_reasoning_signature(reasoning_signature),
+                    stream_output.visible_message,
+                );
+                if let Some(proof) = team_proof {
+                    assistant.metadata = Some(proof);
+                }
+                // Preserve the provider stop reason on public worker answers too.
+                if !delivery.private_reply && llm_output.output_truncated {
+                    assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
+                }
+                if buffer_acceptance {
+                    // Completed review, or the draft itself entered the delivery reserve.
+                    publish_buffered_message(event_tx, &assistant).await;
+                }
+                match boxed_for_debug(|| handle_no_tool_calls_with_native(
+                    assistant,
+                    delivery.private_reply,
+                    llm_output.prompt_tokens,
+                    llm_output.completion_tokens,
+                    round_activity.token_usage(),
+                    session,
+                    &mut state.runtime_state,
+                    event_tx,
+                    state.metrics_collector.as_ref(),
+                    &round_id,
+                    &state.session_id,
+                    config,
+                    &state.task_context,
+                    &eval_model,
+                    turn_counter + 1,
+                    llm.clone(),
+                    gold_provider,
+                    stream_output.provider_transcript_items,
+                    state
+                        .auxiliary_models
+                        .fast_model_provider
+                        .clone()
+                        .unwrap_or_else(|| llm.clone()),
+                    cancel_token,
+                    (ordinary_root && !budget_summary_used && !delivery.pending() && split_request.is_none())
+                        .then_some(&mut mention_continuation_available),
+                    no_tool_call_continuation_streak
+                        >= MAX_NO_TOOL_CALL_CONTINUATIONS - 1,
+                    (delivery.pending() || (ordinary_root && state.task_context.is_some()))
+                        .then_some(&mut state.terminal_usage_after_task),
+                    &mut state.final_reply_id,
+                ))
+                .await
+                {
+                    Ok(outcome) => turn_outcome = Some(outcome),
+                    Err(error) if error.is_hook_suspended() => {
+                        // Preserve the control-flow contract consumed by the
+                        // outer loop finalizer. The provider round itself
+                        // completed successfully, so retain its usage without
+                        // misclassifying the intentional suspension as Error.
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(),
+                            &round_id,
+                            &state.session_id,
+                            session,
+                            round_activity.token_usage(),
+                        );
+                        hook_suspension = Some(error);
+                    }
+                    Err(error) => terminal_error = Some(error),
+                }
+                break;
+            }
+
+            if llm_output.tool_dispatch.fallback_discovery
+                && (standalone_discovery || stream_output.tool_calls.iter().any(|call| {
+                    call.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME
+                }))
+            {
+                let mixed_discovery = stream_output.tool_calls.len() > 1;
+                match commit_sticky_fallback_discovery_round(
+                    stream_output,
+                    session,
+                    config,
+                    &llm_output.tool_dispatch.catalog,
+                )
+                .await
+                {
+                    Ok(fingerprint) => {
+                        if standalone_discovery
+                            && session.messages.last().and_then(|result| result.tool_success) != Some(true)
+                        {
+                            terminal_error = Some(AgentError::Tool(
+                                "Supervisor tool discovery did not complete in its correction round".into(),
+                            ));
+                            break;
+                        }
+                        if let Some(DiscoveryCorrection::Unloaded(name)) = &correction {
+                            let current = effective_callable_set_for_round(
+                                session,
+                                &llm_output.tool_dispatch.catalog,
+                                llm_output.tool_dispatch.mode,
+                            );
+                            if !current.contains_execution_name(name) {
+                                terminal_error = Some(AgentError::Tool(
+                                    "Supervisor discovery correction did not load the requested tool".into(),
+                                ));
+                                break;
+                            }
+                        }
+                        if mixed_discovery && session.supervisor_incarnation_id().is_some()
+                            && !max_rounds_summary_used && !budget_summary_used
+                        {
+                            if discovery_correction_used {
+                                terminal_error = Some(AgentError::Tool(
+                                    "Supervisor tool discovery must run by itself; its correction was already used".into(),
+                                ));
+                                break;
+                            }
+                            discovery_correction_used = true;
+                            discovery_correction_pending = Some(DiscoveryCorrection::MixedBatch);
+                        }
+                        tool_policy_guard.begin_repeated_tool_round(turn_counter as usize);
+                        tool_policy_guard.observe_repeated_call(
+                            bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                            fingerprint,
+                        );
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(),
+                            &round_id,
+                            &state.session_id,
+                            session,
+                            round_activity.token_usage(),
+                        );
+                        turn_outcome = Some(TurnOutcome {
+                            should_break: false,
+                            sent_complete: false,
+                        });
+                    }
+                    Err(error) => terminal_error = Some(error),
+                }
+                break;
+            }
+
+            let frame = crate::runtime::runner::round_frame::RoundFrame {
+                model_name: &state.model_name,
+                session_id: &state.session_id,
+                round_id: &round_id,
+                turn: turn_counter as usize,
+                debug_enabled: state.debug_logger.enabled,
+                event_tx,
+                metrics_collector: state.metrics_collector.as_ref(),
+                config,
+                llm: &llm,
+                tools: &tools,
+            };
+
+            #[cfg(test)]
+            let injected_handler_error = take_test_post_llm_retry_failure(session);
+            #[cfg(not(test))]
+            let injected_handler_error: Option<AgentError> = None;
+            let split_tool = split_request.as_ref()
+                .and_then(|_| stream_output.tool_calls.first())
+                .map(|call| (call.function.name.clone(), call.id.clone()));
+            let before_tool = session.messages.len();
+            let handler_result = match injected_handler_error {
+                Some(error) => Err(error),
+                None => {
+                    tool_policy_guard.set_supervisor_spawn_route(llm_output.standalone_supervisor_spawn);
+                    boxed_for_debug(|| handle_tool_calls_path(
+                        &frame,
+                        stream_output,
+                        round_activity.token_usage(),
+                        session,
+                        &mut state.runtime_state,
+                        &mut tool_policy_guard,
+                        &state.auxiliary_models,
+                        &state.model_name,
+                        &mut state.task_context,
+                        cancel_token,
+                        output_limit_recovery.is_some(),
+                        &llm_output.tool_dispatch,
+                        (output_limit_recovery.is_none() && split_request.is_none()).then_some(&mut *receipt),
+                    ))
+                    .await
+                }
+            };
+
+            let batch = session.messages.get(before_tool..).unwrap_or_default();
+            delivery.observe_tool_batch(batch);
+            // A same-named foreign tool can return arbitrary JSON. Only native
+            // shell receipts can drive host guidance or a reporting-only turn.
+            acceptance.observe_tool_batch(if config.native_exec_guidance { batch } else { &[] });
+            match handler_result {
+                Ok(ToolTurn { outcome, observation, unloaded }) => {
+                    pending_observation = observation;
+                    if !outcome.should_break && split_request.is_none()
+                        && !max_rounds_summary_used && !budget_summary_used
+                    {
+                        if let Some(name) = unloaded {
+                            if previous_unloaded.as_ref() == Some(&name) {
+                                discovery_correction_pending = Some(DiscoveryCorrection::Unloaded(name));
+                            } else {
+                                last_unloaded = Some(name);
+                            }
+                        }
+                    }
+                    if let Some(attempt) = activation_attempt.as_ref() {
+                        if !outcome.should_break {
+                            if let Err(error) =
+                                apply_successful_explicit_activation(session, attempt)
+                            {
+                                terminal_error = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    if let (Some(split), Some((name, id))) = (split_recovery.as_mut(), split_tool) {
+                        if !outcome.should_break {
+                            let confirmed = session.messages.iter().skip(before_tool).any(|message| {
+                                super::output_limit_split::confirms_tool_result(
+                                    &name, &id, message,
+                                )
+                            });
+                            split.finish_step(confirmed);
+                        }
+                    }
+                    turn_outcome = Some(outcome);
+                    break;
+                }
+                Err(error) => {
+                    if disconnect.get().is_none() && output_limit_recovery.is_none() && should_retry_turn_error(&error) && attempt < MAX_LLM_TURN_ATTEMPTS {
+                        if let Some(message_id) = crate::runtime::runner::round_lifecycle::discard_latest_interrupted_assistant_output(
+                            session,
+                            attempt_tail_message_id.as_deref(),
+                        ) {
+                            if event_tx
+                                .send(AgentEvent::VisibleMessageDiscard { message_id })
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "[{}] event channel closed; visible post-LLM retry rollback was not broadcast",
+                                    state.session_id,
+                                );
+                            }
+                        }
+                        let delay_ms = LLM_RETRY_BASE_DELAY_MS * (1u64 << (attempt - 1));
+                        tracing::warn!(
+                            turn_attempt = attempt,
+                            turn_attempt_limit = attempt_limit,
+                            "[{}] Turn {} post-LLM handling failed: {}. Retrying in {}ms",
+                            state.session_id,
+                            turn_counter + 1,
+                            error,
+                            delay_ms
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+
+                    tracing::error!(
+                        turn_attempt = attempt,
+                        turn_attempt_limit = attempt_limit,
+                        "[{}] Turn {} post-LLM handling failed terminally: {}",
+                        state.session_id,
+                        turn_counter + 1,
+                        error,
+                    );
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
+        }
+
+        Ok::<(), AgentError>(())
+        })).await;
+        state.current_inputs = current_inputs;
+        // No receipt can escape into the next round or race a terminal save.
+        if let Err(error) = receipt.settle().await {
+            terminal_error = Some(error);
+        }
+        round_result?;
+
+        // Commit once for every exit from the attempt loop. In particular, a
+        // terminal validation/post-LLM failure must retain the same accumulated
+        // usage that its durable round record receives below.
+        round_activity.commit_to_runtime(&mut state.runtime_state);
+
+        if interrupted_for_update.into_inner() {
+            crate::runtime::planned_update::mark_suspended(session, &mut state.runtime_state);
+            break;
+        }
+
+        if let Some(error) = hook_suspension {
+            return Err(error);
+        }
+
+        // --- Handle terminal error ---
+        if let Some(error) = terminal_error {
+            // Terminal activations skip normal finalization, so mirror the
+            // just-committed runtime usage onto the Session before the outer
+            // execute boundary checkpoints it.
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+            record_turn_failure(
+                state.metrics_collector.as_ref(),
+                &round_id,
+                &state.session_id,
+                session.messages.len() as u32,
+                round_activity.token_usage(),
+                &error,
+            );
+            // Early exit before the post-loop drain — abort in-flight evals so a
+            // terminal error does not leave an eval detached and spending (#347).
+            abort_in_flight_evaluations(state, event_tx, "terminal_error").await;
+            return Err(error);
+        }
+
+        let Some(outcome) = turn_outcome else {
+            let error = AgentError::LLM(format!(
+                "[{}] turn {} completed without outcome",
+                state.session_id,
+                turn_counter + 1
+            ));
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+            record_turn_failure(
+                state.metrics_collector.as_ref(),
+                &round_id,
+                &state.session_id,
+                session.messages.len() as u32,
+                round_activity.token_usage(),
+                &error,
+            );
+            // Early exit before the post-loop drain — abort in-flight evals (#347).
+            abort_in_flight_evaluations(state, event_tx, "run_stopped").await;
+            return Err(error);
+        };
+
+        // --- Overflow recovery state ---
+        if !overflow_recovery_attempted {
+            state.overflow_recovery.reset_after_stable_round();
+        }
+
+        state.runtime_state.memory.overflow_recovery_total =
+            state.overflow_recovery.total_recoveries as u32;
+        state.runtime_state.memory.overflow_recovery_consecutive =
+            state.overflow_recovery.consecutive_recoveries as u32;
+
+        match session
+            .metadata
+            .get("runtime.suspend_reason")
+            .map(String::as_str)
+        {
+            Some("awaiting_clarification") => {
+                state.runtime_state.status = AgentStatusState::Suspended;
+                state.runtime_state.suspension = Some(SuspensionState {
+                    reason: "awaiting_clarification".to_string(),
+                    suspended_at: Utc::now(),
+                    resumable: true,
+                    hook_point: Some("AfterToolExecution".to_string()),
+                });
+            }
+            Some("awaiting_parent_approval") => {
+                // Phase 2: a CHILD suspended while its gated tool awaits the
+                // PARENT's approval. Resumable — the parent's decision sets the
+                // re-execute marker and resumes this child via the same path as
+                // `awaiting_clarification`.
+                state.runtime_state.status = AgentStatusState::Suspended;
+                state.runtime_state.suspension = Some(SuspensionState {
+                    reason: "awaiting_parent_approval".to_string(),
+                    suspended_at: Utc::now(),
+                    resumable: true,
+                    hook_point: Some("AfterToolExecution".to_string()),
+                });
+            }
+            Some("waiting_for_children") => {
+                state.runtime_state.status = AgentStatusState::Suspended;
+                state.runtime_state.suspension = Some(SuspensionState {
+                    reason: "waiting_for_children".to_string(),
+                    suspended_at: Utc::now(),
+                    resumable: true,
+                    hook_point: Some("AfterToolExecution".to_string()),
+                });
+
+                // The SubAgent adapter registers durable wait details against the
+                // persisted parent while the runner still owns this local session
+                // snapshot. Merge those details before final save so we do not
+                // clobber them when this suspended runner tears down.
+                if let Some(storage) = config.storage.as_ref() {
+                    if let Ok(Some(persisted)) = storage.load_session(&state.session_id).await {
+                        if let Some(runtime_state) = persisted.agent_runtime_state {
+                            reconcile_child_wait_at_suspend(
+                                session,
+                                &mut state.runtime_state,
+                                runtime_state.waiting_for_children,
+                            );
+                        }
+
+                        // If a very fast child completed before this suspended
+                        // parent runner finished saving, the coordinator may have
+                        // already appended a hidden runtime resume message. Preserve
+                        // it so finalization does not overwrite the pending resume.
+                        let existing_ids: std::collections::HashSet<String> = session
+                            .messages
+                            .iter()
+                            .map(|message| message.id.clone())
+                            .collect();
+                        let mut appended = 0usize;
+                        for message in persisted.messages {
+                            let hidden_runtime_resume = message
+                                .metadata
+                                .as_ref()
+                                .and_then(|metadata| metadata.get("runtime_kind"))
+                                .and_then(|value| value.as_str())
+                                // Preserve BOTH the generic child-completion resume
+                                // and the guardian review resume: a fast guardian
+                                // child can append its verdict message before this
+                                // suspended runner's final (message-overwriting)
+                                // save lands, and the verdict/findings must not be
+                                // dropped.
+                                .is_some_and(|kind| {
+                                    matches!(
+                                        kind,
+                                        "child_completion_resume" | "guardian_review_resume"
+                                    )
+                                });
+                            if hidden_runtime_resume && !existing_ids.contains(message.id.as_str())
+                            {
+                                session.messages.push(message);
+                                appended += 1;
+                            }
+                        }
+                        if appended > 0 {
+                            tracing::info!(
+                                "[{}] Preserved {} hidden child-completion resume message(s) during parent suspension save",
+                                state.session_id,
+                                appended
+                            );
+                        }
+                    }
+                }
+            }
+            Some("waiting_for_conditions") => {
+                // Already persisted with the exact observation plan. Only the
+                // condition coordinator can consume this lease.
+                state.runtime_state.status = AgentStatusState::Suspended;
+            }
+            Some("waiting_for_bash") => {
+                state.runtime_state.status = AgentStatusState::Suspended;
+                state.runtime_state.suspension = Some(SuspensionState {
+                    reason: "waiting_for_bash".to_string(),
+                    suspended_at: Utc::now(),
+                    resumable: true,
+                    hook_point: Some("AfterToolExecution".to_string()),
+                });
+
+                // Defensive mirror of the `waiting_for_children` arm: the bash
+                // suspend is single-writer (suspend_to_wait_for_bash already set
+                // and persisted `waiting_for_bash`), but load the persisted record
+                // so a concurrent/external update is never clobbered, and preserve
+                // any hidden runtime resume message the Phase 2c bash coordinator
+                // may have appended before this suspended runner's final save.
+                if let Some(storage) = config.storage.as_ref() {
+                    if let Ok(Some(persisted)) = storage.load_session(&state.session_id).await {
+                        if let Some(runtime_state) = persisted.agent_runtime_state {
+                            // Nit 1: only merge when the persisted record actually
+                            // carries a bash wait — a failed earlier persist can
+                            // leave a stale `None`, and overwriting the in-memory
+                            // `Some` with it would silently drop the wait.
+                            if runtime_state.waiting_for_bash.is_some() {
+                                state.runtime_state.waiting_for_bash =
+                                    runtime_state.waiting_for_bash;
+                            }
+                        }
+
+                        let existing_ids: std::collections::HashSet<String> = session
+                            .messages
+                            .iter()
+                            .map(|message| message.id.clone())
+                            .collect();
+                        let mut appended = 0usize;
+                        for message in persisted.messages {
+                            let hidden_runtime_resume = message
+                                .metadata
+                                .as_ref()
+                                .and_then(|metadata| metadata.get("runtime_kind"))
+                                .and_then(|value| value.as_str())
+                                .is_some_and(|kind| {
+                                    kind == crate::runtime::config::BASH_COMPLETION_RESUME_KIND
+                                });
+                            if hidden_runtime_resume && !existing_ids.contains(message.id.as_str())
+                            {
+                                session.messages.push(message);
+                                appended += 1;
+                            }
+                        }
+                        if appended > 0 {
+                            tracing::info!(
+                                "[{}] Preserved {} hidden bash-completion resume message(s) during suspension save",
+                                state.session_id,
+                                appended
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !config.hook_runner.is_empty() {
+            crate::runtime::hooks::merge_session_hook_checkpoints(
+                session,
+                &mut state.runtime_state,
+            );
+        }
+
+        if config.hook_runner.has_hooks_for(AgentHookPoint::AfterRound) {
+            let hook_outcome = config
+                .hook_runner
+                .run_hooks(
+                    AgentHookPoint::AfterRound,
+                    &HookPayload::Round {
+                        round: turn_counter + 1,
+                    },
+                    session,
+                    &mut state.runtime_state,
+                    Some(event_tx),
+                )
+                .await;
+            let hook_result = crate::runtime::hooks::apply_hook_outcome(
+                AgentHookPoint::AfterRound,
+                hook_outcome,
+                session,
+                &mut state.runtime_state,
+            );
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+            hook_result?;
+        }
+
+        state_bridge::write_runtime_state(session, &state.runtime_state);
+
+        sent_complete = sent_complete || outcome.sent_complete;
+        if outcome.should_break {
+            break;
+        }
+        if split_recovery.is_some() {
+            turn_counter = turn_counter.saturating_add(1);
+            continue;
+        }
+
+        // Bounded progress guard (#2425). When a round produced no tool calls,
+        // nothing new can have been learned, yet the goal/task continuation gates
+        // may still decide to continue. Without a bound, a disagreement between
+        // those gates turns one execute into an unbounded stream of provider
+        // requests (observed: 85 rounds, 19.8M prompt tokens for 27k output).
+        // Count the streak and end the run instead of spinning.
+        //
+        // Only an UNBUDGETED loop is guarded. A counted loop has an explicit,
+        // user-configured round budget and is expected to run its rounds even
+        // when some use no tools, so it keeps its existing semantics — and its
+        // own completion bookkeeping — untouched.
+        if config.effective_counted_loop().is_none()
+            && advance_no_tool_call_streak(
+                &mut no_tool_call_continuation_streak,
+                round_had_tool_calls,
+            )
+        {
+            tracing::warn!(
+                session_id = %state.session_id,
+                consecutive_rounds = no_tool_call_continuation_streak,
+                round = turn_counter + 1,
+                "stopping run: consecutive no-tool-call rounds requested continuation \
+                 without producing work"
+            );
+            state.runtime_state.status = AgentStatusState::Completed;
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+            // Publish the terminal event the ordinary completion path would
+            // have published. Breaking out of the loop skips that path, and the
+            // caller has nothing to publish on this branch — without this the
+            // run ends with an open SSE stream and a client that never sees it
+            // finish.
+            if !super::defers_terminal_complete(config) {
+                let usage = round_activity.token_usage();
+                let usage = to_event_token_usage(usage.prompt_tokens, usage.completion_tokens);
+                if delivery.pending() || (ordinary_root && state.task_context.is_some()) {
+                    state.terminal_usage_after_task = Some(usage);
+                } else {
+                    let _ = event_tx.send(AgentEvent::Complete { usage }).await;
+                }
+            }
+            sent_complete = true;
+            break;
+        }
+
+        if let Err(error) = spawn_task_evaluation_if_needed(
+            turn_counter as usize,
+            session,
+            event_tx,
+            config,
+            state,
+            state
+                .auxiliary_models
+                .fast_model_provider
+                .clone()
+                .unwrap_or_else(|| llm.clone()),
+            cancel_token.clone(),
+        ) {
+            tracing::warn!(
+                "[{}] Failed to spawn async task evaluation after round {}: {}",
+                state.session_id,
+                turn_counter + 1,
+                error
+            );
+        }
+        // A no-tool Goal response already went through its terminal check.
+        if round_had_tool_calls || !config.goal_loop_active() {
+            let gold_provider = select_gold_evaluation_provider(
+                config,
+                &llm,
+                state.auxiliary_models.fast_model_provider.as_ref(),
+            );
+            if let Err(error) = spawn_gold_evaluation_if_needed(
+                turn_counter as usize,
+                session,
+                event_tx,
+                config,
+                state,
+                gold_provider,
+                cancel_token.clone(),
+            ) {
+                tracing::warn!(
+                    "[{}] Failed to spawn async Gold evaluation after round {}: {}",
+                    state.session_id,
+                    turn_counter + 1,
+                    error
+                );
+            }
+        }
+
+        turn_counter += 1;
+
+        // Counted loops have a hard total-round cap, including finalizer work.
+        // Do not grant an additional model summary beyond either host bound.
+        if (config.effective_counted_loop().is_some() || config.loop_control.is_some())
+            && check_run_budget_exceeded(&state.runtime_state.round, &config.run_budget).is_some()
+        {
+            crate::runtime::counted_loop::exhaust_budget(session, config).await?;
+            break;
+        }
+
+        // --- Guard against the per-run resource budget (issue #221) ---
+        //
+        // Checked BEFORE max_rounds so a budget trip is reported with its own
+        // reason even on a run that would also be about to hit max_rounds.
+        // Mirrors the max_rounds guard exactly: one graceful summary turn,
+        // then an unconditional stop — never a hard error, so the run stays
+        // resumable and the session's history reads like a normal completion
+        // plus a clear reason.
+        if let Some(exceeded) =
+            check_run_budget_exceeded(&state.runtime_state.round, &config.run_budget)
+        {
+            if !budget_summary_used {
+                tracing::warn!(
+                    "[{}] Run budget exceeded ({} limit={} actual={}) — granting one summary turn before stopping.",
+                    state.session_id,
+                    exceeded.kind,
+                    exceeded.limit,
+                    exceeded.actual,
+                );
+                session.metadata.insert(
+                    "runtime.completion_reason".to_string(),
+                    "budget_exceeded".to_string(),
+                );
+                session.metadata.insert(
+                    "runtime.budget_exceeded_kind".to_string(),
+                    exceeded.kind.to_string(),
+                );
+                let mut summary = Message::user(format!(
+                    "The run's resource budget ({}, limit={}, reached={}) was exceeded; the \
+                     task was stopped before completion. Stop working now and summarize your \
+                     progress so far and what remains.",
+                    exceeded.kind, exceeded.limit, exceeded.actual
+                ));
+                summary.metadata = Some(serde_json::json!({"runtime_kind": "run_budget_summary"}));
+                session.add_message(summary);
+                let _ = event_tx
+                    .send(AgentEvent::BudgetExceeded {
+                        session_id: state.session_id.clone(),
+                        kind: exceeded.kind.to_string(),
+                        limit: exceeded.limit,
+                        actual: exceeded.actual,
+                    })
+                    .await;
+                budget_summary_used = true;
+                discovery_correction_pending = None;
+                continue;
+            }
+
+            tracing::warn!(
+                "[{}] Run budget exceeded ({} limit={} actual={}) — stopping the run before completion.",
+                state.session_id,
+                exceeded.kind,
+                exceeded.limit,
+                exceeded.actual,
+            );
+            break;
+        }
+
+        // --- Guard against the run's round cap (issue #29) ---
+        //
+        // The cap is `config.run_budget.max_rounds` — `None` (the default)
+        // means UNLIMITED rounds: this guard is skipped entirely and the run
+        // ends only when the model stops calling tools, another guardrail
+        // trips, or the run is cancelled. The historical hard-coded 200 was
+        // removed in favor of this opt-in budget field.
+        //
+        // When a cap IS configured, hitting it must be DISTINGUISHABLE from a
+        // normal completion, not silent. On exhaustion we:
+        //   1. stamp `runtime.completion_reason` = "max_rounds_reached"
+        //      (mirroring the `runtime.suspend_reason` convention) so the
+        //      finalize/Complete path — and the UI reading session metadata —
+        //      can tell exhaustion apart from real success;
+        //   2. log a tracing::warn!;
+        //   3. inject a VISIBLE user-facing notification explaining the stop.
+        //
+        // Grant one final text-only summary request. The local sentinel selects
+        // a tool-free wire request and the terminal response path above.
+        if let Some(max_rounds) = config.run_budget.max_rounds {
+            if (config.effective_counted_loop().is_some() || config.loop_control.is_some())
+                && turn_counter >= max_rounds
+            {
+                crate::runtime::counted_loop::exhaust_budget(session, config).await?;
+                break;
+            }
+            if turn_counter >= max_rounds {
+                tracing::warn!(
+                    "[{}] Reached max rounds ({}) — granting one summary turn before stopping.",
+                    state.session_id,
+                    max_rounds
+                );
+                session.metadata.insert(
+                    "runtime.completion_reason".to_string(),
+                    "max_rounds_reached".to_string(),
+                );
+                // Single visible user turn that both notifies the user WHY the
+                // run stopped and prompts the model to summarize. It MUST be one
+                // message: two consecutive user messages would violate strict
+                // role alternation (Anthropic 400s on it), breaking the summary
+                // turn and the next resume. One user turn keeps alternation valid
+                // (a preceding Tool message is merged into it by the serializer).
+                let mut summary = Message::user(format!(
+                    "Reached the maximum of {0} rounds; the task was stopped before \
+                     completion. Summarize the progress, verified outputs, and remaining \
+                     work in text only. Do not call tools or claim unfinished work is complete.",
+                    max_rounds
+                ));
+                summary.metadata = Some(serde_json::json!({"runtime_kind": "max_rounds_summary"}));
+                session.add_message(summary);
+                max_rounds_summary_used = true;
+                discovery_correction_pending = None;
+                continue;
+            }
+        }
+    }
+
+    // Harvest results that are already ready, but never turn run finalization
+    // into a barrier on an auxiliary evaluator. Unfinished and queued work is
+    // cancelled below; generation checks still reject any completed stale
+    // snapshot before it can mutate the task list.
+    poll_completed_task_evaluation(state).await;
+    apply_completed_task_evaluation(session, event_tx, config, state).await;
+    poll_completed_gold_evaluation(state).await;
+    apply_completed_gold_evaluation(session, config, state).await;
+
+    // An explicit peer/user SessionInbox delivery may interrupt a specific
+    // child/Bash wait for one reasoning turn, but it never transfers or erases
+    // ownership of that wait. Re-read the durable control plane at terminal so
+    // a completion that cleared the wait during this run wins over the stale
+    // live snapshot; otherwise restore the suspended gate for the remaining
+    // work.
+    if !session.metadata.contains_key("runtime.suspend_reason") {
+        if let Some(storage) = config.storage.as_ref() {
+            if let Ok(Some(persisted)) = storage.load_session(&state.session_id).await {
+                if let Some(persisted_state) = persisted.agent_runtime_state {
+                    state.runtime_state.waiting_for_children = persisted_state.waiting_for_children;
+                    state.runtime_state.waiting_for_bash = persisted_state.waiting_for_bash;
+                    state.runtime_state.waiting_for_conditions =
+                        persisted_state.waiting_for_conditions;
+                }
+            }
+        }
+        let reason = if state.runtime_state.waiting_for_children.is_some() {
+            Some(("waiting_for_children", "ChildCompletion"))
+        } else if state.runtime_state.waiting_for_conditions.is_some() {
+            Some(("waiting_for_conditions", "ConditionCompletion"))
+        } else if state.runtime_state.waiting_for_bash.is_some() {
+            Some(("waiting_for_bash", "BashCompletion"))
+        } else {
+            None
+        };
+        if let Some((reason, hook_point)) = reason {
+            state.runtime_state.status = AgentStatusState::Suspended;
+            state.runtime_state.suspension = Some(SuspensionState {
+                reason: reason.to_string(),
+                suspended_at: Utc::now(),
+                resumable: true,
+                hook_point: Some(hook_point.to_string()),
+            });
+            session
+                .metadata
+                .insert("runtime.suspend_reason".to_string(), reason.to_string());
+            state_bridge::write_runtime_state(session, &state.runtime_state);
+        }
+    }
+
+    let evaluation_stop_reason = if session.metadata.contains_key("runtime.suspend_reason") {
+        "run_suspended"
+    } else {
+        "run_completed"
+    };
+    abort_in_flight_evaluations(state, event_tx, evaluation_stop_reason).await;
+
+    Ok(sent_complete)
+}
 
 /// Heuristic task complexity classification based on tool call names.
 ///
@@ -4537,24 +7127,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use tokio::sync::RwLock;
-
-    #[test]
-    fn stream_commit_retains_only_signatures_with_reasoning_and_selected_calls() {
-        for reasoning in ["", " \n", "thought"] {
-            let mut output = stream_output_with_tool_call(activation_call("call-1", "Read", "{}"));
-            output.reasoning_content = reasoning.into();
-            output.reasoning_signature = Some("signature".into());
-            let (message, items) = super::stream_assistant(output, None);
-            assert!(items.is_empty());
-            assert!(message.tool_calls.is_none());
-            let signed = !reasoning.trim().is_empty();
-            assert_eq!(message.reasoning.as_deref(), signed.then_some(reasoning));
-            assert_eq!(
-                message.reasoning_signature.as_deref(),
-                signed.then_some("signature")
-            );
-        }
-    }
 
     #[test]
     fn visible_identity_is_reused_by_persisted_assistant_message() {
@@ -14573,6 +17145,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
+                host_tool_origin: None,
                 desktop_error: None,
                 reads: early.completed,
                 mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -14634,6 +17207,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            host_tool_origin: None,
             desktop_error: None,
             reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -14747,6 +17321,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -15066,6 +17641,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,

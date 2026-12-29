@@ -328,6 +328,9 @@ pub struct AppState {
     pub child_completion_coordinator: Arc<bamboo_engine::ChildCompletionCoordinator>,
 
     paced_loops: Arc<paced_loop::PacedLoops>,
+    /// Revoke all proactive work before HTTP and chat drain on irreversible exit.
+    pub(crate) proactive_shutdown: CancellationToken,
+    pub(crate) personal_followups: Arc<personal_followups::PersonalFollowups>,
 
     /// Spawner for the guardian adversarial-review child, injected into each run
     /// so the terminal gate can create a read-only reviewer (the engine runner
@@ -613,7 +616,6 @@ pub(crate) use config_runtime::CredentialBackedResetCommit;
 pub(crate) use config_runtime::{ConfigLiveHealth, McpEditor};
 pub mod init;
 pub mod parent_approval_reviewer;
-mod parent_outcome;
 mod parent_permission_outcome;
 mod parent_permission_reconcile;
 pub(crate) use parent_permission_reconcile::pending_for_child as pending_permissions_for_child;
@@ -622,7 +624,9 @@ mod parent_permission_request;
 mod parent_question_outcome;
 mod parent_question_reconcile;
 mod persistence;
+pub(crate) mod personal_followups;
 pub(crate) mod planned_update;
+mod proactive;
 mod project_watcher;
 mod provider_api;
 pub mod resume_adapter;

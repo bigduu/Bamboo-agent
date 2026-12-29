@@ -73,7 +73,7 @@ impl ChildActorWriteProof {
                 tracing::trace!(target: "bamboo.child_proof", main_bytes = main.len() as u64);
                 return control_main::full_session(&main).map_err(conflict);
             }
-            ProofRead::Check => control_main::ProofView::Fields,
+            ProofRead::Check => control_main::ProofView::CheckOnly,
             ProofRead::Full => control_main::ProofView::Snapshot,
         };
         let slots = self.caches.get_or_init(|| {
@@ -195,6 +195,9 @@ impl ChildActorWriteProof {
         }
         // Pure canonical tree reads, never an index hint or a reconstructed owner.
         let mut current = main.clone_without_transcript();
+        if entry.actor.ancestor_observations.len() != self.owner.spawn_depth as usize {
+            return Err(conflict("incomplete Child ancestor chain"));
+        }
         for (index, ancestor) in entry.actor.ancestor_observations.iter().enumerate() {
             if current.parent_session_id.as_deref() != Some(ancestor.actor_id.as_str())
                 || current.parent_created_at != Some(ancestor.session_created_at)

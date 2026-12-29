@@ -27,8 +27,9 @@ Open the persistent, independent `bamboo-default-supervisor` Session without
 appending a message or starting a run. No request body is required. This owner
 endpoint uses the atomic Supervisor bootstrap port; concurrent clicks and
 reopening after restart return the same `session_id` and `incarnation_id`.
-Existing messages, model selection and birth identity are preserved. Clients
-can then read the normal Session detail and history endpoints.
+New Sessions start with the title **Personal Bot**. Existing titles, messages,
+model selection and birth identity are preserved. Clients can then read the
+normal Session detail and history endpoints.
 
 ```json
 {
@@ -49,6 +50,125 @@ credentials cannot create or open this authority.
 This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
+
+Show Personal Bot conversation starters only with verified owner access and
+the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
+support for the conversation tool. Current session policy and permissions
+still apply. Older hosts can continue to open the same conversation.
+
+### Personal follow-ups
+
+Require `supervisor.personal_followups.v1` and an existing default Supervisor.
+Local bypass or authenticated owner access is required for all three routes.
+Worker credentials and finite Host scopes are denied. These private responses
+must never be cached. Older servers can still serve the normal conversation.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/v1/personal/followups/status` | Counts `unread`, `proposed`, `active`, and a `paused` flag. No personal text. |
+| `GET /api/v1/personal/followups` | Owner snapshot with `revision`, `paused`, nullable `settings` and `next_brief_at`, `watches` and `reports`. |
+| `POST /api/v1/personal/followups/actions` | Apply one owner decision and return the new snapshot. |
+
+Pass the snapshot's `expected_revision` as a string on every POST. For example,
+to follow a single existing Work ticket, replace both identifiers with the
+values for this owner.
+
+```json
+{
+  "action": "start",
+  "expected_revision": "1ab498fb-e029-4f69-a74c-29849a7e3976",
+  "goal": "Tell me when the Windows build is ready for review.",
+  "source": { "kind": "ticket", "ticket_id": "work-17" },
+  "timezone": "Asia/Shanghai",
+  "language": "en"
+}
+```
+
+- `configure` accepts `settings` with IANA `timezone`, `language`, and local
+  `morning`, `evening`, `quiet_from` and `quiet_until` in `HH:MM` or null.
+  Enable one or both briefs outside quiet hours. Use null for both quiet
+  bounds to disable the quiet period. Both briefing times may also be null.
+- `start` accepts a goal of 1–500 characters and exactly one source. Use
+  `{"kind":"agenda"}`, `{"kind":"ticket","ticket_id":"…"}` or
+  `{"kind":"inbox"}`. On the first start or resume, supply the device time
+  zone and language if settings are absent. Defaults are UTC and `auto`.
+- `pause`, `resume` and `remove` take a watch `id`. Resume starts a reviewed
+  proposal or renews an expired watch for seven days. Removing a watch deletes
+  its reports too. No action edits the original task. `pause_all` and
+  `resume_all` only affect global admission. Relaunch requires explicit resume.
+- `signal` takes the `id` of an active inbox watch, an `event_id` of 1–128
+  characters and `text` of 1–2000 characters supplied by the owner. The
+  latest 128 event IDs are deduplicated per watch. There is no public webhook.
+  Raw updates are process-local. The model can summarize them in saved reports.
+- `ack` takes an array of report `ids` to mark as read. Watch times are UTC
+  RFC 3339 or null. A watch can be `proposed`, `active`, `paused`, `failed`,
+  `expired` or `completed`. The global pause overrides individual states.
+
+On 409 reload and review the new state. A 403 may deny a specific source
+while owner reads, pause and removal remain available. On uncertain delivery
+refresh the snapshot before deciding whether to act again. Never automatically
+retry a write. See [check scope, limits and lifetime](../supervisor-identity.md#briefs-and-follow-ups).
+
+### Project Manager goals
+
+Check for `projects.manager_goals.v1` in bootstrap. All routes require a
+local or authenticated owner. Run credentials are denied. Responses use
+`Cache-Control: private, no-store`. Never replay an uncertain write.
+
+| Method and path under `/api/v1` | Result |
+| --- | --- |
+| `GET /projects/{project_id}/goals` | Active project's `project_id`, `revision`, `activity`, `dispatch_enabled`, nullable `goal` and recent `reports` |
+| `POST /projects/{project_id}/goals/actions` | Apply one owner action and return the project snapshot |
+| `GET /personal/project-reports/status` | Only the aggregate `unread` count |
+| `GET /personal/project-reports` | Owner's `revision` and recent reports from active projects |
+| `POST /personal/project-reports/actions` | Acknowledge visible reports and return the updated list |
+
+Use each resource's latest opaque `revision` as `expected_revision` on POST.
+The project comes from the URL. To monitor two Tickets, submit a body like
+this to the project's actions endpoint.
+
+```json
+{
+  "action": "start",
+  "expected_revision": "copy-from-current-project-snapshot",
+  "objective": "Prepare the Windows release",
+  "acceptance": "The owner accepts the install and upgrade checks",
+  "ticket_ids": ["install", "upgrade"],
+  "mode": "observe",
+  "language": "en"
+}
+```
+
+The objective is 1–500 characters. Acceptance is 1–1000 characters. Supply
+at most 12 unique Ticket IDs. An empty list follows the entire project,
+including future Tickets. Only `manage` grants permission to start eligible
+Ready work. Hide the delegation choice when `dispatch_enabled` is false.
+Keep the default `observe` unless the owner explicitly opts in.
+
+| Action | Additional fields and behavior |
+| --- | --- |
+| `approve` | Proposal `id`, `language` and explicitly selected `mode`. A proposal alone is inert. |
+| `pause`, `resume` | Goal `id`. Resume an individual pause, blocker, review or failure. Renew an expired authorization explicitly. |
+| `stop` | End or discard this goal by `id`. Already dispatched Workers keep running. |
+| `complete` | Confirm a goal in review by `id`. The Host checks the original acceptance evidence again. No Ticket is accepted by this action. |
+| `pause_activity`, `resume_activity` | No additional fields. Control this project's automatic Manager activity. |
+| `ack` | Array of visible report `ids`. Supported by both actions endpoints. |
+
+`activity` exposes `paused`, `needs_resume` and the separate `scan_enabled`
+switch. After restart a previously active goal can still have status
+`active` while `activity.paused` is true. There is no check timer until owner
+resume. Paused goals stay paused. A goal includes `steps`, `progress`,
+`blocker`, `last_check_at`, `next_check_at`, `next_reason` and `expires_at`.
+An active goal with `reason: "changes"` and a null `next_check_at` is watching
+for relevant evidence changes. No periodic inference runs during this wait.
+The project pause switch still takes precedence. Treat model output as
+untrusted text. A report has an `origin` of `manager`
+or `host`. Optional `evidence` on reports and goals contains Host counts,
+pending and attention flags and a timestamp. Timestamps use RFC 3339.
+
+Handle 400 for invalid input, 403 for denied access, 409 for a stale view
+or invalid transition and 503 for unavailable storage or Host. Read the
+current view after a conflict. See [scope, limits and lifetime](../supervisor-identity.md#project-manager-goals).
 
 ### Ledger todos
 
@@ -291,6 +411,26 @@ covers child planning, progress checks, correction, scope control, and final
 evidence. Child sessions do not receive it. This prompt choice does not change
 tool permissions.
 
+In Standard mode, an ordinary Root with this option enabled is prompted to
+check the evidence already delivered by members before repeating their reads. It can
+still check missing or conflicting evidence and perform required verification.
+A member's report alone never authorizes a change of scope.
+
+For independent investigations that require many reads of separate inputs,
+the Root can assign one check to a suitable member while doing another itself.
+For example, one can trace a server request through its handlers while the
+other reviews regression tests. Quick checks can stay local. A plan with
+parallel steps is an opportunity to reconsider the cost of delegation.
+It neither starts a member nor changes existing assignments.
+
+For a subproject that justifies a second level, tell the default Worker
+exactly what it may delegate in the chat `message`. For example, "Check the
+implementation yourself. Within the same read-only scope and five-minute
+budget, you may assign one explorer to review only the regression tests.
+Return evidence from both checks and stop. If creation is unavailable,
+perform both checks yourself." This instruction grants no Host privileges.
+Respect restrictions on delegation and keep leaf assignments local.
+
 See [Agent Team across batches](#use-agent-team-across-batches) for first-turn assignments,
 continuation in the same session and returning to direct handling.
 
@@ -318,9 +458,11 @@ permissions and Skill eligibility. Setting a Goal does not explicitly select
 any Skill. The separate Goal evaluator receives no Skill tools. Replaying a
 saved Goal prompt cannot grant discovery access to a new run.
 
-The trusted default Supervisor uses its own delegation policy in both
-Standard and Ultra. It can use Work tools with current Work authority and
-scoped Session management through the installed Host ports. Its independent-Root followup
+The trusted default Supervisor handles conversation, drafts and the
+[personal agenda](../supervisor-identity.md#personal-bot) directly in both
+Standard and Ultra. It delegates implementation. It can use Work tools with
+current Work authority and scoped Session management through the installed
+Host ports. Its independent-Root followup
 requires an explicitly attached target in current authorized Project/lifetime
 scope. The Supervisor prefers eligible Work for deliverables that need durable
 tracking or acceptance. For assignments routed to independent Sessions, it lists
@@ -428,6 +570,14 @@ Name the owners, say when to reuse them, specify the evidence you need, and expl
 
 The flag enables delegation guidance. Dispatch still depends on the model, available tools, permissions and capacity. If parallel review is required every time, say so explicitly and ask for any blocked work to be reported. Include that requirement in your acceptance checks.
 
+Give the default Worker its own responsibility and authorize specific subtasks within budget. For example, tell the Worker to coordinate two independent `explorer` checks and combine their reports. It should send each explorer its own check and keep the coordination work. Passing the entire brief to another Worker can repeat the same assignment down the tree.
+
+On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. A named local profile such as `explorer` remains a leaf.
+
+When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
+
+List each path explicitly when assigning a check to a built-in `explorer`. For a short answer after one batch of one to four successful full Read calls, the Host can show the count to the assigning Worker. Each path must match the current assignment, including on reuse. The count carries no file contents, grants no authority and leaves the conclusion unverified.
+
 ##### Continue in the same session
 
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
@@ -457,6 +607,17 @@ The flag turns off ordinary delegation guidance. Permissions, Ultra mode and wor
 
 Check which inputs each member read, the evidence returned, the main session's verification and the final output format. Recheck affected inputs when evidence is missing, conflicting or stale. A dispatch receipt alone cannot establish completion. Include members, retries and failed calls when comparing cost. Retained member history can also add expense.
 
+If a sealed Worker or explorer report cannot fit the 8 KiB typed delivery limit,
+an ordinary direct parent may still see the complete short text or the report's
+summary. The notice remains unavailable with `reason=result_budget_exceeded`.
+Treat it as incomplete, unverified evidence. Some notices carry only the byte
+count and digest or just the gap. For missing details, inspect that direct
+member's result if permitted. For paged results follow cursors and check
+that `current_run_final` is true. Compare the returned digest with
+`result_sha256` when available. Some views omit the digest.
+If the answer changed or cannot be checked, report the gap. Each level
+reports its own results. A grandchild report grants no new access to the Root.
+
 See the [Chat API](#create-chat-message) and [event and history examples](GETTING_STARTED.md#b-http-server--curl).
 
 #### 多批任务如何使用 Agent Team
@@ -464,6 +625,8 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 [English](#use-agent-team-across-batches)
 
 适合把工作分成互不依赖且可单独验收的部分。比如两名成员各查一个地区的账单，主会话核对口径并汇总。只有一份短文件、第二步依赖第一步，或多人需要同时改同一段代码时，主会话直接做通常更简单。
+
+在普通主会话开启委派提示后，如果两项调查各自需要多次读取不同材料，主会话可以派一名合适的成员检查回归测试，自己同时追踪服务端请求。规划中的并行步骤提供了一次权衡分工成本的机会，不会自动启动成员或改变已有分工。
 
 ##### 首批约定分工
 
@@ -477,6 +640,12 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 ```
 
 `root_orchestration_prompt` 在普通主会话开启委派提示。能否实际派发还取决于模型的决定、工具、权限和容量。需要每批都并行时，请明确写“每批都由两名成员分别审核两个地区，如果无法并行，说明原因与未覆盖的范围”，并把这项要求纳入验收。
+
+给默认 Worker 明确自己的职责、可转派的子任务和预算。例如，授权它协调两名 `explorer` 分别核查两个模块并汇总。它应自己负责协调，只给每位成员发送各自的核查任务。把整份任务原样交给另一名 Worker，可能造成逐层重复转派。
+
+如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。`explorer` 等本地命名角色不能继续派工。
+
+向内建 `explorer` 派工时，请逐项列出文件路径。如果它在同一批次完成一至四次完整读取并随即提交简短结论，Host 可以向派工的 Worker 提示实际读取次数。每条路径都必须与本次派工匹配，复用成员时也一样。计数不包含文件内容，不授予权限，结论仍需核验。
 
 ##### 继续同一会话
 
@@ -506,6 +675,8 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 ##### 验收
 
 检查实际读取、成员报告、主会话的核对过程和最终格式。报告缺失、相互矛盾或来源已变化时，按需复核原件。单看派发回执无法确认工作已完成。比较成本时包含所有成员、重试和失败请求。复用成员也可能带来额外历史开销。
+
+Worker 或 explorer 的报告经 Host 确认来源后，若超出类型化交付的 8 KiB 预算，普通直属上级仍可能收到完整的短文本或报告中的摘要。通知保持不可用并标记 `reason=result_budget_exceeded`，其中的证据尚未核验，交付仍有缺口。有时只能收到字节数和摘要哈希，或仅收到缺口提示。需要补查时，在权限允许的范围内查看该直属成员的结果。对分页结果，按游标翻页并检查 `current_run_final` 为真。部分视图不返回摘要哈希，可用时将其与 `result_sha256` 核对。结果已变化或无法核实时，应如实说明缺口。每一级独立报告，孙层报告不会给主会话增加权限。
 
 参阅 [Chat 接口](#create-chat-message) 和 [事件与会话历史示例](GETTING_STARTED.md#b-http-server--curl)。
 
@@ -791,6 +962,33 @@ Content-Type: application/json
 The resume response contains `session_id`, `status`, `events_url`, and the
 `run_id` when one is assigned. An already settled session can return `completed`.
 
+
+---
+
+### Actor snapshots
+
+Only the host owner can read a snapshot. Send this header to request the
+inspector profile with fallbacks for older servers.
+
+```http
+GET /api/v1/actors/{root_id}/snapshot
+Accept: application/vnd.bamboo.actor-snapshot.v2+json;profile=inspector, application/vnd.bamboo.actor-snapshot.v2+json, application/json;q=0.9
+```
+
+The inspector profile uses the same v2 JSON schema and response media type as
+plain v2. At equal quality, the server prefers the inspector profile over
+plain v2, then v2 over v1.
+
+| Read | Nodes including the root | File reads | Total source bytes | Response bytes |
+|---|---:|---:|---:|---:|
+| v1 and plain v2 | 256 | 2,048 | 16 MiB | 256 KiB |
+| v2 inspector and host WebSocket subscription checks for actor, activity and tree channels | 1,024 | 8,192 | 64 MiB | 1 MiB |
+
+All profiles limit directory entries to 4,096 and each source to at most 1 MiB.
+Private runtime data counts toward the source budget even when the response
+omits it. The optional `subtree_id` query
+parameter narrows the response. The server still validates the entire root
+tree. HTTP 413 means the snapshot exceeded a budget. No partial tree is returned.
 
 ---
 

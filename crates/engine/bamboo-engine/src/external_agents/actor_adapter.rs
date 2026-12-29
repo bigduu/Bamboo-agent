@@ -10,13 +10,13 @@
 //! adapter. Ordinary built-in Children run as native tasks in the Host and
 //! retain the historical local actor identity for routing.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::placement_scheduler::PlacementScheduler;
+use crate::placement_scheduler::{PendingPoolSlot, PlacementScheduler};
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::tool_start_arguments_for_display;
@@ -50,13 +50,6 @@ use super::actor_event_stream::{
     ActorEventObserver, ChildToolObservation, PublicActorEvent, PublicActorEventClass,
 };
 use crate::runtime::execution::{ExternalChildRunner, SessionInboxRuntimeBinding, SpawnJob};
-
-mod completion;
-mod delivery;
-mod frames;
-use frames::drive;
-mod provision;
-mod workers;
 
 /// Default cap on simultaneously running actor activations. The event and
 /// broker transports are bounded independently, so 200 active sub-agents are a
@@ -545,22 +538,34 @@ struct ScopedPlacementRoute {
     ca_cert_file: PathBuf,
     parent: bamboo_subagent::AgentRef,
     worker_role: String,
+    cluster: Option<String>,
     pinned_mailbox: Option<String>,
     requirements: bamboo_config::OperatorPlacementRequirements,
 }
 
 impl ScopedPlacementRoute {
+    fn inventory(&self, config: &bamboo_config::Config) -> super::pool_decision::PoolInventory {
+        super::pool_decision::PoolInventory::from_config(
+            config,
+            &self.endpoint,
+            &self.worker_role,
+            self.cluster.as_deref(),
+        )
+    }
+
     async fn query(&self) -> Result<bamboo_broker::BrokerClient, AgentError> {
         let tls = bamboo_broker::client_config_trusting_cert(&self.ca_cert_file)
             .map_err(|_| remote_broker_unavailable())?;
-        bamboo_broker::BrokerClient::connect_with_tls(
+        let connect = bamboo_broker::BrokerClient::connect_with_tls(
             &self.endpoint,
             self.parent.clone(),
             &self.token,
             Some(tls),
-        )
-        .await
-        .map_err(|_| remote_broker_unavailable())
+        );
+        tokio::time::timeout(Duration::from_secs(30), connect)
+            .await
+            .map_err(|_| remote_broker_unavailable())?
+            .map_err(|_| remote_broker_unavailable())
     }
 }
 
@@ -626,6 +631,32 @@ fn remote_activation_finish(
     }
 }
 
+// A parent checkpoint can invalidate the ancestor witness while siblings
+// finish together. Only PrefixConflict proves this append did not publish.
+// Keep the identical message, Child prefix and live fence on every attempt.
+async fn retry_actor_reply_prefix_conflict<T, Check>(
+    mut checkpoint: impl FnMut() -> Check,
+) -> Result<T, bamboo_storage::ActorTranscriptAppendError>
+where
+    Check: std::future::Future<Output = Result<T, bamboo_storage::ActorTranscriptAppendError>>,
+{
+    for delay_ms in [10, 20, 40] {
+        let result = checkpoint().await;
+        if !matches!(
+            &result,
+            Err(bamboo_storage::ActorTranscriptAppendError::PrefixConflict)
+        ) {
+            return result;
+        }
+        tracing::debug!(
+            delay_ms,
+            "retrying unpublished Actor reply after prefix conflict"
+        );
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    checkpoint().await
+}
+
 /// Commit a remote reply through the current Actor fence before marking the
 /// activation terminal. The SDK's later status save may then carry exactly
 /// the canonical main transcript instead of trying an unfenced append.
@@ -636,18 +667,37 @@ async fn append_fenced_remote_reply(
     text: &str,
 ) -> Result<(), AgentError> {
     let message = bamboo_agent_core::Message::assistant(text, None);
-    let committed = actor_store
-        .append_actor_transcript(bamboo_storage::ActorTranscriptAppend {
-            fence: fence.clone(),
-            expected_created_at: session.created_at,
-            expected_conversation_generation: session.conversation_generation_observation(),
-            expected_messages: session.messages.clone(),
-            expected_provider_transcript: session.provider_transcript.clone(),
-            messages: vec![message],
-            native_groups: Vec::new(),
-        })
-        .await
-        .map_err(|error| AgentError::LLM(format!("remote actor reply commit failed: {error}")))?;
+    let request = bamboo_storage::ActorTranscriptAppend {
+        fence: fence.clone(),
+        expected_created_at: session.created_at,
+        expected_conversation_generation: session.conversation_generation_observation(),
+        expected_messages: session.messages.clone(),
+        expected_provider_transcript: session.provider_transcript.clone(),
+        messages: vec![message],
+        native_groups: Vec::new(),
+    };
+    let committed =
+        retry_actor_reply_prefix_conflict(|| actor_store.append_actor_transcript(request.clone()))
+            .await
+            .map_err(|error| {
+                use bamboo_storage::ActorTranscriptAppendError::*;
+                let code = match &error {
+                    Authority(_) => "authority",
+                    InvalidSource => "invalid_source",
+                    PrefixConflict => "prefix_conflict",
+                    ConversationChanged => "conversation_changed",
+                    UnsupportedPayload => "unsupported_payload",
+                    CounterOverflow => "counter_overflow",
+                    BeforePublication(_) => "before_publication",
+                    OutcomeUnconfirmed(_) => "outcome_unconfirmed",
+                };
+                tracing::warn!(
+                    stage = "remote_reply_commit",
+                    code,
+                    "remote Actor reply not confirmed"
+                );
+                AgentError::LLM(format!("remote actor reply commit failed: {error}"))
+            })?;
     session.messages = committed.messages;
     session.provider_transcript = committed.provider_transcript;
     session.updated_at = committed.updated_at;
@@ -660,29 +710,35 @@ impl ActivePlacementLease {
         actor_store: Arc<bamboo_storage::SessionStoreV2>,
         route: ScopedPlacementRoute,
         mailbox: String,
-        actor_id: String,
-        run_id: String,
-        project_id: Option<bamboo_domain::ProjectId>,
-        required_tools: BTreeSet<String>,
+        mut request: HostPlacementRequest,
+        pending: Option<PendingPoolSlot>,
         parent_cancel: &CancellationToken,
     ) -> Result<Self, AgentError> {
         let scheduler = PlacementScheduler::new(registry.clone());
-        let mut query = route.query().await?;
-        let observed = query
-            .observe_host_capacity(&mailbox, &route.worker_role)
-            .await
-            .map_err(|_| remote_broker_unavailable())?
-            .ok_or_else(remote_broker_unavailable)?;
-        let host = scheduler
-            .observe_scoped_host(
-                &mut query,
-                &observed.host_ref,
-                &mailbox,
-                &route.worker_role,
-                chrono::Duration::seconds(110),
-            )
-            .await
-            .map_err(|_| remote_broker_unavailable())?;
+        let observe = async {
+            let mut query = route.query().await?;
+            let observed = query
+                .observe_host_capacity(&mailbox, &route.worker_role)
+                .await
+                .map_err(|_| remote_broker_unavailable())?
+                .ok_or_else(remote_broker_unavailable)?;
+            let host = scheduler
+                .observe_scoped_host(
+                    &mut query,
+                    &observed.host_ref,
+                    &mailbox,
+                    &route.worker_role,
+                    chrono::Duration::seconds(110),
+                )
+                .await
+                .map_err(|_| remote_broker_unavailable())?;
+            Ok::<_, AgentError>((observed, host))
+        };
+        let (observed, host) = tokio::select! { biased;
+            _ = parent_cancel.cancelled() => return Err(AgentError::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(30), observe) =>
+                result.map_err(|_| remote_broker_unavailable())??,
+        };
         if host.capabilities.placement_class != bamboo_domain::ActorPlacementClass::Remote
             || host.connection_generation != observed.connection_generation
             || route
@@ -692,31 +748,40 @@ impl ActivePlacementLease {
         {
             return Err(remote_broker_unavailable());
         }
-        let now = chrono::Utc::now();
-        let request = HostPlacementRequest {
-            intent: HostPlacementIntent::PinnedHost {
-                host_ref: host.host_ref.clone(),
-            },
-            actor_id,
-            run_id,
-            project_id: project_id.clone(),
-            trust_zone: route.requirements.trust_zone.clone(),
-            workspace_label: route.requirements.workspace_label.clone(),
-            executor: "bamboo-runtime".into(),
-            required_tools,
-            network_zone: route.requirements.network_zone.clone(),
-            require_network_isolation: route.requirements.require_network_isolation,
-            preferred_host_ref: None,
-            now,
-            lease_expires_at: now + chrono::Duration::seconds(80),
+        let project_id = request.project_id.clone();
+        request.now = chrono::Utc::now();
+        request.lease_expires_at = request.now + chrono::Duration::seconds(80);
+        request.intent = HostPlacementIntent::PinnedHost {
+            host_ref: host.host_ref.clone(),
         };
-        if !request.eligible(&host) {
-            return Err(remote_broker_unavailable());
-        }
-        let lease = scheduler
-            .reserve(request)
-            .await
-            .map_err(|_| remote_broker_unavailable())?;
+        let lease = if let Some(slot) = pending {
+            // The fresh observation must still name the exact reservation. A
+            // reconnect cannot inherit a prior generation's selection.
+            let lease = &slot.reservation().lease;
+            if route.pinned_mailbox.is_some()
+                || slot.reservation().mailbox != mailbox
+                || lease.actor_id != request.actor_id
+                || lease.run_id != request.run_id
+                || lease.host_ref != host.host_ref
+                || lease.connection_generation != host.connection_generation
+                || host.slots.get(&lease.slot) != Some(lease)
+                || !host
+                    .capabilities
+                    .allows_permission_mode(request.effective_permission_mode)
+            {
+                return Err(remote_broker_unavailable());
+            }
+            slot.into_lease()
+        } else {
+            if route.pinned_mailbox.is_none() {
+                return Err(remote_broker_unavailable());
+            }
+            registry
+                .reserve_fenced_slot(request, std::slice::from_ref(&host))
+                .await
+                .map_err(|_| remote_broker_unavailable())?
+                .lease
+        };
         let placement_ref = bamboo_domain::ActorPlacementRef {
             class: bamboo_domain::ActorPlacementClass::Remote,
             lease_id: lease.lease_id.clone(),
@@ -1432,6 +1497,16 @@ fn receipt_remote_route(
             role: peer.parent_role.clone(),
         },
     })
+}
+
+/// How `execute_external_child` should obtain its worker connection, decided
+/// once from `spec.placement`. Splits the divergent acquire/connect + retire
+/// logic three ways while the shared middle (Run dispatch, live registration,
+/// drive, close) stays identical. Remote uses a scoped broker peer route.
+enum PlacementKind {
+    Local,
+    Remote,
+    Schedulable,
 }
 
 /// Ticket execution needs the local process-owned stop checkpoint before ACK.
@@ -2518,6 +2593,7 @@ impl ActorChildRunner {
                         role: peer.parent_role.clone(),
                     },
                     worker_role,
+                    cluster: None,
                     pinned_mailbox: Some(peer.worker_mailbox.clone()),
                     requirements: placement
                         .requirements
@@ -2557,6 +2633,7 @@ impl ActorChildRunner {
                 role: Some(parent.parent_role.clone()),
             },
             worker_role: placement.pool.clone(),
+            cluster: parent.cluster.clone(),
             pinned_mailbox: None,
             requirements: placement
                 .requirements
@@ -2565,49 +2642,38 @@ impl ActorChildRunner {
         })
     }
 
-    async fn select_scoped_worker(
+    async fn reserve_scoped_worker(
         &self,
         route: &ScopedPlacementRoute,
         registry: &bamboo_storage::v2::FileHostRegistry,
-        actor_id: &str,
-        project_id: Option<bamboo_domain::ProjectId>,
-        required_tools: &BTreeSet<String>,
+        request: HostPlacementRequest,
         attempt: &mut super::pool_decision::Attempt<'_>,
-    ) -> Result<String, AgentError> {
-        if let Some(mailbox) = &route.pinned_mailbox {
-            return Ok(mailbox.clone());
-        }
+        cancel: &CancellationToken,
+    ) -> Result<PendingPoolSlot, AgentError> {
         if let Some(config) = &self.live_provider_config {
-            let current = config.read().await;
-            attempt.paused = super::pool_decision::PausedWorkers::from_config(
-                &current,
-                &route.endpoint,
-                &route.worker_role,
-            );
+            let current = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                guard = config.read() => guard,
+            };
+            attempt.set_inventory(route.inventory(&current));
+        } else if route.cluster.is_some() {
+            // A startup snapshot cannot enforce a subsequent operator removal.
+            attempt.reject(bamboo_domain::PlacementBlocker::ClusterMembership);
+            return Err(remote_broker_unavailable());
         }
-        let mut query = route.query().await?;
-        let now = chrono::Utc::now();
-        let request = HostPlacementRequest {
-            intent: HostPlacementIntent::Pool {
-                pool_id: route.worker_role.clone(),
-            },
-            actor_id: actor_id.to_owned(),
-            run_id: "selection".into(),
-            project_id,
-            trust_zone: route.requirements.trust_zone.clone(),
-            workspace_label: route.requirements.workspace_label.clone(),
-            executor: "bamboo-runtime".into(),
-            required_tools: required_tools.clone(),
-            network_zone: route.requirements.network_zone.clone(),
-            require_network_isolation: route.requirements.require_network_isolation,
-            preferred_host_ref: None,
-            now,
-            lease_expires_at: now + chrono::Duration::seconds(80),
+        let mut query = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            result = route.query() => result?,
         };
         PlacementScheduler::new(registry.clone())
-            .select_pool_worker(&mut query, request, attempt)
+            .reserve_pool_worker(&mut query, request, attempt, cancel)
             .await
-            .map_err(|_| remote_broker_unavailable())
+            .map_err(|error| match error {
+                crate::placement_scheduler::PlacementSchedulerError::Cancelled => {
+                    AgentError::Cancelled
+                }
+                _ => remote_broker_unavailable(),
+            })
     }
 }
 
@@ -3149,22 +3215,148 @@ impl ExternalChildRunner for ActorChildRunner {
         } else {
             None
         };
-
-        self.bind_child_context(
-            session,
-            job,
-            &mut spec,
-            creation.as_ref(),
-            required_context.is_some(),
-        )
-        .await?;
-        let provision::History {
-            plain_actor_store,
-            readonly_actor,
-            local_history_tools,
-        } = self
-            .prepare_history(session, &mut spec, actor_directory_store.clone())
-            .await?;
+        // Mark the worker reusable + give it an idle timeout so it self-reaps if
+        // orphaned. Warm bus workers are pooled per fingerprint and reused.
+        spec.reusable = required_context.is_none();
+        spec.capabilities.required_child_context = required_context.is_some();
+        if required_context.is_some() {
+            self.validate_required_child_context_route(session)
+                .await
+                .map_err(AgentError::LLM)?;
+        }
+        if required_context.is_some() {
+            let names = self
+                .native_tool_ceiling
+                .as_ref()
+                .unwrap()
+                .observe(session)
+                .await
+                .map_err(AgentError::LLM)?;
+            let birth = creation
+                .as_ref()
+                .ok_or_else(|| AgentError::LLM("native_tool_ceiling_birth_missing".into()))?;
+            spec.capabilities.native_tool_ceiling_required = true;
+            spec.capabilities.native_tool_ceiling =
+                Some(bamboo_subagent::proto::NativeToolCeiling {
+                    version: 1,
+                    child_session_id: session.id.clone(),
+                    parent_session_id: job.parent_session_id.clone(),
+                    root_session_id: session.root_session_id.clone(),
+                    created_at: birth.created_at,
+                    spawn_depth: birth.spawn_depth,
+                    project_id: project_id_for_actor_run(session)?,
+                    tools: names,
+                });
+            // Positive native names are a leaf surface, never an expansion path.
+            spec.capabilities.mcp = None;
+            spec.capabilities.mcp_proxy = None;
+            spec.capabilities.skills_dir = None;
+            spec.capabilities.nested_spawn = false;
+            spec.validate()
+                .map_err(|_| AgentError::LLM("native_tool_ceiling_invalid".into()))?;
+        }
+        // Eligibility uses the actual Host callable ceiling, after the strict
+        // built-in route and birth capability checks. A role label is not a grant.
+        let first_reply_store = actor_directory_store.clone().filter(|_| {
+            required_context.is_some()
+                && crate::session_app::child_session::named_profile::has_named_profile(session)
+                && matches!(spec.placement, Placement::Local)
+                && matches!(spec.executor, ExecutorSpec::BambooRuntime)
+                && spec.capabilities.native_tool_ceiling_required
+                && spec
+                    .capabilities
+                    .native_tool_ceiling
+                    .as_ref()
+                    .is_some_and(|ceiling| {
+                        ceiling.tools.is_empty()
+                            || (spec.capabilities.read_only_enforced() && ceiling.tools == ["Glob"])
+                    })
+        });
+        let plain_actor_store = if let Some(store) = first_reply_store {
+            let root = bamboo_agent_core::storage::Storage::load_session(
+                store.as_ref(),
+                &session.root_session_id,
+            )
+            .await
+            .map_err(|_| plain_actor_unsupported())?
+            .ok_or_else(|| plain_actor_unsupported())?;
+            if root.id != session.root_session_id || root.kind != bamboo_domain::SessionKind::Root {
+                return Err(plain_actor_unsupported());
+            }
+            if root.root_orchestration_only_enabled() {
+                if !plain_initial_history(session)
+                    && (spec
+                        .capabilities
+                        .native_tool_ceiling
+                        .as_ref()
+                        .is_none_or(|ceiling| !ceiling.tools.is_empty())
+                        || (!plain_completed_history(session) && pre_ack_input(session)?.is_none()))
+                {
+                    return Err(plain_actor_unsupported());
+                }
+                Some(store)
+            } else if spec
+                .capabilities
+                .native_tool_ceiling
+                .as_ref()
+                .is_some_and(|ceiling| ceiling.tools == ["Glob"])
+            {
+                // Ordinary Glob remains legacy. Observe only its own mapped
+                // initialization signals; never require a whole-tree snapshot.
+                require_unowned_glob(store.as_ref(), session).await?;
+                None
+            } else {
+                // Public bounded observation is only a no-replay check. It is
+                // never an activation grant. Ordinary first runs stay legacy.
+                let observed = store
+                    .actor_subtree_snapshot(
+                        ActorSnapshotPrincipal::host_owner(),
+                        &session.root_session_id,
+                        &session.id,
+                        ActorSnapshotLimits::default(),
+                    )
+                    .await
+                    .map_err(|_| plain_actor_unsupported())?;
+                if observed
+                    .nodes
+                    .iter()
+                    .any(|node| node.actor_id == session.id && node.activation.is_some())
+                {
+                    return Err(plain_actor_unsupported());
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let readonly_actor = plain_actor_store.is_some()
+            && spec
+                .capabilities
+                .native_tool_ceiling
+                .as_ref()
+                .is_some_and(|ceiling| ceiling.tools == ["Glob"]);
+        let local_history_tools = (plain_actor_store.is_none()
+            && required_context.is_some()
+            && (crate::session_app::child_session::named_profile::has_named_profile(session)
+                || session
+                    .metadata
+                    .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY))
+            && matches!(spec.placement, Placement::Local)
+            && matches!(spec.executor, ExecutorSpec::BambooRuntime))
+        .then_some(spec.capabilities.native_tool_ceiling.as_ref())
+        .flatten()
+        .filter(|ceiling| {
+            bamboo_subagent::proto::LocalToolMessages::supports_tools(
+                &ceiling.tools,
+                spec.capabilities.read_only_enforced(),
+            )
+        })
+        .map(|ceiling| ceiling.tools.clone());
+        if plain_actor_store.is_some() && !readonly_actor {
+            self.require_initial_input_release_worker().await?;
+            spec.capabilities.initial_input_release_required = true;
+            spec.validate().map_err(|_| plain_actor_unsupported())?;
+        }
         let mut readonly_messages = Vec::new();
         let mut plain_activation = None;
         if spec.limits.idle_timeout_secs.is_none() {
@@ -3180,14 +3372,92 @@ impl ExternalChildRunner for ActorChildRunner {
         if executor_uses_bamboo_codex(&spec.executor) && !matches!(spec.placement, Placement::Local)
         {
             return Err(AgentError::LLM(
-        "Codex auth mode 'bamboo' requires local actor placement; use custom mode with a reachable URL for remote workers"
-            .to_string(),
-    ));
+                "Codex auth mode 'bamboo' requires local actor placement; use custom mode with a reachable URL for remote workers"
+                    .to_string(),
+            ));
         }
         let project_id = project_id_for_actor_run(session)?;
-
-        let (permission_policy, mut expected_permission_posture) =
-            self.run_permissions(session, &spec)?;
+        let requested_permission_mode = session
+            .agent_runtime_state
+            .as_ref()
+            .map(|state| state.effective_permission_mode())
+            .unwrap_or_default();
+        // Policy is captured per activation (not only when a worker is
+        // provisioned), so reused local workers and resident remote/broker
+        // workers observe the latest durable revision and bypass flag at the
+        // next run boundary. Session grants are intentionally not inherited.
+        let permission_policy = if let Some(config) = self.permission_config.as_ref() {
+            ensure_no_active_scoped_session_denies(config, &session.id)?;
+            let read_only_overlay = session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|state| state.plan_mode.is_some())
+                || spec.capabilities.read_only_enforced()
+                || executor_has_read_only_permission_profile(&spec.executor);
+            let resolution = bamboo_domain::resolve_permission_mode_with_read_only(
+                requested_permission_mode,
+                config.mode(),
+                read_only_overlay,
+            );
+            let policy = serde_json::to_value(config.to_serializable()).map_err(|error| {
+                AgentError::LLM(format!(
+                    "failed to serialize permission policy for external executor: {error}"
+                ))
+            })?;
+            Some(PermissionPolicyContext {
+                revision: config.policy_revision(),
+                requested_mode: resolution.requested.as_str().to_string(),
+                effective_mode: resolution.effective.as_str().to_string(),
+                bypass_permissions: resolution.bypass_permissions(),
+                auto_approve_permissions: resolution.suppress_approval_prompts(),
+                session_id: session.id.clone(),
+                workspace_path: session.workspace.clone(),
+                environment_lease: None,
+                inherit_session_grants: false,
+                policy,
+            })
+        } else {
+            None
+        };
+        let provisioned_permission =
+            spec.capabilities.permission_resolution().map_err(|error| {
+                AgentError::LLM(format!("invalid provisioned permission posture: {error}"))
+            })?;
+        let policy_resolution = permission_policy
+            .as_ref()
+            .map(|context| {
+                context.resolved_modes().map(|(requested, effective)| {
+                    bamboo_domain::PermissionModeResolution {
+                        requested,
+                        effective,
+                    }
+                })
+            })
+            .transpose()
+            .map_err(|error| {
+                AgentError::LLM(format!("invalid host permission posture: {error}"))
+            })?;
+        let host_audit = bamboo_domain::PermissionAuditSnapshot::from_metadata(&session.metadata);
+        let has_explicit_deny = self.permission_config.as_ref().is_some_and(|config| {
+            bamboo_tools::permission::explicit_deny_policy_reason(&config.to_serializable())
+                .is_some()
+        });
+        let expected_executor_mapping = expected_permission_executor_mapping(
+            &spec.executor,
+            policy_resolution.unwrap_or(provisioned_permission),
+            has_explicit_deny,
+        )?;
+        let mut expected_permission_posture =
+            expected_executor_mapping.map(|executor_mapping| ExpectedPermissionPosture {
+                policy_revision: permission_policy
+                    .as_ref()
+                    .map(|context| context.revision)
+                    .or_else(|| host_audit.as_ref().map(|audit| audit.policy_revision))
+                    .unwrap_or_default(),
+                resolution: policy_resolution.unwrap_or(provisioned_permission),
+                expected_audit_revision: host_audit.as_ref().map(|audit| audit.audit_revision),
+                executor_mapping,
+            });
 
         // Queue for the reader before charging a global permit, otherwise
         // waiters on one parent can starve unrelated routes.
@@ -3229,18 +3499,66 @@ impl ExternalChildRunner for ActorChildRunner {
             &job.child_session_id,
         )?;
 
-        let remote = !matches!(spec.placement, Placement::Local);
-        let placement = match strict_remote {
-            Some(route) => Some(
-                workers::RemotePlacement::open(
-                    route,
-                    actor_directory_store.as_ref(),
-                    &spec,
-                    project_id.clone(),
-                )
-                .await?,
-            ),
-            None => None,
+        // Split LOCAL (spawn + warm-pool) from the two process-less remote paths
+        // ONLY at the divergent spots — acquire/connect here and the park/retire at
+        // the end. Everything between (Run dispatch, live-actor registration,
+        // drive, the close) is identical for all three. `kind` is the single guard.
+        //   - Local       (#0):  byte-for-byte the pre-#193 reuse-or-spawn path.
+        //   - Remote       (#1311): connect to a scoped broker peer, no spawn.
+        //   - Schedulable  (#181): resolve a live worker from the registry, connect.
+        let kind = match spec.placement {
+            Placement::Remote { .. } => PlacementKind::Remote,
+            Placement::Schedulable { .. } => PlacementKind::Schedulable,
+            Placement::Local => PlacementKind::Local,
+        };
+        let remote = !matches!(kind, PlacementKind::Local);
+        let scoped_registry = if remote {
+            let store = actor_directory_store
+                .as_ref()
+                .ok_or_else(remote_broker_unavailable)?;
+            Some(
+                bamboo_storage::v2::FileHostRegistry::new(store.bamboo_home_dir().to_path_buf())
+                    .await
+                    .map_err(|_| remote_broker_unavailable())?,
+            )
+        } else {
+            None
+        };
+        let scoped_request = if let Some(route) = strict_remote {
+            let run_id = session_inbox_runtime
+                .as_ref()
+                .ok_or_else(remote_broker_unavailable)?
+                .router
+                .current_run_id(&job.child_session_id)
+                .await
+                .ok_or_else(remote_broker_unavailable)?;
+            let mut required_tools = route.requirements.required_tools.clone();
+            if let Some(ceiling) = &spec.capabilities.native_tool_ceiling {
+                required_tools.extend(ceiling.tools.iter().cloned());
+            }
+            let now = chrono::Utc::now();
+            Some(HostPlacementRequest {
+                intent: HostPlacementIntent::Pool {
+                    pool_id: route.worker_role.clone(),
+                },
+                actor_id: session.id.clone(),
+                run_id,
+                project_id: project_id.clone(),
+                trust_zone: route.requirements.trust_zone.clone(),
+                workspace_label: route.requirements.workspace_label.clone(),
+                executor: "bamboo-runtime".into(),
+                required_tools,
+                effective_permission_mode: policy_resolution
+                    .ok_or_else(remote_broker_unavailable)?
+                    .effective,
+                network_zone: route.requirements.network_zone.clone(),
+                require_network_isolation: route.requirements.require_network_isolation,
+                preferred_host_ref: None,
+                now,
+                lease_expires_at: now + chrono::Duration::seconds(80),
+            })
+        } else {
+            None
         };
 
         // Fixed targets are known now. Pool assignment waits for a delivery receipt.
@@ -3254,22 +3572,193 @@ impl ExternalChildRunner for ActorChildRunner {
         // check and handling the Run (a tiny TOCTOU window) — its Run then sits
         // queued with no server. The first-frame watchdog in `drive` surfaces that
         // as `WorkerUnresponsive`; we reap the dead worker and re-acquire ONCE
-        // (which spawns fresh / reuses the next live one). Remote/schedulable have
-        // no spawn fallback, so they never retry.
+        // (which spawns fresh / reuses the next live one). Pool discovery
+        // can retry before reservation. A remote Run is never resent here.
         let mut attempt = 0u8;
         let (result, actor) = loop {
             let execution_epoch = self.next_execution_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-
-            let (actor, mut client) = match &placement {
-                Some(remote) => {
-                    remote
-                        .connect(self, &spec, session, job, decision.as_mut(), &cancel_token)
-                        .await?
+            let mut pending_pool_slot = None;
+            let (actor, mut client) = match kind {
+                PlacementKind::Remote => {
+                    let route = scoped_route
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?;
+                    let mailbox_id = route
+                        .pinned_mailbox
+                        .clone()
+                        .ok_or_else(remote_broker_unavailable)?;
+                    let tls = bamboo_broker::client_config_trusting_cert(&route.ca_cert_file)
+                        .map_err(|_| remote_broker_unavailable())?;
+                    let connect =
+                        bamboo_broker::BrokerChildLink::connect_strict_with_tls_environment_lease(
+                            &route.endpoint,
+                            route.parent.clone(),
+                            &route.token,
+                            bamboo_subagent::AgentRef {
+                                session_id: mailbox_id.clone(),
+                                role: Some(route.worker_role.clone()),
+                            },
+                            tls,
+                        );
+                    let link = tokio::select! { biased;
+                        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                        result = tokio::time::timeout(Duration::from_secs(30), connect) =>
+                            result.map_err(|_| remote_broker_unavailable())?.map_err(|_| remote_broker_unavailable())?,
+                    };
+                    let record = AgentRecord {
+                        agent_id: job.child_session_id.clone(),
+                        role: spec.identity.role.clone(),
+                        labels: Vec::new(),
+                        endpoint: String::new(),
+                        pid: 0,
+                        version: String::new(),
+                        started_at: chrono::Utc::now(),
+                        lease_expires_at: chrono::Utc::now(),
+                    };
+                    (
+                        PooledWorker {
+                            worker: SpawnedChild::remote(record),
+                            mailbox_id,
+                            parked_at: None,
+                        },
+                        Box::new(link) as Box<dyn bamboo_subagent::ChildLink>,
+                    )
                 }
-                None => self.connect_local(&pool_key, &spec, job).await?,
+                PlacementKind::Schedulable => {
+                    let route = scoped_route
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?;
+                    let registry = scoped_registry
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?;
+                    let pending = self
+                        .reserve_scoped_worker(
+                            route,
+                            registry,
+                            scoped_request
+                                .clone()
+                                .ok_or_else(remote_broker_unavailable)?,
+                            decision.as_mut().ok_or_else(remote_broker_unavailable)?,
+                            &cancel_token,
+                        )
+                        .await?;
+                    let mailbox_id = pending.reservation().mailbox.clone();
+                    pending_pool_slot = Some(pending);
+                    let tls = bamboo_broker::client_config_trusting_cert(&route.ca_cert_file)
+                        .map_err(|_| remote_broker_unavailable())?;
+                    let connect =
+                        bamboo_broker::BrokerChildLink::connect_strict_with_tls_environment_lease(
+                            &route.endpoint,
+                            route.parent.clone(),
+                            &route.token,
+                            bamboo_subagent::AgentRef {
+                                session_id: mailbox_id.clone(),
+                                role: Some(route.worker_role.clone()),
+                            },
+                            tls,
+                        );
+                    let link = tokio::select! { biased;
+                        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                        result = tokio::time::timeout(Duration::from_secs(30), connect) =>
+                            result.map_err(|_| remote_broker_unavailable())?.map_err(|_| remote_broker_unavailable())?,
+                    };
+                    let actor = PooledWorker {
+                        worker: SpawnedChild::remote(AgentRecord {
+                            agent_id: mailbox_id.clone(),
+                            role: spec.identity.role.clone(),
+                            labels: Vec::new(),
+                            endpoint: route.endpoint.clone(),
+                            pid: 0,
+                            version: String::new(),
+                            started_at: chrono::Utc::now(),
+                            lease_expires_at: chrono::Utc::now(),
+                        }),
+                        mailbox_id,
+                        parked_at: None,
+                    };
+                    let client: Box<dyn bamboo_subagent::ChildLink> = Box::new(link);
+                    (actor, client)
+                }
+                PlacementKind::Local => {
+                    // LOCAL = the mailbox bus (the unified transport): check out a warm
+                    // pooled worker (reuse a live parked one, else spawn fresh) and
+                    // drive it by mailbox id — no listen socket, no file discovery, no
+                    // respawn-on-connect-miss (the broker queues the Run until the
+                    // worker handles it). The legacy direct-WS path was retired; the bus
+                    // is required.
+                    let bus = self.bus.as_ref().ok_or_else(|| {
+                        AgentError::LLM(
+                            "local sub-agents require a mailbox bus (subagents.broker); none is \
+                         configured and the bus could not be embedded"
+                                .to_string(),
+                        )
+                    })?;
+                    let actor = self.acquire_bus_worker(&pool_key, &spec).await?;
+                    let parent = bamboo_subagent::AgentRef {
+                        session_id: format!("p-{}", job.child_session_id),
+                        role: None,
+                    };
+                    let link = bamboo_broker::BrokerChildLink::connect_on(
+                        bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref()),
+                        parent,
+                        &bus.token,
+                        actor.mailbox_id.clone(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        AgentError::LLM(format!("broker child link connect failed: {e}"))
+                    })?;
+                    let client: Box<dyn bamboo_subagent::ChildLink> = Box::new(link);
+                    (actor, client)
+                }
             };
-            if let Some(store) = actor_directory_store.as_deref() {
-                let recovery = delivery::recover(store, session, &mut *client).await;
+
+            // Recover an older Run's already Host-checkpointed Event/Outcome
+            // receipts before dispatching a successor. The private V2 ledger
+            // binds exact Child birth, Run, transcript prefix and broker
+            // Maildir identity. A different broker or an unproven final save
+            // blocks this activation instead of deleting the wrong mailbox.
+            if let Some(store) = actor_directory_store.as_ref() {
+                let recovery = async {
+                    let receipts = store
+                        .recover_broker_terminal_receipts(session)
+                        .await
+                        .map_err(|error| {
+                            format!("Host broker receipt recovery blocked: {error}")
+                        })?;
+                    for receipt in receipts {
+                        // This path already owns a successor Run and its public
+                        // running marker. Old committed receipts authorize ACK
+                        // only; never publish the predecessor over that owner.
+                        if client.broker_parent_mailbox() != Some(receipt.parent_mailbox.as_str()) {
+                            return Err(
+                                "old Child broker parent mailbox changed before ACK".to_string()
+                            );
+                        }
+                        client
+                            .acknowledge_recovered_durable_frames(
+                                &receipt.broker_identity,
+                                &receipt.message_ids,
+                            )
+                            .await
+                            .map_err(|error| {
+                                format!("old Child broker ACK unconfirmed: {error}")
+                            })?;
+                        store
+                            .clear_acknowledged_broker_terminal_receipt(
+                                &receipt.session_id,
+                                receipt.created_at,
+                                &receipt.activation_run_id,
+                                &receipt.parent_mailbox,
+                            )
+                            .await
+                            .map_err(|error| {
+                                format!("old Child broker ACK cleanup failed: {error}")
+                            })?;
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
                 if let Err(error) = recovery {
                     if !remote {
                         actor.worker.kill().await;
@@ -3282,36 +3771,123 @@ impl ExternalChildRunner for ActorChildRunner {
             // authorized prefix before dispatching Run. These deliveries ride
             // inside RunSpec, so the worker durably enqueues them before its
             // first provider boundary rather than racing a later steer frame.
-
-            let (owner, mut delivery_rx) =
-                delivery::Owner::attach(session_inbox_runtime.as_ref(), job).await;
-            let initial_pairs = if plain_actor_store.is_none() && !remote {
-                match owner.claim_local(session).await {
-                    Ok(deliveries) => deliveries,
-                    Err(error) => {
-                        owner.detach().await;
-                        actor.worker.kill().await;
-                        return Err(error);
+            let (delivery_tx, mut delivery_rx) = mpsc::unbounded_channel::<u64>();
+            let bound_activation_run_id = match session_inbox_runtime.as_ref() {
+                Some(binding) => {
+                    let run_id = binding
+                        .router
+                        .attach_delivery_sink(&job.child_session_id, delivery_tx.clone())
+                        .await;
+                    if run_id.is_none() {
+                        tracing::debug!(
+                            session_id = %job.child_session_id,
+                            "actor driver had no current SessionInbox activation owner to bind"
+                        );
+                    }
+                    run_id
+                }
+                None => None,
+            };
+            tracing::Span::current().record(
+                "activation_run_id",
+                bound_activation_run_id.as_deref().unwrap_or("unbound"),
+            );
+            drop(delivery_tx);
+            let initial_pairs = match (
+                session_inbox_runtime.as_ref(),
+                bound_activation_run_id.as_deref(),
+            ) {
+                (Some(binding), Some(run_id)) if plain_actor_store.is_none() && !remote => {
+                    match claim_canonical_deliveries(binding, session, run_id, usize::MAX, None)
+                        .await
+                    {
+                        Ok(deliveries) => deliveries,
+                        Err(error) => {
+                            binding
+                                .router
+                                .detach_delivery_sink(&job.child_session_id, run_id)
+                                .await;
+                            if !remote {
+                                actor.worker.kill().await;
+                            }
+                            return Err(error);
+                        }
                     }
                 }
-            } else {
-                Vec::new()
+                _ => Vec::new(),
             };
-            let (mut initial_inflight_claims, mut initial_session_messages): (VecDeque<_>, Vec<_>) =
-                initial_pairs.into_iter().unzip();
+            let mut initial_session_messages = initial_pairs
+                .iter()
+                .map(|(_, delivery)| delivery.clone())
+                .collect::<Vec<_>>();
+            let mut initial_inflight_claims = initial_pairs
+                .into_iter()
+                .map(|(claim, _)| claim)
+                .collect::<VecDeque<_>>();
             // Recompute after claim reconciliation: a warm retry may have had a
             // canonical receipt whose transcript proof was restored above.
+            let mut messages = if let Some(binding) = &required_context {
+                binding
+                    .validate_messages(&session.id, &session.messages)
+                    .map_err(|error| AgentError::Budget(error.to_string()))?;
+                session
+                    .messages
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| {
+                        AgentError::Budget(
+                            bamboo_domain::ChildContextPacketError::Invalid.to_string(),
+                        )
+                    })?
+            } else {
+                session
+                    .messages
+                    .iter()
+                    .filter_map(|message| serde_json::to_value(message).ok())
+                    .collect()
+            };
 
-            let mut messages = delivery::messages(session, required_context.as_ref())?;
-            if let Some(lineage) = &lineage {
-                owner.verify_remote(session, lineage, &cancel_token).await?;
+            if strict_remote.is_some() {
+                let current =
+                    remote_canonical_lineage(session_inbox_runtime.as_ref().unwrap(), session)
+                        .await;
+                if current.as_ref().ok() != lineage.as_ref()
+                    || bound_activation_run_id.as_deref().is_none_or(str::is_empty)
+                    || scoped_request.as_ref().map(|r| r.run_id.as_str())
+                        != bound_activation_run_id.as_deref()
+                    || cancel_token.is_cancelled()
+                {
+                    if let (Some(binding), Some(run_id)) = (
+                        session_inbox_runtime.as_ref(),
+                        bound_activation_run_id.as_deref(),
+                    ) {
+                        binding
+                            .router
+                            .detach_delivery_sink(&job.child_session_id, run_id)
+                            .await;
+                    }
+                    return Err(if cancel_token.is_cancelled() {
+                        AgentError::Cancelled
+                    } else {
+                        remote_broker_unavailable()
+                    });
+                }
             }
             if let Some(expected) = creation.as_ref() {
                 let checked =
                     canonical_child_creation(session_inbox_runtime.as_ref().unwrap(), session, job)
                         .await;
                 if checked.as_ref().ok() != Some(expected) {
-                    owner.detach().await;
+                    if let (Some(binding), Some(run_id)) = (
+                        session_inbox_runtime.as_ref(),
+                        bound_activation_run_id.as_deref(),
+                    ) {
+                        binding
+                            .router
+                            .detach_delivery_sink(&job.child_session_id, run_id)
+                            .await;
+                    }
                     actor.worker.kill().await;
                     return Err(AgentError::LLM(
                         "child creation identity changed before dispatch".into(),
@@ -3319,17 +3895,47 @@ impl ExternalChildRunner for ActorChildRunner {
                 }
             }
             if let Some(store) = &plain_actor_store {
-                let started = owner
-                    .start_plain(
-                        self,
-                        store,
+                let started = async {
+                    // The Run posture was resolved from Host configuration
+                    // before provisioning. Bind that exact revision and the
+                    // Host-selected local placement before claiming authority;
+                    // a worker event or display placement cannot supply either.
+                    let policy = permission_policy
+                        .as_ref()
+                        .ok_or_else(|| plain_actor_unsupported())?;
+                    let config = self
+                        .permission_config
+                        .as_ref()
+                        .ok_or_else(|| plain_actor_unsupported())?;
+                    if config.policy_revision() != policy.revision
+                        || !matches!(spec.placement, Placement::Local)
+                    {
+                        return Err(plain_actor_unsupported());
+                    }
+                    store
+                        .bind_control_plane(
+                            &session.id,
+                            bamboo_domain::ActorControlPlaneBinding {
+                                policy_revision: Some(policy.revision),
+                                placement_intent: Some(bamboo_domain::ActorPlacementIntent::Local),
+                            },
+                        )
+                        .await
+                        .map_err(|error| AgentError::LLM(error.to_string()))?;
+                    PlainActorActivation::start_and_prepare(
+                        store.clone(),
                         session,
-                        &spec,
-                        permission_policy.as_ref(),
-                        readonly_actor,
-                        &actor.mailbox_id,
+                        session_inbox_runtime.as_ref().unwrap(),
+                        bound_activation_run_id.as_deref(),
+                        self.permission_config.clone(),
+                        !readonly_actor,
+                        spec.capabilities
+                            .initial_input_release_required
+                            .then_some(actor.mailbox_id.as_str()),
                     )
-                    .await;
+                    .await
+                }
+                .await;
                 match started {
                     Ok((activation, prepared)) => {
                         if let Some((prefix, deliveries)) = prepared {
@@ -3339,7 +3945,14 @@ impl ExternalChildRunner for ActorChildRunner {
                         plain_activation = Some(activation);
                     }
                     Err(error) => {
-                        owner.detach().await;
+                        if let Some(run_id) = bound_activation_run_id.as_deref() {
+                            session_inbox_runtime
+                                .as_ref()
+                                .unwrap()
+                                .router
+                                .detach_delivery_sink(&job.child_session_id, run_id)
+                                .await;
+                        }
                         actor.worker.kill().await;
                         return Err(error);
                     }
@@ -3348,28 +3961,80 @@ impl ExternalChildRunner for ActorChildRunner {
             let mut logical_identity = logical_identity_for_actor_run(session, job);
             logical_identity.creation = creation.clone();
             let run_permission_policy = if strict_remote.is_some() {
-                match owner
-                    .remote_policy(session, permission_policy.clone(), execution_epoch)
+                let prepared = async {
+                    let mut policy = permission_policy.clone().ok_or_else(|| {
+                        AgentError::LLM("remote_environment_permission_policy_missing".into())
+                    })?;
+                    let workspace = session.workspace.as_deref().ok_or_else(|| {
+                        AgentError::LLM("remote_environment_workspace_missing".into())
+                    })?;
+                    let run_id = bound_activation_run_id.as_deref().ok_or_else(|| {
+                        AgentError::LLM("remote_environment_activation_missing".into())
+                    })?;
+                    let lease = bamboo_subagent::environment::EnvironmentLease::capture(
+                        workspace,
+                        &session.id,
+                        run_id,
+                        execution_epoch,
+                    )
                     .await
-                {
+                    .map_err(|error| AgentError::LLM(error.into()))?;
+                    policy.workspace_path = None;
+                    policy.environment_lease = Some(lease);
+                    Ok::<_, AgentError>(Some(policy))
+                }
+                .await;
+                match prepared {
                     Ok(policy) => policy,
                     Err(error) => {
-                        owner.detach().await;
+                        if let (Some(binding), Some(run_id)) = (
+                            session_inbox_runtime.as_ref(),
+                            bound_activation_run_id.as_deref(),
+                        ) {
+                            binding
+                                .router
+                                .detach_delivery_sink(&job.child_session_id, run_id)
+                                .await;
+                        }
                         return Err(error);
                     }
                 }
             } else {
                 permission_policy.clone()
             };
-
-            if let Err(error) = owner.admit_ticket(session, ticket_service.as_ref()).await {
-                owner.detach().await;
-                actor.worker.kill().await;
-                return Err(error);
+            if session
+                .metadata
+                .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+            {
+                let admission = async {
+                    let service = ticket_service
+                        .as_ref()
+                        .ok_or_else(|| AgentError::LLM("Ticket authority unavailable".into()))?;
+                    let runtime = session_inbox_runtime.as_ref().ok_or_else(|| {
+                        AgentError::LLM("Ticket activation runtime unavailable".into())
+                    })?;
+                    let run_id = bound_activation_run_id
+                        .as_deref()
+                        .ok_or_else(|| AgentError::LLM("Ticket activation owner missing".into()))?;
+                    crate::ticket_runtime::admit_ticket_run(service, runtime, session, run_id)
+                        .await
+                        .map_err(|e| AgentError::LLM(e.to_string()))
+                }
+                .await;
+                if let Err(error) = admission {
+                    if let (Some(runtime), Some(run_id)) = (
+                        session_inbox_runtime.as_ref(),
+                        bound_activation_run_id.as_deref(),
+                    ) {
+                        runtime
+                            .router
+                            .detach_delivery_sink(&job.child_session_id, run_id)
+                            .await;
+                    }
+                    actor.worker.kill().await;
+                    return Err(error);
+                }
             }
-            let forward_parent_work = canonical_subagent_tool.is_some()
-                && matches!(self.executor, ExecutorSpec::BambooRuntime)
-                && session.authority_identity.is_ordinary();
             let mut run_spec = RunSpec {
                 // Cloned (not moved) so a retry can re-dispatch to a fresh worker.
                 assignment: assignment.clone(),
@@ -3388,11 +4053,14 @@ impl ExternalChildRunner for ActorChildRunner {
                 },
                 permission_policy: run_permission_policy,
                 messages,
-                activation_run_id: owner.id().map(str::to_owned),
+                activation_run_id: bound_activation_run_id.clone(),
                 execution_epoch,
-
-                forwarded_idle_drafts: forward_parent_work,
-                forwarded_parent_work: forward_parent_work,
+                forwarded_idle_drafts: canonical_subagent_tool.is_some()
+                    && matches!(self.executor, ExecutorSpec::BambooRuntime)
+                    && session.authority_identity.is_ordinary(),
+                forwarded_parent_work: canonical_subagent_tool.is_some()
+                    && matches!(self.executor, ExecutorSpec::BambooRuntime)
+                    && session.authority_identity.is_ordinary(),
                 session_peer_discovery: strict_remote.is_some_and(|route| {
                     route
                         .requirements
@@ -3425,37 +4093,98 @@ impl ExternalChildRunner for ActorChildRunner {
                         .required_tools
                         .contains("session_message.send")
                 });
-
-            let mut active_lease = if let Some(placement) = &placement {
-                let run_id = owner.id().ok_or_else(remote_broker_unavailable)?;
-                let mut lease = match placement
-                    .reserve(&actor.mailbox_id, session, run_id, &cancel_token)
-                    .await
-                {
-                    Ok(lease) => lease,
+            let mut active_lease = if remote {
+                let reserve = ActivePlacementLease::reserve(
+                    scoped_registry
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?
+                        .clone(),
+                    actor_directory_store
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?
+                        .clone(),
+                    scoped_route
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?
+                        .clone(),
+                    actor.mailbox_id.clone(),
+                    scoped_request
+                        .clone()
+                        .ok_or_else(remote_broker_unavailable)?,
+                    pending_pool_slot,
+                    &cancel_token,
+                )
+                .await;
+                match reserve {
+                    Ok(lease) => Some(lease),
                     Err(error) => {
-                        owner.detach().await;
-                        return Err(error);
-                    }
-                };
-                initial_inflight_claims = match owner
-                    .seed_remote(session, &lease, required_context.as_ref(), &mut run_spec)
-                    .await
-                {
-                    Ok(claims) => claims,
-                    Err(error) => {
-                        if let Err(rollback_error) = lease.abort_before_dispatch().await {
-                            tracing::warn!(stage = "claim_pre_dispatch_rollback", reason = %rollback_error, "remote claim rollback failed");
+                        if let (Some(binding), Some(run_id)) = (
+                            session_inbox_runtime.as_ref(),
+                            bound_activation_run_id.as_deref(),
+                        ) {
+                            binding
+                                .router
+                                .detach_delivery_sink(&job.child_session_id, run_id)
+                                .await;
                         }
-
-                        owner.detach().await;
                         return Err(error);
                     }
-                };
-                Some(lease)
+                }
             } else {
                 None
             };
+            if let Some(lease) = active_lease.as_mut() {
+                let seeded = async {
+                    let binding = session_inbox_runtime
+                        .as_ref()
+                        .ok_or_else(remote_broker_unavailable)?;
+                    let run_id = bound_activation_run_id
+                        .as_deref()
+                        .ok_or_else(remote_broker_unavailable)?;
+                    let pairs = claim_canonical_deliveries(
+                        binding,
+                        session,
+                        run_id,
+                        usize::MAX,
+                        Some((lease.actor_store.as_ref(), &lease.fence)),
+                    )
+                    .await?;
+                    if let Some(binding) = &required_context {
+                        binding
+                            .validate_messages(&session.id, &session.messages)
+                            .map_err(|error| AgentError::Budget(error.to_string()))?;
+                    }
+                    run_spec.messages = session
+                        .messages
+                        .iter()
+                        .map(serde_json::to_value)
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|_| remote_broker_unavailable())?;
+                    run_spec.initial_session_messages =
+                        pairs.iter().map(|(_, delivery)| delivery.clone()).collect();
+                    initial_inflight_claims = pairs
+                        .into_iter()
+                        .map(|(claim, _)| claim)
+                        .collect::<VecDeque<_>>();
+                    Ok::<(), AgentError>(())
+                }
+                .await;
+                if let Err(error) = seeded {
+                    if let Err(rollback_error) = lease.abort_before_dispatch().await {
+                        tracing::warn!(stage = "claim_pre_dispatch_rollback", reason = %rollback_error, "remote claim rollback failed");
+                    }
+                    if let (Some(binding), Some(run_id)) = (
+                        session_inbox_runtime.as_ref(),
+                        bound_activation_run_id.as_deref(),
+                    ) {
+                        binding
+                            .router
+                            .detach_delivery_sink(&job.child_session_id, run_id)
+                            .await;
+                    }
+                    return Err(error);
+                }
+            }
             let mut run_send_invoked = false;
             let dispatch = async {
                 // Serialize final admission with publication of a new live config.
@@ -3469,14 +4198,9 @@ impl ExternalChildRunner for ActorChildRunner {
                         _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
                         guard = config.read() => guard,
                     };
-                    if super::pool_decision::PausedWorkers::from_config(
-                        &current,
-                        &lease.route.endpoint,
-                        &lease.route.worker_role,
-                    )
-                    .contains(&lease.host_ref, &lease.mailbox)
-                    {
-                        attempt.reject(bamboo_domain::PlacementBlocker::Paused);
+                    let inventory = lease.route.inventory(&current);
+                    if let Some(reason) = inventory.blocker(&lease.host_ref, &lease.mailbox) {
+                        attempt.reject(reason);
                         return Err(remote_broker_unavailable());
                     }
                     Some(current)
@@ -3493,6 +4217,11 @@ impl ExternalChildRunner for ActorChildRunner {
                         &mut expected_permission_posture,
                     )?;
                 }
+                // Pinned routes and SDK hosts may have no live-config guard.
+                // Keep cancellation on the unambiguous, unsent rollback path.
+                if remote && cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
                 send_actor_run(&mut *client, run_spec.clone(), &mut run_send_invoked).await
             }
             .await;
@@ -3500,8 +4229,15 @@ impl ExternalChildRunner for ActorChildRunner {
                 if remote {
                     tracing::warn!(stage = "run_dispatch", "remote placement admission failed");
                 }
-
-                owner.detach().await;
+                if let (Some(binding), Some(run_id)) = (
+                    session_inbox_runtime.as_ref(),
+                    bound_activation_run_id.as_deref(),
+                ) {
+                    binding
+                        .router
+                        .detach_delivery_sink(&job.child_session_id, run_id)
+                        .await;
+                }
                 if !remote {
                     actor.worker.kill().await;
                 }
@@ -3571,7 +4307,7 @@ impl ExternalChildRunner for ActorChildRunner {
                 actor_directory_store: actor_directory_store.as_deref(),
                 canonical_subagent_tool: canonical_subagent_tool.clone(),
                 ticket_service: ticket_service.clone(),
-                activation_run_id: owner.id(),
+                activation_run_id: bound_activation_run_id.as_deref(),
                 execution_epoch,
                 expected_source_actor_id: &actor.mailbox_id,
                 initial_inflight_claims,
@@ -3609,11 +4345,69 @@ impl ExternalChildRunner for ActorChildRunner {
                 first_frame_timeout: Some(WORKER_FIRST_FRAME_TIMEOUT),
             })
             .await;
-
-            let result = if let Some(lease) = active_lease.as_mut() {
-                let result =
-                    completion::remote_reply(lease, session, local_history_tools.is_some(), result)
-                        .await;
+            let mut result = if active_lease
+                .as_ref()
+                .is_some_and(ActivePlacementLease::lost)
+            {
+                Err(remote_broker_unavailable())
+            } else {
+                result
+            };
+            if local_history_tools.is_none() {
+                let reply = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|reply| reply.as_deref())
+                    .filter(|reply| !reply.is_empty())
+                    .map(str::to_owned);
+                if let (Some(lease), Some(reply)) = (active_lease.as_ref(), reply) {
+                    if let Err(error) = append_fenced_remote_reply(
+                        lease.actor_store.as_ref(),
+                        &lease.fence,
+                        session,
+                        &reply,
+                    )
+                    .await
+                    {
+                        result = Err(error);
+                    }
+                }
+            }
+            if remote {
+                if let Err(error) = &result {
+                    let code = match error {
+                        AgentError::LLM(message) if message.starts_with("actor event") => {
+                            "actor_event"
+                        }
+                        AgentError::LLM(message) if message.starts_with("remote_actor") => {
+                            "remote_actor"
+                        }
+                        AgentError::LLM(message) if message.starts_with("remote_environment") => {
+                            if message.len() <= 128
+                                && message.bytes().all(|byte| {
+                                    byte.is_ascii_lowercase()
+                                        || byte.is_ascii_digit()
+                                        || byte == b'_'
+                                })
+                            {
+                                message.as_str()
+                            } else {
+                                "environment"
+                            }
+                        }
+                        AgentError::LLM(message) if message.contains("permission posture") => {
+                            "permission_posture"
+                        }
+                        AgentError::LLM(message) if message.contains("broker") => "broker",
+                        AgentError::LLM(_) => "other_llm",
+                        AgentError::WorkerUnresponsive(_) => "unresponsive",
+                        AgentError::Cancelled => "cancelled",
+                        _ => "other",
+                    };
+                    tracing::warn!(stage = "actor_drive", code, "remote actor run failed");
+                }
+            }
+            if let Some(lease) = active_lease.as_mut() {
                 let accepted_terminal = client
                     .durable_delivery_receipt()
                     .map(|receipt| receipt.terminal_status);
@@ -3628,46 +4422,79 @@ impl ExternalChildRunner for ActorChildRunner {
                         stage = "actor_complete",
                         "remote placement admission failed"
                     );
-
-                    owner.detach().await;
+                    if let (Some(binding), Some(run_id)) = (
+                        session_inbox_runtime.as_ref(),
+                        bound_activation_run_id.as_deref(),
+                    ) {
+                        binding
+                            .router
+                            .detach_delivery_sink(&job.child_session_id, run_id)
+                            .await;
+                    }
                     drop(live_guard);
                     drop(client); // No Host checkpoint proof means no broker ACK.
                     drop(active_lease);
                     return Err(error);
                 }
-
-                result
-            } else {
-                result
-            };
+            }
             drop(active_lease);
-            owner.detach().await;
+            if let (Some(binding), Some(run_id)) = (
+                session_inbox_runtime.as_ref(),
+                bound_activation_run_id.as_deref(),
+            ) {
+                binding
+                    .router
+                    .detach_delivery_sink(&job.child_session_id, run_id)
+                    .await;
+            }
             // Unregister IMMEDIATELY: after drive returns nobody consumes live_rx,
             // so a send_message landing in the close/park window below must see
             // "not live" and take the durable-queue fallback instead of vanishing.
             // (Even if one slipped in earlier, send_message also appends it to the
             // durable transcript, so the next activation still rehydrates it.)
             drop(live_guard);
-
-            self.retain_terminal_link(
-                session,
-                owner.id(),
-                client,
-                strict_history,
-                local_history_tools.is_some(),
-            )
-            .await?;
+            // Keep only a fully processed broker terminal's exact mailbox
+            // receipts alive until the SDK has saved this Child's canonical
+            // transcript and final status. No run fence means no Host proof.
+            if client.has_pending_durable_terminal() {
+                if let Some(run_id) = bound_activation_run_id.as_deref() {
+                    let key = (session.id.clone(), session.created_at, run_id.to_owned());
+                    let host_nested_wait_handoff = session
+                        .metadata
+                        .get("runtime.actor_nested_wait_handoff")
+                        .is_some_and(|value| value == "true");
+                    let mut pending = self.pending_durable_links.lock().await;
+                    if pending.contains_key(&key) {
+                        return Err(AgentError::LLM(
+                            "child broker terminal receipt already awaits Host checkpoint".into(),
+                        ));
+                    }
+                    pending.insert(
+                        key,
+                        PendingDurableChildLink {
+                            link: client,
+                            host_nested_wait_handoff,
+                            strict_history,
+                            strict_history_required: local_history_tools.is_some(),
+                            strict_history_committed: false,
+                        },
+                    );
+                } else {
+                    // A Worker-local transcript is not Host checkpoint proof.
+                    drop(client);
+                }
+            } else {
+                drop(client);
+            }
 
             // Retry only a local worker that we can kill. A silent remote
             // Worker may still be executing its first Run; starting the same
             // Actor on another Host before a terminal fence would duplicate it.
-
-            if workers::retry_unresponsive(
-                &spec.placement,
-                required_context.is_some(),
-                attempt,
-                &result,
-            ) {
+            if required_context.is_none()
+                && attempt == 0
+                && matches!(kind, PlacementKind::Local)
+                && matches!(result, Err(AgentError::WorkerUnresponsive(_)))
+            {
                 tracing::warn!(
                     "actor child {} got no first frame; reaping the worker and respawning once",
                     job.child_session_id
@@ -3691,18 +4518,132 @@ impl ExternalChildRunner for ActorChildRunner {
             result
         };
 
-        self.retire_worker(actor, session, &spec, &pool_key, result.is_ok())
-            .await;
+        // Park the warm worker for reuse on a clean run, or kill it on
+        // error/cancel (a wedged worker must not be reused). Remote / schedulable
+        // workers are registry-managed — never ours to pool/kill, just drop.
+        if remote {
+            drop(actor);
+        } else if required_context.is_some() {
+            if session
+                .metadata
+                .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+            {
+                let service = self.ticket_service.lock().recover_poison().clone();
+                let runtime = self.session_inbox_runtime.lock().recover_poison().clone();
+                let owned_run_id = crate::ticket_runtime::read_dispatch(session)
+                    .ok()
+                    .flatten()
+                    .and_then(|dispatch| dispatch.receipt.map(|receipt| receipt.run_id));
+                match actor.worker.kill_confirmed().await {
+                    Ok(proof) => {
+                        if let (Some(service), Some(runtime), Some(run_id)) =
+                            (service, runtime, owned_run_id.as_deref())
+                        {
+                            if let Err(error) = crate::ticket_runtime::checkpoint_owned_ticket_stop(
+                                &service,
+                                &runtime,
+                                session,
+                                run_id,
+                                &proof,
+                                result.is_ok(),
+                            )
+                            .await
+                            {
+                                // The canonical terminal save can retain output
+                                // and retry this stop fact before broker ACK.
+                                tracing::warn!(child_id = %session.id, %error, "Ticket owned-process stop publication retained for reconciliation");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(child_id = %session.id, %error, "Ticket process stop remains unconfirmed; resources retained");
+                    }
+                }
+            } else {
+                actor.worker.kill().await;
+            }
+        } else {
+            match &result {
+                Ok(_) => self.release_bus_worker(&pool_key, actor).await,
+                Err(_) => actor.worker.kill().await,
+            }
+        }
+
         if let Some(activation) = plain_activation {
-            return activation
-                .finish_reply(
-                    session,
-                    result,
-                    readonly_actor.then_some(readonly_messages),
-                    &event_tx,
-                    actor_event_observer.as_deref(),
-                )
-                .await;
+            return match result {
+                Ok(Some(text)) if !text.is_empty() => {
+                    if readonly_actor {
+                        let messages = std::mem::take(&mut readonly_messages);
+                        let committed = activation
+                            .store
+                            .append_actor_transcript(bamboo_storage::ActorTranscriptAppend {
+                                fence: activation.fence.clone(),
+                                expected_created_at: activation.created_at,
+                                expected_conversation_generation: activation
+                                    .conversation_generation
+                                    .clone(),
+                                expected_messages: session.messages.clone(),
+                                expected_provider_transcript: activation
+                                    .provider_transcript
+                                    .clone(),
+                                messages: messages.clone(),
+                                native_groups: Vec::new(),
+                            })
+                            .await;
+                        return match committed {
+                            Ok(committed) => {
+                                *session = committed;
+                                for message in messages {
+                                    let _ = event_tx
+                                        .send(AgentEvent::message_appended(&session.id, &message))
+                                        .await;
+                                }
+                                activation
+                                    .finish_with_observer(
+                                        ActorActivationFinish::Succeeded,
+                                        actor_event_observer.as_deref(),
+                                    )
+                                    .await
+                            }
+                            Err(error) => {
+                                let _ = activation.finish(ActorActivationFinish::Failed).await;
+                                Err(AgentError::LLM(format!(
+                                    "actor reply commit failed: {error}"
+                                )))
+                            }
+                        };
+                    }
+                    match activation.append_reply(session, text, &event_tx).await {
+                        Ok(()) => {
+                            activation
+                                .finish_with_observer(
+                                    ActorActivationFinish::Succeeded,
+                                    actor_event_observer.as_deref(),
+                                )
+                                .await
+                        }
+                        Err(error) => {
+                            // OutcomeUnconfirmed is an error, never ordinary-save fallback.
+                            let _ = activation.finish(ActorActivationFinish::Failed).await;
+                            Err(AgentError::LLM(format!(
+                                "actor reply commit failed: {error}"
+                            )))
+                        }
+                    }
+                }
+                other => {
+                    let outcome = if matches!(&other, Err(AgentError::Cancelled)) {
+                        ActorActivationFinish::Cancelled
+                    } else {
+                        ActorActivationFinish::Failed
+                    };
+                    activation.finish(outcome).await?;
+                    match other {
+                        Err(error) => Err(error),
+                        _ => Err(plain_actor_unsupported()),
+                    }
+                }
+            };
         }
 
         // Write-back: persist the actor's final reply onto the child session so
@@ -4418,24 +5359,10 @@ impl PlainActorActivation {
                 messages: vec![message.clone()],
                 native_groups: Vec::new(),
             };
-            let mut retries = 0;
-            *session = loop {
-                let result = self.store.append_actor_transcript(request.clone()).await;
-                if matches!(
-                    &result,
-                    Err(bamboo_storage::ActorTranscriptAppendError::PrefixConflict)
-                ) && retries < 3
-                {
-                    // Parent writes may change the ancestor witness before
-                    // publication. Retry this exact reply and Child prefix;
-                    // never reload/adopt a different transcript or replay an
-                    // unconfirmed write. Storage rechecks the same live fence.
-                    tokio::time::sleep(Duration::from_millis(10 << retries)).await;
-                    retries += 1;
-                    continue;
-                }
-                break result;
-            }
+            *session = retry_actor_reply_prefix_conflict(|| {
+                self.store.append_actor_transcript(request.clone())
+            })
+            .await
             .map_err(|error| {
                 tracing::warn!(
                     %error,
@@ -6960,30 +7887,52 @@ async fn ensure_active_nested_wait(
     {
         return Ok(true);
     }
+    // A peer can commit another Child while the wait writer settles the
+    // original batch. Refresh membership on this uncommon cleared-wait path
+    // before using any individual terminal status to allow completion.
+    store
+        .refresh_session_list_snapshot()
+        .await
+        .map_err(|error| {
+            AgentError::LLM(format!("nested child membership refresh failed: {error}"))
+        })?;
     let statuses = store
         .list_child_run_statuses(child_id)
         .await
         .map_err(|error| {
             AgentError::LLM(format!("nested child wait verification failed: {error}"))
         })?;
-    let mut still_active = false;
     for (id, status) in statuses {
-        if !status.as_deref().is_some_and(is_terminal_status)
-            && !store
+        if status.as_deref().is_some_and(is_terminal_status)
+            || store
                 .is_supervisor_observer_child(&latest, &id)
                 .await
                 .map_err(|error| {
                     AgentError::LLM(format!("nested Observer classification failed: {error}"))
                 })?
         {
-            still_active = true;
-            break;
+            continue;
         }
-    }
-    if still_active {
-        return Err(AgentError::LLM(
-            "nested child remains active without a durable parent wait".into(),
-        ));
+        // The wait writer checks the durable Child, but another store's
+        // cancellation may not have reached this Host's index yet. Recheck
+        // only conflicting rows, using the same parent-scoped control plane.
+        let settled = Storage::load_child_wait_session(store, &latest, &id, false)
+            .await
+            .map_err(|error| {
+                AgentError::LLM(format!("nested child wait verification failed: {error}"))
+            })?
+            .is_some_and(|child| {
+                child.parent_created_at == Some(latest.created_at)
+                    && child
+                        .last_run_status()
+                        .as_deref()
+                        .is_some_and(is_terminal_status)
+            });
+        if !settled {
+            return Err(AgentError::LLM(
+                "nested child remains active without a durable parent wait".into(),
+            ));
+        }
     }
     // Keep the current Run's suspend intent even if the last grandchild
     // finished and cleared the Host wait before SDK finalization. Its outcome
@@ -7620,6 +8569,1227 @@ async fn process_typed_actor_event(
     Ok(())
 }
 
+/// Pump child frames -> parent events until a terminal frame (or cancellation).
+/// On success, yields the actor's final result text (for session write-back).
+/// `live_rx` carries in-band frames (steering messages) from the live registry.
+///
+/// `escalation_bridge` (#68) is the per-run escalation host bridge CAPTURED BY
+/// VALUE at spawn time in `execute_external_child` (NOT read live here): when a
+/// non-bypass child re-proxies an approval request, this owned bridge routes it
+/// UP to the parent run. Owning it for the call's lifetime is what lets a
+/// fire-and-forget grandchild that outlives its spawning run still escalate to
+/// the correct (then-current) parent bridge rather than a stale/overwritten one.
+async fn drive(context: ActorDriveContext<'_>) -> crate::runtime::runner::Result<Option<String>> {
+    let ActorDriveContext {
+        client,
+        parent_session_id,
+        child_session_id,
+        child_attempt,
+        approval_registry,
+        approval_decider,
+        approval_reviewer,
+        escalation_bridge,
+        event_tx,
+        cancel_token,
+        live_rx,
+        delivery_rx,
+        logical_session,
+        mut expected_permission_posture,
+        expected_creation,
+        session_inbox_runtime,
+        actor_directory_store,
+        canonical_subagent_tool,
+        ticket_service,
+        activation_run_id,
+        execution_epoch,
+        expected_source_actor_id,
+        initial_inflight_claims,
+        first_frame_timeout,
+        plain_actor,
+        remote_environment_lease,
+        session_peer_discovery,
+        peer_send_permission,
+        mut readonly_output,
+        local_history_tools,
+        local_history_read_only,
+        mut strict_history_output,
+        plain_input,
+        canonical_activation,
+        canonical_placement_ref,
+        actor_event_observer,
+        plain_run,
+    } = context;
+
+    // A projection belongs only to this Host-validated Run. A loaded Session
+    // or a prior attempt may carry a stale marker; only the canonical wait
+    // checks in the terminal branch below may set it again.
+    logical_session
+        .metadata
+        .remove("runtime.actor_nested_wait_handoff");
+
+    // First-frame watchdog: a live worker emits its first frame (run-started /
+    // first token) within seconds; total silence past the deadline means the
+    // worker is dead (e.g. a pooled worker that exited right after checkout), so
+    // its Run sits queued forever. We trip ONLY before the first frame — once any
+    // frame arrives the worker is proven live and a legitimately long run (a slow
+    // tool between tokens) never trips it.
+    let mut got_first_frame = false;
+    let mut first_frame_watch = first_frame_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+    let mut inflight_claims = initial_inflight_claims;
+    let mut wait_window = ForwardedWaitWindow::begin(logical_session);
+    let mut owned_inputs = plain_input
+        .map(|activation| VecDeque::from(activation.initial_inputs.clone()))
+        .unwrap_or_default();
+    // A retry/recovery or completed initial batch consumes its cold allowance;
+    // only a fresh activation can continue twice. No lease/watchdog restarts.
+    let continuation_limit = if owned_inputs.is_empty() { 2 } else { 1 };
+    let mut continuations = usize::from(!owned_inputs.is_empty());
+    let mut released_inputs: Vec<(
+        SessionInboxOwnedClaim,
+        bamboo_subagent::proto::InitialInputRelease,
+    )> = Vec::new();
+    let mut current_epoch = execution_epoch;
+    let approval_epoch = Arc::new(AtomicU64::new(execution_epoch));
+    let approval_cancel = cancel_token.child_token();
+    let _approval_lifetime = approval_cancel.clone().drop_guard();
+    let mut approval_scopes: HashMap<String, (serde_json::Value, ChildApprovalScope)> =
+        HashMap::new();
+    let mut owned_tree_requests = 0usize;
+    let mut canonical_subagent_requests = 0usize;
+    let mut committed_plan_calls = HashMap::new();
+    // Once this Run registers a canonical Child wait, a fast completion may
+    // clear it before the Worker sends Terminal. Keep the current Run
+    // nonterminal so its already admitted outcome belongs to the successor.
+    let mut nested_wait_registered_this_run = false;
+    let mut parent_question_checkpoint_id: Option<String> = None;
+    let strict_permission_events = expected_permission_posture.is_some();
+    let mut permission_handshake =
+        PermissionPostureHandshake::new(expected_permission_posture.as_ref());
+    let mut next_actor_event_seq = 1u64;
+    let mut canonical_router: Option<ActorEventRouter> = None;
+    let canonical_fence = plain_input
+        .map(|activation| &activation.fence)
+        .or(canonical_activation);
+    let canonical_store = plain_input
+        .map(|activation| activation.store.as_ref())
+        .or(actor_directory_store);
+    let remote_claim_fence = actor_directory_store.zip(canonical_activation);
+    let workflow_usage_requested = logical_session
+        .metadata
+        .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+        .is_some_and(|v| v == "true");
+    if workflow_usage_requested {
+        logical_session
+            .metadata
+            .remove(bamboo_subagent::proto::WORKFLOW_USAGE_OBSERVATION_KEY);
+        logical_session
+            .metadata
+            .remove(bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY);
+    }
+    let mut remote_cancel_deadline: Option<tokio::time::Instant> = None;
+    let mut display = ActorEventDisplay::default();
+    let mut readonly = readonly_output
+        .as_ref()
+        .map(|_| ReadOnlyActorCollector::default());
+    let mut local_history = local_history_tools.map(|_| LocalToolCollector::default());
+    loop {
+        tokio::select! {
+            _ = cancel_token.cancelled(), if remote_cancel_deadline.is_none() => {
+                if remote_claim_fence.is_some() || workflow_usage_requested {
+                    // A remote Worker may finish after its subscriber cancels.
+                    // Keep the same correlated frame pump alive briefly so an
+                    // exact Cancelled Outcome can terminalize the Actor fence.
+                    // Without that proof the activation stays live until its
+                    // lease expires and a retry must remain blocked.
+                    let _ = client.send(ParentFrame::Cancel).await;
+                    remote_cancel_deadline = Some(
+                        tokio::time::Instant::now() + Duration::from_secs(10)
+                    );
+                    continue;
+                }
+                // Direct/local links retain their existing cancel behavior.
+                break;
+            }
+            _ = async {
+                if let Some(deadline) = remote_cancel_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                return Err(AgentError::Cancelled);
+            }
+            _ = async {
+                match first_frame_watch.as_mut() {
+                    Some(s) => s.as_mut().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if !got_first_frame => {
+                return Err(AgentError::WorkerUnresponsive(format!(
+                    "child {child_session_id} produced no frame within {:?}",
+                    first_frame_timeout.unwrap_or_default()
+                )));
+            }
+            Some(_generation) = delivery_rx.recv(),
+                if session_inbox_runtime.is_some() && activation_run_id.is_some() =>
+            {
+                if plain_input.is_some() {
+                    // Keep the real Inbox pending until this Run's completed
+                    // reply can be committed BEFORE its correction User.
+                    continue;
+                }
+                forward_next_canonical_claim(
+                    client,
+                    session_inbox_runtime.expect("guarded"),
+                    logical_session,
+                    activation_run_id.expect("guarded"),
+                    &mut inflight_claims,
+                    remote_claim_fence,
+                )
+                .await?;
+            }
+            Some(frame) = live_rx.recv() => {
+                if plain_actor { return Err(plain_actor_unsupported()); }
+                // Forward in-band steering to the worker over the existing WS.
+                if client.send(frame).await.is_err() {
+                    tracing::warn!("live steering frame could not be sent; connection failing");
+                }
+            }
+            frame = client.next_frame() => {
+                // Any frame (event / approval / terminal / close / error) proves
+                // the worker responded — disarm the first-frame watchdog.
+                got_first_frame = true;
+                first_frame_watch = None;
+                match frame {
+                    Ok(Some(ChildFrame::Event { event })) => {
+                        if canonical_activation.is_some() {
+                            return Err(AgentError::LLM("remote_actor_event_batch_required".into()));
+                        }
+                        if local_history.is_some() {
+                            return Err(local_tool_history_unsupported());
+                        }
+                        if event.get("initial_input_control").is_some() {
+                            let bamboo_subagent::proto::InitialInputControl::Request { request } =
+                                bamboo_subagent::proto::InitialInputControl::decode(event).map_err(|_| plain_actor_unsupported())?
+                            else { return Err(plain_actor_unsupported()); };
+                            if !permission_handshake.posture_was_confirmed() || cancel_token.is_cancelled() { return Err(plain_actor_unsupported()); }
+                            let activation = plain_input.ok_or_else(|| plain_actor_unsupported())?;
+                            let binding = session_inbox_runtime.ok_or_else(|| plain_actor_unsupported())?;
+                            let (run, _) = plain_run.ok_or_else(|| plain_actor_unsupported())?;
+                            // Exact retransmission may refer to an earlier
+                            // release while the next input is still waiting.
+                            // Every new request must match the ordered front.
+                            let previous = released_inputs.iter()
+                                .find(|(_, release)| release.request == request);
+                            let (claim, previous) = match previous {
+                                Some((claim, release)) => (claim.clone(), Some(release.clone())),
+                                None => (owned_inputs.front().cloned()
+                                    .ok_or_else(|| plain_actor_unsupported())?, None),
+                            };
+                            let release = activation.release_initial_input(binding, logical_session, run, current_epoch, &claim,
+                                &request, &mut expected_permission_posture, previous.as_ref()).await?;
+                            if cancel_token.is_cancelled() { return Err(AgentError::Cancelled); }
+                            client.send(ParentFrame::InitialInputRelease { release: release.clone() }).await
+                                .map_err(|_| AgentError::LLM("Actor initial release unconfirmed; durable input is preserved".into()))?;
+                            if previous.is_none() {
+                                let _ = owned_inputs.pop_front();
+                                released_inputs.push((claim, release));
+                            }
+                            continue;
+                        }
+                        if expected_creation.is_some() {
+                            return Err(AgentError::LLM("worker omitted required Child creation event identity".into()));
+                        }
+                        if event["type"] == bamboo_subagent::proto::LocalToolMessages::TYPE { continue; }
+                        if event["type"] == "owned_readonly_transcript" {
+                            if plain_actor { return Err(plain_actor_unsupported()); }
+                            continue;
+                        }
+                        if plain_actor && !plain_actor_event(&event)? { continue; }
+                        if let Some(activation) = plain_input {
+                            validate_directory_actor_event(
+                                activation.store.as_ref(),
+                                &activation.fence,
+                                logical_session,
+                                None,
+                            ).await?;
+                        }
+                        // Rolling-upgrade compatibility: old actors have no
+                        // route/sequence metadata, but retain the same typed
+                        // permission handshake and event validation.
+                        process_actor_event(
+                            event,
+                            strict_permission_events,
+                            &mut permission_handshake,
+                            expected_permission_posture.as_ref(),
+                            session_inbox_runtime,
+                            logical_session,
+                            event_tx,
+                            &mut display,
+                        )
+                        .await?;
+                    }
+                    Ok(Some(ChildFrame::EventBatch { batch })) => {
+                        validate_actor_event_batch(
+                            &batch,
+                            logical_session,
+                            parent_session_id,
+                            activation_run_id,
+                            current_epoch,
+                            expected_source_actor_id,
+                            expected_creation,
+                        )?;
+                        let directory_entry = if let (Some(store), Some(fence)) = (canonical_store, canonical_fence) {
+                            let entry = validate_directory_actor_event(
+                                store, fence, logical_session, batch.activation_id.as_deref(),
+                            ).await?;
+                            if canonical_placement_ref.is_some_and(|expected| {
+                                entry.activation.as_ref().and_then(|activation| activation.placement_ref.as_ref()) != Some(expected)
+                            }) {
+                                return Err(AgentError::LLM("remote_actor_placement_ref_changed".into()));
+                            }
+                            Some(entry)
+                        } else { None };
+                        if let (Some(entry), Some(fence)) = (&directory_entry, canonical_fence) {
+                            if canonical_router.is_none() {
+                                canonical_router = Some(
+                                    ActorEventRouter::new(
+                                        entry,
+                                        fence,
+                                        current_epoch,
+                                        strict_permission_events && permission_handshake.is_awaiting(),
+                                    )
+                                    .map_err(actor_event_route_error)?,
+                                );
+                            }
+                        }
+                        if local_history_tools.is_some()
+                            && (batch.first_seq != next_actor_event_seq
+                                || batch.qos != bamboo_subagent::ActorEventQos::Durable
+                                || batch.last_seq == u64::MAX) {
+                            return Err(local_tool_history_unsupported());
+                        }
+                        if batch.last_seq < next_actor_event_seq {
+                            continue;
+                        }
+                        if batch.first_seq > next_actor_event_seq {
+                            if plain_actor {
+                                return Err(AgentError::LLM(
+                                    "actor event sequence gap; authoritative session snapshot is required".into(),
+                                ));
+                            }
+                            tracing::warn!(
+                                child_session_id,
+                                expected_seq = next_actor_event_seq,
+                                received_seq = batch.first_seq,
+                                "actor event sequence gap; authoritative session snapshot is required"
+                            );
+                            // A missing ToolStart may have reused an earlier
+                            // call ID for a private browser download. No prior
+                            // identity remains safe for display after a gap.
+                            display.fail_closed();
+                        }
+                        let skip = next_actor_event_seq
+                            .saturating_sub(batch.first_seq)
+                            .min(batch.events.len() as u64) as usize;
+                        for (offset, event) in batch.events.into_iter().enumerate().skip(skip) {
+                            let seq = batch.first_seq + offset as u64;
+                            let mut publish = true;
+                            if event["type"] == bamboo_subagent::proto::WorkflowAgentUsage::TYPE {
+                                if workflow_usage_requested {
+                                    if permission_handshake.is_awaiting() { return Err(plain_actor_unsupported()); }
+                                    let usage: bamboo_subagent::proto::WorkflowAgentUsage = serde_json::from_value(event.clone()).map_err(|_| plain_actor_unsupported())?;
+                                    let activation = activation_run_id.ok_or_else(plain_actor_unsupported)?;
+                                    if !usage.matches(logical_session, activation) { return Err(plain_actor_unsupported()); }
+                                    if logical_session.metadata.contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_OBSERVATION_KEY) { return Err(plain_actor_unsupported()); }
+                                    logical_session.metadata.insert(bamboo_subagent::proto::WORKFLOW_USAGE_OBSERVATION_KEY.into(), serde_json::to_string(&usage).map_err(|_| plain_actor_unsupported())?);
+                                }
+                                publish = false;
+                            }
+                            if publish { if let Some(collector) = local_history.as_mut() {
+                                if permission_handshake.is_awaiting() && event["type"] != "permission_posture_activated" {
+                                    return Err(local_tool_history_unsupported());
+                                }
+                                if logical_session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY) {
+                                    publish = collector.ticket_event(&event, &committed_plan_calls)?;
+                                }
+                                publish &= collector.event(&event)?;
+                            } else if event["type"] == bamboo_subagent::proto::LocalToolMessages::TYPE {
+                                // Completion DATA is private and grants nothing on an unselected route.
+                                publish = false;
+                            }}
+                            if publish { publish = if let Some(collector) = readonly.as_mut() {
+                                if permission_handshake.is_awaiting()
+                                    && event["type"] != "permission_posture_activated" {
+                                    return Err(plain_actor_unsupported());
+                                }
+                                collector.event(&event)?
+                            } else if event["type"] == "owned_readonly_transcript" {
+                                if plain_actor { return Err(plain_actor_unsupported()); }
+                                false // A worker cache observation is not a legacy Host commit.
+                            } else if plain_actor { plain_actor_event(&event)? } else { true };
+                            }
+                            if let (Some(router), Some(entry), Some(fence)) =
+                                (canonical_router.as_mut(), directory_entry.as_ref(), canonical_fence)
+                            {
+                                let typed = if publish {
+                                    Some(serde_json::from_value::<AgentEvent>(event.clone())
+                                        .map_err(|_| plain_actor_unsupported())?)
+                                } else {
+                                    None
+                                };
+                                match router.route(entry, fence, current_epoch, seq, typed)
+                                    .map_err(actor_event_route_error)?
+                                {
+                                    ActorEventRoute::Publish(envelope) => {
+                                        let tool = actor_event_observer.and_then(|_| {
+                                            ChildToolObservation::project(&envelope.payload)
+                                        });
+                                        let public_event = actor_event_observer
+                                            .filter(|_| tool.is_some() || envelope.class != ActorEventClass::Ephemeral)
+                                            .map(|_| PublicActorEvent::from(envelope.as_ref()));
+                                        tracing::trace!(
+                                            actor_id = %envelope.actor_id,
+                                            event_id = %envelope.event_id,
+                                            class = ?envelope.class,
+                                            "publishing canonical Actor event"
+                                        );
+                                        process_typed_actor_event(
+                                            envelope.payload,
+                                            &mut permission_handshake,
+                                            expected_permission_posture.as_ref(),
+                                            session_inbox_runtime,
+                                            logical_session,
+                                            event_tx,
+                                            &mut display,
+                                        ).await?;
+                                        if let (Some(observer), Some(public_event)) =
+                                            (actor_event_observer, public_event)
+                                        {
+                                            if let Some(tool) = tool {
+                                                observer.observe_tool(public_event.clone(), tool);
+                                            }
+                                            if public_event.class != PublicActorEventClass::Ephemeral {
+                                                observer.publish(public_event);
+                                            }
+                                        }
+                                    }
+                                    ActorEventRoute::Duplicate | ActorEventRoute::Suppressed => {}
+                                }
+                                next_actor_event_seq = seq.saturating_add(1);
+                                continue;
+                            }
+                            if !publish {
+                                next_actor_event_seq = seq.saturating_add(1);
+                                continue;
+                            }
+                            process_actor_event(
+                                event,
+                                strict_permission_events,
+                                &mut permission_handshake,
+                                expected_permission_posture.as_ref(),
+                                session_inbox_runtime,
+                                logical_session,
+                                event_tx,
+                                &mut display,
+                            )
+                            .await?;
+                            next_actor_event_seq = seq.saturating_add(1);
+                        }
+                    }
+                    Ok(Some(ChildFrame::OwnedTreeRequest { id, cursor })) => {
+                        owned_tree_requests += 1;
+                        if owned_tree_requests > 16 {
+                            return Err(AgentError::LLM("owned tree request limit exceeded".into()));
+                        }
+                        let page = if id.len() <= 128
+                            && !logical_session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+                            && cursor.as_ref().is_none_or(|value| !value.is_empty() && value.len() <= 128)
+                            && !cancel_token.is_cancelled()
+                        {
+                            match (actor_directory_store, session_inbox_runtime,
+                                activation_run_id, expected_creation) {
+                                (Some(store), Some(binding), Some(run_id), Some(creation)) => {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(8),
+                                        inspect_active_owned_tree(
+                                            store, binding, run_id, child_session_id,
+                                            parent_session_id, logical_session, creation,
+                                            plain_input, cursor.as_deref(),
+                                        ),
+                                    ).await.ok().flatten()
+                                }
+                                _ => {
+                                    tracing::warn!("owned tree denied: canonical Host scope unavailable");
+                                    None
+                                },
+                            }
+                        } else {
+                            tracing::warn!("owned tree denied: request bounds or cancellation");
+                            None
+                        };
+                        if cancel_token.is_cancelled() {
+                            return Err(AgentError::Cancelled);
+                        }
+                        client.send(ParentFrame::OwnedTreeReply { id, page }).await
+                            .map_err(|_| AgentError::LLM("owned tree reply transport closed".into()))?;
+                    }
+                    Ok(Some(ChildFrame::PeerTargetsRequest { id })) => {
+                        owned_tree_requests += 1;
+                        if owned_tree_requests > 16 {
+                            return Err(AgentError::LLM("tree inspection request limit exceeded".into()));
+                        }
+                        let listing = if session_peer_discovery
+                            && !id.is_empty() && id.len() <= 128
+                            && !cancel_token.is_cancelled()
+                            && !permission_handshake.is_awaiting()
+                        {
+                            match (remote_claim_fence, canonical_placement_ref,
+                                session_inbox_runtime, expected_creation) {
+                                (Some((store, fence)), Some(placement), Some(binding), Some(creation)) => {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        inspect_active_peer_targets(
+                                            store, binding, fence, placement, logical_session, creation,
+                                        ),
+                                    ).await.ok().flatten()
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if !cancel_token.is_cancelled() {
+                            client.send(ParentFrame::PeerTargetsReply { id, listing }).await
+                                .map_err(|_| AgentError::LLM("peer listing reply transport closed".into()))?;
+                        }
+                    }
+                    Ok(Some(ChildFrame::PeerMessageRequest { id, request })) => {
+                        canonical_subagent_requests += 1;
+                        if canonical_subagent_requests > 64 {
+                            return Err(AgentError::LLM("canonical Worker request limit exceeded".into()));
+                        }
+                        let receipt = if permission_handshake.posture_was_confirmed()
+                            && !id.is_empty() && id.len() <= 128 && request.validate().is_ok()
+                            && !cancel_token.is_cancelled()
+                        {
+                            match (remote_claim_fence, canonical_placement_ref,
+                                session_inbox_runtime, expected_creation,
+                                peer_send_permission.zip(expected_permission_posture.as_ref()))
+                            {
+                                (Some((store, fence)), Some(placement), Some(binding), Some(creation), Some((permission, posture))) => {
+                                    tokio::time::timeout(Duration::from_secs(8), async {
+                                        let original = bamboo_domain::SessionCallerReference::from(&*logical_session);
+                                        let caller = load_current_remote_peer_caller(
+                                            store, binding, fence, placement, logical_session, creation,
+                                        ).await?;
+                                        if cancel_token.is_cancelled()
+                                            || !original.matches_session(&caller)
+                                            || !remote_peer_send_allowed(permission, posture, &caller, &id, &request)
+                                        {
+                                            return None;
+                                        }
+                                        let messenger = crate::SessionMessenger::new(
+                                            binding.storage.clone(), binding.inbox.clone(), binding.router.clone(),
+                                        );
+                                        let receipt = messenger.send_remote_peer_to_parent(
+                                            &original, fence, placement, &request.target_session_id,
+                                            &request.operation_id, &request.message,
+                                        ).await.ok()?;
+                                        Some(bamboo_subagent::proto::RemotePeerSendReceipt {
+                                            message_id: receipt.delivery.id,
+                                            inbox_generation: receipt.delivery.generation,
+                                            active_delivery_notified: receipt.active_delivery_notified,
+                                        })
+                                    }).await.ok().flatten()
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if !cancel_token.is_cancelled() {
+                            client.send(ParentFrame::PeerMessageReply { id, receipt }).await
+                                .map_err(|_| AgentError::LLM("peer send reply transport closed".into()))?;
+                        }
+                    }
+                    Ok(Some(ChildFrame::SubAgentRequest { id, tool_call_id, args, assistant_message_id })) => {
+                        canonical_subagent_requests += 1;
+                        if canonical_subagent_requests > 64 {
+                            return Err(AgentError::LLM("canonical SubAgent request limit exceeded".into()));
+                        }
+                        let valid_shape = !id.is_empty() && id.len() <= 128
+                            && !tool_call_id.is_empty() && tool_call_id.len() <= 128
+                            && args.is_object()
+                            && serde_json::to_vec(&args)
+                                .is_ok_and(|bytes| bytes.len() <= 64 * 1024);
+                        let registers_wait = requests_nested_wait(&args);
+                        let checkpoint_payload = args.get(PARENT_QUESTION_CHECKPOINT_ACTION).cloned();
+                        let ticket_bootstrap_pending = valid_shape
+                            && logical_session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+                            && args == serde_json::json!({(crate::ticket_worker_plan::TICKET_PLAN_ACTION): {"read":true}})
+                            && permission_handshake.is_awaiting()
+                            && !cancel_token.is_cancelled();
+                        let result = if ticket_bootstrap_pending {
+                            // A read control can overtake the queued posture
+                            // event on the separate lanes. Keep the handshake
+                            // fence; the exact bootstrap read may retry briefly.
+                            serde_json::json!({"error":crate::ticket_worker_plan::remote::TICKET_BOOTSTRAP_POSTURE_PENDING})
+                        } else if valid_shape
+                            && (!logical_session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+                                || args.get(crate::ticket_worker_plan::TICKET_PLAN_ACTION).is_some()
+                                || args.get(crate::ticket_worker_plan::files::TICKET_FILE_ACTION).is_some())
+                            && !cancel_token.is_cancelled()
+                            && !permission_handshake.is_awaiting()
+                        {
+                            if args.get(crate::ticket_worker_plan::TICKET_PLAN_ACTION).is_some() {
+                                match (ticket_service.as_deref(), actor_directory_store,
+                                    session_inbox_runtime, activation_run_id, expected_creation) {
+                                    (Some(service), Some(store), Some(binding), Some(run_id), Some(creation)) => {
+                                        if let Some(caller) = load_active_subagent_caller(
+                                            store, binding, run_id, child_session_id,
+                                            parent_session_id, logical_session, creation, plain_input,
+                                        ).await {
+                                            match crate::ticket_worker_plan::remote::apply_host_plan_request(service, &caller, run_id, &args, &tool_call_id) {
+                                                Ok(projection) => {
+                                                    logical_session.task_list = projection.task_list.clone();
+                                                    logical_session.set_task_list_version_meta(projection.plan_revision.to_string());
+                                                    if let Some(question) = &projection.question {
+                                                        let raw = serde_json::to_string(question).map_err(|_| local_tool_history_unsupported())?;
+                                                        logical_session.metadata.insert(crate::ticket_worker_plan::TICKET_QUESTION_YIELD_KEY.into(), raw);
+                                                        if let Some(collector) = local_history.as_mut() {
+                                                            collector.ticket_yield = Some((tool_call_id.clone(), question.clone()));
+                                                        }
+                                                    }
+                                                    if let Some(task) = args[crate::ticket_worker_plan::TICKET_PLAN_ACTION].get("task") {
+                                                        committed_plan_calls.insert(tool_call_id.clone(), task.clone());
+                                                        if let Some(task_list) = projection.task_list.clone() {
+                                                            let _ = event_tx.send(AgentEvent::TaskListUpdated {
+                                                                task_list,
+                                                                version: Some(projection.plan_revision),
+                                                            }).await;
+                                                        }
+                                                    }
+                                                    serde_json::json!({"result":projection})
+                                                }
+                                                Err(error) => serde_json::json!({"error":error.to_string()}),
+                                            }
+                                        } else { serde_json::json!({"error":"LocalPlan Child Run is no longer current"}) }
+                                    }
+                                    _ => serde_json::json!({"error":"LocalPlan Host authority unavailable"}),
+                                }
+                            } else if args.get(crate::ticket_worker_plan::files::TICKET_FILE_ACTION).is_some() {
+                                match (ticket_service.as_deref(), actor_directory_store, session_inbox_runtime,
+                                    activation_run_id, expected_creation, local_history_tools) {
+                                    (Some(service),Some(store),Some(binding),Some(run_id),Some(creation),Some(ceiling)) => {
+                                        if let Some(caller)=load_active_subagent_caller(store,binding,run_id,child_session_id,parent_session_id,logical_session,creation,plain_input).await {
+                                            match crate::ticket_worker_plan::files::apply_host_file_request(service,&caller,run_id,&args,&tool_call_id,ceiling) {
+                                                Ok(reply)=>{
+                                                    let body=&args[crate::ticket_worker_plan::files::TICKET_FILE_ACTION];
+                                                    committed_plan_calls.insert(tool_call_id.clone(),serde_json::json!({"file_tool":body["tool"],"arguments":body["arguments"],"result":serde_json::to_string(&reply).map_err(|_|local_tool_history_unsupported())?}));
+                                                    serde_json::json!({"result":reply})
+                                                },
+                                                Err(error)=>serde_json::json!({"error":error.to_string()}),
+                                            }
+                                        } else { serde_json::json!({"error":"Ticket file Child Run is no longer current"}) }
+                                    },
+                                    _=>serde_json::json!({"error":"Ticket file Host authority unavailable"}),
+                                }
+                            } else if let Some(payload) = checkpoint_payload {
+                                let parsed = (args.as_object().is_some_and(|object| object.len() == 1))
+                                    .then(|| serde_json::from_value::<ParentQuestionCheckpointV1>(payload).ok())
+                                    .flatten()
+                                    .filter(|observation| observation.tool_call_id == tool_call_id);
+                                match (parsed, actor_directory_store, session_inbox_runtime,
+                                    activation_run_id, expected_creation) {
+                                    (Some(observation), Some(store), Some(binding), Some(run_id), Some(creation)) => {
+                                        let receipt = tokio::time::timeout(Duration::from_secs(25),
+                                            checkpoint_active_parent_question(
+                                                store, binding, run_id, child_session_id,
+                                                parent_session_id, logical_session, creation,
+                                                plain_input, observation,
+                                            )).await.ok().flatten();
+                                        if let Some(request_id) = receipt {
+                                            parent_question_checkpoint_id = Some(request_id.clone());
+                                            serde_json::json!({"result":{"request_id":request_id}})
+                                        } else {
+                                            serde_json::json!({"error":"canonical Child question checkpoint rejected; persisted worker question is preserved"})
+                                        }
+                                    }
+                                    _ => serde_json::json!({"error":"canonical Child question checkpoint unavailable"}),
+                                }
+                            } else {
+                            match (canonical_subagent_tool.as_deref(), actor_directory_store,
+                                session_inbox_runtime, activation_run_id, expected_creation) {
+                                (Some(tool), Some(store), Some(binding), Some(run_id), Some(creation)) => {
+                                    if let Some(caller) = load_active_subagent_caller(
+                                        store, binding, run_id, child_session_id,
+                                        parent_session_id, logical_session, creation,
+                                        plain_input,
+                                    ).await {
+                                        let dispatch = tokio::time::timeout(
+                                            Duration::from_secs(30),
+                                            invoke_active_subagent(
+                                                tool,
+                                                &caller,
+                                                args,
+                                                &tool_call_id,
+                                                assistant_message_id.as_ref(),
+                                                &mut wait_window,
+                                            ),
+                                        );
+                                        let result = if assistant_message_id.is_some() {
+                                            // Dropping this invocation cancels its pending
+                                            // publication gate. A committed draft still owns
+                                            // its independent disk readback.
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel_token.cancelled() => continue,
+                                                result = dispatch => result,
+                                            }
+                                        } else {
+                                            dispatch.await
+                                        };
+                                        result.unwrap_or_else(|_| serde_json::json!({
+                                            "error":"canonical SubAgent operation timed out; inspect logical child state before retrying"
+                                        }))
+                                    } else {
+                                        serde_json::json!({"error":"canonical SubAgent caller is no longer active"})
+                                    }
+                                }
+                                _ => serde_json::json!({"error":"canonical SubAgent Host authority unavailable"}),
+                            }
+                            }
+                        } else {
+                            serde_json::json!({"error":"canonical SubAgent request rejected"})
+                        };
+                        nested_wait_registered_this_run |= registered_nested_wait(registers_wait, &result);
+                        if cancel_token.is_cancelled() {
+                            if assistant_message_id.is_some() {
+                                continue;
+                            }
+                            return Err(AgentError::Cancelled);
+                        }
+                        client.send(ParentFrame::SubAgentReply { id, result }).await
+                            .map_err(|_| AgentError::LLM("canonical SubAgent reply transport closed".into()))?;
+                    }
+                    Ok(Some(ChildFrame::ApprovalRequest { id, body })) => {
+                        if logical_session.metadata.contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY) {
+                            return Err(AgentError::LLM("Ticket Task-only Worker cannot request unrelated action authority".into()));
+                        }
+                        if plain_actor { return Err(plain_actor_unsupported()); }
+                        if permission_handshake.is_awaiting() {
+                            return Err(AgentError::LLM(
+                                "actor requested approval before permission posture confirmation"
+                                    .to_string(),
+                            ));
+                        }
+                        // Phase 2: a worker proxied a gated-tool approval back to
+                        // the host. The WORKER side is live — its executor installs
+                        // a per-run task-local `ApprovalProxy` (subagent_worker.rs)
+                        // that calls `host.approval_call`, so this frame arrives
+                        // when a child hits `ConfirmationRequired`.
+                        if let Some(reviewer) = approval_reviewer
+                            .cloned()
+                            .or_else(child_approval_reviewer)
+                        {
+                            // Phase 6, Part B: a BYPASSED parent worker
+                            // model-reviews its children's forced-ask (dangerous)
+                            // actions. The review is an LLM call, so run it OFF
+                            // the frame pump in a spawned task and deliver the
+                            // verdict async via the live channel — the pump keeps
+                            // forwarding events and the agent loop never blocks. A
+                            // timeout denies a hung review so the child can't hang.
+                            let child = child_session_id.to_string();
+                            let parent = parent_session_id.to_string();
+                            let req_id = id.clone();
+                            let body = body.clone();
+                            let registry = approval_registry.cloned();
+                            let Some((binding, run)) = session_inbox_runtime.zip(activation_run_id) else {
+                                // Legacy/custom reviewers retain their original boolean seam;
+                                // the canonical server reviewer denies without a live scope.
+                                tokio::spawn(async move {
+                                    let approved = tokio::time::timeout(CHILD_APPROVAL_TIMEOUT,
+                                        reviewer.review(&parent, &child, &body)).await.unwrap_or(false);
+                                    super::live::deliver_approval_scoped(registry.as_ref(), &child,
+                                        child_attempt, &req_id, approved);
+                                });
+                                continue;
+                            };
+                            let generation = body.pointer("/permission_request/request_generation")
+                                .and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                            let scope = if let Some((original, scope)) = approval_scopes.get(&generation) {
+                                if original != &body || scope.stamp()["reply"] != req_id {
+                                    return Err(AgentError::LLM("approval generation changed in live scope".into()));
+                                }
+                                scope.clone()
+                            } else {
+                                if approval_scopes.len() >= 64 {
+                                    return Err(AgentError::LLM("approval live scope limit exceeded".into()));
+                                }
+                                let scope = ChildApprovalScope::new(&parent, &child,
+                                    (child_attempt, run, current_epoch, &req_id, chrono::Utc::now() + chrono::Duration::seconds(240)), binding.router.clone(),
+                                    approval_cancel.clone(), approval_epoch.clone());
+                                approval_scopes.insert(generation, (body.clone(), scope.clone()));
+                                scope
+                            };
+                            tokio::spawn(async move {
+                                let result = tokio::time::timeout(
+                                    CHILD_APPROVAL_TIMEOUT,
+                                    reviewer.review_scoped(&parent, &child, &body, &scope),
+                                ).await.unwrap_or(ChildApprovalReview::Reply(false));
+                                if let ChildApprovalReview::Reply(approved) = result {
+                                    if scope.is_current(&parent, &child).await {
+                                        super::live::deliver_approval_scoped(registry.as_ref(), &child,
+                                            child_attempt, &req_id, approved && chrono::Utc::now() < scope.deadline());
+                                    }
+                                }
+                            });
+                        } else if approval_decider.is_some() {
+                            // A decider is wired (policy / auto): decide promptly
+                            // and reply inline. (Must not block the pump — see the
+                            // `ChildApprovalDecider` doc.)
+                            let approved =
+                                decide_child_approval(approval_decider, child_session_id, &body)
+                                    .await;
+                            if client
+                                .send(ParentFrame::ApprovalReply { id, approved })
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "failed to answer approval_request; connection failing"
+                                );
+                            }
+                        } else if let Some(host) = escalation_bridge.clone() {
+                            // Non-bypass WORKER: ESCALATE up our own actor link
+                            // (re-proxy) so the request chains to our parent — and
+                            // up every level until a bypass level or the top
+                            // orchestrator's model reviewer decides. With no such
+                            // reviewer the top level fails closed. Off-loop so the
+                            // pump never blocks; relay the reply down to the child.
+                            let child = child_session_id.to_string();
+                            let req_id = id.clone();
+                            let body = body.clone();
+                            let registry = approval_registry.cloned();
+                            tokio::spawn(async move {
+                                let approved = match tokio::time::timeout(
+                                    CHILD_APPROVAL_TIMEOUT,
+                                    host.approval_call(body),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(reply)) => reply
+                                        .get("approved")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                    // Transport error or timeout ⇒ fail closed.
+                                    _ => false,
+                                };
+                                super::live::deliver_approval_scoped(
+                                    registry.as_ref(),
+                                    &child,
+                                    child_attempt,
+                                    &req_id,
+                                    approved,
+                                );
+                            });
+                        } else {
+                            // There is no parent-agent reviewer or upstream actor
+                            // to own this decision. Never open a manual/UI approval
+                            // path: forced-ask is parent-reviewed or fail-closed.
+                            tracing::warn!(
+                                parent_session_id,
+                                child_session_id,
+                                request_id = %id,
+                                "forced-ask request has no parent-agent reviewer; denying"
+                            );
+                            if client
+                                .send(ParentFrame::ApprovalReply {
+                                    id,
+                                    approved: false,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "failed to send fail-closed approval reply; connection failing"
+                                );
+                            }
+                        }
+                    }
+                    Ok(Some(ChildFrame::SessionMessageAdmitted { confirmation })) => {
+                        if let Some(activation) = plain_input {
+                            if activation.initial_release_required { return Err(plain_actor_unsupported()); }
+                            let binding = session_inbox_runtime.ok_or_else(|| plain_actor_unsupported())?;
+                            let run_id = activation_run_id.ok_or_else(|| plain_actor_unsupported())?;
+                            let claim = owned_inputs.front().ok_or_else(|| plain_actor_unsupported())?;
+                            activation.confirm_input(binding, logical_session, run_id, claim, &confirmation).await?;
+                            let _ = owned_inputs.pop_front();
+                            continue;
+                        }
+                        let Some(binding) = session_inbox_runtime else {
+                            tracing::warn!(
+                                child_session_id,
+                                "ignoring SessionInbox confirmation without a runtime binding"
+                            );
+                            continue;
+                        };
+                        let Some(bound_run_id) = activation_run_id else {
+                            tracing::warn!(
+                                child_session_id,
+                                "ignoring SessionInbox confirmation without an activation owner"
+                            );
+                            continue;
+                        };
+                        let Some(claim) = inflight_claims.front() else {
+                            tracing::warn!(
+                                child_session_id,
+                                envelope_id = %confirmation.envelope_id,
+                                "rejecting stale SessionInbox confirmation with no in-flight canonical claim"
+                            );
+                            continue;
+                        };
+                        let exact = confirmation.target_session_id == logical_session.id
+                            && confirmation.envelope_id == claim.envelope.id.as_str()
+                            && confirmation.canonical_claim_generation == claim.generation
+                            && confirmation.activation_run_id == bound_run_id;
+                        if !exact
+                            || !binding
+                                .router
+                                .owns_run(&logical_session.id, bound_run_id)
+                                .await
+                        {
+                            tracing::warn!(
+                                child_session_id,
+                                expected_target = %logical_session.id,
+                                received_target = %confirmation.target_session_id,
+                                expected_envelope_id = %claim.envelope.id,
+                                received_envelope_id = %confirmation.envelope_id,
+                                expected_generation = claim.generation,
+                                received_generation = confirmation.canonical_claim_generation,
+                                expected_run_id = bound_run_id,
+                                received_run_id = %confirmation.activation_run_id,
+                                "rejecting stale or mismatched SessionInbox admission confirmation"
+                            );
+                            continue;
+                        }
+                        let claim = inflight_claims
+                            .pop_front()
+                            .expect("validated in-flight canonical claim");
+                        // On failure the durable canonical cur file remains
+                        // recoverable for the next owner.
+                        checkpoint_and_ack_canonical_claim(
+                            binding,
+                            logical_session,
+                            &claim,
+                            remote_claim_fence,
+                        )
+                            .await?;
+                        // Ordered single-consumer: only after the exact prior
+                        // claim is checkpointed+acked may the driver claim and
+                        // forward the next envelope.
+                        if inflight_claims.is_empty() {
+                            forward_next_canonical_claim(
+                                client,
+                                binding,
+                                logical_session,
+                                bound_run_id,
+                                &mut inflight_claims,
+                                remote_claim_fence,
+                            )
+                            .await?;
+                        }
+                    }
+                    Ok(Some(ChildFrame::Terminal { status, result, error, final_event_watermark, .. })) => {
+                        if local_history_tools.is_some() {
+                            // Check before history commit or terminal receipt acceptance.
+                            // Normal lossy observations do not promise a complete trace.
+                            validate_strict_history_terminal(
+                                final_event_watermark.as_ref(), logical_session, parent_session_id,
+                                activation_run_id, current_epoch, expected_creation,
+                                next_actor_event_seq - 1,
+                            )?;
+                        }
+                        if remote_cancel_deadline.is_some() && status == TerminalStatus::Cancelled {
+                            if let Some(tools) = local_history_tools {
+                                // The watermark proves transport completeness, not
+                                // persistence. Certify only an entirely validated
+                                // local Read/Glob prefix with no pending handoff.
+                                if permission_handshake.is_awaiting()
+                                    || !owned_inputs.is_empty()
+                                    || !inflight_claims.is_empty()
+                                    || parent_question_checkpoint_id.is_some()
+                                    || nested_wait_registered_this_run
+                                    || strict_history_output.is_none()
+                                {
+                                    return Err(local_tool_history_unsupported());
+                                }
+                                commit_local_tool_history(
+                                    local_history.take().ok_or_else(local_tool_history_unsupported)?,
+                                    logical_session,
+                                    session_inbox_runtime.ok_or_else(local_tool_history_unsupported)?,
+                                    activation_run_id.ok_or_else(local_tool_history_unsupported)?,
+                                    (tools, local_history_read_only),
+                                    LocalToolTerminal::Cancelled,
+                                    cancel_token,
+                                ).await?;
+                                let proof = bamboo_storage::v2::HostTerminalCompleteness::from_verified_host(
+                                    logical_session,
+                                    activation_run_id.ok_or_else(local_tool_history_unsupported)?,
+                                    current_epoch,
+                                    next_actor_event_seq - 1,
+                                ).map_err(|_| local_tool_history_unsupported())?;
+                                *strict_history_output.as_deref_mut()
+                                    .ok_or_else(local_tool_history_unsupported)? = Some(StrictTerminalHistory {
+                                        proof,
+                                        watermark: final_event_watermark.ok_or_else(local_tool_history_unsupported)?,
+                                    });
+                            }
+                            // A selected Worker terminal proves that its Run
+                            // ended even if permission posture or an Inbox
+                            // correction was still pending. Claims remain
+                            // unacked for retry; only the placement fence can
+                            // now be released after SDK saves Cancelled.
+                            client.accept_durable_terminal(status);
+                            if workflow_usage_requested {
+                                logical_session.metadata.insert(bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY.into(), activation_run_id.ok_or_else(plain_actor_unsupported)?.into());
+                            }
+                            return Err(AgentError::Cancelled);
+                        }
+                        if parent_question_checkpoint_id.is_some()
+                            && status != TerminalStatus::Suspended
+                        {
+                            return Err(AgentError::LLM(
+                                "Child question checkpoint must end in a suspended Run".into(),
+                            ));
+                        }
+                        if permission_handshake.is_awaiting() {
+                            if remote_environment_lease && status == TerminalStatus::Error {
+                                if let Some(code) = error.as_deref().and_then(remote_environment_error_code) {
+                                    // The Worker rejected the EnvironmentLease before it
+                                    // could confirm its permission posture. This exact
+                                    // correlated Outcome still proves the Run ended, so
+                                    // retain its durable receipt and release the slot after
+                                    // the Host records the failure. Other early terminals
+                                    // remain unproven and keep their placement fence.
+                                    client.accept_durable_terminal(status);
+                            if workflow_usage_requested {
+                                logical_session.metadata.insert(bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY.into(), activation_run_id.ok_or_else(plain_actor_unsupported)?.into());
+                            }
+                                    return Err(AgentError::LLM(code.to_owned()));
+                                }
+                            }
+                            return Err(AgentError::LLM(
+                                "actor terminated before permission posture confirmation"
+                                    .to_string(),
+                            ));
+                        }
+                        if !owned_inputs.is_empty() {
+                            return Err(AgentError::LLM("Actor terminated before confirming its durable correction; Inbox claim is retained".into()));
+                        }
+                        if let Some(claim) = inflight_claims.front() {
+                            return Err(AgentError::LLM(format!(
+                                "actor terminated before durably admitting SessionInbox message {}; canonical claim remains recoverable",
+                                claim.envelope.id
+                            )));
+                        }
+                        if status == TerminalStatus::Completed {
+                            if let Some(collector) = local_history.take() {
+                                commit_local_tool_history(
+                                    collector, logical_session,
+                                    session_inbox_runtime.ok_or_else(local_tool_history_unsupported)?,
+                                    activation_run_id.ok_or_else(local_tool_history_unsupported)?,
+                                    (local_history_tools.ok_or_else(local_tool_history_unsupported)?, local_history_read_only),
+                                    LocalToolTerminal::Completed(result.as_deref()), cancel_token,
+                                ).await?;
+                            }
+                        }
+                        if let Some(collector) = readonly.take() {
+                            if status == TerminalStatus::Completed {
+                                let activation = plain_input.ok_or_else(|| plain_actor_unsupported())?;
+                                let backlog = activation.input_inbox.inspect(&logical_session.id).await
+                                    .map_err(|_| plain_actor_unsupported())?;
+                                if backlog.pending != 0 || backlog.claimed != 0 || backlog.activation_pending() {
+                                    return Err(AgentError::LLM("Glob Actor continuation is unsupported; pending Inbox input is preserved".into()));
+                                }
+                                *readonly_output.as_deref_mut().ok_or_else(|| plain_actor_unsupported())? =
+                                    collector.finish(result.as_deref())?;
+                            }
+                        } else if let Some(activation) = plain_input {
+                            if status == TerminalStatus::Completed {
+                                let binding = session_inbox_runtime.ok_or_else(|| plain_actor_unsupported())?;
+                                let run_id = activation_run_id.ok_or_else(|| plain_actor_unsupported())?;
+                                if continuations < continuation_limit {
+                                    if let Some((claim, epoch)) = activation.continue_input(
+                                        client, binding, logical_session, run_id, plain_run, &mut expected_permission_posture,
+                                        result.clone().filter(|text| !text.is_empty()).ok_or_else(|| plain_actor_unsupported())?, event_tx,
+                                    ).await? {
+                                        owned_inputs = VecDeque::from([claim]);
+                                        released_inputs.clear();
+                                        continuations += 1;
+                                        current_epoch = epoch;
+                                        approval_epoch.store(epoch, Ordering::Release);
+                                        // These are native coordinates scoped to the newly
+                                        // correlated epoch. Public Host feed seq is untouched.
+                                        next_actor_event_seq = 1;
+                                        canonical_router = None;
+                                        permission_handshake = PermissionPostureHandshake::new(expected_permission_posture.as_ref());
+                                        display = ActorEventDisplay::default();
+                                        continue;
+                                    }
+                                } else if activation.input_inbox.inspect(&logical_session.id).await
+                                    .map_err(|_| plain_actor_unsupported())?.activation_pending() {
+                                    if continuation_limit == 1 {
+                                        return Err(AgentError::LLM("Only one Actor correction continuation is supported; remaining Inbox input is preserved".into()));
+                                    }
+                                    // The outer success path appends the last reply. An
+                                    // explicit cap refusal must preserve it here instead,
+                                    // without claiming/acking the excess input or saving
+                                    // through the ordinary writer on this owned Actor.
+                                    activation.append_reply(logical_session,
+                                        result.clone().filter(|text| !text.is_empty()).ok_or_else(|| plain_actor_unsupported())?,
+                                        event_tx).await?;
+                                    return Err(AgentError::LLM("Actor correction continuation limit reached; completed reply committed and remaining Inbox input preserved".into()));
+                                }
+                            }
+                        }
+                        if status == TerminalStatus::Completed {
+                            // Only an activation with a canonical Child creation
+                            // identity can invoke the Host SubAgent route. Legacy
+                            // Echo and other executors may share this runner's
+                            // installed tool but have no nested wait to fence.
+                            if let (Some(tool), Some(creation)) =
+                                (canonical_subagent_tool.as_deref(), expected_creation)
+                            {
+                                let (Some(store), Some(binding), Some(run_id)) =
+                                    (actor_directory_store, session_inbox_runtime,
+                                        activation_run_id)
+                                else {
+                                    return Err(AgentError::LLM(
+                                        "nested SubAgent Host authority unavailable at Child terminal"
+                                            .into(),
+                                    ));
+                                };
+                                let must_suspend = ensure_active_nested_wait(
+                                    tool, store, binding, run_id, child_session_id,
+                                    parent_session_id, logical_session, creation, plain_input,
+                                ).await?;
+                                if must_suspend || nested_wait_registered_this_run {
+                                    // This is only a current-Run handoff fence.
+                                    // sdk/spawn re-reads the durable Host wait;
+                                    // copying a stale wait into this Session
+                                    // would re-arm it after a fast grandchild
+                                    // completion, while copying no wait would
+                                    // erase an active registration on final save.
+                                    logical_session.metadata.insert(
+                                        "runtime.actor_nested_wait_handoff".into(),
+                                        "true".into(),
+                                    );
+                                }
+                            }
+                        }
+                        let terminal_result = match status {
+                            TerminalStatus::Completed => Ok(result),
+                            TerminalStatus::Cancelled => Err(AgentError::Cancelled),
+                            TerminalStatus::Error => Err(AgentError::LLM(
+                                error.unwrap_or_else(|| "actor child errored".to_string()),
+                            )),
+                            TerminalStatus::Suspended => {
+                                use bamboo_agent_core::storage::Storage;
+                                let (Some(request_id), Some(store), Some(binding), Some(run_id), Some(creation)) =
+                                    (parent_question_checkpoint_id.as_ref(), actor_directory_store,
+                                        session_inbox_runtime, activation_run_id, expected_creation)
+                                else {
+                                    return Err(AgentError::LLM("uncheckpointed Child suspension rejected".into()));
+                                };
+                                if load_active_subagent_caller(
+                                    store, binding, run_id, child_session_id,
+                                    parent_session_id, logical_session, creation, plain_input,
+                                ).await.is_none() {
+                                    return Err(AgentError::LLM("stale Child question suspension rejected".into()));
+                                }
+                                let id = bamboo_domain::SessionMessageId::parse(request_id.clone())
+                                    .map_err(|_| AgentError::LLM("invalid Child question receipt".into()))?;
+                                let child = store.load_session(child_session_id).await
+                                    .map_err(|_| AgentError::LLM("canonical Child question unavailable".into()))?
+                                    .ok_or_else(|| AgentError::LLM("canonical Child question missing".into()))?;
+                                let parent = store.load_session(parent_session_id).await
+                                    .map_err(|_| AgentError::LLM("canonical direct parent unavailable".into()))?
+                                    .ok_or_else(|| AgentError::LLM("canonical direct parent missing".into()))?;
+                                let pending = ParentQuestion::for_pending(&parent, &child)
+                                    .is_some_and(|question| question.id == id);
+                                let answered = bamboo_domain::ParentQuestionResolution::from_child(
+                                    &parent, &child, &id,
+                                ).is_some();
+                                if !pending && !answered {
+                                    return Err(AgentError::LLM("canonical Child question proof changed".into()));
+                                }
+                                logical_session.metadata.insert(
+                                    "runtime.actor_parent_question_handoff".into(), "true".into(),
+                                );
+                                Ok(None)
+                            }
+                        };
+                        if local_history_tools.is_some() {
+                            // Failed strict Runs discard their collected suffix. A
+                            // consumed watermark cannot certify those unapplied
+                            // effects; retain every broker frame for recovery.
+                            if status != TerminalStatus::Completed {
+                                return terminal_result;
+                            }
+                            let proof = bamboo_storage::v2::HostTerminalCompleteness::from_verified_host(
+                                logical_session,
+                                activation_run_id.ok_or_else(local_tool_history_unsupported)?,
+                                current_epoch,
+                                next_actor_event_seq - 1,
+                            ).map_err(|_| local_tool_history_unsupported())?;
+                            let history = StrictTerminalHistory {
+                                proof,
+                                watermark: final_event_watermark.ok_or_else(local_tool_history_unsupported)?,
+                            };
+                            if let Some(output) = strict_history_output.as_deref_mut() {
+                                *output = Some(history);
+                            }
+                        }
+                        // This marker is set only after every Host terminal
+                        // validation above succeeded. A surfaced broker Outcome
+                        // that failed permission, Inbox, or question checks must
+                        // never receive a durable ACK merely because SDK saved
+                        // an error status. Genuine Worker Error/Cancelled frames
+                        // are accepted terminals even though drive returns Err.
+                        client.accept_durable_terminal(status);
+                            if workflow_usage_requested {
+                                logical_session.metadata.insert(bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY.into(), activation_run_id.ok_or_else(plain_actor_unsupported)?.into());
+                            }
+                        if status == TerminalStatus::Completed {
+                            if let Some(activation) = plain_input {
+                                // Only the final epoch reaches here: continued Runs
+                                // above reset their router and stay in the pump.
+                                *activation.completion_router.lock().recover_poison() =
+                                    canonical_router.take();
+                            }
+                        }
+                        return terminal_result;
+                    }
+                    Ok(None) => {
+                        return Err(AgentError::LLM(
+                            "actor child closed before terminal".to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(AgentError::LLM(format!("actor transport error: {e}")));
+                    }
+                }
+            }
+        }
+    }
+
+    // Only reached on cancellation: ask the child to stop (best-effort), then report cancelled.
+    let _ = client.send(ParentFrame::Cancel).await;
+    Err(AgentError::Cancelled)
+}
+
 /// The assignment text = the child session's latest user message (falls back to its title).
 fn project_id_for_actor_run(
     session: &Session,
@@ -7808,6 +9978,8 @@ mod tests {
     use bamboo_domain::{RuntimeSessionPersistence, SessionInboxPort, Storage};
 
     include!("expired_plain_owner_tests.rs");
+
+    include!("nested_wait_tests.rs");
 
     include!("owned_cold_input_tests.rs");
 
@@ -8570,6 +10742,7 @@ mod tests {
                     role: Some("host".into()),
                 },
                 worker_role: "worker".into(),
+                cluster: None,
                 pinned_mailbox: None,
                 requirements: Default::default(),
             },
@@ -8623,6 +10796,46 @@ mod tests {
             remote_activation_finish(&cancelled, Some(TerminalStatus::Completed)),
             ActorActivationFinish::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn remote_reply_retries_only_unpublished_prefix_conflicts() {
+        use bamboo_storage::ActorTranscriptAppendError::*;
+
+        let mut attempts = 0;
+        let saved = retry_actor_reply_prefix_conflict(|| {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(PrefixConflict)
+            } else {
+                Ok("saved")
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!((saved, attempts), ("saved", 3));
+
+        attempts = 0;
+        let conflict = retry_actor_reply_prefix_conflict::<(), _>(|| {
+            attempts += 1;
+            std::future::ready(Err(PrefixConflict))
+        })
+        .await;
+        assert!(matches!(conflict, Err(PrefixConflict)));
+        assert_eq!(attempts, 4);
+
+        for error in [
+            OutcomeUnconfirmed(std::io::Error::other("unknown")),
+            ConversationChanged,
+            InvalidSource,
+        ] {
+            let mut once = Some(error);
+            let result = retry_actor_reply_prefix_conflict::<(), _>(|| {
+                std::future::ready(Err(once.take().expect("unsafe reply retry")))
+            })
+            .await;
+            assert!(result.is_err());
+        }
     }
 
     #[tokio::test]

@@ -206,6 +206,7 @@ pub(super) fn refusal(error: &ChildPreparationError) -> Option<(&'static str, &'
     use ChildPreparationError::*;
     match error {
         RootActivationBudget => Some(("error", ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE)),
+        ResumeWaitCancelled => Some(("cancelled", RESUME_WAIT_CANCELLED_MESSAGE)),
         RootWaitCancelled => Some(("cancelled", ROOT_WAIT_CANCELLED_MESSAGE)),
         RootAdmissionLimit => Some(("error", ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)),
         RequiresRecovery(_) => None,
@@ -249,7 +250,12 @@ mod tests {
             refusal(&RootWaitCancelled),
             Some(("cancelled", ROOT_WAIT_CANCELLED_MESSAGE))
         );
+        assert_eq!(
+            refusal(&ResumeWaitCancelled),
+            Some(("cancelled", RESUME_WAIT_CANCELLED_MESSAGE))
+        );
         for reason in [
+            RESUME_WAIT_CANCELLED_MESSAGE,
             ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
             ROOT_WAIT_CANCELLED_MESSAGE,
             ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,

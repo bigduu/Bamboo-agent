@@ -3087,3 +3087,56 @@ test('v2026.12.34 reuses the exact server archive and only builds the three unst
     checksum: 'dcf71e921143fd52636641f63adab53bfdfec86f995950fdb26ada18af121185',
   })
 })
+
+test('v2026.12.38 requires the twelve published originals before bamboo-hooks', () => {
+  const recovery = require('./crate-release-2026-12-38-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 52125353172)
+  assert.equal(TARGET.source, 'c4427bacf81063e2447175d043c1ef9c5af987c5')
+  assert.equal(TARGET.releaseId, 499664341)
+  assert.equal(TARGET.jobId, 161181521204)
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  assert.equal(TAIL.length, 19)
+  assert.equal(TAIL[0], 'bamboo-hooks')
+  assert.equal(TAIL.at(-1), 'bamboo-agent')
+  const now = Date.parse('2026-12-27T16:00:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-28T16:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[1].digest = 'sha256:' + '0'.repeat(64)
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const checksum = '5f118a609acb51395e9909be1d07712ff2bb52ccb1e4d4e0e303bd31125a539e'
+  const receipt = { crates: Array(11).fill('published').concat('bamboo-plugin', TAIL),
+    packageChecksums: { 'bamboo-plugin': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('bamboo-plugin', null), /prefix disappeared/)
+  assert.throws(() => check('bamboo-plugin', { yanked: false, checksum: '0'.repeat(64) }))
+  assert.equal(check('bamboo-plugin', { yanked: false, checksum }).checksum, checksum)
+  assert.equal(check('bamboo-hooks', null), null)
+  assert.throws(() => check('bamboo-hooks', { yanked: false, checksum }), /no reserved package checksum/)
+  const workflow = fs.readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.38'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('v2026.12.38 waits for a matching non-yanked sparse index entry before advancing', async () => {
+  const { TARGET, confirmIndex } = require('./crate-release-2026-12-38-recovery.cjs')
+  const name = 'bamboo-llm', checksum = 'be56bad72514ec0c77da67330292c71f13ab40301290e41617732833df3102e4'
+  const current = { name, vers: TARGET.version, cksum: checksum, yanked: false }
+  const old = JSON.stringify({ ...current, vers: '2026.12.37' })
+  const waits = []
+  let calls = 0
+  await confirmIndex(name, checksum, async (url, options) => {
+    assert.equal(url, 'https://index.crates.io/ba/mb/bamboo-llm')
+    assert.equal(options.redirect, 'error')
+    return new Response(++calls === 1 ? old : old + '\n' + JSON.stringify(current))
+  }, async ms => waits.push(ms))
+  assert.deepEqual(waits, [15000])
+  for (const patch of [{ yanked: true }, { cksum: '0'.repeat(64) }, { name: 'bamboo-hooks' }]) {
+    await assert.rejects(confirmIndex(name, checksum, async () => new Response(JSON.stringify({ ...current, ...patch }))), assert.AssertionError)
+  }
+  await assert.rejects(confirmIndex(name, checksum, async () => new Response(old), async () => {}), /still lacks/)
+  await assert.rejects(confirmIndex(name, checksum, async () => new Response(null, { status: 403 })), /Cannot read/)
+})

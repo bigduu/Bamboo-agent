@@ -1,3 +1,5 @@
+mod line_diff;
+pub(crate) use line_diff::LineDiff;
 pub mod receipt;
 use bamboo_agent_core::ToolError;
 use chrono::Utc;
@@ -316,157 +318,14 @@ pub fn build_file_change_payload_value(
     previous_text: &str,
     updated_text: &str,
 ) -> Value {
-    let file_path_display = bamboo_config::paths::path_to_display_string(file_path);
-    json!({
-        "operation": operation,
-        "message": message,
-        "file_path": file_path_display,
-        "workspace": workspace_for_file(file_path),
-        "checkpoint": checkpoint,
-        "diff": build_unified_diff(file_path, previous_text, updated_text)
-    })
+    LineDiff::new(previous_text, updated_text).payload(operation, file_path, message, checkpoint)
 }
 
 pub fn touched_line_count(previous_text: &str, updated_text: &str) -> usize {
     if previous_text == updated_text {
         return 0;
     }
-
-    let old_lines = lines(previous_text);
-    let new_lines = lines(updated_text);
-
-    let mut prefix = 0usize;
-    let shared_len = old_lines.len().min(new_lines.len());
-    while prefix < shared_len && old_lines[prefix] == new_lines[prefix] {
-        prefix += 1;
-    }
-
-    let mut old_suffix = old_lines.len();
-    let mut new_suffix = new_lines.len();
-    while old_suffix > prefix
-        && new_suffix > prefix
-        && old_lines[old_suffix - 1] == new_lines[new_suffix - 1]
-    {
-        old_suffix -= 1;
-        new_suffix -= 1;
-    }
-
-    let removed_lines = old_suffix.saturating_sub(prefix);
-    let added_lines = new_suffix.saturating_sub(prefix);
-    added_lines.saturating_add(removed_lines)
-}
-
-fn build_unified_diff(file_path: &Path, previous_text: &str, updated_text: &str) -> Value {
-    let old_lines = lines(previous_text);
-    let new_lines = lines(updated_text);
-    let changed = previous_text != updated_text;
-
-    let file_label = bamboo_config::paths::path_to_display_string(file_path);
-    let mut diff_lines = vec![format!("--- a/{file_label}"), format!("+++ b/{file_label}")];
-
-    let mut added_lines = 0usize;
-    let mut removed_lines = 0usize;
-
-    if changed {
-        let mut prefix = 0usize;
-        let shared_len = old_lines.len().min(new_lines.len());
-        while prefix < shared_len && old_lines[prefix] == new_lines[prefix] {
-            prefix += 1;
-        }
-
-        let mut old_suffix = old_lines.len();
-        let mut new_suffix = new_lines.len();
-        while old_suffix > prefix
-            && new_suffix > prefix
-            && old_lines[old_suffix - 1] == new_lines[new_suffix - 1]
-        {
-            old_suffix -= 1;
-            new_suffix -= 1;
-        }
-
-        removed_lines = old_suffix.saturating_sub(prefix);
-        added_lines = new_suffix.saturating_sub(prefix);
-
-        let context_before = prefix.min(CONTEXT_LINES);
-        let shared_trailing = (old_lines.len().saturating_sub(old_suffix))
-            .min(new_lines.len().saturating_sub(new_suffix));
-        let context_after = shared_trailing.min(CONTEXT_LINES);
-
-        let old_start = prefix.saturating_sub(context_before);
-        let new_start = prefix.saturating_sub(context_before);
-        let old_count = context_before + removed_lines + context_after;
-        let new_count = context_before + added_lines + context_after;
-
-        diff_lines.push(format!(
-            "@@ -{},{} +{},{} @@",
-            old_start + 1,
-            old_count,
-            new_start + 1,
-            new_count
-        ));
-
-        for line in &old_lines[old_start..prefix] {
-            diff_lines.push(format!(" {line}"));
-        }
-        for line in &old_lines[prefix..old_suffix] {
-            diff_lines.push(format!("-{line}"));
-        }
-        for line in &new_lines[prefix..new_suffix] {
-            diff_lines.push(format!("+{line}"));
-        }
-        for line in &old_lines[old_suffix..old_suffix + context_after] {
-            diff_lines.push(format!(" {line}"));
-        }
-        if previous_text.ends_with('\n') != updated_text.ends_with('\n') {
-            if previous_text.ends_with('\n') {
-                diff_lines.push("-[old had trailing newline]".to_string());
-                diff_lines.push("+[new missing trailing newline]".to_string());
-            } else {
-                diff_lines.push("-[old missing trailing newline]".to_string());
-                diff_lines.push("+[new has trailing newline]".to_string());
-            }
-        }
-    } else {
-        diff_lines.push("@@ -1,0 +1,0 @@".to_string());
-    }
-
-    let mut truncated = false;
-    if diff_lines.len() > MAX_DIFF_LINES {
-        truncated = true;
-        let omitted = diff_lines.len() - MAX_DIFF_LINES;
-        diff_lines.truncate(MAX_DIFF_LINES);
-        diff_lines.push(format!("... diff truncated ({omitted} more lines)"));
-    }
-
-    let mut unified = diff_lines.join("\n");
-    if unified.len() > MAX_DIFF_CHARS {
-        truncated = true;
-        let mut end = MAX_DIFF_CHARS;
-        while end > 0 && !unified.is_char_boundary(end) {
-            end -= 1;
-        }
-        unified.truncate(end);
-        unified.push_str("\n... diff truncated (content too long)");
-    }
-
-    json!({
-        "format": "unified",
-        "unified": unified,
-        "old_line_count": old_lines.len(),
-        "new_line_count": new_lines.len(),
-        "added_lines": added_lines,
-        "removed_lines": removed_lines,
-        "old_trailing_newline": previous_text.ends_with('\n'),
-        "new_trailing_newline": updated_text.ends_with('\n'),
-        "truncated": truncated
-    })
-}
-
-fn lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    text.lines().collect()
+    LineDiff::new(previous_text, updated_text).touched_lines()
 }
 
 fn sanitize_file_name(path: &Path) -> String {
@@ -490,7 +349,7 @@ mod tests {
 
     #[test]
     fn diff_reports_trailing_newline_changes() {
-        let diff = build_unified_diff(Path::new("/tmp/demo.txt"), "hello\n", "hello");
+        let diff = LineDiff::new("hello\n", "hello").unified("/tmp/demo.txt");
         assert_eq!(diff["old_trailing_newline"], true);
         assert_eq!(diff["new_trailing_newline"], false);
         let unified = diff["unified"].as_str().unwrap_or_default();

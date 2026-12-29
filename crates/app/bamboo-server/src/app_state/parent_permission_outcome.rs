@@ -1,6 +1,5 @@
 //! Immutable request and terminal proofs in the canonical Parent transcript.
 //! Neither record is a grant. The caller must still hold a current live scope.
-use super::parent_outcome::{self, canonical};
 use bamboo_domain::{
     ParentRequest, ParentRequestActivation, ParentRequestActor, ParentRequestDelegation,
     ParentRequestKind, ParentRequestOption, ParentResolution, Session, SessionMessageBody,
@@ -8,6 +7,8 @@ use bamboo_domain::{
     PARENT_REQUEST_VERSION,
 };
 use serde::{Deserialize, Serialize};
+
+use super::persistence::{is_canonical_session_message, mutate_existing_session};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -162,7 +163,6 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
     }
     let end = terminal_id(request).to_string();
     let mut found = State::Missing;
-    let mut outcome = None;
     for message in &session.messages {
         let marker = message
             .metadata
@@ -180,19 +180,15 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
             }
         }
         if message.id == request.id.as_str() {
-            if found != State::Missing || !canonical(message, request) {
+            if found != State::Missing || !is_canonical_session_message(message, request) {
                 return Err(());
             }
             found = State::Pending;
         } else if message.id == end {
-            if found != State::Pending || outcome.is_some() {
+            if found != State::Pending {
                 return Err(());
             }
-            let marker = message
-                .metadata
-                .as_ref()
-                .and_then(|v| v.get("session_message"))
-                .ok_or(())?;
+            let marker = marker.ok_or(())?;
             let envelope: SessionMessageEnvelope =
                 serde_json::from_value(marker.clone()).map_err(|_| ())?;
             let resolved_at = envelope.created_at;
@@ -207,22 +203,15 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
                 return Err(());
             }
             let expected = terminal(request, value.approved, resolved_at).ok_or(())?;
-            if !canonical(message, &expected)
+            if !is_canonical_session_message(message, &expected)
                 || ParentResolution::from_forced_permission_terminal(request, &envelope).is_none()
             {
                 return Err(());
             }
-            outcome = Some(value.approved);
+            found = State::Terminal(value.approved);
         }
     }
-    if let Some(value) = outcome {
-        if found != State::Pending {
-            return Err(());
-        }
-        Ok(State::Terminal(value))
-    } else {
-        Ok(found)
-    }
+    Ok(found)
 }
 
 /// Only this new port may initialize, after a first physical Inbox delivery.
@@ -271,8 +260,13 @@ async fn commit_mode(
     mode: CommitMode,
 ) -> Result<(State, bool), ()> {
     let typed = ParentRequest::from_forced_permission_envelope(request).ok_or(())?;
+    let writer = sessions
+        .bind_parent_outcome_writer(&request.target_session_id)
+        .await
+        .map_err(|_| ())?;
+    let sessions = writer.repository();
     let mut wrote = false;
-    let result = parent_outcome::update_parent(sessions, &request.target_session_id, |parent| {
+    let result = mutate_existing_session(sessions, &request.target_session_id, |parent| {
         let current = state(parent, request)?;
         match (current, mode) {
             (State::Missing, CommitMode::Initialize) => {
@@ -301,5 +295,6 @@ async fn commit_mode(
         Ok(())
     })
     .await?;
+    writer.finish().await.map_err(|_| ())?;
     Ok((state(&result, request)?, wrote))
 }

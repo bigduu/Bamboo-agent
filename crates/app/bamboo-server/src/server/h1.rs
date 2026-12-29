@@ -10,11 +10,7 @@
 //! invariant: a TLS listener must never advertise `h2` and then hand the stream
 //! to an H1-only dispatcher.
 
-use std::{
-    fmt, io,
-    net::{SocketAddr, TcpListener},
-    time::Duration,
-};
+use std::{fmt, io, net::TcpListener, time::Duration};
 
 use actix_http::{body::MessageBody, HttpService, Request, Response};
 use actix_server::{Server, ServerBuilder};
@@ -23,15 +19,6 @@ use actix_web::{dev::AppConfig, Error};
 use rustls::ServerConfig;
 
 const HTTP11_ALPN: &[u8] = b"http/1.1";
-
-/// Actix keeps `AppConfig`'s ordinary constructor crate-private and exposes
-/// this semver-exempt constructor for external server harnesses. Isolate that
-/// dependency seam here so every app factory receives the real listener host,
-/// local address, and secure bit; a default config would incorrectly report
-/// HTTPS requests as `http`.
-fn app_config(secure: bool, host: String, addr: SocketAddr) -> AppConfig {
-    AppConfig::__priv_test_new(secure, host, addr)
-}
 
 /// Build and start an HTTP/1.1-only Actix server over the supplied listeners.
 ///
@@ -43,6 +30,7 @@ pub(super) fn build_h1_server<F, I, S, B>(
     listeners: Vec<TcpListener>,
     workers: usize,
     tls: Option<ServerConfig>,
+    proactive_shutdown: Option<tokio_util::sync::CancellationToken>,
 ) -> io::Result<Server>
 where
     F: Fn() -> I + Send + Clone + 'static,
@@ -81,54 +69,57 @@ where
     for (index, listener) in listeners.into_iter().enumerate() {
         let addr = listener.local_addr()?;
         let name = format!("bamboo-http1-{index}-{addr}");
-        let host = addr.to_string();
+        // Actix exposes only this constructor for custom transports.
+        let config = AppConfig::__priv_test_new(tls.is_some(), addr.to_string(), addr);
         let app_factory = factory.clone();
+        let make_app = move || {
+            let app = app_factory()
+                .into_factory()
+                .map_err(|err| err.into().error_response());
+            let config = config.clone();
+            map_config(app, move |_| config.clone())
+        };
+        let signal = graceful_shutdown_signal.clone();
+        let shutdown = move || {
+            let signal = signal.clone();
+            async move { signal.notified().await }
+        };
 
         builder = match &tls {
             Some(tls_config) => {
                 let tls_config = tls_config.clone();
-                let shutdown_signal = graceful_shutdown_signal.clone();
                 builder.listen(name, listener, move || {
-                    let shutdown_signal = shutdown_signal.clone();
-                    let app_config = app_config(true, host.clone(), addr);
-                    let app = app_factory()
-                        .into_factory()
-                        .map_err(|err| err.into().error_response());
-
                     HttpService::build()
-                        .graceful_shutdown_signal(move || {
-                            let shutdown_signal = shutdown_signal.clone();
-                            async move { shutdown_signal.notified().await }
-                        })
+                        .graceful_shutdown_signal(shutdown.clone())
                         .secure()
                         .local_addr(addr)
                         .client_disconnect_timeout(Duration::from_secs(1))
-                        .h1(map_config(app, move |_| app_config.clone()))
+                        .h1(make_app())
                         .rustls_0_23(tls_config.clone())
                 })?
             }
-            None => {
-                let shutdown_signal = graceful_shutdown_signal.clone();
-                builder.listen(name, listener, move || {
-                    let shutdown_signal = shutdown_signal.clone();
-                    let app_config = app_config(false, host.clone(), addr);
-                    let app = app_factory()
-                        .into_factory()
-                        .map_err(|err| err.into().error_response());
-
-                    HttpService::build()
-                        .graceful_shutdown_signal(move || {
-                            let shutdown_signal = shutdown_signal.clone();
-                            async move { shutdown_signal.notified().await }
-                        })
-                        .local_addr(addr)
-                        .client_disconnect_timeout(Duration::from_secs(1))
-                        .h1(map_config(app, move |_| app_config.clone()))
-                        .tcp()
-                })?
-            }
+            None => builder.listen(name, listener, move || {
+                HttpService::build()
+                    .graceful_shutdown_signal(shutdown.clone())
+                    .local_addr(addr)
+                    .client_disconnect_timeout(Duration::from_secs(1))
+                    .h1(make_app())
+                    .tcp()
+            })?,
         };
     }
 
-    Ok(builder.run())
+    let server = builder.run();
+    if let Some(shutdown) = proactive_shutdown {
+        // SIGTERM and ServerHandle::stop(true) start a drain before the
+        // Server future finishes. Never wait for a slow HTTP response to
+        // finish before revoking the Host's proactive model/dispatch grants.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                _ = graceful_shutdown_signal.notified() => shutdown.cancel(),
+            }
+        });
+    }
+    Ok(server)
 }

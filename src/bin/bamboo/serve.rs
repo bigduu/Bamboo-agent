@@ -1,5 +1,6 @@
 //! Process setup for the server, including foreground and managed startup.
 use super::*;
+use bamboo_agent::server::{self, StartupPassword};
 
 pub(super) async fn run(args: ServeArgs, telemetry: &mut TelemetryGuard) {
     let bamboo_home_dir = args
@@ -91,64 +92,51 @@ pub(super) async fn run(args: ServeArgs, telemetry: &mut TelemetryGuard) {
     }
     // v2-P1 (#181): honor `server.tls` for in-process TLS termination
     // (fail-fast on bad/missing certs); absent → unchanged plaintext.
-    let tls = config.server.tls.clone();
-    let shutdown_directory = parent_pid.and_then(|_| {
-        std::env::var_os(bamboo_agent::server::MANAGED_SHUTDOWN_DIR_ENV).map(PathBuf::from)
-    });
+    let port = config.server.port;
+    let static_dir = config.server.static_dir.take();
+    let tls = config.server.tls.take();
+    let bind = config.server.bind.as_str();
+    let shutdown_directory = parent_pid
+        .and_then(|_| std::env::var_os(server::MANAGED_SHUTDOWN_DIR_ENV).map(PathBuf::from));
     let result = if let Some(directory) = shutdown_directory {
-        bamboo_agent::server::run_with_managed_shutdown(
+        server::run_with_managed_shutdown(
             bamboo_home_dir,
-            config.server.port,
-            &config.server.bind,
-            config.server.static_dir.clone(),
+            port,
+            bind,
+            static_dir,
             tls,
             supervisor_scope_native_confirmation,
             directory,
         )
         .await
     } else if supervisor_scope_native_confirmation {
-        bamboo_agent::server::run_with_native_scope_confirmation(
-            bamboo_home_dir,
-            config.server.port,
-            &config.server.bind,
-            config.server.static_dir.clone(),
-            tls,
-        )
-        .await
+        server::run_with_native_scope_confirmation(bamboo_home_dir, port, bind, static_dir, tls)
+            .await
     } else if parent_pid.is_none() {
-        use bamboo_agent::server::StartupPassword;
-
         let startup_password = match password {
             Some(password) => StartupPassword::Set(password),
             None => StartupPassword::Initialize {
                 required: require_password
                     || password_file.is_some()
                     || ((is_background_child || access_password::is_interactive())
-                        && !bamboo_server::config::is_loopback_bind(&config.server.bind)),
+                        && !bamboo_server::config::is_loopback_bind(bind)),
                 read_initial_password: Box::new(move || {
                     access_password::read_initial_password(password_file.as_deref())
                 }),
             },
         };
-        bamboo_agent::server::run_with_startup_access_password(
+        server::run_with_startup_access_password(
             bamboo_home_dir,
-            config.server.port,
-            &config.server.bind,
-            config.server.static_dir.clone(),
+            port,
+            bind,
+            static_dir,
             tls,
             startup_password,
             background_ready_file.map(background_serve::notify_listening),
         )
         .await
     } else {
-        bamboo_agent::server::run_with_bind_and_static_tls(
-            bamboo_home_dir,
-            config.server.port,
-            &config.server.bind,
-            config.server.static_dir.clone(),
-            tls,
-        )
-        .await
+        server::run_with_bind_and_static_tls(bamboo_home_dir, port, bind, static_dir, tls).await
     };
 
     if let Err(e) = result {

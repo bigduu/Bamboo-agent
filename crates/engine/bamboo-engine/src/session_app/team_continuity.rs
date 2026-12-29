@@ -111,7 +111,7 @@ pub(crate) fn first_plan_receipt(parent: &Session) -> Option<PlanReceipt<'_>> {
     confirmed_input(parent, request_input(parent, history)?).then_some(receipt)
 }
 
-fn confirmed_input(parent: &Session, msg: &Message) -> bool {
+pub(crate) fn confirmed_input(parent: &Session, msg: &Message) -> bool {
     if msg
         .metadata
         .as_ref()

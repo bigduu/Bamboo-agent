@@ -135,9 +135,16 @@ struct Cli {
     #[arg(long = "skill-mode")]
     skill_mode: Option<String>,
 
-    /// With -p: cancel the run if it hasn't finished within this many seconds
+    /// With -p, cancel the whole run after this many seconds
     /// (wall clock; counts any permission-gate round trips). Cancels the same
     /// way Ctrl-C does, then exits non-zero. The runner sees the remaining time.
+    /// Each HTTP attempt has a separate response headers deadline.
+    ///
+    /// By default, Bamboo waits up to 180s for response headers on each attempt
+    /// (BAMBOO_LLM_RETRY_ATTEMPT_TIMEOUT_MS). A timeout can trigger a resend
+    /// while the run still has time left. The total retry budget for one bounded
+    /// request defaults to 600s (BAMBOO_LLM_RETRY_TOTAL_BUDGET_MS).
+    /// Both variables take milliseconds. Explicit llm_retry settings take precedence.
     #[arg(long = "timeout", value_name = "SECONDS")]
     timeout: Option<u64>,
 
@@ -570,9 +577,7 @@ enum Commands {
         command: McpCommands,
     },
 
-    /// Manage plugins (bundled MCP servers/prompt presets/skills/workflows)
-    /// on a running server (`/api/v1/plugins`): `install`/`list`/`remove`/
-    /// `update`.
+    /// Manage plugins on a running server or inspect retained directories offline.
     Plugin {
         #[command(subcommand)]
         command: PluginCommands,
@@ -711,6 +716,16 @@ enum McpCommands {
 
 #[derive(Subcommand)]
 enum PluginCommands {
+    /// Inspect retained plugin directories offline. Never deletes or changes files.
+    Retained {
+        /// Local Bamboo data directory containing plugins/.
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Emit a machine-readable report.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Install a plugin from `npm:@scope/name@version`, a directory, a `.tar.gz`/`.tgz`/
     /// `.zip` archive, or an `http(s)://` URL (source kind auto-detected from
     /// the argument) — `POST /api/v1/plugins/install`. Fails if the plugin id
@@ -1710,6 +1725,32 @@ fn serialize_config_for_cli(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn timeout_help_distinguishes_the_run_from_request_limits() {
+        use clap::CommandFactory;
+
+        let mut command = super::Cli::command();
+        let short = command.render_help().to_string();
+        let long = command.render_long_help().to_string();
+        for help in [&short, &long] {
+            let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains("whole run"));
+            assert!(text.contains("response headers deadline"));
+        }
+        let defaults = bamboo_llm::retry::InitialRequestLimits::default();
+        for (variable, limit) in [
+            (
+                "BAMBOO_LLM_RETRY_ATTEMPT_TIMEOUT_MS",
+                defaults.attempt_timeout,
+            ),
+            ("BAMBOO_LLM_RETRY_TOTAL_BUDGET_MS", defaults.total_budget),
+        ] {
+            assert!(long.contains(variable));
+            assert!(long.contains(&format!("{}s", limit.as_secs())));
+        }
+        assert!(long.contains("llm_retry"));
+    }
+
+    #[test]
     fn headless_prompt_accepts_hyphen_prefixed_task_text() {
         use clap::Parser;
 
@@ -1995,7 +2036,7 @@ mod tests {
             .find_subcommand("plugin")
             .expect("`plugin` must be in the subcommand tree");
         let verbs: Vec<&str> = plugin.get_subcommands().map(|c| c.get_name()).collect();
-        for expected in ["install", "list", "remove", "update"] {
+        for expected in ["install", "list", "remove", "update", "retained"] {
             assert!(verbs.contains(&expected), "missing `plugin {expected}`");
         }
     }
@@ -2009,6 +2050,7 @@ mod tests {
             vec!["bamboo", "plugin", "--help"],
             vec!["bamboo", "plugin", "install", "--help"],
             vec!["bamboo", "plugin", "list", "--help"],
+            vec!["bamboo", "plugin", "retained", "--help"],
             vec!["bamboo", "plugin", "remove", "--help"],
             vec!["bamboo", "plugin", "update", "--help"],
         ] {

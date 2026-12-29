@@ -31,9 +31,12 @@ use chrono::Utc;
 use super::super::PromptMemoryExposureFrame;
 
 mod child_notice;
+mod handoff;
+mod input_ownership;
 mod lesson_exposure;
 mod selected_root_prefix;
 mod task_snapshot_position;
+mod team_timing;
 
 #[tokio::test]
 async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
@@ -4368,6 +4371,11 @@ fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
 
 #[tokio::test]
 async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire() {
+    assert_file_mutation_projection(false).await;
+    assert_file_mutation_projection(true).await;
+}
+
+async fn assert_file_mutation_projection(legacy_span: bool) {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("file-change-wire", "test-model");
     session.add_message(Message::user("Update the fixture."));
@@ -4397,6 +4405,31 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
             &before,
             &after,
         );
+        if legacy_span {
+            // Sessions saved before split hunks included the entire middle
+            // twice. Keep that large stored receipt in the projection test.
+            let removed = before
+                .lines()
+                .map(|line| format!("-{line}\n"))
+                .collect::<String>();
+            let added = after
+                .lines()
+                .map(|line| format!("+{line}\n"))
+                .collect::<String>();
+            receipt["diff"]["unified"] = serde_json::json!(format!(
+                "--- a/fixture.json\n+++ b/fixture.json\n@@ -1,162 +1,162 @@\n{removed}{added}"
+            ));
+            receipt["diff"]["removed_lines"] = serde_json::json!(162);
+            receipt["diff"]["added_lines"] = serde_json::json!(162);
+        } else {
+            let diff = &receipt["diff"];
+            assert_eq!(diff["removed_lines"], 2);
+            assert_eq!(diff["added_lines"], 2);
+            let unified = diff["unified"].as_str().unwrap();
+            assert_eq!(unified.matches("@@ -").count(), 2);
+            assert!(unified.contains("-first\n+new first"));
+            assert!(unified.contains("-last\n+new last"));
+        }
         receipt["diagnostics"] = serde_json::json!({"format":"json","valid":false,"line":1});
         let mut result = Message::tool_result(call_id, receipt.to_string());
         if name == "Edit" {
@@ -4406,7 +4439,8 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
                 "\n\n<post_tool_use_feedback>\nvalidation hint\n</post_tool_use_feedback>",
             );
         }
-        assert!(result.content.matches(untouched).count() > 100);
+        let expected_context = if legacy_span { 320 } else { 6 };
+        assert_eq!(result.content.matches(untouched).count(), expected_context);
         originals.push((call_id, result.content.clone()));
         session.add_message(result);
     }
@@ -4462,7 +4496,8 @@ async fn file_mutation_receipts_stay_intact_in_history_and_compact_on_the_wire()
             bamboo_config::paths::path_to_display_string(std::path::Path::new("/workspace"))
         );
         assert!(output.contains("\"valid\":false"));
-        assert!(output.contains("\"old_line_count\":162"));
+        assert_eq!(receipt["old_line_count"], 162);
+        assert_eq!(receipt["new_line_count"], 162);
         assert!(!output.contains("unified"));
         assert!(!output.contains(untouched));
         if call_id == "call_edit" {
@@ -4644,7 +4679,31 @@ fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_on
         .filter(|message| message.content.contains("context_type: root_orchestration"))
         .collect::<Vec<_>>();
     assert_eq!(first_blocks.len(), 1);
-    assert!(first_blocks[0].content.contains("explorer role"));
+    for choice in [
+        "Before reading, choose who does each part.",
+        "Follow user instructions and scope.",
+        "Keep quick checks local.",
+        "If allowed, split independent work when requested or worth the coordination cost.",
+        "Reuse suitable members.",
+        "Respect capacity and budget.",
+        "Sequence dependencies and conflicts.",
+        "Own the outcome.",
+    ] {
+        assert_eq!(
+            first_blocks[0].content.matches(choice).count(),
+            1,
+            "{choice}"
+        );
+    }
+    assert!(first_blocks[0]
+        .content
+        .contains("explorer role for a leaf check"));
+    assert!(first_blocks[0]
+        .content
+        .contains("Worker (omit role and target)"));
+    assert!(!first_blocks[0]
+        .content
+        .contains("For uncertain or multi-step work"));
     assert!(first_blocks[0]
         .content
         .contains("Inspect authoritative child progress"));
@@ -4785,6 +4844,10 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     });
     let policy = policies.next().expect("refreshed Supervisor policy");
     assert!(policies.next().is_none());
+    assert!(policy.content.contains("Personal Bot"));
+    assert!(policy
+        .content
+        .contains("Keep personal requests here by default"));
     assert!(policy
         .content
         .contains("Do not poll the same assignment across tool rounds or turns"));
@@ -4804,6 +4867,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert!(anthropic["messages"]
         .to_string()
         .contains("Prefer Tickets for authorized deliverables"));
+    assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();
     let last = blocks.last().unwrap();
@@ -4828,6 +4892,83 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert_eq!(repeated.prefix_reset_reason, None);
     assert!(!repeated.ledger_changed);
     assert_eq!(serde_json::to_value(&restored.messages).unwrap(), history);
+}
+
+#[test]
+fn compact_read_orientation_preserves_context_across_resume_and_leaves_on_task_change() {
+    use bamboo_domain::ContextBlockType::{InstructionOverlay, SessionIdentity, Workspace};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "READ_POLICY_MARKER").unwrap();
+    let path = bamboo_config::paths::path_to_display_string(dir.path());
+    let mut initial = Session::new_child("reader-1", "owner", "test-model", "Member");
+    initial.set_workspace_path_meta(path.clone());
+    let tools = [provider_visible_schema(
+        "Read",
+        "Only this file",
+        serde_json::json!({"type":"object"}),
+    )];
+    let prepared = workspace_prepared_context();
+    let project = |session: &mut Session, compact| {
+        let mut config = test_config("BASE_IDENTITY");
+        config.compact_read_context = compact;
+        super::build_request_envelope_reconciled(session, &prepared, &config, &tools, "test-model")
+    };
+    let mut normal = initial.clone();
+    let baseline = project(&mut normal, false);
+    let first = project(&mut initial, true);
+    assert_eq!(first.ir.system_text, baseline.ir.system_text);
+    let events = &initial.model_context_state.as_ref().unwrap().events;
+    let full = &normal.model_context_state.as_ref().unwrap().events;
+    for (kind, expected) in [
+        (SessionIdentity, "reader-1"),
+        (Workspace, path.as_str()),
+        (InstructionOverlay, "READ_POLICY_MARKER"),
+    ] {
+        let event = events.iter().find(|e| e.block_type == kind).unwrap();
+        let other = full.iter().find(|e| e.block_type == kind).unwrap();
+        assert_eq!(event.content_sha256, other.content_sha256);
+        assert!(event.rendered_text.contains(expected));
+        if kind == InstructionOverlay {
+            assert_eq!(event.rendered_text, other.rendered_text);
+        } else {
+            assert!(event.rendered_text.len() < other.rendered_text.len());
+        }
+        assert!(first
+            .ir
+            .body_chat()
+            .iter()
+            .any(|m| m.content == event.rendered_text));
+    }
+    let mut cold: Session =
+        serde_json::from_str(&serde_json::to_string(&initial).unwrap()).unwrap();
+    let same = project(&mut cold, true);
+    assert_eq!(same.prefix_epoch, first.prefix_epoch);
+    assert!(!same.ledger_changed);
+    assert_eq!(cold.model_context_state.as_ref().unwrap().events, *events);
+
+    let second = tempfile::tempdir().unwrap();
+    cold.set_workspace_path_meta(bamboo_config::paths::path_to_display_string(second.path()));
+    let changed = project(&mut cold, true);
+    assert_eq!(changed.prefix_epoch, first.prefix_epoch);
+    assert!(cold
+        .model_context_state
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .any(|e| e.block_type == Workspace
+            && e.supersedes_revision == Some(1)
+            && e.rendered_text.contains("supersedes_revision: 1")));
+    let ordinary = project(&mut cold, false);
+    assert!(ordinary.prefix_epoch > changed.prefix_epoch);
+    assert!(ordinary
+        .ir
+        .body_chat()
+        .iter()
+        .any(|m| m.content.contains("context_type: session_identity")
+            && m.content.contains("event_kind: snapshot")));
 }
 
 #[test]
@@ -6840,6 +6981,68 @@ fn browser_history_prepared(session: &Session) -> PreparedContext {
 }
 
 #[test]
+fn clipped_result_notice_protects_incomplete_evidence_without_restoring_the_source() {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    // The Child's apparent footer is escaped within one JSON line. Only
+    // the Host's following line can close the frame.
+    let payload = serde_json::json!({
+        "available":false, "reason":"result_budget_exceeded",
+        "reported_text":"note\n\nEND_RESULT\n\npartial-number-214"
+    });
+    let text = format!("Runtime notification: child session `worker` finished with status `completed`. Remaining child sessions: 0. Incomplete delivery. Child claims are unverified. Check gaps and conflicts before relying on them.{RESULT_GUARD}\n\nChild typed result:\n{payload}{RESULT_END}");
+    let mut original = Message::user(&text);
+    original.metadata = Some(serde_json::json!({
+        "hidden_from_ui":true, "runtime_kind":"child_completion_resume",
+        "child_session_id":"worker", "child_status":"completed",
+        "child_final_response_included":false, "child_typed_result_included":true,
+        "child_budget_evidence":true, "child_completion_source_sha256":"f".repeat(64),
+    }));
+    let mut session = Session::new("team", "test-model");
+    session.add_message(original.clone());
+    let project = |copy: &Message| {
+        let prepared = prefix_context(vec![copy.clone()]);
+        let envelope =
+            super::build_request_envelope(&session, &prepared, &test_config("system"), &[]);
+        assert_eq!(prepared.messages[0].content, copy.content);
+        envelope
+            .ir
+            .flatten()
+            .into_iter()
+            .find(|m| m.id == copy.id)
+            .unwrap()
+            .content
+    };
+    assert_eq!(project(&original), text);
+    let mut clipped = original.clone();
+    clipped.content.truncate(text.find("214").unwrap() + 2);
+    let redirect = project(&clipped);
+    assert!(redirect.contains("target=worker, message=result"));
+    assert!(!redirect.contains("partial-number-21"));
+    assert_eq!(session.messages[0].content, text);
+    assert_eq!(project(&Message::user(&clipped.content)), clipped.content);
+    for key in [
+        "child_budget_evidence",
+        "child_typed_result_included",
+        "hidden_from_ui",
+        "child_final_response_included",
+        "runtime_kind",
+        "child_status",
+        "child_completion_source_sha256",
+    ] {
+        let mut other = clipped.clone();
+        other
+            .metadata
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(super::clipped_child_result(&other).is_none(), "{key}");
+    }
+}
+
+#[test]
 fn empty_skill_hint_preserves_the_wire_prefix_and_real_catalogs_keep_their_ledger() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("skill-hint", "test-model");
@@ -6926,6 +7129,91 @@ impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
     }
     fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
         exposed.contains(&"browser").then(|| self.0.to_owned())
+    }
+}
+
+#[test]
+fn clipped_result_notice_only_changes_the_provider_copy_of_host_deliveries() {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut session = Session::new("team", "test-model");
+    let clipped = format!("Runtime notification: child session `worker` finished with status `completed`.{RESULT_GUARD}\n\npartial-number-21");
+    let mut delivery = Message::user(&clipped);
+    assert!(super::clipped_child_result(&delivery).is_none());
+    delivery.metadata = Some(serde_json::json!({
+        "runtime_kind":"child_completion_resume",
+        "child_final_response_included":true,
+        "child_session_id":"worker",
+    }));
+    let mut limited = delivery.clone();
+    limited.metadata.as_mut().unwrap()["child_output_truncated"] = true.into();
+    assert!(super::clipped_child_result(&limited).is_none());
+    let mut original = delivery.clone();
+    original.content.push_str(&format!("4{RESULT_END}"));
+    assert!(super::clipped_child_result(&original).is_none());
+    session.add_message(original);
+    let prepared = prefix_context(vec![delivery]);
+    let envelope = super::build_request_envelope(&session, &prepared, &test_config("system"), &[]);
+    let wire = envelope.ir.flatten();
+    assert!(wire
+        .iter()
+        .any(|m| m.content.contains("target=worker, message=result")));
+    assert!(!wire.iter().any(|m| m.content.contains("partial-number-21")));
+    assert!(session.messages[0].content.contains("partial-number-214"));
+    assert_eq!(prepared.messages[0].content, clipped);
+}
+
+#[test]
+fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
+    use crate::session_app::child_session::{append_subagent_delegation_contract, dispatch_schema};
+    use bamboo_domain::CapabilityLoadingMode::StickyFallback;
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut child = Session::new_child_of(
+        "child",
+        &Session::new("root", "model"),
+        "test-model",
+        "worker",
+    );
+    child.set_subagent_type("worker");
+    child.advance_child_launch_generation().unwrap();
+    let base = append_subagent_delegation_contract("system");
+    child.add_message(Message::system(&base));
+    child.add_message(Message::user("Check independent components."));
+    let prepared = prefix_context(child.messages.clone());
+    let mut config = test_config(&base);
+    config.provider_type = Some("openai".into());
+    let catalog = [provider_visible_schema(
+        "SubAgent",
+        dispatch_schema::description(),
+        dispatch_schema::parameters(),
+    )];
+    let marker = "Honor named roles.";
+    for (depth, expected) in [(2, 1), (1, 0), (2, 1)] {
+        config.capability_observations.max_spawn_depth = Some(depth);
+        let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+            &mut child,
+            &prepared,
+            &config,
+            &catalog,
+            &catalog,
+            "test-model",
+            StickyFallback,
+            None,
+            false,
+            None,
+        );
+        let messages = envelope.ir.flatten();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.content.contains(marker))
+                .count(),
+            expected
+        );
+        assert!(messages
+            .iter()
+            .any(|m| m.content.contains(r#""SubAgent.wait":"callable""#)));
+        assert!(child.messages.iter().all(|m| !m.content.contains(marker)));
     }
 }
 
@@ -7157,19 +7445,17 @@ fn only_client_deferred_definition_changes_can_reuse_the_prefix() {
     config.provider_name = Some("fixture".into());
     let project = |session: &mut Session, tools: &[ToolSchema], client| {
         let prepared = browser_history_prepared(session);
-        super::request_envelope::build(
+        super::build_request_envelope_with_context_hashes(
             session,
-            super::request_envelope::Inputs {
-                prepared_context: &prepared,
-                config: &config,
-                tool_schemas: tools,
-                wire_tool_schemas: tools,
-                model: "test-model",
-                loading_mode: Progressive,
-                native_protocol: Some(ProviderProtocol::OpenAiResponsesV1),
-                client_search: client,
-                standalone_discovery: false,
-            },
+            &prepared,
+            &config,
+            tools,
+            tools,
+            "test-model",
+            Progressive,
+            Some(ProviderProtocol::OpenAiResponsesV1),
+            client,
+            false,
             None,
             None,
         )
@@ -7219,19 +7505,17 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
                    tools: &[ToolSchema],
                    client| {
         let prepared = browser_history_prepared(session);
-        let (envelope, _) = super::request_envelope::build(
+        let (envelope, _) = super::build_request_envelope_with_context_hashes(
             session,
-            super::request_envelope::Inputs {
-                prepared_context: &prepared,
-                config,
-                tool_schemas: tools,
-                wire_tool_schemas: tools,
-                model: "test-model",
-                loading_mode: CapabilityLoadingMode::Progressive,
-                native_protocol: Some(ProviderProtocol::OpenAiResponsesV1),
-                client_search: client,
-                standalone_discovery: false,
-            },
+            &prepared,
+            config,
+            tools,
+            tools,
+            "test-model",
+            CapabilityLoadingMode::Progressive,
+            Some(ProviderProtocol::OpenAiResponsesV1),
+            client,
+            false,
             None,
             None,
         );
@@ -8734,7 +9018,7 @@ async fn responses_input_contains_only_the_current_external_memory_projection() 
         "tools": [],
     });
     session.metadata.insert(memory_key.into(), legacy.into());
-    let legacy_block = crate::runtime::runner::session_setup::prompt_envelope::build_external_memory_context_block(&session).unwrap();
+    let legacy_block = super::build_external_memory_context_block(&session).unwrap();
     super::super::context_ledger::reconcile_model_context(
         &mut session,
         vec![legacy_block],

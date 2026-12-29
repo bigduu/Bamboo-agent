@@ -3,10 +3,10 @@
 use super::{
     child_completion_id, child_completion_source_sha256, child_resume_body, parent_work,
     plain_child_report_message, read_guidance, ChildCompletion, ChildCompletionSource, Message,
-    Session, SessionMessageBody, READ_RECEIPT_PREFIX,
+    Session, SessionMessageBody, READ_RECEIPT_PREFIX, RESULT_END, RESULT_GUARD,
 };
 use crate::session_app::child_session::result_projection::{
-    MAX_CHILD_RESULT_BYTES, SHORT_ANSWER_BYTES,
+    MAX_CHILD_RESULT_BYTES, MAX_CONSECUTIVE_READS, SHORT_ANSWER_BYTES,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,12 @@ fn has_read_receipt(suffix: &str, remaining: usize) -> Option<()> {
     let (raw, hint) = suffix.strip_prefix(READ_RECEIPT_PREFIX)?.split_once(". ")?;
     let receipt = parse_host_json(raw)?;
     let mut expected = json!({"read_succeeded": true});
+    if let Some(count) = receipt["consecutive_reads"].as_u64() {
+        if remaining != 0 || !(2..=MAX_CONSECUTIVE_READS as u64).contains(&count) {
+            return None;
+        }
+        expected["consecutive_reads"] = json!(count);
+    }
     if receipt["path_in_assignment"] == true {
         expected["path_in_assignment"] = json!(true);
     }
@@ -61,9 +67,16 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
     if sections.next().is_some() {
         return None;
     }
-    let (line, suffix) = payload.split_once("\n\n")?;
-    let remaining = header.rsplit_once(' ')?.1.strip_suffix('.')?.parse().ok()?;
-    has_read_receipt(suffix, remaining)?;
+    // Older durable notices have no frame. A framed notice needs both
+    // markers before we can shorten its provider copy.
+    let (line, _) = payload.split_once('\n')?;
+    let tail = &payload[line.len()..];
+    let (status, after_result) = match header.strip_suffix(RESULT_GUARD) {
+        Some(status) => (status, tail.strip_prefix(RESULT_END)?),
+        None => (header, tail),
+    };
+    let remaining = status.rsplit_once(' ')?.1.strip_suffix('.')?.parse().ok()?;
+    has_read_receipt(after_result.strip_prefix("\n\n")?, remaining)?;
     let mut result = parse_host_json(line)?;
     let answer = result["child_text"].as_str()?;
     let host = &result["host_observation"];
@@ -120,16 +133,52 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
     };
     if child_completion_id(&completion, event.created_at, Some(answer), false) != event.id
         || meta["child_completion_source_sha256"] != child_completion_source_sha256(&completion)?
-        || header != child_resume_body(&completion, remaining, None)
+        || status != child_resume_body(&completion, remaining, None)
     {
         return None;
     }
     let host = result["host_observation"].as_object_mut()?;
     host.remove("terminal_source");
     host.insert("terminal_ref".into(), reference);
-    Some(format!(
-        "{header}\n\nChild typed result:\n{result}\n\n{suffix}"
-    ))
+    Some(format!("{header}\n\nChild typed result:\n{result}{tail}"))
+}
+
+#[test]
+fn compact_child_notice_preserves_complete_frames_and_legacy_receipts_only() {
+    // An apparent footer in the answer is data, even with an incomplete frame.
+    let answer = "42\n\nEND_RESULT";
+    for (guard, end) in [(true, true), (false, false), (true, false), (false, true)] {
+        let mut parent = super::read_notice_parent(answer, true, 0);
+        let original = &parent.messages[1];
+        let mut event: bamboo_domain::SessionMessageEnvelope =
+            serde_json::from_value(original.metadata.as_ref().unwrap()["session_message"].clone())
+                .unwrap();
+        let SessionMessageBody::ChildOutcome(body) = &mut event.body else {
+            panic!("expected a child outcome");
+        };
+        let text = &mut body.provider_message.as_mut().unwrap().content.text;
+        assert!(text.contains(RESULT_GUARD) && text.contains(RESULT_END));
+        if !guard {
+            *text = text.replacen(RESULT_GUARD, "", 1);
+        }
+        if !end {
+            *text = text.replacen(RESULT_END, "", 1);
+        }
+        parent.messages[1] = event.to_provider_message().unwrap();
+        let projected = compact_read_notice(&parent, &parent.messages[1]);
+        if guard != end {
+            assert!(projected.is_none());
+            continue;
+        }
+        let projected = projected.unwrap();
+        assert_eq!(projected.contains(RESULT_GUARD), guard);
+        assert_eq!(projected.contains(RESULT_END), end);
+        let (_, payload) = projected.split_once("\n\nChild typed result:\n").unwrap();
+        let result = parse_host_json(payload.lines().next().unwrap()).unwrap();
+        assert_eq!(result["child_text"], answer);
+        assert!(result["host_observation"]["terminal_ref"].is_object());
+        assert!(result["host_observation"].get("terminal_source").is_none());
+    }
 }
 
 #[test]

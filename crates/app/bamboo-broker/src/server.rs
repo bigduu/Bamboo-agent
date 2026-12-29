@@ -374,7 +374,14 @@ impl BrokerServer {
                             // never the specific reason (review finding #1 on
                             // #491/#53).
                             let msg_id = message.id.clone();
-                            match self.core.deliver(&to, &message).await {
+                            let delivery = if self.peer_policy.as_ref().is_some_and(|policy| {
+                                policy.denies_unfenced_execution(&to, message.kind)
+                            }) {
+                                Err(scoped_error())
+                            } else {
+                                self.core.deliver(&to, &message).await
+                            };
+                            match delivery {
                                 Ok(id) => {
                                     if send_scoped(&mut sink, captured_peer.as_ref(), BrokerFrame::Delivered { id }).await.is_err() {
                                         break Ok(());

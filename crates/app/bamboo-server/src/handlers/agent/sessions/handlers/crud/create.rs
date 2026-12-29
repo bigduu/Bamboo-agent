@@ -162,7 +162,7 @@ pub async fn create_session(
     // construction. Drop also records cancellation or an early error.
     let _create_latency = SessionCreateLatencyGuard::new(state.session_store.clone());
     let Some(raw_key) = extract_idempotency_key(&http_request)? else {
-        return create_session_once(state.get_ref(), &req, Uuid::new_v4().to_string(), None).await;
+        return create_session_once(&state, &req, Uuid::new_v4().to_string(), None).await;
     };
     let key_digest = key_digest(&raw_key);
     // Drop the caller-controlled value before any durable operation or trace.
@@ -348,7 +348,7 @@ async fn create_session_idempotent_core(
 
     debug_assert_eq!(operation.status, StoredOperationStatus::Pending);
     let attempt = create_session_once(
-        state.get_ref(),
+        &state,
         &req,
         operation.session_id.clone(),
         Some(&correlation_id),
@@ -918,7 +918,7 @@ async fn recover_pending_committed_session(
 }
 
 async fn create_session_once(
-    state: &AppState,
+    state: &web::Data<AppState>,
     req: &CreateSessionRequest,
     id: String,
     correlation_id: Option<&str>,
@@ -956,8 +956,6 @@ async fn create_session_once(
         &state.workspace_resolver,
     ) {
         Ok(workspace) => workspace,
-        // This endpoint also reports the requested Project and the missing
-        // or inaccessible path. The ordinary assignment response omits both.
         Err(crate::project_context::ProjectWorkspaceValidationError::Invalid {
             code,
             workspace,
@@ -970,7 +968,15 @@ async fn create_session_once(
                 "project_path": workspace,
             })));
         }
-        Err(error) => return error.into_session_response(),
+        Err(error) => {
+            return crate::project_context::project_workspace_error_response(error).map_err(
+                |error| {
+                    crate::error::json_internal_server_error(format!(
+                        "Failed to validate workspace Project ownership: {error}"
+                    ))
+                },
+            );
+        }
     };
     let category = match req
         .category
@@ -982,8 +988,8 @@ async fn create_session_once(
         Err(error) => {
             return Ok(crate::error::json_error_with_code(
                 StatusCode::BAD_REQUEST,
-                error.to_string(),
-                Some("invalid_session_category"),
+                "invalid_session_category",
+                &error.to_string(),
             ));
         }
     };
@@ -1051,8 +1057,6 @@ async fn create_session_once(
         .await
     {
         use bamboo_engine::project_context::ProjectContextError;
-        // A new session has no persisted identity to repair. Retain the
-        // creation-specific initialization error for all other failures.
         return match error {
             ProjectContextError::WorkspaceConflict { .. }
             | ProjectContextError::AmbiguousWorkspace(_)
@@ -1062,10 +1066,30 @@ async fn create_session_once(
             | ProjectContextError::ProjectPathUnavailable { .. } => Ok(
                 crate::project_context::project_context_error_response(error),
             ),
-            error => Err(crate::error::json_internal_server_error(format!(
+            _ => Err(crate::error::json_internal_server_error(format!(
                 "Failed to initialize Project prompt context: {error}"
             ))),
         };
+    }
+
+    // The keyed core already owns its task and durable reservation. On an
+    // ordinary request, cancellation can still stop validation, but dropping
+    // the JoinHandle must not stop a save between session.json and its index.
+    if correlation_id.is_none() {
+        let fingerprint = payload_fingerprint(req).map_err(|_| {
+            crate::error::json_internal_server_error("Failed to fingerprint session-create request")
+        })?;
+        let state = state.clone();
+        return actix_web::rt::spawn(async move {
+            let session = save_unkeyed_session(&state, session, fingerprint).await?;
+            publish_new_session(&state, session, workspace_source, None).await
+        })
+        .await
+        .map_err(|_| {
+            tracing::error!(target: "bamboo.session_create", session_id = %id,
+                phase = "commit_task_failed", "session-create commit task failed");
+            crate::error::json_internal_server_error("Session-create commit task failed")
+        })?;
     }
 
     let save_started = Instant::now();
@@ -1097,6 +1121,79 @@ async fn create_session_once(
         );
     }
 
+    publish_new_session(state, session, workspace_source, correlation_id).await
+}
+
+async fn save_unkeyed_session(
+    state: &AppState,
+    session: Session,
+    fingerprint: String,
+) -> Result<Session> {
+    let store = &state.session_create_operations;
+    // Each POST gets a private operation, even for identical payloads. There
+    // is no client retry key and the session ID is never used as one.
+    let mut operation = SessionCreateOperationRecord::pending(
+        key_digest(&Uuid::new_v4().to_string()),
+        fingerprint,
+        session.id.clone(),
+    );
+    store.save(&operation).await.map_err(|error| {
+        tracing::error!(target: "bamboo.session_create", session_id = %session.id,
+            phase = "reservation_failed", error_kind = ?error.kind(),
+            "could not reserve initial session save");
+        crate::error::json_internal_server_error("Failed to reserve session-create operation")
+    })?;
+
+    let outcome = match state.storage.save_session(&session).await {
+        Ok(()) => Ok(session),
+        Err(error) => {
+            tracing::warn!(target: "bamboo.session_create", session_id = %session.id,
+                phase = "save_failed", error_kind = ?error.kind(), "initial session save failed");
+            // Never reconstruct from the in-memory request. Only a complete
+            // root read from disk can be indexed after an ambiguous save.
+            match state
+                .session_store
+                .recover_root_session_from_disk(&session.id)
+                .await
+            {
+                Ok(Some(committed)) => Ok(committed),
+                Ok(None) => Err(crate::error::json_internal_server_error(format!(
+                    "Failed to save session: {error}"
+                ))),
+                Err(recovery_error) => {
+                    // Keep the durable pending receipt for incomplete writes.
+                    tracing::error!(target: "bamboo.session_create", session_id = %session.id,
+                        phase = "recovery_pending", error_kind = ?recovery_error.kind(),
+                        "could not reconcile initial session save");
+                    return Err(crate::error::json_internal_server_error(
+                        "Failed to reconcile session-create operation",
+                    ));
+                }
+            }
+        }
+    };
+    if outcome.is_ok() {
+        operation.mark_succeeded();
+    } else {
+        operation.mark_failed(safe_error_for_status(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    // Once the root is indexed, returning a failure would encourage a new
+    // unkeyed POST and create a duplicate. A failed update leaves it pending.
+    if let Err(error) = store.save(&operation).await {
+        tracing::error!(target: "bamboo.session_create", session_id = %operation.session_id,
+            phase = "finalization_failed", error_kind = ?error.kind(),
+            "could not finalize initial session save receipt");
+    }
+    outcome
+}
+
+async fn publish_new_session(
+    state: &AppState,
+    session: Session,
+    workspace_source: &str,
+    correlation_id: Option<&str>,
+) -> Result<HttpResponse> {
+    let id = session.id.clone();
     state.sessions.insert(
         id.clone(),
         std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
@@ -1531,6 +1628,163 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    async fn create_unkeyed(state: web::Data<AppState>, id: String) -> Result<HttpResponse> {
+        let request = serde_json::from_value(serde_json::json!({"title": "Unkeyed"})).unwrap();
+        create_session_once(&state, &request, id, None).await
+    }
+
+    fn only_create_receipt(state: &AppState, id: &str) -> SessionCreateOperationRecord {
+        let files: Vec<_> = std::fs::read_dir(state.session_create_operations.root_for_test())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(files.len(), 1);
+        let record: SessionCreateOperationRecord =
+            serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+        assert_eq!(record.session_id, id);
+        record
+    }
+
+    async fn assert_indexed_after_reopen(state: &AppState, id: &str) {
+        let reopened =
+            bamboo_storage::SessionStoreV2::new(state.session_store.bamboo_home_dir().to_owned())
+                .await
+                .unwrap();
+        let entry = reopened
+            .get_index_entry(id)
+            .await
+            .expect("durable index entry");
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.title, "Unkeyed");
+    }
+
+    #[actix_web::test]
+    async fn identical_unkeyed_posts_still_create_independent_sessions() {
+        let state = new_state().await;
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(configure_routes),
+        )
+        .await;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let request = test::TestRequest::post()
+                .uri("/api/v1/sessions")
+                .set_json(serde_json::json!({"title": "Identical"}))
+                .to_request();
+            let response = test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body: Value = test::read_body_json(response).await;
+            ids.push(body["session"]["id"].as_str().unwrap().to_owned());
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(state.session_store.list_index_entries().await.len(), 2);
+    }
+
+    #[actix_web::test]
+    async fn unkeyed_create_survives_disconnect_after_main_before_index() {
+        let state = new_state().await;
+        let id = Uuid::new_v4().to_string();
+        let (reached, release) = state
+            .session_store
+            .pause_full_save_at_main_for_test(&id, true);
+        let outer = actix_web::rt::spawn(create_unkeyed(state.clone(), id.clone()));
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, reached.wait())
+            .await
+            .expect("main published");
+        assert!(state
+            .session_store
+            .sessions_root_dir()
+            .join(&id)
+            .join("session.json")
+            .is_file());
+        assert!(state.session_store.get_index_entry(&id).await.is_none());
+
+        assert_eq!(
+            only_create_receipt(&state, &id).status,
+            StoredOperationStatus::Pending
+        );
+        outer.abort();
+        assert!(matches!(outer.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(limit, async {
+            release.wait().await;
+            while !state.sessions.contains_key(&id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("request cancellation left session.json without an indexed session");
+        assert!(state.session_store.get_index_entry(&id).await.is_some());
+        assert_eq!(
+            only_create_receipt(&state, &id).status,
+            StoredOperationStatus::Succeeded
+        );
+        assert_indexed_after_reopen(&state, &id).await;
+    }
+
+    #[actix_web::test]
+    async fn unkeyed_create_retains_pending_receipt_for_incomplete_root() {
+        let state = new_state().await;
+        let id = Uuid::new_v4().to_string();
+        state
+            .session_store
+            .interrupt_full_save_at_main_for_test(&id, true);
+        let error = create_unkeyed(state.clone(), id.clone()).await.unwrap_err();
+        assert_eq!(
+            error.as_response_error().status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(state
+            .session_store
+            .sessions_root_dir()
+            .join(&id)
+            .join("session.json")
+            .is_file());
+        assert!(!state.sessions.contains_key(&id));
+        assert!(state.session_store.get_index_entry(&id).await.is_none());
+        let receipt = only_create_receipt(&state, &id);
+        assert_eq!(receipt.status, StoredOperationStatus::Pending);
+        assert!(receipt.expires_at.is_none());
+    }
+
+    #[actix_web::test]
+    async fn unkeyed_create_does_not_publish_on_save_error_before_main() {
+        let state = new_state().await;
+        let id = Uuid::new_v4().to_string();
+        state
+            .session_store
+            .interrupt_full_save_at_main_for_test(&id, false);
+        let error = create_unkeyed(state.clone(), id.clone()).await.unwrap_err();
+        assert_eq!(
+            error.as_response_error().status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(!state.sessions.contains_key(&id));
+        assert!(state.session_store.get_index_entry(&id).await.is_none());
+        assert_eq!(
+            only_create_receipt(&state, &id).status,
+            StoredOperationStatus::Failed
+        );
+    }
+
+    #[actix_web::test]
+    async fn unkeyed_create_requires_a_durable_reservation_before_the_first_write() {
+        let state = new_state().await;
+        let id = Uuid::new_v4().to_string();
+        let root = state.session_create_operations.root_for_test();
+        if root.is_dir() {
+            std::fs::remove_dir(root).unwrap();
+        }
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(root, b"not a directory").unwrap();
+        assert!(create_unkeyed(state.clone(), id.clone()).await.is_err());
+        assert!(!state.session_store.sessions_root_dir().join(&id).exists());
+        assert!(state.session_store.get_index_entry(&id).await.is_none());
     }
 
     #[actix_web::test]

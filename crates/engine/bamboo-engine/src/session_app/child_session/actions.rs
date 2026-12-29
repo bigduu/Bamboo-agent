@@ -165,6 +165,7 @@ async fn create_child_action_inner(
     use crate::runner::refresh_prompt_snapshot;
     use bamboo_agent_core::Message;
 
+    let creation_started = std::time::Instant::now();
     input.parent_session = super::validate_spawn_parent(port, &input.parent_session).await?;
     if shared_workspace {
         // Recompute from this creator's own durable reload, not the tool's
@@ -284,17 +285,7 @@ async fn create_child_action_inner(
             .runtime_metadata
             .contains_key(bamboo_domain::CHILD_PACKET_INPUT_KEY)
         {
-            let packet = bamboo_domain::ChildContextPacket {
-                version: 1,
-                objective: "Complete the task described in task_brief.".into(),
-                constraints: Vec::new(),
-                acceptance: vec!["Complete the assigned task; report concrete evidence, verification and remaining blockers.".into()],
-                non_goals: Vec::new(),
-                necessary_user_instructions: Vec::new(),
-                recorded_decisions: Vec::new(),
-                source_user_message_ids: Vec::new(),
-                background_message_ids: Vec::new(),
-            };
+            let packet = super::named_profile::default_context();
             input.runtime_metadata.insert(
                 bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
                 serde_json::to_string(&packet).map_err(|_| {
@@ -756,6 +747,7 @@ async fn create_child_action_inner(
         profile.bind(&mut child, &input.parent_session)?;
     }
 
+    let prepared = creation_started.elapsed();
     let model = child.model.clone();
     if let Some((call, admission)) = idle_draft {
         child = port
@@ -767,11 +759,16 @@ async fn create_child_action_inner(
     } else {
         port.save_child_session(&mut child).await?;
     }
+    let persisted = creation_started.elapsed();
     if input.auto_run {
         port.enqueue_child_run(&input.parent_session, &child)
             .await?;
     }
 
+    tracing::debug!(target: "bamboo.team_timing", phase = "member_creation",
+        prepare_us = prepared.as_micros() as u64, save_us = (persisted - prepared).as_micros() as u64,
+        enqueue_us = creation_started.elapsed().saturating_sub(persisted).as_micros() as u64,
+        "Child creation completed");
     Ok(CreateChildResult {
         child_session_id: child.id,
         model,
@@ -1567,6 +1564,7 @@ async fn deliver_child_message(
     // On an idle child, `auto_run=false` must retain the historical draft-only
     // behavior regardless of that otherwise-inert flag.
     if should_route_child_message_through_inbox(is_running, should_auto_run) {
+        let delivery_started = std::time::Instant::now();
         let wait_if_queued = wait == DeliveryWait::WaitIfQueued;
         // An idle child's SessionInbox delivery can reserve and execute its
         // activation inside send_session_message. Arm the parent's durable wait
@@ -1664,6 +1662,7 @@ async fn deliver_child_message(
                 )
             }
         };
+        let delivered = delivery_started.elapsed();
         let (delivery, activation, status, note, activation_error) = match delivery {
             super::ChildSessionMessageDelivery::Activated(receipt) => {
                 let (status, note) = match receipt.activation {
@@ -1750,6 +1749,10 @@ async fn deliver_child_message(
             "message_count": child.messages.len(),
             "note": note,
         });
+        tracing::debug!(target: "bamboo.team_timing", phase = "member_delivery",
+            delivery_us = delivered.as_micros() as u64,
+            confirmation_us = delivery_started.elapsed().saturating_sub(delivered).as_micros() as u64,
+            "Child delivery wait resolved");
         let cleanup_code = match wait_result {
             Ok(ChildDeliveryWaitOutcome::PreviousAttemptUnconfirmed) => {
                 Some("previous_delivery_wait_unconfirmed")

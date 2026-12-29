@@ -101,6 +101,212 @@ async fn invoke(tool: &LedgerTool, session_id: &str, args: Value) -> Value {
     serde_json::from_str(&result.result).unwrap()
 }
 
+async fn personal_tool(home: &std::path::Path) -> (PersonalLedgerTool, ToolCtx) {
+    let storage = Arc::new(
+        bamboo_storage::SessionStoreV2::new(home.join("sessions"))
+            .await
+            .unwrap(),
+    );
+    let bootstrap =
+        bamboo_engine::session_app::supervisor::SupervisorSessionService::new(storage.clone())
+            .get_or_create_default("model")
+            .await
+            .unwrap();
+    let session = storage
+        .load_session(&bootstrap.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let repo = bamboo_engine::SessionRepository::new(
+        Default::default(),
+        storage.clone(),
+        Arc::new(LockedSessionStore::new(storage)),
+    );
+    let mut ctx = test_context(&session.id);
+    ctx.executing_caller = Some(Arc::new(bamboo_domain::SessionCallerReference::from(
+        &session,
+    )));
+    ctx.executing_supervisor =
+        bamboo_agent_core::tools::ExecutingSupervisorObservation::capture_from_executing_session(
+            &session,
+        );
+    (
+        PersonalLedgerTool(Arc::new(LedgerTool::new(repo, home))),
+        ctx,
+    )
+}
+
+async fn personal_call(tool: &PersonalLedgerTool, ctx: &ToolCtx, args: Value) -> Value {
+    let result = tool
+        .invoke(args, ctx.clone())
+        .await
+        .unwrap()
+        .into_tool_result();
+    assert!(result.success, "{}", result.result);
+    serde_json::from_str(&result.result).unwrap()
+}
+
+#[tokio::test]
+async fn personal_ledger_rejects_untrusted_and_stale_callers_and_invalid_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, ctx) = personal_tool(dir.path()).await;
+    let query = json!({"action":"agenda"});
+    let mut stale = ctx.clone();
+    Arc::make_mut(stale.executing_caller.as_mut().unwrap()).root_tool_authority_revision += 1;
+    let mut missing = ctx.clone();
+    missing.executing_caller = None;
+    for unauthorized in [
+        stale,
+        missing,
+        test_context("root"),
+        test_context(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID),
+    ] {
+        assert!(tool.invoke(query.clone(), unauthorized).await.is_err());
+    }
+    for invalid in [
+        json!({"action":"agenda","project_key":"other"}),
+        json!({"action":"create","title":"Plan","scope":"project"}),
+        json!({"action":"create","title":"Plan","remind_at":"2020-01-01T01:00:00Z"}),
+        json!({"action":"create","title":"Plan","due_at":"2027-01-01"}),
+        json!({"action":"create","title":"Plan","recurrence":{"kind":"daily"}}),
+        json!({"action":"complete","id":"item"}),
+    ] {
+        let result = bamboo_tools::permission::with_permission_replay_generation(
+            ctx.session_id().unwrap(),
+            &ctx.tool_call_id,
+            Some("invalid-request"),
+            tool.invoke(invalid.clone(), ctx.clone()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidArguments(_))),
+            "{invalid}"
+        );
+    }
+    let mut plan = ctx.clone();
+    plan.plan_read_only = true;
+    let error = tool
+        .invoke(json!({"action":"create","title":"Forbidden"}), plan.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Plan mode"));
+    assert_eq!(personal_call(&tool, &plan, query).await["total"], 0);
+}
+
+#[tokio::test]
+async fn personal_ledger_retries_are_bound_to_the_original_assistant_message() {
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall, ToolCall};
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, ctx) = personal_tool(dir.path()).await;
+    let session = tool
+        .0
+        .session_repo
+        .storage()
+        .load_session(ctx.session_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let args = json!({"action":"create","title":"Book the next visit"});
+    let create = |message_id: &str| {
+        let batch = AssistantToolCallBatch::from_forwarded_checkpoint(
+            &session,
+            &bamboo_domain::SessionMessageId::parse(message_id).unwrap(),
+            ToolCall {
+                id: ctx.tool_call_id.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "personal_ledger".into(),
+                    arguments: args.to_string(),
+                },
+            },
+        );
+        AssistantToolCallBatch::scope(Some(batch), tool.invoke(args.clone(), ctx.clone()))
+    };
+    assert!(tool.invoke(args.clone(), ctx.clone()).await.is_err());
+    create("message-one").await.unwrap();
+    assert!(create("message-one").await.is_err());
+    assert_eq!(
+        personal_call(&tool, &ctx, json!({"action":"agenda"})).await["total"],
+        1
+    );
+    create("message-two").await.unwrap();
+    assert_eq!(
+        personal_call(&tool, &ctx, json!({"action":"agenda"})).await["total"],
+        2
+    );
+}
+
+#[tokio::test]
+async fn personal_ledger_scopes_reads_preserves_deadlines_and_guards_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, ctx) = personal_tool(dir.path()).await;
+    let mut other = LedgerRecord::new("project_only", RecordKind::Todo, "Private project");
+    other.scope = LedgerScope::Project;
+    other.project_key = Some("other".into());
+    tool.0.store.write_record(other, None).await.unwrap();
+    let mut suggestion = LedgerRecord::new("candidate", RecordKind::Todo, "Unconfirmed");
+    suggestion.source.created_by = RecordActor::Extractor;
+    suggestion.tags.push("suggested".into());
+    tool.0.store.write_record(suggestion, None).await.unwrap();
+    let event = LedgerRecord::new("meeting", RecordKind::Event, "Meeting");
+    let event = tool
+        .0
+        .store
+        .write_record(event, Some("hidden body".into()))
+        .await
+        .unwrap();
+    assert!(tool
+        .invoke(
+            json!({"action":"cancel","id":"meeting","expected_updated_at":event.record.updated_at}),
+            ctx.clone()
+        )
+        .await
+        .is_err());
+    let next = Utc::now() + chrono::Duration::hours(4);
+    let due = next + chrono::Duration::hours(2);
+    let create = json!({
+        "action":"create","title":"Collect tickets","waiting_for":"Lina","remind_at":next,"due_at":due
+    });
+    let replay = || {
+        bamboo_tools::permission::with_permission_replay_generation(
+            ctx.session_id().unwrap(),
+            &ctx.tool_call_id,
+            Some("request-1"),
+            tool.invoke(create.clone(), ctx.clone()),
+        )
+    };
+    let saved: Value =
+        serde_json::from_str(&replay().await.unwrap().into_tool_result().result).unwrap();
+    assert!(replay().await.is_err());
+    assert_eq!(saved["saved"], true);
+    assert_eq!(saved["reminder_scheduled"], false);
+    assert!(!saved["warnings"].as_array().unwrap().is_empty());
+    let list = personal_call(&tool, &ctx, json!({"action":"agenda"})).await;
+    assert_eq!(list["total"], 2);
+    assert!(!list.to_string().contains("hidden body"));
+    let waiting = personal_call(&tool, &ctx, json!({"action":"agenda","waiting_only":true})).await;
+    assert_eq!(waiting["total"], 1);
+    let item = &waiting["items"][0];
+    assert_eq!(item["waiting_for"], "Lina");
+    let change = json!({"action":"reschedule","id":item["id"],"expected_updated_at":item["updated_at"],
+        "remind_at":next + chrono::Duration::hours(1)});
+    let moved = personal_call(&tool, &ctx, change.clone()).await;
+    assert_eq!(moved["item"]["due_at"], json!(due));
+    assert!(tool.invoke(change, ctx.clone()).await.is_err());
+    let cancelled = personal_call(
+        &tool,
+        &ctx,
+        json!({"action":"cancel","id":item["id"],
+        "expected_updated_at":moved["item"]["updated_at"]}),
+    )
+    .await;
+    assert_eq!(cancelled["item"]["status"], "cancelled");
+    assert_eq!(
+        personal_call(&tool, &ctx, json!({"action":"agenda","waiting_only":true})).await["total"],
+        0
+    );
+}
+
 #[tokio::test]
 async fn assigned_project_ledger_scope_is_stable_across_workspace_switches() {
     let dir = tempfile::tempdir().unwrap();

@@ -138,6 +138,13 @@ preset or disabled server. Preserve user choices.
 
 ## Skills
 
+As the Host owner, open **Skills** in Lotus Next to import one `SKILL.md`
+file up to 512 KiB. Include a YAML `name` and `description`, followed by
+the instructions. Preview the file and choose an unused lowercase kebab-case
+ID. The Skill is global and stays disabled unless you enable it.
+When you create a Skill from a connected MCP app, applying the app's tools
+changes only the draft until you confirm the import.
+
 Use `manage_skills` to check the Host catalog, for example
 `{"action":"list","query":"release"}`. For a local folder or GitHub source,
 read the requested SKILL.md and referenced files with authorized tools.

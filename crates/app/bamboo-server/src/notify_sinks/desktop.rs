@@ -33,13 +33,32 @@ pub fn is_sidecar_mode() -> bool {
     IS_SIDECAR.load(Ordering::Relaxed)
 }
 
-/// Pure desktop-enable rule, factored out for unit testing.
-///
-/// `configured` mirrors `DesktopChannelConfig::enabled`: `None` (auto) is on
-/// for a standalone `bamboo serve` and off for a sidecar; `Some(_)` is an
-/// explicit user override in either direction.
-pub(crate) fn desktop_enabled(configured: Option<bool>, is_sidecar: bool) -> bool {
-    configured.unwrap_or(!is_sidecar)
+// A CLI subprocess streaming machine output already has a delivery channel.
+// Do not make its runtime wait for the OS to acknowledge routine popups.
+static PIPED_JSON: AtomicBool = AtomicBool::new(false);
+
+/// Called once by the one-shot CLI, before booting its private host.
+pub fn set_piped_json_output() {
+    PIPED_JSON.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn desktop_enabled(configured: Option<bool>, category: &str) -> bool {
+    desktop_policy(
+        configured,
+        is_sidecar_mode(),
+        PIPED_JSON.load(Ordering::Relaxed),
+        category,
+    )
+}
+
+fn desktop_policy(
+    configured: Option<bool>,
+    sidecar: bool,
+    piped_json: bool,
+    category: &str,
+) -> bool {
+    let routine = matches!(category, "run_completed" | "subagent_completed");
+    configured.unwrap_or(!(sidecar || piped_json && routine))
 }
 
 /// Whether the desktop sink should stay silent for `category` because the
@@ -230,14 +249,33 @@ mod tests {
 
     #[test]
     fn desktop_enabled_auto_is_on_standalone_off_sidecar() {
-        assert!(desktop_enabled(None, false));
-        assert!(!desktop_enabled(None, true));
+        assert!(desktop_policy(None, false, false, "run_completed"));
+        assert!(!desktop_policy(None, true, false, "run_completed"));
     }
 
     #[test]
     fn desktop_enabled_explicit_override_wins_either_direction() {
-        assert!(desktop_enabled(Some(true), true));
-        assert!(!desktop_enabled(Some(false), false));
+        assert!(desktop_policy(Some(true), true, false, "run_completed"));
+        assert!(!desktop_policy(Some(false), false, false, "run_completed"));
+    }
+
+    #[test]
+    fn piped_json_only_suppresses_automatic_completion_popups() {
+        for category in ["run_completed", "subagent_completed"] {
+            assert!(!desktop_policy(None, false, true, category));
+            assert!(desktop_policy(Some(true), false, true, category));
+            assert!(desktop_policy(None, false, false, category));
+        }
+        for category in [
+            "run_failed",
+            "needs_approval",
+            "custom",
+            "background_task_completed",
+        ] {
+            assert!(desktop_policy(None, false, true, category));
+            assert!(!desktop_policy(Some(false), false, true, category));
+            assert!(!desktop_policy(None, true, true, category));
+        }
     }
 
     #[test]

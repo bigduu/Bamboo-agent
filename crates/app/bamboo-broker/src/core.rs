@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bamboo_domain::WorkerHostCapabilities;
 use bamboo_subagent::{
     ActorEventBatch, ActorEventQos, Delivered, InboxKind, InboxMessage, Mailbox, MsgId,
 };
@@ -28,18 +29,55 @@ use tokio::sync::{mpsc, Mutex, OnceCell, OwnedSemaphorePermit, RwLock, Semaphore
 use crate::error::{BrokerError, BrokerResult};
 use crate::proto::{FencedRunEnvelope, WorkerHostObservation};
 
-fn fenced_run_for_observation(
+/// Ask and Task also invoke the executor, with no Run permission context.
+/// Neither those messages nor an ordinary Run can enforce a mode allowlist.
+pub(crate) fn is_unfenced_execution(kind: InboxKind) -> bool {
+    matches!(kind, InboxKind::Run | InboxKind::Ask | InboxKind::Task)
+}
+
+pub(crate) fn requires_fenced_execution(caps: Option<&WorkerHostCapabilities>) -> bool {
+    caps.is_some_and(|caps| caps.allowed_permission_modes.is_some())
+}
+
+/// Recheck the receiving policy for work already in Maildir, including
+/// messages queued before an operator enabled the restriction.
+fn skip_delivery(kind: InboxKind, requires_fence: bool) -> bool {
+    kind == InboxKind::LeasedRun || (requires_fence && is_unfenced_execution(kind))
+}
+
+/// Only the broker holds the full destination policy. Client-side ownership
+/// checks may use a redacted observation, so enforce the additional constraint
+/// here, both before persisting the message and before pushing it to a worker.
+fn validate_fenced_run(
     message: &InboxMessage,
     to: &str,
     observation: Option<&WorkerHostObservation>,
-) -> bool {
-    if message.kind != InboxKind::FencedRun {
-        return true;
+) -> BrokerResult<()> {
+    let observation = observation.ok_or_else(stale_fenced_run)?;
+    let envelope = serde_json::from_value::<FencedRunEnvelope>(message.body.clone())
+        .map_err(|_| stale_fenced_run())?;
+    if !envelope.matches_observation(to, observation) {
+        return Err(stale_fenced_run());
     }
-    serde_json::from_value::<FencedRunEnvelope>(message.body.clone())
-        .ok()
-        .zip(observation)
-        .is_some_and(|(envelope, observation)| envelope.matches_observation(to, observation))
+    if let Some(caps) = observation
+        .host_capabilities
+        .as_ref()
+        .filter(|caps| caps.allowed_permission_modes.is_some())
+    {
+        let permitted = envelope
+            .run
+            .permission_policy
+            .as_ref()
+            .is_some_and(|policy| {
+                policy
+                    .resolved_modes()
+                    .is_ok_and(|(_, effective)| caps.allows_permission_mode(effective))
+            });
+        if !permitted || !caps.allows_project(envelope.run.project_id.as_ref()) {
+            return Err(BrokerError::Auth("scoped peer admission denied".into()));
+        }
+    }
+    Ok(())
 }
 
 fn stale_fenced_run() -> BrokerError {
@@ -146,6 +184,8 @@ struct Subscriber {
     /// Role announced in the `Hello` (`subagent_type`), if any — lets the bus
     /// answer "which connected actors serve role X" without a separate registry.
     role: Option<String>,
+    /// Effective even during preload, before the observation is published.
+    requires_fence: bool,
     /// Only set after a scoped Subscribe has completed its backlog preload.
     host_observation: Option<WorkerHostObservation>,
 }
@@ -154,7 +194,7 @@ struct Subscriber {
 pub(crate) struct AuthenticatedHost {
     pub host_ref: String,
     pub credential_expires_at: DateTime<Utc>,
-    pub host_capabilities: Option<bamboo_domain::WorkerHostCapabilities>,
+    pub host_capabilities: Option<WorkerHostCapabilities>,
     pub max_slots: Option<u16>,
 }
 
@@ -332,13 +372,13 @@ impl BrokerCore {
                 "remote EnvironmentLease Run requires a WorkerHost connection fence".into(),
             ));
         }
-        if msg.kind == InboxKind::FencedRun {
+        if msg.kind == InboxKind::FencedRun || is_unfenced_execution(msg.kind) {
             let subscribers = self.subscribers.read().await;
-            let observation = subscribers
-                .get(to)
-                .and_then(|subscriber| subscriber.host_observation.as_ref());
-            if !fenced_run_for_observation(msg, to, observation) {
-                return Err(stale_fenced_run());
+            let target = subscribers.get(to);
+            if msg.kind == InboxKind::FencedRun {
+                validate_fenced_run(msg, to, target.and_then(|s| s.host_observation.as_ref()))?;
+            } else if target.is_some_and(|s| s.requires_fence) {
+                return Err(BrokerError::Auth("scoped peer admission denied".into()));
             }
         }
         let pending = self.pending_count_for(to).await?;
@@ -403,7 +443,7 @@ impl BrokerCore {
             return Ok(());
         }
         let observation = current.host_observation.as_ref().or(preload_observation);
-        if fenced_run_for_observation(&delivered.msg, session_id, observation) {
+        if validate_fenced_run(&delivered.msg, session_id, observation).is_ok() {
             let _ = current
                 .control_sink
                 .send(PushItem::Message(delivered.msg.clone()));
@@ -512,6 +552,11 @@ impl BrokerCore {
             max_slots: host.max_slots,
             environment_lease_v1,
         });
+        let requires_fence = requires_fenced_execution(
+            host_observation
+                .as_ref()
+                .and_then(|host| host.host_capabilities.as_ref()),
+        );
         self.subscribers.write().await.insert(
             session_id.to_string(),
             Subscriber {
@@ -520,6 +565,7 @@ impl BrokerCore {
                 live_event_capacity,
                 ordered_actor_events,
                 role: role.map(str::to_string),
+                requires_fence,
                 host_observation: None,
             },
         );
@@ -528,45 +574,32 @@ impl BrokerCore {
         // Crash leftovers first (claimed-but-unacked from a previous connection),
         // then newly delivered, all in time order.
         let preload: BrokerResult<()> = async {
-            for d in mb.recover().await? {
-                if d.msg.kind == InboxKind::LeasedRun {
-                    continue;
+            let replay = async |d: Delivered| -> BrokerResult<()> {
+                if skip_delivery(d.msg.kind, requires_fence) {
+                    return Ok(());
                 }
                 if d.msg.kind == InboxKind::FencedRun {
-                    self.route_fenced_run(
-                        session_id,
-                        &d,
-                        Some(&control_tx),
-                        host_observation.as_ref(),
-                    )
-                    .await?;
-                    continue;
+                    return self
+                        .route_fenced_run(
+                            session_id,
+                            &d,
+                            Some(&control_tx),
+                            host_observation.as_ref(),
+                        )
+                        .await;
                 }
                 if ordered_actor_events && is_ordered_actor_message(&d.msg) {
                     let _ = event_tx.send(EventPush::Durable(d.msg));
                 } else {
                     let _ = control_tx.send(PushItem::Message(d.msg));
                 }
+                Ok(())
+            };
+            for d in mb.recover().await? {
+                replay(d).await?;
             }
             for d in mb.drain().await? {
-                if d.msg.kind == InboxKind::LeasedRun {
-                    continue;
-                }
-                if d.msg.kind == InboxKind::FencedRun {
-                    self.route_fenced_run(
-                        session_id,
-                        &d,
-                        Some(&control_tx),
-                        host_observation.as_ref(),
-                    )
-                    .await?;
-                    continue;
-                }
-                if ordered_actor_events && is_ordered_actor_message(&d.msg) {
-                    let _ = event_tx.send(EventPush::Durable(d.msg));
-                } else {
-                    let _ = control_tx.send(PushItem::Message(d.msg));
-                }
+                replay(d).await?;
             }
             Ok(())
         }
@@ -874,19 +907,20 @@ impl BrokerCore {
     /// messages are only re-pushed on a fresh `subscribe`, so a live subscriber
     /// is not spammed with not-yet-acked duplicates.
     async fn push_new(&self, session_id: &str) -> BrokerResult<()> {
-        let (control_tx, event_tx, ordered_actor_events) = {
+        let (control_tx, event_tx, ordered_actor_events, requires_fence) = {
             let subs = self.subscribers.read().await;
             match subs.get(session_id) {
                 Some(sub) => (
                     sub.control_sink.clone(),
                     sub.event_sink.clone(),
                     sub.ordered_actor_events,
+                    sub.requires_fence,
                 ),
                 None => return Ok(()),
             }
         };
         for d in self.mailbox(session_id).drain().await? {
-            if d.msg.kind == InboxKind::LeasedRun {
+            if skip_delivery(d.msg.kind, requires_fence) {
                 continue;
             }
             if d.msg.kind == InboxKind::FencedRun {
@@ -1346,6 +1380,22 @@ mod tests {
         }
     }
 
+    fn restricted_host(modes: &[&str]) -> AuthenticatedHost {
+        AuthenticatedHost {
+            max_slots: Some(1),
+            host_capabilities: Some(
+                serde_json::from_value(serde_json::json!({
+                    "placement_class":"remote","project_ids":[],"allow_unscoped_project":true,
+                    "trust_zone":"trusted","workspace_labels":[],"executors":["bamboo-runtime"],
+                    "tools":[],"network_zones":[],"network_isolation":false,
+                    "allowed_permission_modes":modes
+                }))
+                .unwrap(),
+            ),
+            ..test_host()
+        }
+    }
+
     fn test_fenced_run(observation: &WorkerHostObservation) -> InboxMessage {
         let run: bamboo_subagent::RunSpec = serde_json::from_value(serde_json::json!({
             "assignment":"bounded work",
@@ -1382,6 +1432,125 @@ mod tests {
             created_at: Utc::now(),
             correlation_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn permission_modes_also_require_the_target_project_grant() {
+        let (_dir, core) = core();
+        let mut worker = restricted_host(&["default"]);
+        let caps = worker.host_capabilities.as_mut().unwrap();
+        caps.allow_unscoped_project = false;
+        caps.project_ids
+            .insert(bamboo_domain::ProjectId::parse("project-a").unwrap());
+        let (_streams, _lease) = core
+            .subscribe_scoped_environment_lease_v1("worker", Some("worker"), worker)
+            .await
+            .unwrap();
+        let observed = core
+            .current_host_observation("worker", "worker")
+            .await
+            .unwrap();
+        let mut message = test_fenced_run(&observed);
+        for project in [None, Some("project-b")] {
+            message.body["run"]["project_id"] = serde_json::json!(project);
+            assert!(matches!(
+                core.deliver("worker", &message).await,
+                Err(BrokerError::Auth(_))
+            ));
+        }
+        assert_eq!(core.mailbox("worker").pending_count().await.unwrap(), 0);
+        message.body["run"]["project_id"] = serde_json::json!("project-a");
+        core.deliver("worker", &message).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn permission_modes_recheck_same_generation_replay_without_retiring_denied_work() {
+        let (_dir, core) = core();
+        let (mut streams, _lease) = core
+            .subscribe_scoped_environment_lease_v1(
+                "worker",
+                Some("worker"),
+                restricted_host(&["default"]),
+            )
+            .await
+            .unwrap();
+        let observed = core
+            .current_host_observation("worker", "worker")
+            .await
+            .unwrap();
+        let mut denied = test_fenced_run(&observed);
+        let policy = &mut denied.body["run"]["permission_policy"];
+        policy["requested_mode"] = serde_json::json!("default");
+        policy["effective_mode"] = serde_json::json!("bypass");
+        policy["bypass_permissions"] = serde_json::json!(true);
+        assert!(matches!(
+            core.deliver("worker", &denied).await,
+            Err(BrokerError::Auth(_))
+        ));
+        let mailbox = core.mailbox("worker");
+        assert_eq!(mailbox.pending_count().await.unwrap(), 0);
+
+        // Simulate a durable entry that did not pass through today's enqueue
+        // gate. Neither live drain nor recovery may treat it as a stale lease.
+        mailbox.deliver(&denied).await.unwrap();
+        core.push_new("worker").await.unwrap();
+        let claimed = mailbox.recover().await.unwrap().pop().unwrap();
+        core.route_fenced_run("worker", &claimed, None, None)
+            .await
+            .unwrap();
+        assert!(streams.control.try_recv().is_err());
+        assert_eq!(core.retired_fenced_runs(), 0);
+        assert_eq!(mailbox.pending_count().await.unwrap(), 1);
+
+        // Legacy flags still resolve to Default when no typed modes were sent.
+        let allowed = test_fenced_run(&observed);
+        core.deliver("worker", &allowed).await.unwrap();
+        assert_eq!(
+            expect_message(streams.control.try_recv().unwrap()).id,
+            allowed.id
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_modes_block_unfenced_backlog_and_empty_grants_but_keep_controls() {
+        let (_dir, core) = core();
+        let mut plain = msg(1);
+        plain.kind = InboxKind::Run;
+        plain.body = serde_json::json!({"assignment":"work"});
+        let (mut old, lease) = core
+            .subscribe_scoped_with_lease("worker", Some("worker"), test_host())
+            .await
+            .unwrap();
+        core.deliver("worker", &plain).await.unwrap();
+        assert_eq!(expect_message(old.control.try_recv().unwrap()).id, plain.id);
+        assert!(core.unsubscribe_if_owner("worker", &lease).await);
+        // One old Run in cur/ and another execution request in new/.
+        core.deliver("worker", &msg(2)).await.unwrap();
+        let (mut current, _lease) = core
+            .subscribe_scoped_environment_lease_v1("worker", Some("worker"), restricted_host(&[]))
+            .await
+            .unwrap();
+        let observed = core
+            .current_host_observation("worker", "worker")
+            .await
+            .unwrap();
+        for denied in [plain, test_fenced_run(&observed)] {
+            assert!(matches!(
+                core.deliver("worker", &denied).await,
+                Err(BrokerError::Auth(_))
+            ));
+        }
+        assert!(current.control.try_recv().is_err());
+        assert_eq!(core.mailbox("worker").pending_count().await.unwrap(), 2);
+        let control = InboxMessage {
+            kind: InboxKind::Steer,
+            ..msg(3)
+        };
+        core.deliver("worker", &control).await.unwrap();
+        assert_eq!(
+            expect_message(current.control.try_recv().unwrap()).id,
+            control.id
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,8 @@
 //! The production Supervisor tool, Inbox/Actor and Root resource owner.
 use super::*;
 
+#[path = "ci_wait.rs"]
+mod ci_wait;
 #[path = "manager_decisions.rs"]
 mod manager_decisions;
 #[path = "parallel_children.rs"]
@@ -875,7 +877,7 @@ async fn supervisor_cancels_managed_root_before_work_admission_and_releases_its_
 }
 
 // Use the same executor and verified caller envelope as a normal model turn.
-async fn project_tool(
+pub(super) async fn project_tool(
     state: &AppState,
     caller: &Session,
     name: &str,

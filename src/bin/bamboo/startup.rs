@@ -191,6 +191,10 @@ pub(super) async fn quick(cli: Cli, headless_json_output: bool, telemetry: &mut 
         return;
     }
 
+    if headless_json_output && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        bamboo_agent::server::notify_sinks::set_piped_json_output();
+    }
+
     // Full headless server: same data-dir conventions as `serve`.
     let bamboo_home_dir = cli
         .data_dir

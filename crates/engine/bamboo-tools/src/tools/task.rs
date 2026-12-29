@@ -24,7 +24,7 @@ enum TaskWrite {
 fn invalid_task_args(reason: impl std::fmt::Display) -> ToolError {
     let details = json!({"schema": TaskTool::new().parameters_schema()});
     ToolError::InvalidArguments(format!(
-        "Invalid Task args: {reason}. Use tasks for full replacement (content required) or updates for status changes (id required, no content).\n{details}"
+        "Invalid Task args: {reason}. Use tasks for full replacement (content required), updates for status changes (id required, no content), or replan with expected_version from the current Task revision.\n{details}"
     ))
 }
 
@@ -45,7 +45,7 @@ impl TaskWrite {
                 "Task requires a non-empty `updates` array",
             )),
             _ => Err(invalid_task_args(
-                "send exactly one of `tasks` or `updates`",
+                "send exactly one of `tasks`, `updates`, or `replan`",
             )),
         }
     }
@@ -578,9 +578,9 @@ impl Tool for TaskTool {
 
     fn description(&self) -> &str {
         concat!(
-            "Plan with updates, tasks or replan (one per call). ",
-            "Replan inserts steps with content or edits pending/blocked steps' approach, priority, phase, dependsOn or parentId. ",
-            "Preserve outcome, criteria and active or completed work. ",
+            "Use one of tasks, updates or replan. ",
+            "Replan adds steps with content or edits pending/blocked steps. ",
+            "Preserve outcomes, criteria and active/completed work. ",
             "Reusable workflows are optional. ",
             "Group via parentId. Keep dependsOn acyclic. ",
             "If requested or worth the overhead, delegate when allowed before reading assigned inputs. ",
@@ -593,7 +593,7 @@ impl Tool for TaskTool {
     fn parameters_schema(&self) -> serde_json::Value {
         let criteria_met = json!({
             "type": "array",
-            "description": "Verified step criteria by ID (c1 first, c2 second, etc.) or exact text.",
+            "description": "Verified criteria IDs (c1, c2, …) or exact text.",
             "items": { "type": "string" }
         });
         json!({
@@ -601,12 +601,13 @@ impl Tool for TaskTool {
             "properties": {
                 "replan": {
                     "type":"object","additionalProperties":false,"required":["expected_version","reason","changes"],
-                    "properties":{"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":512},
+                    "properties":{"expected_version":{"type":"integer","minimum":0,"description":"Copy the current Task revision."},"reason":{"type":"string","maxLength":512},
                     "changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                     "properties":{"id":{"type":"string"},"content":{"type":"string"},"phase":{"type":"string","enum":["planning","execution","verification","handoff"]},
                     "priority":{"type":"string","enum":["low","medium","high","critical"]},"completionCriteria":{"type":"array","items":{"type":"string"}},
                     "parentId":{"type":"string","description":"Group ID or empty string to detach."},
                     "approach":{"type":"string","maxLength":512,"description":"Method only. Preserve content and criteria."},
+                    "activeForm":{"type":"string","maxLength":512,"description":"Legacy alias for approach. Use only one."},
                     "dependsOn":{"type":"array","maxItems":64,"items":{"type":"string"}}},"required":["id"]}}}
                 },
                 "tasks": {

@@ -1604,6 +1604,9 @@ pub struct SkillStore {
     watcher_registration_hook: Mutex<Option<CatalogWatchRegistrationHook>>,
     catalog_events: tokio::sync::broadcast::Sender<WorkflowCatalogEvent>,
     reload_lock: tokio::sync::Mutex<()>,
+    // Only management reads of opted-in stores use this gate. It holds no
+    // source content, credentials, or authority to admit a linked Skill.
+    linked_listing: tokio::sync::Mutex<Option<(tokio::time::Instant, bool)>>,
     refresh_cache: Mutex<Option<refresh::Publication>>,
     scoped_stores: SharedScopedSkillStores,
     root_scoped_stores: Option<Weak<RwLock<ScopedSkillStores>>>,
@@ -1910,6 +1913,7 @@ impl SkillStore {
             watcher_registration_hook: Mutex::new(None),
             catalog_events,
             reload_lock: tokio::sync::Mutex::new(()),
+            linked_listing: tokio::sync::Mutex::new(None),
             refresh_cache: Mutex::default(),
             scoped_stores: Arc::default(),
             root_scoped_stores: None,
@@ -4797,6 +4801,34 @@ impl SkillStore {
     /// ```
     pub async fn reload(&self) -> SkillResult<usize> {
         self.reload_from_disk(false).await
+    }
+
+    /// Reconcile an opted-in Library before an ordinary management read.
+    ///
+    /// Native registration or delivery can stall. Coalesce list and detail
+    /// requests for one watcher batch after each scan, including failures.
+    /// No idle work, legacy migration or changes to active Skill pins.
+    pub async fn refresh_linked_listing(&self) -> SkillResult<()> {
+        if !self.linked_bundles_enabled() {
+            return Ok(());
+        }
+        let mut last = self.linked_listing.lock().await;
+        if let Some((finished, success)) = *last {
+            if finished.elapsed() < SKILL_WATCH_MAX_BATCH {
+                return if success {
+                    Ok(())
+                } else {
+                    Err(SkillError::Storage(
+                        "linked Skill listing unavailable".into(),
+                    ))
+                };
+            }
+        }
+        let _admission = self.retained_budget.scoped_admission.read().await;
+        let _reload = self.reload_lock.lock().await;
+        let result = self.load_observed(Some(self), false, false).await;
+        *last = Some((tokio::time::Instant::now(), result.is_ok()));
+        result.map(|_| ())
     }
 
     /// Refresh before a read, reusing the catalog only when all observed inputs

@@ -1290,6 +1290,8 @@ dependencies = [
  "chrono",
  "dashmap",
  "dirs",
+ "hex",
+ "ring",
  "seahash",
  "serde",
  "serde_json",

@@ -1,3 +1,4 @@
+use bamboo_llm::types::ProviderUsageSnapshot;
 use bamboo_metrics::types::{ForwardTokenDetails, TokenUsage as MetricsTokenUsage};
 
 use super::super::types::{
@@ -5,39 +6,18 @@ use super::super::types::{
 };
 use crate::handlers::llm_compat::usage::build_estimated_usage;
 
-/// Cumulative provider usage observed on the compatibility stream.
-///
-/// OpenAI terminal usage frames are snapshots, not deltas. Each present field
-/// replaces the previous value while omitted fields retain what was already
-/// observed. Explicit zeros therefore remain authoritative.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct ResponsesUsageAccumulator {
-    saw_provider_usage: bool,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    total_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    cached_tokens: Option<u64>,
-    cache_write_tokens: Option<u64>,
-}
+pub(super) struct ResponsesUsageAccumulator(Option<ProviderUsageSnapshot>);
 
 impl ResponsesUsageAccumulator {
     pub(super) fn replace(&mut self, usage: bamboo_llm::types::ProviderUsageReplacement) {
-        self.saw_provider_usage = usage.input_tokens.is_some()
-            || usage.output_tokens.is_some()
-            || usage.total_tokens.is_some()
-            || usage.reasoning_tokens.is_some()
-            || usage.cache_read_input_tokens.is_some()
-            || usage.cache_write_input_tokens.is_some();
-        self.input_tokens = usage.input_tokens;
-        self.output_tokens = usage.output_tokens;
-        self.total_tokens = usage.total_tokens;
-        self.reasoning_tokens = usage.reasoning_tokens;
-        self.cached_tokens = usage.cache_read_input_tokens;
-        self.cache_write_tokens = usage.cache_write_input_tokens;
+        let snapshot = ProviderUsageSnapshot {
+            cache_creation_input_tokens: None,
+            ..usage.into()
+        };
+        self.0 = (snapshot != ProviderUsageSnapshot::default()).then_some(snapshot);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn record(
         &mut self,
         input_tokens: Option<u64>,
@@ -47,50 +27,40 @@ impl ResponsesUsageAccumulator {
         cached_tokens: Option<u64>,
         cache_write_tokens: Option<u64>,
     ) {
-        self.saw_provider_usage = true;
-        if input_tokens.is_some() {
-            self.input_tokens = input_tokens;
-        }
-        if output_tokens.is_some() {
-            self.output_tokens = output_tokens;
-        }
-        if total_tokens.is_some() {
-            self.total_tokens = total_tokens;
-        }
-        if reasoning_tokens.is_some() {
-            self.reasoning_tokens = reasoning_tokens;
-        }
-        if cached_tokens.is_some() {
-            self.cached_tokens = cached_tokens;
-        }
-        if cache_write_tokens.is_some() {
-            self.cache_write_tokens = cache_write_tokens;
-        }
+        self.0
+            .get_or_insert_default()
+            .merge_reported(ProviderUsageSnapshot {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                reasoning_tokens,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: cached_tokens,
+                cache_write_input_tokens: cache_write_tokens,
+            });
     }
 
     pub(super) fn response_usage(self) -> Option<ResponsesUsage> {
-        if !self.saw_provider_usage {
-            return None;
-        }
-
-        let input_tokens_details = (self.cached_tokens.is_some()
-            || self.cache_write_tokens.is_some())
+        let usage = self.0?;
+        let input_tokens_details = (usage.cache_read_input_tokens.is_some()
+            || usage.cache_write_input_tokens.is_some())
         .then_some(ResponsesInputTokensDetails {
-            cached_tokens: self.cached_tokens,
-            cache_write_tokens: self.cache_write_tokens,
+            cached_tokens: usage.cache_read_input_tokens,
+            cache_write_tokens: usage.cache_write_input_tokens,
         });
         let output_tokens_details =
-            self.reasoning_tokens
+            usage
+                .reasoning_tokens
                 .is_some()
                 .then_some(ResponsesOutputTokensDetails {
-                    reasoning_tokens: self.reasoning_tokens,
+                    reasoning_tokens: usage.reasoning_tokens,
                 });
         Some(ResponsesUsage {
-            input_tokens: self.input_tokens,
+            input_tokens: usage.input_tokens,
             input_tokens_details,
-            output_tokens: self.output_tokens,
+            output_tokens: usage.output_tokens,
             output_tokens_details,
-            total_tokens: self.total_tokens,
+            total_tokens: usage.total_tokens,
         })
     }
 
@@ -101,26 +71,26 @@ impl ResponsesUsageAccumulator {
         estimated_prompt_tokens: u64,
         estimated_completion_tokens: u64,
     ) -> (MetricsTokenUsage, Option<ForwardTokenDetails>) {
-        if !self.saw_provider_usage {
+        let Some(usage) = self.0 else {
             return (
                 build_estimated_usage(estimated_prompt_tokens, estimated_completion_tokens),
                 None,
             );
-        }
+        };
 
-        let prompt_tokens = self.input_tokens.unwrap_or(estimated_prompt_tokens);
-        let completion_tokens = self.output_tokens.unwrap_or(estimated_completion_tokens);
+        let prompt_tokens = usage.input_tokens.unwrap_or(estimated_prompt_tokens);
+        let completion_tokens = usage.output_tokens.unwrap_or(estimated_completion_tokens);
         let token_details = ForwardTokenDetails {
             cache_creation_input_tokens: None,
-            cache_read_input_tokens: self.cached_tokens,
-            cache_write_input_tokens: self.cache_write_tokens,
-            reasoning_output_tokens: self.reasoning_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_write_input_tokens: usage.cache_write_input_tokens,
+            reasoning_output_tokens: usage.reasoning_tokens,
         };
         (
             MetricsTokenUsage {
                 prompt_tokens,
                 completion_tokens,
-                total_tokens: self
+                total_tokens: usage
                     .total_tokens
                     .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
             },
@@ -176,6 +146,32 @@ mod tests {
         assert_eq!(
             response.input_tokens_details.unwrap().cached_tokens,
             Some(0)
+        );
+    }
+
+    #[test]
+    fn partial_usage_updates_preserve_omissions_and_replace_explicit_zeroes() {
+        let mut usage = ResponsesUsageAccumulator::default();
+        usage.record(Some(8), Some(3), None, Some(2), Some(4), Some(1));
+        usage.record(None, Some(0), None, None, Some(0), None);
+        assert_eq!(
+            serde_json::to_value(usage.response_usage()).unwrap(),
+            serde_json::json!({
+                "input_tokens": 8,
+                "output_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 1},
+                "output_tokens_details": {"reasoning_tokens": 2}
+            })
+        );
+
+        usage.replace(bamboo_llm::types::ProviderUsageReplacement {
+            cache_creation_input_tokens: Some(7),
+            ..Default::default()
+        });
+        assert!(usage.response_usage().is_none());
+        assert_eq!(
+            usage.metrics_usage(1, 2),
+            (build_estimated_usage(1, 2), None)
         );
     }
 

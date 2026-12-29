@@ -28,6 +28,7 @@ pub mod named_agent_catalog;
 pub mod notifications;
 pub(crate) mod paced_loop;
 pub mod plugin;
+pub(crate) mod proactive;
 pub mod projects;
 pub mod prompt_presets;
 pub mod respond;

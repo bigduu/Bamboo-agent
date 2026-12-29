@@ -391,9 +391,9 @@ enum ArchiveGoal {
     Maximum,
 }
 
-/// Select complete turns with additional evidence protection. If the extra
-/// footprint cannot fit even at the provider ceiling, use ordinary selection
-/// so the caller's existing pressure recovery remains authoritative.
+/// Prefer evidence while the retained footprint stays below the automatic
+/// trigger. At or above the trigger, use ordinary exact archival so a new
+/// window does not immediately need another archive for the same evidence.
 pub fn build_adaptive_retrieval_window_plan(
     session: &Session,
     budget: &TokenBudget,
@@ -453,6 +453,7 @@ fn build_retrieval_window_candidate_plan_with_counter(
         .checked_add(accounting.boundary_reclaimable_tokens)
         .ok_or(RetrievalWindowPlanError::TokenAccountingOverflow)?;
 
+    let trigger_tokens = budget.compression_thresholds().trigger_tokens;
     let mut adaptive_retention = goal == ArchiveGoal::Adaptive;
     if adaptive_retention {
         protect_evidence(&mut groups);
@@ -468,9 +469,17 @@ fn build_retrieval_window_candidate_plan_with_counter(
         // every group would prevent recovery or mask an incomplete chain.
         let needs_boundary = active_tokens_before > budget.max_request_input_tokens()
             || groups.iter().any(|group| !group.protocol_safe);
-        if footprint > budget.max_request_input_tokens()
+        // A soft target may yield to useful evidence, but a floor at the
+        // trigger would repeat the same archive on every subsequent round.
+        // Count fixed and system tokens, excluding the one-time epoch reset.
+        if footprint >= trigger_tokens
             || (needs_boundary && groups.iter().all(|group| group.protected))
         {
+            tracing::debug!(
+                footprint,
+                trigger_tokens,
+                "releasing adaptive evidence preferences for ordinary retrieval archival"
+            );
             for group in &mut groups {
                 group.protected = group.required;
             }
@@ -543,6 +552,28 @@ fn build_retrieval_window_candidate_plan_with_counter(
         }
     };
 
+    if matches!(goal, ArchiveGoal::Automatic | ArchiveGoal::Adaptive)
+        && target_tokens >= trigger_tokens
+        && target_tokens > configured_target_tokens
+    {
+        // Attribute unresolved pressure without logging content or identifiers.
+        tracing::warn!(
+            configured_target_tokens,
+            target_tokens,
+            trigger_tokens,
+            fixed_prompt_tokens = accounting.fixed_prompt_tokens,
+            system_tokens,
+            protected_group_tokens,
+            incomplete_protocol_group_count,
+            incomplete_protocol_tokens = groups
+                .iter()
+                .filter(|g| !g.protocol_safe)
+                .map(|g| g.token_count)
+                .sum::<u32>(),
+            above_floor_tokens = target_tokens.saturating_sub(minimum_projected_active_tokens),
+            "required retrieval context keeps the window at or above the compression trigger"
+        );
+    }
     if active_tokens_before <= target_tokens {
         return Err(RetrievalWindowPlanError::TargetAlreadySatisfied {
             active_tokens: active_tokens_before,
@@ -1795,7 +1826,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
 
 // Apply the same structural rules during selection and stale-plan checks.
 // No prompt parsing or scoring labels. User-dominated plain turns are a
-// proxy for constraints. These preferences yield to the input ceiling.
+// proxy for constraints. These preferences yield at the automatic trigger.
 fn protect_evidence(groups: &mut [LogicalGroup<'_>]) {
     if let Some(first) = groups.iter_mut().find(|g| g.user_message_id.is_some()) {
         first.protected = true;
@@ -1949,6 +1980,184 @@ mod tests {
         assert!(!apply(&mut session, &plan).unwrap().idempotent_replay);
         assert!(apply(&mut session, &plan).unwrap().idempotent_replay);
         assert_eq!(session.messages.iter().filter(|m| m.compressed).count(), 2);
+    }
+
+    #[test]
+    fn adaptive_pressure_releases_old_preferences_before_the_window_stalls() {
+        // Synthetic notifications and sticky discovery pairs. Every tool call
+        // has its own result. Keep costs explicit so the input mirrors #5205.
+        let mut session = Session::new("notifications", "test-model");
+        session.messages.push(system("system", 69));
+        for i in 0..289 {
+            if i < 136 {
+                let id = format!("call-{i}");
+                let mut call = tool_call(&format!("request-{i}"), &id, 60, "Discover");
+                let mut result = tool_result(&format!("result-{i}"), &id, 110);
+                call.never_compress = true;
+                result.never_compress = true;
+                session
+                    .messages
+                    .extend([user(&format!("notice-{i}"), 3000), call, result]);
+            } else {
+                session.messages.push(user(&format!("notice-{i}"), 3170));
+            }
+        }
+        session.messages.extend([
+            tool_call("recent-call", "new", 50, "Read"),
+            tool_result("recent-result", "new", 250),
+            assistant("finished", 774),
+        ]);
+        let mut budget = budget(1_048_576);
+        budget.compression_trigger_percent = 80;
+        budget.compression_target_percent = 55;
+        budget.safety_margin = 10_485;
+        let accounting = RetrievalWindowTokenAccounting {
+            fixed_prompt_tokens: 21_529,
+            ..Default::default()
+        };
+        let policy = policy(3, 55);
+        for goal in [ArchiveGoal::Automatic, ArchiveGoal::Adaptive] {
+            let plan = build_retrieval_window_candidate_plan_with_counter(
+                &session,
+                &budget,
+                policy,
+                &accounting,
+                goal,
+                &CharacterTokenCounter,
+            )
+            .unwrap();
+            assert_eq!(plan.incomplete_protocol_group_count, 0);
+            assert_eq!(plan.active_tokens_before, 938_802);
+            assert_eq!(plan.target_tokens, 576_716);
+            assert!(plan.projected_active_tokens_after <= plan.target_tokens);
+            assert_eq!(plan.archive_user_turn_count, 115);
+            let mut applied = session.clone();
+            apply_retrieval_window_plan(&mut applied, &plan, policy, &budget, &accounting).unwrap();
+            assert!(applied.messages[1..4].iter().all(|row| row.compressed));
+            assert!(applied
+                .messages
+                .iter()
+                .rev()
+                .take(4)
+                .all(|row| !row.compressed));
+            assert!(
+                apply_retrieval_window_plan(&mut applied, &plan, policy, &budget, &accounting)
+                    .unwrap()
+                    .idempotent_replay
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_notification_stream_advances_across_successive_archives() {
+        let mut session = Session::new("stream", "test-model");
+        let budget = budget(1000);
+        let policy = policy(3, 55);
+        let accounting = RetrievalWindowTokenAccounting::default();
+        let mut next = 0;
+        let mut oldest = None;
+        for _ in 0..5 {
+            while session
+                .messages
+                .iter()
+                .filter(|row| !row.compressed)
+                .count()
+                < 90
+            {
+                session.messages.push(user(&format!("notice-{next}"), 10));
+                next += 1;
+            }
+            let plan = build_retrieval_window_candidate_plan_with_counter(
+                &session,
+                &budget,
+                policy,
+                &accounting,
+                ArchiveGoal::Adaptive,
+                &CharacterTokenCounter,
+            )
+            .unwrap();
+            assert!(!plan.should_defer_archive(900, std::num::NonZeroU16::MIN));
+            assert_eq!(plan.retained_user_turn_count, 55);
+            assert_ne!(oldest, plan.oldest_retained_user_message_id);
+            apply_retrieval_window_plan(&mut session, &plan, policy, &budget, &accounting).unwrap();
+            oldest = plan.oldest_retained_user_message_id;
+        }
+        assert_eq!(session.messages.len(), 230);
+        assert!(session
+            .messages
+            .iter()
+            .all(|row| row.content == "xxxxxxxxxx"));
+    }
+
+    #[test]
+    fn adaptive_retention_yields_at_the_effective_trigger_including_fixed_costs() {
+        // A tighter working reserve moves the trigger from 80 to 70.
+        let mut budget = budget(100);
+        budget.working_reserve_tokens = 30;
+        assert_eq!(budget.compression_thresholds().trigger_tokens, 70);
+        let mut session = Session::new("trigger", "test-model");
+        session.messages = vec![
+            user("first", 54),
+            user("noise", 1),
+            assistant("reply", 24),
+            user("live", 10),
+        ];
+        for (fixed_prompt_tokens, retained, target) in [(5, true, 69), (6, false, 40)] {
+            let accounting = RetrievalWindowTokenAccounting {
+                fixed_prompt_tokens,
+                ..Default::default()
+            };
+            let plan = build_retrieval_window_candidate_plan_with_counter(
+                &session,
+                &budget,
+                policy(3, 40),
+                &accounting,
+                ArchiveGoal::Adaptive,
+                &CharacterTokenCounter,
+            )
+            .unwrap();
+            assert_eq!(plan.adaptive_retention, retained);
+            assert_eq!(plan.target_tokens, target);
+            assert_eq!(
+                plan.message_ids_to_archive.contains(&"first".to_string()),
+                !retained
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_pressure_still_preserves_the_live_tool_response_and_unsafe_groups() {
+        let mut session = Session::new("live", "test-model");
+        session.messages = vec![
+            user("first", 12),
+            user("incomplete", 2),
+            tool_call("pending", "a", 5, "Read"),
+            user("live", 10),
+            tool_call("check", "b", 5, "Read"),
+            tool_result("latest", "b", 60),
+        ];
+        let accounting = RetrievalWindowTokenAccounting::default();
+        let plan = build_retrieval_window_candidate_plan_with_counter(
+            &session,
+            &budget(100),
+            policy(3, 55),
+            &accounting,
+            ArchiveGoal::Adaptive,
+            &CharacterTokenCounter,
+        )
+        .unwrap();
+        assert!(!plan.adaptive_retention);
+        assert_eq!(plan.incomplete_protocol_group_count, 1);
+        assert_eq!(plan.message_ids_to_archive, ["first"]);
+        assert_eq!(plan.projected_active_tokens_after, 82);
+        apply_retrieval_window_plan(
+            &mut session,
+            &plan,
+            policy(3, 55),
+            &budget(100),
+            &accounting,
+        )
+        .unwrap();
     }
 
     #[test]

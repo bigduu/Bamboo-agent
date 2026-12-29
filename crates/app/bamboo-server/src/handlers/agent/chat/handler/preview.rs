@@ -37,7 +37,7 @@ struct Membership {
 }
 
 fn workspace_error(error: crate::project_context::ProjectWorkspaceValidationError) -> HttpResponse {
-    error.into_assignment_response().unwrap_or_else(|error| {
+    crate::project_context::project_workspace_error_response(error).unwrap_or_else(|error| {
         tracing::error!(%error, "failed to validate workspace Project ownership");
         crate::error::json_error(
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,

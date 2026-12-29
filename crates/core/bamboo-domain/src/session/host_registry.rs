@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ActorPlacementClass, ActorPlacementRef, ProjectId};
+use crate::{ActorPlacementClass, ActorPlacementRef, PermissionMode, ProjectId};
 
 pub const HOST_REGISTRY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_WORKER_HOST_SLOTS: u16 = 64;
@@ -43,9 +43,36 @@ pub struct WorkerHostCapabilities {
     pub network_zones: BTreeSet<String>,
     /// The Host can enforce a no-network Run boundary.
     pub network_isolation: bool,
+    /// Operator admission policy for the effective Run mode. Omission preserves
+    /// legacy policies. An explicit list is exhaustive, including an empty one.
+    #[serde(
+        default,
+        deserialize_with = "permission_modes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_permission_modes: Option<BTreeSet<PermissionMode>>,
+}
+
+// Only an absent field is legacy. In particular, reject null in operator JSON.
+fn permission_modes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeSet<PermissionMode>>, D::Error> {
+    BTreeSet::deserialize(deserializer).map(Some)
 }
 
 impl WorkerHostCapabilities {
+    pub fn allows_project(&self, project: Option<&ProjectId>) -> bool {
+        project.map_or(self.allow_unscoped_project, |id| {
+            self.project_ids.contains(id)
+        })
+    }
+
+    pub fn allows_permission_mode(&self, mode: PermissionMode) -> bool {
+        self.allowed_permission_modes
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&mode))
+    }
+
     pub fn validate(&self) -> Result<(), HostRegistryError> {
         if self.project_ids.len() > 256
             || !identifier(&self.trust_zone)
@@ -236,6 +263,8 @@ pub struct HostPlacementRequest {
     pub workspace_label: Option<String>,
     pub executor: String,
     pub required_tools: BTreeSet<String>,
+    /// Host-resolved mode, including any read-only overlay.
+    pub effective_permission_mode: PermissionMode,
     pub network_zone: Option<String>,
     pub require_network_isolation: bool,
     /// Soft preference only; all hard constraints still apply.
@@ -298,18 +327,13 @@ impl HostPlacementRequest {
         if !matches {
             return Some(NoMatchingRole);
         }
-        if host.first_free_slot(self.now).is_none() {
-            return Some(AtCapacity);
-        }
         if capabilities.trust_zone != self.trust_zone
-            || !self
-                .project_id
-                .as_ref()
-                .map_or(capabilities.allow_unscoped_project, |id| {
-                    capabilities.project_ids.contains(id)
-                })
+            || !capabilities.allows_project(self.project_id.as_ref())
         {
             return Some(Trust);
+        }
+        if !capabilities.allows_permission_mode(self.effective_permission_mode) {
+            return Some(PermissionMode);
         }
         if self
             .workspace_label
@@ -327,7 +351,58 @@ impl HostPlacementRequest {
         {
             return Some(Environment);
         }
-        (!self.required_tools.is_subset(&capabilities.tools)).then_some(MissingTools)
+        if !self.required_tools.is_subset(&capabilities.tools) {
+            return Some(MissingTools);
+        }
+        host.first_free_slot(self.now)
+            .is_none()
+            .then_some(AtCapacity)
+    }
+
+    /// Select within a caller's authenticated destination set. Never expand
+    /// the scope to another broker, generation or paused worker.
+    pub fn select_from<'a>(
+        &self,
+        hosts: impl Iterator<Item = &'a RegisteredWorkerHost>,
+    ) -> Result<&'a RegisteredWorkerHost, HostRegistryError> {
+        self.validate()?;
+        hosts
+            .filter(|host| self.eligible(host))
+            .min_by(|a, b| self.compare_eligible(a, b))
+            .ok_or(match &self.intent {
+                HostPlacementIntent::Local { .. } | HostPlacementIntent::PinnedHost { .. } => {
+                    HostRegistryError::PinnedUnavailable
+                }
+                _ => HostRegistryError::NoEligibleHost,
+            })
+    }
+
+    /// Rank already admitted hosts, independent of broker enumeration order.
+    /// Keep broader grants available for other work on a load tie. Use the
+    /// durable reservation counters to spread repeated, otherwise equal jobs.
+    fn compare_eligible(
+        &self,
+        a: &RegisteredWorkerHost,
+        b: &RegisteredWorkerHost,
+    ) -> std::cmp::Ordering {
+        let load = (a.active_slots(self.now) as u64 * b.max_slots as u64)
+            .cmp(&(b.active_slots(self.now) as u64 * a.max_slots as u64));
+        let preferred = |host: &RegisteredWorkerHost| {
+            self.preferred_host_ref.as_deref() == Some(host.host_ref.as_str())
+        };
+        let breadth = |host: &RegisteredWorkerHost| {
+            (
+                host.capabilities
+                    .allowed_permission_modes
+                    .as_ref()
+                    .map_or(usize::MAX, BTreeSet::len),
+                host.capabilities.tools.len(),
+            )
+        };
+        load.then_with(|| preferred(b).cmp(&preferred(a)))
+            .then_with(|| breadth(a).cmp(&breadth(b)))
+            .then_with(|| a.next_slot_epoch.cmp(&b.next_slot_epoch))
+            .then_with(|| a.host_ref.cmp(&b.host_ref))
     }
 }
 
@@ -336,10 +411,12 @@ impl HostPlacementRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PlacementBlocker {
     Paused,
+    ClusterMembership,
     NoMatchingRole,
     RouteUnavailable,
     AtCapacity,
     Trust,
+    PermissionMode,
     Workspace,
     Environment,
     MissingTools,
@@ -351,28 +428,7 @@ pub fn select_worker_host<'a>(
     hosts: &'a BTreeMap<String, RegisteredWorkerHost>,
     request: &HostPlacementRequest,
 ) -> Result<&'a RegisteredWorkerHost, HostRegistryError> {
-    request.validate()?;
-    let selected = hosts
-        .values()
-        .filter(|host| request.eligible(host))
-        .min_by(|a, b| {
-            let load = (a.active_slots(request.now) as u64 * b.max_slots as u64)
-                .cmp(&(b.active_slots(request.now) as u64 * a.max_slots as u64));
-            load.then_with(|| {
-                let a_preferred =
-                    request.preferred_host_ref.as_deref() == Some(a.host_ref.as_str());
-                let b_preferred =
-                    request.preferred_host_ref.as_deref() == Some(b.host_ref.as_str());
-                b_preferred.cmp(&a_preferred)
-            })
-            .then_with(|| a.host_ref.cmp(&b.host_ref))
-        });
-    selected.ok_or(match &request.intent {
-        HostPlacementIntent::Local { .. } | HostPlacementIntent::PinnedHost { .. } => {
-            HostRegistryError::PinnedUnavailable
-        }
-        _ => HostRegistryError::NoEligibleHost,
-    })
+    request.select_from(hosts.values())
 }
 
 #[derive(Debug, Error)]

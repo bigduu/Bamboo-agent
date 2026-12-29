@@ -3,11 +3,13 @@
 //! The Child resolution is authoritative. Parent terminal and Child wake are
 //! idempotent projections performed after this commit and recoverable at boot.
 
-use super::parent_outcome::{self, canonical};
-
 use bamboo_domain::{
     ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution, PendingQuestionSource,
     Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
+};
+
+use super::persistence::{
+    is_canonical_session_message, mutate_existing_session, publish_saved_session,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +46,7 @@ pub(super) async fn answer(
     question.validate_answer(text).map_err(|_| ())?;
     let (saved, wrote) = store
         .answer_parent_question_with_root_writer(question, text, root_owner, |saved| {
-            parent_outcome::publish(sessions, saved)
+            publish_saved_session(sessions, saved)
         })
         .await
         .map_err(|_| ())?
@@ -58,7 +60,7 @@ pub(super) async fn expire(
     question: &ParentQuestion,
 ) -> Result<(State, bool), ()> {
     let mut wrote = false;
-    let saved = parent_outcome::update_existing(sessions, &question.child.session_id, |child| {
+    let saved = mutate_existing_session(sessions, &question.child.session_id, |child| {
         match state(parent, child, question)? {
             State::Terminal(_) => return Ok(()),
             State::Pending => {}
@@ -114,7 +116,7 @@ async fn block_at_deadline(
     preserve_answer: bool,
     marker_key: &str,
 ) -> Result<(), ()> {
-    parent_outcome::update_existing(sessions, &question.child.session_id, |child| {
+    mutate_existing_session(sessions, &question.child.session_id, |child| {
         if chrono::Utc::now() < question.deadline {
             return Err(());
         }
@@ -176,7 +178,7 @@ pub(super) fn terminal_recorded(
     let mut terminal_found = false;
     for message in &parent.messages {
         if message.id == request.id.as_str() {
-            if request_found || !canonical(message, &request) {
+            if request_found || !is_canonical_session_message(message, &request) {
                 return Err(());
             }
             request_found = true;
@@ -192,7 +194,7 @@ pub(super) fn terminal_recorded(
                 .ok_or(())?;
             let envelope: SessionMessageEnvelope =
                 serde_json::from_value(marker.clone()).map_err(|_| ())?;
-            if !canonical(message, &envelope)
+            if !is_canonical_session_message(message, &envelope)
                 || ParentQuestionResolution::from_terminal(&request, &envelope)
                     != Some(resolution.clone())
             {
@@ -212,13 +214,19 @@ pub(super) async fn append_terminal(
     resolution: &ParentQuestionResolution,
 ) -> Result<(), ()> {
     let terminal = resolution.terminal_envelope().ok_or(())?;
-    parent_outcome::update_parent(sessions, &resolution.request.parent.session_id, |parent| {
+    let writer = sessions
+        .bind_parent_outcome_writer(&resolution.request.parent.session_id)
+        .await
+        .map_err(|_| ())?;
+    let sessions = writer.repository();
+    mutate_existing_session(sessions, &resolution.request.parent.session_id, |parent| {
         if !terminal_recorded(parent, resolution)? {
             parent.add_message(terminal.to_provider_message().map_err(|_| ())?);
         }
         Ok(())
     })
     .await?;
+    writer.finish().await.map_err(|_| ())?;
     Ok(())
 }
 
@@ -253,7 +261,7 @@ async fn finish(
     resolution: &ParentQuestionResolution,
     answered: bool,
 ) -> Result<(), ()> {
-    parent_outcome::update_existing(sessions, &resolution.request.child.session_id, |child| {
+    mutate_existing_session(sessions, &resolution.request.child.session_id, |child| {
         if ParentQuestionResolution::from_child(parent, child, &resolution.request.id)
             != Some(resolution.clone())
         {

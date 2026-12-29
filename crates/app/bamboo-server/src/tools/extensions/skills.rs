@@ -2,7 +2,7 @@ use super::*;
 use bamboo_skills::store::storage::{validate_staged_instruction, SKILL_TRANSACTION_PREFIX};
 use std::{fs, io::Write, path::Path};
 
-use crate::plugin_source::rename_noreplace;
+use crate::plugin_source::{rename_noreplace, BundleSnapshot};
 
 pub(super) struct ManageSkills {
     pub manager: Arc<SkillManager>,
@@ -29,30 +29,33 @@ fn valid_path(path: &str) -> bool {
         })
 }
 
-// Write only reviewed text supplied in the call. No arbitrary host source
-// path, recursive copy, symlink traversal, downloaded installer or chmod.
-fn publish(
-    root: &Path,
-    id: &str,
-    action: &str,
-    markdown: Option<String>,
-    resources: Vec<Resource>,
-) -> Result<Option<String>, ToolError> {
-    let io_error = |_| {
-        failed(
-            "Skill publication failed. Check the global Skill directory and status before retrying",
-        )
-    };
-    if !fs::symlink_metadata(root).map_err(io_error)?.is_dir() {
-        return Err(failed("Expected an ordinary global Skill directory"));
+pub(crate) const MAX_BUNDLE_BYTES: usize = 512 * 1024;
+
+fn io_error(_: std::io::Error) -> ToolError {
+    failed("Skill publication failed. Check the global Skill directory and status before retrying")
+}
+
+pub(crate) struct StagedInstruction(tempfile::TempDir);
+
+impl StagedInstruction {
+    pub(crate) fn single(root: &Path, id: &str, markdown: String) -> Result<Self, ToolError> {
+        Self::prepare(root, id, markdown, Vec::new())
     }
-    let destination = root.join(id);
-    let stage = if let Some(markdown) = markdown {
+
+    fn prepare(
+        root: &Path,
+        id: &str,
+        markdown: String,
+        resources: Vec<Resource>,
+    ) -> Result<Self, ToolError> {
+        if !fs::symlink_metadata(root).map_err(io_error)?.is_dir() {
+            return Err(failed("Expected an ordinary global Skill directory"));
+        }
         if resources.len() > 64
             || resources
                 .iter()
                 .fold(markdown.len(), |n, r| n.saturating_add(r.content.len()))
-                > 512 * 1024
+                > MAX_BUNDLE_BYTES
         {
             return Err(invalid("Maximum bundle size is 512 KiB and 64 resources"));
         }
@@ -78,9 +81,36 @@ fn publish(
         }
         validate_staged_instruction(stage.path(), id)
             .map_err(|_| invalid("Invalid instruction bundle. Check SKILL.md and host metadata"))?;
-        Some(stage)
-    } else {
-        None
+        Ok(Self(stage))
+    }
+
+    pub(crate) fn snapshot(&self) -> std::io::Result<BundleSnapshot> {
+        BundleSnapshot::capture(self.0.path())
+    }
+
+    pub(crate) fn publish(self, destination: &Path) -> std::io::Result<()> {
+        rename_noreplace(self.0.path(), destination)?;
+        let _ = self.0.keep();
+        Ok(())
+    }
+}
+
+fn publish(
+    root: &Path,
+    id: &str,
+    action: &str,
+    markdown: Option<String>,
+    resources: Vec<Resource>,
+) -> Result<Option<String>, ToolError> {
+    let destination = root.join(id);
+    let stage = match markdown {
+        Some(markdown) => Some(StagedInstruction::prepare(root, id, markdown, resources)?),
+        None => {
+            if !fs::symlink_metadata(root).map_err(io_error)?.is_dir() {
+                return Err(failed("Expected an ordinary global Skill directory"));
+            }
+            None
+        }
     };
 
     // Never delete user bundles. Retain the old directory outside the valid
@@ -107,7 +137,7 @@ fn publish(
         None
     };
     if let Some(stage) = stage {
-        if let Err(error) = rename_noreplace(stage.path(), &destination) {
+        if let Err(error) = stage.publish(&destination) {
             if let Some(name) = &backup {
                 rename_noreplace(&root.join(name), &destination).map_err(|_| {
                     failed(&format!(
@@ -117,8 +147,6 @@ fn publish(
             }
             return Err(io_error(error));
         }
-        // The staging name no longer belongs to us.
-        let _ = stage.keep();
     }
     Ok(backup)
 }
@@ -149,6 +177,10 @@ impl Tool for ManageSkills {
         let editor = self.editor.get().ok_or_else(|| failed("Host not ready"))?;
         let store = self.manager.store();
         let _guard = self.writes.lock().await;
+        let _policy = match action {
+            "list" | "status" => None,
+            _ => Some(editor.config_io_lock.lock().await),
+        };
         match action {
             "list" | "status" => store.refresh_current().await,
             _ => store.reload().await,

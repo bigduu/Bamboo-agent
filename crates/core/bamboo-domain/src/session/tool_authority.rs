@@ -84,7 +84,7 @@ pub fn orchestration_only_allows_execution_name(execution_name: &str) -> bool {
 /// These are delegation or bounded business views, never raw workspace/file,
 /// process, Skill, Workflow or external-provider execution. Concrete Session
 /// ports still require their live Host instance proof; names grant nothing.
-pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 18] = [
+pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 20] = [
     "SubAgent",
     "spawn_session",
     "Task",
@@ -95,6 +95,8 @@ pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 18] = [
     "team_board",
     "session_control",
     "supervisor_log_monitor",
+    "personal_ledger",
+    "personal_followup",
     "work_overview",
     "work_search",
     "work_inspect",
@@ -253,7 +255,9 @@ impl Session {
         if self.model_orchestration_only_enabled() {
             return SUPERVISOR_ORCHESTRATION_TOOLS.contains(&execution_name);
         }
-        !supervisor_work_tool(execution_name) && execution_name != "supervisor_log_monitor"
+        !supervisor_work_tool(execution_name)
+            && execution_name != "supervisor_log_monitor"
+            && crate::tool_names::personal_tool_contract(execution_name).is_none()
     }
 
     /// Refresh a running snapshot from the durable control plane before tool
@@ -593,6 +597,8 @@ mod tests {
                 "work_overview",
                 "work_dispatch",
                 "supervisor_log_monitor",
+                "personal_ledger",
+                "personal_followup",
             ] {
                 assert!(!root.allows_model_tool_execution(tool), "{tool}");
             }
@@ -810,6 +816,8 @@ mod tests {
             "work_project_manager",
             "session_control",
             "supervisor_log_monitor",
+            "personal_ledger",
+            "personal_followup",
         ] {
             assert!(
                 !manager.allows_model_tool_execution(name),

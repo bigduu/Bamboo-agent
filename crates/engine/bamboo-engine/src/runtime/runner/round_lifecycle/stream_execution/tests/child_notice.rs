@@ -1,6 +1,6 @@
 use super::super::{
-    request_envelope, CapabilityLoadingMode, ProjectionContextHashes, ProviderPreparedTokenCounter,
-    TiktokenTokenCounter,
+    build_request_envelope_with_context_hashes, CapabilityLoadingMode, ProjectionContextHashes,
+    ProviderPreparedTokenCounter, TiktokenTokenCounter,
 };
 use super::{
     browser_history_prepared, isolate_prompt_safe_env_cache_blocking, test_config, Message,
@@ -21,19 +21,17 @@ fn request_with_config(
     config: &AgentLoopConfig,
 ) -> (String, u32, [u8; 32]) {
     let mut hashes = ProjectionContextHashes::final_projection();
-    let (envelope, history) = request_envelope::build(
+    let (envelope, history) = build_request_envelope_with_context_hashes(
         &mut parent.clone(),
-        request_envelope::Inputs {
-            prepared_context: prepared,
-            config,
-            tool_schemas: &[],
-            wire_tool_schemas: &[],
-            model: "test-model",
-            loading_mode: CapabilityLoadingMode::LegacyFullCatalog,
-            native_protocol: None,
-            client_search: false,
-            standalone_discovery: false,
-        },
+        prepared,
+        config,
+        &[],
+        &[],
+        "test-model",
+        CapabilityLoadingMode::LegacyFullCatalog,
+        None,
+        false,
+        false,
         None,
         Some(&mut hashes),
     );

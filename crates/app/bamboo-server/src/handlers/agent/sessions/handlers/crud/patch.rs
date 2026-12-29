@@ -1,3 +1,4 @@
+use crate::handlers::agent::sessions::session_not_found;
 use actix_web::{web, HttpRequest, HttpResponse, Result};
 
 use super::super::super::types::{PatchSessionRequest, SessionPatchBody};
@@ -116,13 +117,6 @@ fn published_metadata_error(session_id: &str, error: MetadataError) -> Result<Ht
     }
 }
 
-fn missing_session(id: &str) -> HttpResponse {
-    HttpResponse::NotFound().json(serde_json::json!({
-        "error": crate::error::error_value("Session not found"),
-        "session_id": id
-    }))
-}
-
 // Both writers must reload under their own lock. A previous field's
 // cached snapshot may already be out of date when the lock is acquired.
 async fn load_for_patch(
@@ -144,7 +138,7 @@ async fn load_for_patch(
 
 fn metadata_patch_error(session_id: &str, error: MetadataError) -> Result<HttpResponse> {
     match error {
-        MetadataError::NotFound(id) => Ok(missing_session(&id)),
+        MetadataError::NotFound(id) => Ok(session_not_found(&id)),
         MetadataError::VersionConflict { current, .. } => {
             Ok(precondition_failed(session_id, current))
         }
@@ -186,8 +180,8 @@ pub async fn patch_session(
         SessionPatchBody::General(_) => {
             return Ok(crate::error::json_error_with_code(
                 actix_web::http::StatusCode::BAD_REQUEST,
-                "Send category as a string or null in its own PATCH request".into(),
-                Some("invalid_session_category_patch"),
+                "invalid_session_category_patch",
+                "Send category as a string or null in its own PATCH request",
             ));
         }
     };
@@ -330,9 +324,8 @@ async fn patch_category(
     let Some(expected_version) = parse_if_match(http_req) else {
         return Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::PRECONDITION_REQUIRED,
-            "If-Match with the current session metadata_version is required for category changes"
-                .into(),
-            Some("session_category_precondition_required"),
+            "session_category_precondition_required",
+            "If-Match with the current session metadata_version is required for category changes",
         ));
     };
 
@@ -345,19 +338,16 @@ async fn patch_category(
     .await
     {
         Ok(_) => get_session(state, web::Path::from(session_id)).await,
-        Err(MetadataError::NotFound(_)) => Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        }))),
+        Err(MetadataError::NotFound(_)) => Ok(session_not_found(&session_id)),
         Err(MetadataError::InvalidCategory(error)) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::BAD_REQUEST,
-            error.to_string(),
-            Some("invalid_session_category"),
+            "invalid_session_category",
+            &error.to_string(),
         )),
         Err(MetadataError::CategoryRequiresRoot) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::CONFLICT,
-            MetadataError::CategoryRequiresRoot.to_string(),
-            Some("session_category_requires_root"),
+            "session_category_requires_root",
+            &MetadataError::CategoryRequiresRoot.to_string(),
         )),
         Err(error) => published_metadata_error(&session_id, error),
     }

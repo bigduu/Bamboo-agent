@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::patch_test_hooks;
 use super::{
-    is_session_running, load_for_patch, metadata_revision_exhausted, missing_session,
-    precondition_failed, AppState, PatchSessionRequest,
+    is_session_running, load_for_patch, metadata_revision_exhausted, precondition_failed,
+    session_not_found, AppState, PatchSessionRequest,
 };
 use crate::app_state::ticket_application::project_manager::manager_matches;
 use actix_web::{web, HttpResponse, Result};
@@ -12,7 +12,7 @@ use bamboo_engine::project_context::{
 };
 
 fn project_context_error_response(error: ProjectContextError) -> HttpResponse {
-    crate::project_context::project_context_error_with_log(error, |error| {
+    crate::project_context::render_project_context_error(error, |error| {
         tracing::error!(%error, "failed to resolve Project context for reassignment");
     })
 }
@@ -40,7 +40,7 @@ pub(super) async fn apply(
         }))));
     }
     let Some(mut session) = load_for_patch(state, session_id, "Project/Workspace").await? else {
-        return Ok(Some(missing_session(session_id)));
+        return Ok(Some(session_not_found(session_id)));
     };
 
     if session.metadata_version != *expected_version {
@@ -173,7 +173,15 @@ pub(super) async fn apply(
                 (target.is_some() && override_path.is_none())
                     .then_some(WorkspaceSource::ProjectDefault),
             ),
-            Err(error) => return error.into_session_response().map(Some),
+            Err(error) => {
+                return crate::project_context::project_workspace_error_response(error)
+                    .map(Some)
+                    .map_err(|error| {
+                        crate::error::json_internal_server_error(format!(
+                            "Failed to validate workspace Project ownership: {error}"
+                        ))
+                    })
+            }
         }
     };
     let final_workspace_display = final_workspace

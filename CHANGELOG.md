@@ -15,6 +15,16 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Restrict scheduled Workers to an operator-managed cluster. The Host checks
+  current membership before sending work and batches capacity observations
+  across the pool. Clearing the last member now persists across Host restarts
+  (#5275).
+- Give each Project Manager a goal, acceptance criteria and optional Ready Work
+  dispatch. Receive progress and blockers in Personal Bot. Quitting the Host
+  stops automatic checks until the owner resumes each project (#5194).
+- Use the default Supervisor conversation as Personal Bot to check a personal
+  agenda, track replies you are waiting for and manage one-off to-dos and
+  reminders. Existing conversations keep their history and title (#5129).
 - Remind the owner once at 15 minutes and deny only the unanswered invocation at 30 minutes for new server tool approvals (#4874).
 - Let the browser tool run a separate temporary Chromium process with its own tabs and login state (#4498).
 
@@ -26,6 +36,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 - Publish scope-specific Ledger creation, update, and cancellation notices through the account stream (#3579).
 
+- Scoped worker pools support per-machine permission modes, atomic slot
+  selection across concurrent parents and bounded retries before reservation (#5253).
+
 ### Changed
 
 - Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.
@@ -36,6 +49,12 @@ the SemVer sections below are retained for the historical `0.x` releases.
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
 
 ### Fixed
+
+- Release optional retrieval evidence when it would keep the window at the
+  compression trigger after archival (#5205).
+
+- A targeted Agent Team wait can return a worker’s completed report after
+  a direct clarification when the original dispatch and answer still match (#5155).
 
 - Preserve running and accepted Work when a replaced dependency changes. Project
   Managers now use the same dependency check for Supervisor review.

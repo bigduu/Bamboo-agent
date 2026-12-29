@@ -30,24 +30,7 @@ fn parse_warning_log_details<'a>(
     raw_arguments: &str,
     warning: &'a str,
 ) -> (String, &'a str) {
-    if execution_name.eq_ignore_ascii_case("browser")
-        || execution_name.eq_ignore_ascii_case("browser_eval")
-        || execution_name.eq_ignore_ascii_case("session_message")
-        || execution_name.eq_ignore_ascii_case(SESSION_COORDINATION_TOOL_NAME)
-        || [
-            "session_loop",
-            "spawn_session",
-            "work_overview",
-            "work_search",
-            "work_inspect",
-            "work_changes",
-            "work_update",
-            "work_dispatch",
-            "work_review",
-        ]
-        .iter()
-        .any(|name| execution_name.eq_ignore_ascii_case(name))
-    {
+    if bamboo_tools::executor::private_tool_arguments(execution_name) {
         ("[redacted]".to_string(), "[redacted]")
     } else {
         (format_log_preview(raw_arguments, 180), warning)
@@ -384,6 +367,23 @@ pub async fn execute_approved_tool<'a>(
     name: &str,
     tool_ctx: ToolExecutionContext<'_>,
 ) -> Result<ToolOutcome, ToolError> {
+    // A pending approval must not restore a feature disabled since the
+    // original call. Resolve the current profile only on routes needing it.
+    let current_config = async {
+        let mut config = AgentLoopConfig::default();
+        config.disabled_tools.extend(disabled.into_iter().cloned());
+        if let Some(profile) = profile {
+            config
+                .disabled_tools
+                .extend(profile.read().await.disabled_tool_references());
+        }
+        if let Some(raw) = session.metadata.get("disabled_tools") {
+            let blocked = serde_json::from_str::<Vec<String>>(raw)
+                .map_err(|_| ToolError::Execution("Cannot verify disabled tools".into()))?;
+            config.disabled_tools.extend(blocked);
+        }
+        Ok::<_, ToolError>(config)
+    };
     if name == "exec_command" {
         let (args, _) = parse_tool_args_best_effort(&call.function.arguments);
         if let Some(command) = args
@@ -395,19 +395,17 @@ pub async fn execute_approved_tool<'a>(
             if !super::super::session_setup::tool_schemas::native_cli(tools) {
                 return Err(ToolError::NotFound("MCP Skill owner unavailable".into()));
             }
-            let mut config = AgentLoopConfig::default();
-            config.disabled_tools.extend(disabled.into_iter().cloned());
-            if let Some(profile) = profile {
-                config
-                    .disabled_tools
-                    .extend(profile.read().await.disabled_tool_references());
-            }
-            if let Some(raw) = session.metadata.get("disabled_tools") {
-                let blocked = serde_json::from_str::<Vec<String>>(raw)
-                    .map_err(|_| ToolError::Execution("Cannot verify disabled tools".into()))?;
-                config.disabled_tools.extend(blocked);
-            }
+            let config = current_config.await?;
             return dispatch_mcp_skill(command, tools, call, &config, session, tool_ctx).await;
+        }
+    } else if bamboo_domain::tool_names::personal_tool_contract(name).is_some() {
+        let catalog = super::super::session_setup::tool_schemas::authorized_catalog(
+            &current_config.await?,
+            tools,
+            session,
+        );
+        if !catalog.iter().any(|entry| entry.execution_name() == name) {
+            return Err(ToolError::Execution(format!("{name} no longer available")));
         }
     }
     tools
@@ -640,6 +638,14 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
+    let personal_unavailable = bamboo_domain::tool_names::personal_tool_contract(execution_name)
+        .is_some()
+        && (!executing_supervisor
+            || super::super::session_setup::tool_schemas::registered_personal_tool(
+                ctx.tools.as_ref(),
+                execution_name,
+            )
+            .is_none());
     let evaluation_history = bamboo_tools::tools::exec_command::evaluation::enabled()
         && execution_name == "session_history_current";
     let outside_evaluation = bamboo_tools::tools::exec_command::evaluation::enabled()
@@ -656,6 +662,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             ));
     if outside_evaluation
         || framework_unavailable
+        || personal_unavailable
         || work_unavailable
         || (executing_supervisor
             && (exact_owner_shadowed
@@ -686,6 +693,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                     "session_framework_port_unavailable"
                 };
                 format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
+            } else if personal_unavailable {
+                format!("{execution_name} requires the current Supervisor and its native Host tool")
             } else if work_unavailable {
                 "Work tools require a trusted Supervisor session".into()
             } else {
@@ -1779,14 +1788,20 @@ async fn apply_tool_execution_outcome_inner(
     }
 }
 
-/// Attribute only complete, direct Read output. Compare against dispatch
-/// before any compression, hook replacement or feedback was applied.
+struct ChildReadDispatch {
+    first: usize,
+    run: String,
+    success: bool,
+}
+
+/// Keep actual execution errors separate from receipts. Neither a denial
+/// before dispatch nor a hook replacement can supply either marker.
 fn current_child_read(
     session: &Session,
     call: &ToolCall,
     outcome: &ToolExecutionOutcome,
     raw_fingerprint: Option<[u8; 32]>,
-) -> Option<(usize, String)> {
+) -> Option<ChildReadDispatch> {
     use crate::session_app::child_session::result_projection::MAX_READ_RECEIPT_BYTES;
     if session.kind != bamboo_domain::SessionKind::Child
         || !outcome.post_tool_hook_eligible
@@ -1795,18 +1810,29 @@ fn current_child_read(
         return None;
     }
     let tool = outcome.portable_tool.as_ref()?;
-    let result = outcome.result.as_ref().ok()?;
     if tool.execution_name() != "Read"
         || !tool.input()["limit"].is_null()
         || !(tool.input()["offset"].is_null() || tool.input()["offset"] == 0)
-        || !result.success
-        || !result.images.is_empty()
-        || result.result.len() > MAX_READ_RECEIPT_BYTES
         || raw_fingerprint? != policy::dispatched_tool_fingerprint(call, outcome)?
     {
         return None;
     }
-    Some((session.messages.len(), session.host_run_id()?.to_owned()))
+    let success = match &outcome.result {
+        Ok(result)
+            if result.success
+                && result.images.is_empty()
+                && result.result.len() <= MAX_READ_RECEIPT_BYTES =>
+        {
+            true
+        }
+        Err(_) => false,
+        _ => return None,
+    };
+    Some(ChildReadDispatch {
+        first: session.messages.len(),
+        run: session.host_run_id()?.to_owned(),
+        success,
+    })
 }
 
 async fn apply_completed_tool_execution_outcome(
@@ -2271,13 +2297,18 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
-                if let Some((_, run)) = read_activation
-                    .filter(|(first, _)| index >= *first && msg.tool_success == Some(true))
+                if let Some(read) = read_activation
+                    .filter(|read| index >= read.first && msg.tool_success == Some(read.success))
                 {
-                    object.insert(
-                        crate::session_app::child_completion_coordinator::READ_ACTIVATION.into(),
-                        run.into(),
-                    );
+                    use crate::session_app::child_completion_coordinator::{
+                        READ_ACTIVATION, READ_FAILURE,
+                    };
+                    let marker = if read.success {
+                        READ_ACTIVATION
+                    } else {
+                        READ_FAILURE
+                    };
+                    object.insert(marker.into(), read.run.into());
                 }
                 if let Some(broad) = child_wait_scope {
                     object.insert(
@@ -4259,6 +4290,65 @@ mod hook_tests {
     }
 
     #[tokio::test]
+    async fn personal_ledger_rechecks_disabled_policy_before_approval_replay() {
+        use serde_json::json;
+
+        let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
+            "personal_ledger",
+            "personal_followup",
+            "ledger",
+        ]);
+        let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        for (name, disabled, args) in [
+            (
+                "personal_ledger",
+                "ledger",
+                json!({"action":"create","title":"Booked"}),
+            ),
+            (
+                "personal_ledger",
+                "personal_ledger",
+                json!({"action":"create","title":"Booked"}),
+            ),
+            (
+                "personal_followup",
+                "personal_followup",
+                json!({"action":"propose","goal":"Check","source":{"kind":"agenda"}}),
+            ),
+        ] {
+            let call = ToolCall {
+                id: "personal-approved".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: args.to_string(),
+                },
+            };
+            session
+                .metadata
+                .insert("disabled_tools".into(), json!([disabled]).to_string());
+            let result = super::execute_approved_tool(
+                tools.as_ref(),
+                &session,
+                None,
+                [],
+                &call,
+                name,
+                bamboo_agent_core::tools::ToolExecutionContext::none(&call.id),
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("no longer available"));
+            assert!(tools.invocations().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn stale_work_catalog_cannot_grant_supervisor_authority_to_roots_or_children() {
         let names = ["work_overview", "work_dispatch", "work_review"];
         let callable =
@@ -6138,7 +6228,14 @@ mod hook_tests {
         let warning = warning.expect("repair warning includes the synthetic instruction");
         assert!(warning.contains("private Root instruction"));
         assert_eq!(parsed["message"], "private Root instruction");
-        for execution_name in ["spawn_session", "SPAWN_SESSION"] {
+        for execution_name in [
+            "spawn_session",
+            "SPAWN_SESSION",
+            "personal_ledger",
+            "host::PERSONAL_LEDGER",
+            "personal_followup",
+            "host::PERSONAL_FOLLOWUP",
+        ] {
             let (preview, warning) = parse_warning_log_details(execution_name, raw, &warning);
             assert_eq!(preview, "[redacted]");
             assert_eq!(warning, "[redacted]");
@@ -6316,6 +6413,50 @@ mod hook_tests {
             "browser"
         );
         assert_eq!(tool_start_name_for_display("other"), "other");
+    }
+
+    #[tokio::test]
+    async fn child_read_failure_is_distinct_from_success_and_pre_dispatch_rejection() {
+        let tools: Arc<dyn ToolExecutor> = Arc::new(RecordingExecutor(AtomicBool::new(false)));
+        let (event_tx, _event_rx) = mpsc::channel(32);
+        for (dispatched, hook_eligible) in [(true, true), (false, true), (true, false)] {
+            let mut session = Session::new_child("reader", "parent", "model", "Reader");
+            session.set_host_run_id("run");
+            let call = probe_call("Read");
+            let mut result = ToolExecutionOutcome {
+                output_cap: Some(None),
+                permission_replay_origin: None,
+                result: Err("missing".into()),
+                needs_human: None,
+                portable_tool: Some(PortableToolExecution::selected_identity_fixture("Read")),
+                post_tool_hook_eligible: hook_eligible,
+                managed_running_violation: false,
+                rejected_before_dispatch: !dispatched,
+                tool_duration: std::time::Duration::from_millis(1),
+            };
+            let raw = policy::dispatched_tool_fingerprint(&call, &result);
+            result.result = Err("replaced".into());
+            assert!(current_child_read(&session, &call, &result, raw).is_none());
+            result.result = Err("missing".into());
+            apply_test_outcome(
+                &AgentLoopConfig::default(),
+                &tools,
+                &call,
+                &mut session,
+                &event_tx,
+                result,
+            )
+            .await
+            .unwrap();
+            let m = session.messages.last().unwrap();
+            let proof = m.metadata.as_ref().unwrap();
+            assert_eq!(m.tool_success, Some(false));
+            assert!(proof.get("direct_read_activation").is_none());
+            assert_eq!(
+                proof["direct_read_failure"].as_str(),
+                (dispatched && hook_eligible).then_some("run")
+            );
+        }
     }
 
     #[tokio::test]

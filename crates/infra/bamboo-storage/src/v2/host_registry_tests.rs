@@ -24,6 +24,7 @@ fn capabilities(class: ActorPlacementClass) -> WorkerHostCapabilities {
         tools: set(&["Glob"]),
         network_zones: set(&["internal"]),
         network_isolation: true,
+        allowed_permission_modes: None,
     }
 }
 
@@ -61,6 +62,7 @@ fn request(now: DateTime<Utc>) -> HostPlacementRequest {
         required_tools: set(&["Glob"]),
         network_zone: Some("internal".into()),
         require_network_isolation: true,
+        effective_permission_mode: bamboo_domain::PermissionMode::Default,
         preferred_host_ref: None,
         now,
         lease_expires_at: now + Duration::seconds(30),
@@ -346,6 +348,323 @@ async fn auto_selection_is_deterministic_and_respects_capacity() {
     second_request.actor_id = "child-b".into();
     let second = registry.reserve_slot(second_request).await.unwrap();
     assert_eq!(second.host_ref, "host-b");
+}
+
+#[test]
+fn permission_allowlist_is_exact_and_only_omission_is_legacy() {
+    use bamboo_domain::PermissionMode::{Auto, BypassPermissions, Default, Plan};
+    let caps = capabilities(ActorPlacementClass::Remote);
+    let mut value = serde_json::to_value(&caps).unwrap();
+    assert!(value.get("allowed_permission_modes").is_none());
+    assert!(caps.allows_permission_mode(BypassPermissions));
+    for invalid in [serde_json::json!(null), serde_json::json!(["all"])] {
+        value["allowed_permission_modes"] = invalid;
+        assert!(serde_json::from_value::<WorkerHostCapabilities>(value.clone()).is_err());
+    }
+    value["allowed_permission_modes"] = serde_json::json!([]);
+    let empty: WorkerHostCapabilities = serde_json::from_value(value.clone()).unwrap();
+    assert!(!empty.allows_permission_mode(Default));
+    value["allowed_permission_modes"] = serde_json::json!(["auto", "plan"]);
+    let restricted: WorkerHostCapabilities = serde_json::from_value(value).unwrap();
+    assert!(restricted.allows_permission_mode(Plan));
+    assert!(restricted.allows_permission_mode(Auto));
+    assert!(!restricted.allows_permission_mode(BypassPermissions));
+}
+
+#[tokio::test]
+async fn concurrent_first_observations_share_one_pool_without_oversubscription() {
+    for width in [4, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mut parents = Vec::new();
+        for _ in 0..width {
+            let store = registry(dir.path()).await;
+            // All parents start discovery before the first batch commits.
+            assert!(store.observed_generations().await.unwrap().is_empty());
+            parents.push(store);
+        }
+        let observations: Vec<_> = (0..width)
+            .map(|i| {
+                registration(
+                    &format!("worker-{i}"),
+                    &format!("gen-{i}"),
+                    None,
+                    now,
+                    1,
+                    ActorPlacementClass::Remote,
+                )
+            })
+            .collect();
+        let task = move |i: usize| HostPlacementRequest {
+            intent: HostPlacementIntent::Pool {
+                pool_id: "worker-pool".into(),
+            },
+            actor_id: format!("child-{i}"),
+            run_id: format!("run-{i}"),
+            ..request(now)
+        };
+        let mut running = tokio::task::JoinSet::new();
+        for (i, store) in parents.into_iter().enumerate() {
+            let mut batch = observations.clone();
+            batch.rotate_left(i);
+            running.spawn(async move {
+                let hosts = store.observe_pool_hosts(batch).await.unwrap();
+                assert_eq!(hosts.len(), width);
+                store
+                    .reserve_fenced_slot(task(i), &hosts)
+                    .await
+                    .unwrap()
+                    .lease
+            });
+        }
+        let mut selected = BTreeSet::new();
+        while let Some(result) = running.join_next().await {
+            let lease = result.unwrap();
+            assert_eq!((lease.slot, lease.epoch), (0, 1));
+            assert!(selected.insert(lease.host_ref));
+        }
+        assert_eq!(selected.len(), width);
+        let store = registry(dir.path()).await;
+        let hosts = store.observe_pool_hosts(observations).await.unwrap();
+        assert_eq!(hosts.len(), width);
+        assert!(hosts.iter().all(|host| host.active_slots(now) == 1));
+        assert!(matches!(
+            store.reserve_fenced_slot(task(width), &hosts).await,
+            Err(HostRegistryError::NoEligibleHost)
+        ));
+        // One batch publication plus one atomic commit per reservation.
+        let state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("worker-host-registry.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["revision"], width + 1);
+    }
+}
+
+#[tokio::test]
+async fn pool_reuses_newer_observations_but_never_restores_a_replaced_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = registry(dir.path()).await;
+    let now = Utc::now();
+    let mut old = registration(
+        "host",
+        "old",
+        None,
+        now - Duration::seconds(2),
+        1,
+        ActorPlacementClass::Remote,
+    );
+    let original = store.observe_host(old.clone()).await.unwrap();
+    let snapshot = store.observed_generations().await.unwrap();
+    old.expected_connection_generation = snapshot.get("host").cloned();
+    let mut newer = old.clone();
+    newer.observed_at = now;
+    newer.lease_expires_at = now + Duration::minutes(2);
+    store.observe_pool_hosts(vec![newer.clone()]).await.unwrap();
+    let held = store
+        .reserve_fenced_slot(request(now), &[original])
+        .await
+        .unwrap()
+        .lease;
+    let reused = store.observe_pool_hosts(vec![old.clone()]).await.unwrap();
+    assert_eq!(reused[0].observed_at, now);
+    assert_eq!(reused[0].slots.get(&held.slot), Some(&held));
+
+    let mut replacement = newer.clone();
+    replacement.connection_generation = "new".into();
+    let current = store
+        .observe_pool_hosts(vec![replacement.clone()])
+        .await
+        .unwrap();
+    assert_eq!(current[0].connection_generation, "new");
+    assert!(current[0].slots.is_empty());
+    assert_eq!(current[0].next_slot_epoch, held.epoch);
+    // A concurrent observer of the same reconnect may use its winner.
+    assert_eq!(
+        store.observe_pool_hosts(vec![replacement]).await.unwrap(),
+        current
+    );
+    let other = registration("other", "gen", None, now, 1, ActorPlacementClass::Remote);
+    let admitted = store.observe_pool_hosts(vec![newer, other]).await.unwrap();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].host_ref, "other");
+    assert_eq!(
+        store.inspect_host("host").await.unwrap().as_ref(),
+        current.first()
+    );
+    assert!(matches!(
+        store.reserve_fenced_slot(request(now), &reused).await,
+        Err(HostRegistryError::NoEligibleHost)
+    ));
+}
+
+#[tokio::test]
+async fn pool_cannot_reuse_a_different_identity_grant_or_expired_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = registry(dir.path()).await;
+    let now = Utc::now();
+    let grant = registration("host", "gen", None, now, 1, ActorPlacementClass::Remote);
+    let registered = store.observe_host(grant.clone()).await.unwrap();
+    for field in [
+        "mailbox",
+        "role",
+        "credential",
+        "slots",
+        "permission",
+        "expired",
+    ] {
+        let mut changed = grant.clone();
+        match field {
+            "mailbox" => changed.mailbox = "another".into(),
+            "role" => changed.role = Some("another".into()),
+            "credential" => changed.credential_expires_at += Duration::seconds(1),
+            "slots" => changed.max_slots = 2,
+            "permission" => changed.capabilities.allowed_permission_modes = Some(BTreeSet::new()),
+            _ => {
+                changed.observed_at = now - Duration::minutes(1);
+                changed.lease_expires_at = now;
+            }
+        }
+        assert!(
+            store
+                .observe_pool_hosts(vec![changed])
+                .await
+                .unwrap()
+                .is_empty(),
+            "{field}"
+        );
+    }
+    assert_eq!(store.inspect_host("host").await.unwrap(), Some(registered));
+}
+
+#[tokio::test]
+async fn fenced_reservations_share_load_only_within_the_observed_pool() {
+    use bamboo_domain::PermissionMode::{BypassPermissions, Default};
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(dir.path()).await;
+    let now = Utc::now();
+    let mut observed = Vec::new();
+    for name in ["a-unrelated", "b-broad", "c-limited"] {
+        let mut grant = registration(
+            name,
+            "generation",
+            None,
+            now,
+            2,
+            ActorPlacementClass::Remote,
+        );
+        grant.capabilities.allowed_permission_modes = Some(if name == "c-limited" {
+            [Default].into()
+        } else {
+            [Default, BypassPermissions].into()
+        });
+        let host = registry.observe_host(grant).await.unwrap();
+        if name != "a-unrelated" {
+            observed.push(host);
+        }
+    }
+    let task = |id: &str| HostPlacementRequest {
+        intent: HostPlacementIntent::Pool {
+            pool_id: "worker-pool".into(),
+        },
+        actor_id: format!("child-{id}"),
+        run_id: format!("run-{id}"),
+        ..request(now)
+    };
+    // Both parents saw two idle workers. One should take the narrower
+    // grant and the next must see that reservation under the same lock.
+    let (one, two) = tokio::join!(
+        registry.reserve_fenced_slot(task("one"), &observed),
+        registry.reserve_fenced_slot(task("two"), &observed)
+    );
+    assert_eq!(
+        BTreeSet::from([one.unwrap().mailbox, two.unwrap().mailbox]),
+        set(&["mailbox-b-broad", "mailbox-c-limited"])
+    );
+    let tied = registry
+        .reserve_fenced_slot(task("tie"), &observed)
+        .await
+        .unwrap();
+    assert_eq!(tied.lease.host_ref, "c-limited");
+    registry.release_slot(&tied.lease).await.unwrap();
+    let mut restricted = task("bypass");
+    restricted.effective_permission_mode = BypassPermissions;
+    assert_eq!(
+        restricted.blocker(&observed[1]),
+        Some(bamboo_domain::PlacementBlocker::PermissionMode)
+    );
+    let mut pinned = restricted.clone();
+    pinned.intent = HostPlacementIntent::PinnedHost {
+        host_ref: "c-limited".into(),
+    };
+    assert!(matches!(
+        registry.reserve_fenced_slot(pinned, &observed).await,
+        Err(HostRegistryError::PinnedUnavailable)
+    ));
+    assert_eq!(
+        registry
+            .reserve_fenced_slot(restricted.clone(), &observed)
+            .await
+            .unwrap()
+            .lease
+            .host_ref,
+        "b-broad"
+    );
+    // Idle, unrelated or under-permissioned machines cannot absorb a
+    // saturated worker's restricted tasks.
+    let mut denied = task("denied");
+    denied.effective_permission_mode = BypassPermissions;
+    assert!(matches!(
+        registry.reserve_fenced_slot(denied, &observed).await,
+        Err(HostRegistryError::NoEligibleHost)
+    ));
+}
+
+#[tokio::test]
+async fn fenced_reservations_reject_stale_destinations_and_rotate_equal_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(dir.path()).await;
+    let now = Utc::now();
+    let mut observed = vec![];
+    for name in ["b", "a"] {
+        observed.push(
+            registry
+                .observe_host(registration(
+                    name,
+                    "old",
+                    None,
+                    now,
+                    1,
+                    ActorPlacementClass::Remote,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+    for expected in ["a", "b", "a"] {
+        let slot = registry
+            .reserve_fenced_slot(request(now), &observed)
+            .await
+            .unwrap();
+        assert_eq!(slot.lease.host_ref, expected);
+        registry.release_slot(&slot.lease).await.unwrap();
+    }
+    registry
+        .observe_host(registration(
+            "b",
+            "new",
+            Some("old"),
+            now,
+            1,
+            ActorPlacementClass::Remote,
+        ))
+        .await
+        .unwrap();
+    observed[1].mailbox = "other".into();
+    assert!(matches!(
+        registry.reserve_fenced_slot(request(now), &observed).await,
+        Err(HostRegistryError::NoEligibleHost)
+    ));
 }
 
 #[tokio::test]

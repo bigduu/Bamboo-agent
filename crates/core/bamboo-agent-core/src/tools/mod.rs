@@ -220,6 +220,9 @@ pub fn plan_mode_allows_tool(tool_name: &str) -> bool {
             // discovery is read-only, while send/reply remain forbidden.
             "session_message",
             "session_coordination",
+            // Native personal tools permit only agenda and list in Plan mode.
+            "personal_ledger",
+            "personal_followup",
             // Memory enforces Session-note-only operations in Plan posture.
             "memory",
         ]
@@ -253,6 +256,15 @@ mod tests {
         assert_eq!(classify_tool("compact_context"), ToolMutability::ReadOnly);
         assert_eq!(classify_tool("Compact_Context"), ToolMutability::ReadOnly);
         assert_eq!(classify_tool("COMPACT_CONTEXT"), ToolMutability::ReadOnly);
+    }
+
+    #[test]
+    fn personal_ledger_is_mixed_action_in_plan_mode() {
+        for name in ["personal_ledger", "personal_followup"] {
+            assert!(plan_mode_allows_tool(name));
+            assert_eq!(classify_tool(name), ToolMutability::Mutating);
+        }
+        assert!(!plan_mode_allows_tool("ledger"));
     }
 
     #[test]

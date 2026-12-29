@@ -53,6 +53,9 @@ test("feature shards partition package targets and additive owners exactly once"
   assert.ok(!recorder.targets.some(target => target.name === "tool_event_lifecycle"));
   assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
     integrationTargets(server, shard).includes("tool_event_lifecycle")), ["server-tests-0"]);
+  assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>
+    integrationTargets(server, shard).includes("skill_import")), ["server-tests-1"]);
+  assert.equal(packageShard("bamboo-skills"), "packages-1");
   // The old main catalog used additive fixtures for these cases. Use the
   // existing default owners on dev rather than selecting the cases twice.
   assert.deepEqual(["server-tests-0", "server-tests-1"].filter(shard =>

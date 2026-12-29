@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use actix_web::{body, web};
 
-#[cfg(test)]
 use bamboo_agent_core::storage::Storage as _;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
+use bamboo_engine::session_app::child_session::{review_delivery, ReviewDelivery};
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
 use bamboo_server::handlers::agent::plugin::HeadlessDiscovery;
@@ -26,18 +26,8 @@ use tokio_util::sync::CancellationToken;
 
 pub mod acp;
 mod artifacts;
-mod completion;
-mod console;
-mod execution;
 mod originals;
-mod prompt;
-mod routing;
-mod segments;
-mod setup;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
-#[cfg(test)]
-use routing::resolve_model_selection;
-use routing::ModelSelection;
 
 /// Parse a `--permission-mode` value into a [`PermissionMode`].
 fn parse_permission_mode(s: &str) -> Result<PermissionMode, String> {
@@ -401,6 +391,21 @@ async fn execute(
             terminal.termination = Some(RunStatus::Cancelled);
             return Err("run cancelled before execution".into());
         }
+        let boot_started = Instant::now();
+        let owns_host = state.is_none();
+        let builtin_team = owns_host
+            && args.session.is_none()
+            && args.project_id.is_none()
+            && args.skill_mode.is_none()
+            && args.protect_workspace_originals.is_none()
+            && bamboo_engine::session_app::child_session::builtin_read_team(&args.prompt);
+        // Initialize the bundled tokenizer concurrently with storage, skills
+        // and local service setup. The ordinary first count shares its OnceLock.
+        let _preload = builtin_team.then(|| {
+            tokio::task::spawn_blocking(
+                bamboo_engine::session_app::child_session::prepare_read_team,
+            )
+        });
         let (state, discovery) = match state {
             Some(state) => (state, None),
             None => {
@@ -410,11 +415,15 @@ async fn execute(
                 (web::Data::new(state), Some(discovery))
             }
         };
-        let owns_host = discovery.is_some();
+        if owns_host {
+            tracing::debug!(target: "bamboo.team_timing", phase = "host_boot",
+                elapsed_us = boot_started.elapsed().as_micros() as u64, "Headless host ready");
+        }
         let result = Box::pin(run_session(
             args,
             state.clone(),
             discovery,
+            builtin_team,
             output,
             &mut terminal,
             control,
@@ -480,59 +489,236 @@ async fn before_stop<T>(
     }
 }
 
-/// State owned by one execution tree. A resumed question replaces only
-/// the event subscription. It keeps the same run, console and cancellation.
-struct Execution<'a> {
-    state: web::Data<AppState>,
-    id: String,
-    invocation: std::sync::Arc<bamboo_engine::session_activation::HeadlessRun>,
-    models: ModelSelection,
-    reasoning_effort: Option<bamboo_domain::reasoning::ReasoningEffort>,
-    output: OutputMode,
-    terminal: &'a mut StreamResult,
-    control: &'a RunControl,
-    events: tokio::sync::broadcast::Receiver<AgentEvent>,
-    console: console::Console,
-    completion: completion::Completion,
+// Production exposes the same SessionStoreV2 as both the typed store
+// and the Storage trait object. Its full commit already maintains the
+// index. Keep the mirror write for hosts with genuinely distinct stores.
+fn separate_session_index(state: &AppState) -> bool {
+    !std::ptr::addr_eq(state.storage.as_ref(), state.session_store.as_ref())
+}
+
+async fn save_prompt_session(state: &AppState, session: &Session) -> Result<(), String> {
+    state
+        .storage
+        .save_session(session)
+        .await
+        .map_err(|e| format!("save session: {e}"))?;
+    if separate_session_index(state) {
+        let _ = state.session_store.save_session(session).await;
+    }
+    Ok(())
 }
 
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
     discovery: Option<HeadlessDiscovery>,
+    builtin_team: bool,
     output: OutputMode,
     terminal: &mut StreamResult,
     control: &RunControl,
 ) -> Result<(), String> {
-    let session = setup::open(&state, &args, terminal).await?;
-    terminal.session_id = Some(session.id.clone());
-    terminal.enter(RunStage::PromptAdmission);
-    // A protected prompt spends its run budget on inventory and capture too.
-    // Reuse this clock for inbox delivery, execution and every resume.
-    let bind_clock = || {
-        let deadline = RunDeadline::new(Duration::from_secs(args.timeout_secs?));
-        let binding = state
-            .child_completion_coordinator
-            .bind_headless_run_deadline(session.id.clone(), deadline);
-        Some((deadline, binding))
+    let setup_started = Instant::now();
+    // Admit explicit CLI intent before creating/changing a session. A selected
+    // provider without a default model is an error, not parent inheritance.
+    terminal.enter(RunStage::ModelResolution);
+    let config_snapshot = state.config.read().await.clone();
+    let model_selection = resolve_model_selection(
+        &args.model,
+        &args.provider,
+        config_snapshot.effective_default_provider(),
+    )?;
+    let mut session_model_ref =
+        resolve_headless_target(&config_snapshot, &state.provider_registry, &model_selection)?;
+    terminal.enter(RunStage::SessionSetup);
+    let requested_project = match args.project_id.as_deref() {
+        Some(raw) => {
+            let value = raw.trim();
+            Some(
+                value
+                    .parse::<bamboo_domain::ProjectId>()
+                    .map_err(|_| format!("invalid --project-id '{raw}'"))?,
+            )
+        }
+        None => None,
     };
-    let admission_clock = args
-        .protect_workspace_originals
-        .as_ref()
-        .and_then(|_| bind_clock());
-    let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
+    if let Some(project_id) = requested_project.as_ref() {
+        let project = state
+            .project_store
+            .get(project_id)
+            .map_err(|error| format!("validate --project-id: {error}"))?;
+        if project.status != bamboo_domain::ProjectStatus::Active {
+            return Err(format!("Project '{project_id}' is archived"));
+        }
+    }
 
-    // Keep the snapshot guard alive through execution, approval resumes, and drain.
-    let originals = session
-        .admit_prompt(&state, &args, output, control, admission_deadline, terminal)
-        .await?;
+    // Headless has no interactive approver, so the default ask-on-high-risk
+    // posture strands a tool-using run at the first gated tool. An explicit
+    // `--permission-mode` lets `bamboo -p` proceed (e.g. `bypass`). The mode rides
+    // on the shared PermissionConfig and is read per check, so it applies to the
+    // whole run (and any child actors built from the same checker).
+    let requested_permission_mode = args
+        .permission_mode
+        .as_deref()
+        .map(parse_permission_mode)
+        .transpose()?;
 
-    // Subscribe to the session's event stream BEFORE starting execution.
-    let sender = state.get_session_event_sender(&session.id).await;
-    let events = sender.subscribe();
-
-    // Parse the optional reasoning-effort override once (applies to the initial
-    // execute and to any resume after a pending question).
+    // ---- session: continue or create ----
+    let mut fresh_team = None;
+    let session_id = match &args.session {
+        Some(id) => {
+            let existing = state
+                .storage
+                .load_session(id)
+                .await
+                .map_err(|e| format!("load session {id}: {e}"))?
+                .ok_or_else(|| format!("session '{id}' not found"))?;
+            if existing.kind != SessionKind::Root {
+                return Err(format!("session '{id}' is not a root session"));
+            }
+            if let Some(project_id) = requested_project.as_ref() {
+                let current = match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(&existing) {
+                    bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => Some(project_id),
+                    bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
+                    bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message } => {
+                        return Err(format!(
+                            "session '{id}' carries an invalid Project identity '{raw}': {message}"
+                        ));
+                    }
+                };
+                if current.as_ref() != Some(project_id) {
+                    return Err(format!(
+                        "session '{id}' belongs to Project {}; --project-id cannot reassign it",
+                        current
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "Unassigned".to_string())
+                    ));
+                }
+            }
+            if session_model_ref.is_none() {
+                // A saved target remains authoritative for this resumed run,
+                // even when the legacy model-ref feature is disabled. Re-admit
+                // it before appending the new prompt; never borrow a new default.
+                let mut inherited = existing.model_ref.clone().or_else(|| {
+                    bamboo_engine::session_app::provider_model::session_effective_model_ref(
+                        &existing,
+                    )
+                });
+                if inherited.is_none() {
+                    if let Some(provider) = existing.provider_name() {
+                        let provider =
+                            bamboo_engine::model_config_helper::resolve_provider_routing_key(
+                                &config_snapshot,
+                                &provider,
+                                &state.provider_registry,
+                            )
+                            .map_err(|error| {
+                                format!("resolve headless inherited provider: {error}")
+                            })?;
+                        let model =
+                            bamboo_engine::model_config_helper::get_default_model_for_provider(
+                                &config_snapshot,
+                                &provider,
+                            )
+                            .map_err(|error| {
+                                format!("resolve headless inherited model: {error}")
+                            })?;
+                        inherited = Some(bamboo_domain::ProviderModelRef::new(provider, model));
+                    }
+                }
+                if let Some(mut target) = inherited {
+                    if target.provider.trim().is_empty()
+                        || target.model.trim().is_empty()
+                        || target.model.trim() == "unknown"
+                    {
+                        return Err(
+                            "invalid headless inherited provider/model reference".to_string()
+                        );
+                    }
+                    target.model = target.model.trim().to_string();
+                    target.provider =
+                        bamboo_engine::model_config_helper::resolve_provider_routing_key(
+                            &config_snapshot,
+                            &target.provider,
+                            &state.provider_registry,
+                        )
+                        .map_err(|error| format!("resolve headless inherited provider: {error}"))?;
+                    bamboo_engine::model_config_helper::try_resolve_exact_model(
+                        &config_snapshot,
+                        &state.provider_registry,
+                        &target,
+                    )
+                    .map_err(|error| format!("admit headless inherited model: {error}"))?;
+                    session_model_ref = Some(target);
+                }
+            }
+            id.clone()
+        }
+        None => {
+            let workspace = args
+                .workspace
+                .clone()
+                .or_else(|| std::env::current_dir().ok());
+            let workspace_display = workspace
+                .as_deref()
+                .map(bamboo_config::paths::path_to_display_string);
+            let workspace = bamboo_server::project_context::validate_workspace_assignment(
+                &state.project_store,
+                requested_project.as_ref(),
+                workspace_display.as_deref(),
+            )
+            .map_err(|error| format!("validate headless workspace: {error}"))?;
+            let mut title: String = args.prompt.chars().take(48).collect();
+            if title.len() < args.prompt.len() {
+                title.push('…');
+            }
+            let mut session = Session::new(uuid::Uuid::new_v4().to_string(), String::new());
+            session.title = title;
+            session.title_generated = true;
+            if let Some(project_id) = requested_project.as_ref() {
+                session.set_project_id_meta(project_id.to_string());
+            }
+            // Skill selection precedes the first prompt refresh. Pin it in
+            // the same validated workspace that load_skill will resolve.
+            if let Some(path) = workspace.as_deref() {
+                let display = bamboo_config::paths::path_to_display_string(path);
+                session.set_workspace_path_meta(display.clone());
+                session.workspace = Some(display);
+            }
+            let id = session.id.clone();
+            // No live actor or external index can see this fresh CLI root yet.
+            // Make its first durable snapshot include the admitted user prompt,
+            // permission mode and model. Recovery still needs a saved owner.
+            if builtin_team
+                && args.recovery_dir.is_none()
+                && terminal.artifacts.is_none()
+                && !separate_session_index(&state)
+            {
+                fresh_team = Some(Box::new(session));
+            } else {
+                state
+                    .storage
+                    .save_session(&session)
+                    .await
+                    .map_err(|e| format!("save session: {e}"))?;
+                if separate_session_index(&state) {
+                    state
+                        .session_store
+                        .save_session(&session)
+                        .await
+                        .map_err(|e| format!("index session: {e}"))?;
+                }
+            }
+            id
+        }
+    };
+    terminal.session_id = Some(session_id.clone());
+    terminal.enter(RunStage::PromptAdmission);
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.bind_session(&session_id);
+    }
+    // An Inbox delivery can outlive this CLI process. Reject invalid turn
+    // options before changing permissions, pinning a model or queuing input.
     let reasoning_effort = match args.reasoning_effort.as_deref() {
         Some(raw) => Some(
             bamboo_domain::reasoning::ReasoningEffort::parse(raw).ok_or_else(|| {
@@ -555,16 +741,194 @@ async fn run_session(
         }
     }
 
+    if let Some(mode) = requested_permission_mode {
+        state.permission_checker.set_permission_mode(mode);
+        eprintln!(
+            "• permission mode: {}",
+            args.permission_mode.as_deref().unwrap_or_default()
+        );
+    }
+
+    // A protected prompt spends its run budget on inventory and capture too.
+    // Reuse this clock for inbox delivery, execution and every resume.
+    let bind_clock = || {
+        let deadline = RunDeadline::new(Duration::from_secs(args.timeout_secs?));
+        let binding = state
+            .child_completion_coordinator
+            .bind_headless_run_deadline(session_id.clone(), deadline);
+        Some((deadline, binding))
+    };
+    let admission_clock = args
+        .protect_workspace_originals
+        .as_ref()
+        .and_then(|_| bind_clock());
+    let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
+    if let Some(directory) = args.recovery_dir.clone() {
+        let roots = args.recovery_roots.clone();
+        let data = args.data_dir.clone();
+        let artifacts = control
+            .artifact_root
+            .clone()
+            .or_else(|| args.artifacts_dir.clone());
+        let workspace = args.protect_workspace_originals.clone();
+        let owner = session_id.clone();
+        // Inventory the operator's roots before any tool runs, off the ACP event loop.
+        let prepared = tokio::task::spawn_blocking(move || {
+            let mut excluded = vec![data.as_path()];
+            if let Some(root) = artifacts.as_deref() {
+                excluded.push(root);
+            }
+            bamboo_tools::tools::exec_command::OutputRecovery::begin(
+                &directory,
+                &roots,
+                &excluded,
+                workspace.as_deref(),
+                &owner,
+            )
+        })
+        .await
+        .map_err(|error| format!("prepare local recovery worker: {error}"))?
+        .map_err(|error| format!("prepare local recovery: {error}"))?;
+        terminal.recovery = Some(prepared);
+    }
+
+    // Capture before inbox admission. A resumed live actor can react to the
+    // message before handle_execute returns. Keep the scratch guard through
+    // the entire invocation, including resumed interactions.
+    let originals;
+
+    // Append the prompt as the driving user message (execute runs the session's
+    // last user turn — same contract as the HTTP API).
+    //
+    // #74: the `no_human_approver` posture is no longer set here. It rides on the
+    // `ExecuteRequest` below (`no_human_approver: true`) and is re-derived +
+    // OVERWRITTEN per execute by the handler, so a session first run headlessly
+    // and later reopened interactively correctly resets to the human-present
+    // posture instead of staying sticky-true.
+    {
+        let mut session = match fresh_team {
+            Some(session) => *session,
+            None => state
+                .storage
+                .load_session(&session_id)
+                .await
+                .map_err(|e| format!("load session: {e}"))?
+                .ok_or_else(|| "session vanished".to_string())?,
+        };
+        originals = originals::prepare(
+            &args,
+            &session,
+            &control.cancellation,
+            admission_deadline,
+            terminal,
+        )
+        .await?;
+        if let Some(snapshot) = &originals {
+            eprintln!("Workspace originals: {}", snapshot.receipt());
+        }
+        // ACP always queues follow-ups. Other CLI modes follow the server's
+        // authority check, retaining direct saves for cold and legacy sessions.
+        let protocol_resume = args.session.is_some() && matches!(output, OutputMode::Protocol);
+        let via_inbox = protocol_resume
+            || (args.session.is_some()
+                && state
+                    .session_store
+                    .root_actor_input_required(&session)
+                    .await
+                    .map_err(|error| format!("classify headless prompt: {error}"))?);
+        let mut settings_changed = false;
+        if !protocol_resume {
+            if let Some(mode) = requested_permission_mode {
+                let session_mode = match mode {
+                    PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
+                    PermissionMode::BypassPermissions => {
+                        bamboo_domain::SessionPermissionMode::Bypass
+                    }
+                    _ => bamboo_domain::SessionPermissionMode::Default,
+                };
+                let runtime = session
+                    .agent_runtime_state
+                    .get_or_insert_with(bamboo_domain::AgentRuntimeState::default);
+                settings_changed = runtime.effective_permission_mode() != session_mode;
+                runtime.set_permission_mode(session_mode);
+            }
+            // Both execute cascades rank the session's routing above a request-only pin.
+            if let Some(model_ref) = &session_model_ref {
+                settings_changed |= session.model_ref.as_ref() != Some(model_ref)
+                    || session.model != model_ref.model
+                    || session.provider_name().as_deref() != Some(model_ref.provider.as_str());
+                bamboo_engine::session_app::provider_model::persist_model_ref(
+                    &mut session,
+                    model_ref,
+                );
+            }
+        }
+        let prompt = if via_inbox {
+            let envelope =
+                bamboo_domain::SessionMessageEnvelope::user_input(&session_id, &args.prompt);
+            let prompt = envelope
+                .to_provider_message()
+                .map_err(|error| format!("prepare headless prompt: {error}"))?;
+            // Persist changed settings against the original transcript only.
+            // The Actor must checkpoint the queued prompt with its Inbox cursor.
+            if settings_changed {
+                save_prompt_session(&state, &session).await?;
+            }
+            let expected = bamboo_domain::RootChatModePrecondition {
+                birth_token: session.root_mode_birth_token(),
+                epoch: session.root_mode_transition_epoch,
+                tool_authority_revision: session.root_tool_authority_revision,
+            };
+            state
+                .session_messenger
+                .admit_with_root_chat_mode(
+                    envelope,
+                    bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+                    &expected,
+                )
+                .await
+                .map_err(|error| format!("admit headless prompt: {error}"))?;
+            prompt
+        } else {
+            Message::user(args.prompt.clone())
+        };
+        let message_id = prompt.id.clone();
+        session.add_message(prompt);
+        if !via_inbox {
+            save_prompt_session(&state, &session).await?;
+        }
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            let permission_mode = state
+                .permission_checker
+                .permission_config()
+                .map(|checker| checker.mode());
+            artifacts
+                .admit_prompt(
+                    &session,
+                    message_id,
+                    &args,
+                    &config_snapshot,
+                    permission_mode,
+                    originals.as_ref(),
+                )
+                .map_err(|error| format!("checkpoint run prompt: {error}"))?;
+        }
+    }
+
+    // Subscribe to the session's event stream BEFORE starting execution.
+    let sender = state.get_session_event_sender(&session_id).await;
+    let mut events = sender.subscribe();
+
     match output {
         OutputMode::StreamJson => println!(
             "{}",
             serde_json::json!({
                 "type": "session_started",
-                "session_id": session.id,
+                "session_id": session_id,
                 "resumed": args.session.is_some(),
             })
         ),
-        OutputMode::Text => eprintln!("▶ session {}", session.id),
+        OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
     // Only an admitted, started session can initiate the default metadata check.
@@ -577,12 +941,6 @@ async fn run_session(
 
     // Without input protection keep the ordinary execution-admission clock.
     let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
-    let setup::SessionSetup {
-        id: session_id,
-        config: config_snapshot,
-        models: model_selection,
-        ..
-    } = session;
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());
@@ -618,21 +976,413 @@ async fn run_session(
             } => true,
         }
     };
-    Execution {
-        state,
-        id: session_id,
-        invocation,
-        models: model_selection,
-        reasoning_effort,
-        output,
-        terminal,
-        control,
-        events,
-        console: console::Console::default(),
-        completion: completion::Completion::default(),
+    tokio::pin!(stop);
+    let mut stopping_since = None;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let data = state;
+    // -p / ExecuteRequest parity (#246 part A): every field `ExecuteRequest`
+    // actually carries (model/provider/model_ref, skill_mode, reasoning_effort)
+    // is threaded through from CLI flags above and below — none are hardcoded
+    // to `None` anymore. `--system-prompt`/`--append-system-prompt`,
+    // per-execute `--allowed-tools`/`--disallowed-tools`, and `--max-turns` are
+    // intentionally NOT exposed as CLI flags: `ExecuteRequest` has no fields
+    // for them today, and adding flags with no server-side effect would be
+    // inventing behavior the API doesn't back.
+    let setup_elapsed = setup_started.elapsed();
+    let admission_started = Instant::now();
+    terminal.enter(RunStage::Execute);
+    let admission = Box::pin(handle_execute(
+        data.clone(),
+        session_id.clone(),
+        web::Json(ExecuteRequest {
+            model: model_selection.model.clone(),
+            provider: session_model_ref
+                .as_ref()
+                .map(|target| target.provider.clone())
+                .or_else(|| model_selection.provider.clone()),
+            model_ref: session_model_ref
+                .clone()
+                .or_else(|| model_selection.model_ref.clone()),
+            skill_mode: args.skill_mode.clone(),
+            reasoning_effort,
+            client_sync: None,
+            // #74: a headless `-p` run has no interactive approver. The handler
+            // re-derives + persists this onto the root session each execute, so
+            // its sub-agents (which inherit it) route gated actions to the
+            // off-loop model-reviewer instead of escalating to an absent human.
+            no_human_approver: true,
+            // No `--budget-*` CLI flags yet (issue #221 follow-up); a headless
+            // run gets the config-level `run_budget` default like every other
+            // path.
+            run_budget: None,
+            upstream_retry: None,
+            // Headless runs cannot offer an interactive same-run continuation.
+            live_bootstrap_resume: false,
+            resume_interrupted: false,
+        }),
+    ));
+    let response = match before_stop(&mut stop, admission).await {
+        Ok(response) if !response.status().is_success() => {
+            if let Some(artifacts) = terminal.artifacts.as_mut() {
+                artifacts.rejected(response.status().as_u16());
+            }
+            return Err(format!("execute rejected: HTTP {}", response.status()));
+        }
+        Ok(response) => Some(response),
+        Err(expired) => {
+            timed_out = expired;
+            cancelled = true;
+            stopping_since = Some(Instant::now());
+            invocation.cancel();
+            None
+        }
+    };
+    tracing::debug!(target: "bamboo.team_timing", phase = "headless_dispatch",
+        setup_us = setup_elapsed.as_micros() as u64,
+        admission_us = admission_started.elapsed().as_micros() as u64, "Initial execution requested");
+    // Retain this runner's receipt if a follow-on activation replaces the
+    // live runner before the execution tree becomes quiescent.
+    let runner = if let Some(response) =
+        response.filter(|_| output.is_machine() || terminal.artifacts.is_some())
+    {
+        let accepted = body::to_bytes(response.into_body())
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ExecuteResponse>(&bytes).ok())
+            .filter(|response| response.status == "started" && response.session_id == session_id);
+        let run_id = accepted.and_then(|response| response.run_id);
+        if let Some(artifacts) = terminal.artifacts.as_mut() {
+            artifacts.started(run_id.clone());
+        }
+        let runners = data.agent_runners.read().await;
+        run_id.and_then(|run_id| {
+            runners
+                .get(&session_id)
+                .filter(|runner| runner.run_id == run_id)
+                .cloned()
+        })
+    } else {
+        None
+    };
+
+    // ---- drive the run ----
+    // Drain each execution segment to quiescence. When the run pauses on a
+    // pending question (e.g. a permission gate, since headless has no UI
+    // approver), prompt the operator on the terminal and submit the answer to
+    // resume — we do NOT silently bypass. Repeat until the tree finishes with no
+    // pending question.
+    let mut exit: Result<(), String> = Ok(());
+    let mut streamed_tokens = false;
+    let mut reasoning_progress = ReasoningProgress::default();
+
+    let mut checked_stranded_review = false;
+    'run: loop {
+        let mut saw_terminal = false;
+        let mut last_event = Instant::now();
+        let mut poll = tokio::time::interval(Duration::from_millis(400));
+        let started = Instant::now();
+
+        loop {
+            // The terminal event and the last runner's release can arrive
+            // in either order. Recheck after both, without a polling delay.
+            if builtin_team
+                && saw_terminal
+                && stopping_since.is_none()
+                && last_event.elapsed() <= Duration::from_millis(1200)
+                && !invocation.active()
+                && events.is_empty()
+                && settled_team_reply(&data, &session_id).await
+                && events.is_empty()
+                && !invocation.active()
+            {
+                break;
+            }
+            tokio::select! {
+                _ = invocation.runner_retired(), if builtin_team && saw_terminal && stopping_since.is_none() => {}
+                expired = &mut stop, if stopping_since.is_none() => {
+                    timed_out = expired;
+                    cancelled = true;
+                    stopping_since = Some(Instant::now());
+                    invocation.cancel();
+                }
+                ev = events.recv() => {
+                    match ev {
+                        Ok(event) => {
+                            last_event = Instant::now();
+                            if let Some(artifacts) = terminal.artifacts.as_mut() {
+                                artifacts.observe(&event);
+                            }
+                            if let Some(events) = &control.events {
+                                let _ = events.send(event.clone());
+                            }
+                            if let Ok(value) = serde_json::to_value(&event) {
+                                match output {
+                                    OutputMode::StreamJson => println!("{value}"),
+                                    OutputMode::Text => print_server_event(&value, &mut streamed_tokens, &mut reasoning_progress),
+                                    OutputMode::Json | OutputMode::Protocol => {}
+                                }
+                                match value["type"].as_str().unwrap_or("") {
+                                    // `need_clarification` also ends this segment: the
+                                    // runner is now parked on a pending question.
+                                    "complete" | "need_clarification" => saw_terminal = true,
+                                    "cancelled" => {
+                                        saw_terminal = true;
+                                        cancelled = true;
+                                        stopping_since.get_or_insert_with(Instant::now);
+                                        invocation.cancel();
+                                    }
+                                    "error" => {
+                                        saw_terminal = true;
+                                        stopping_since.get_or_insert_with(Instant::now);
+                                        invocation.cancel();
+                                        exit = Err(value["message"]
+                                            .as_str()
+                                            .unwrap_or("agent errored")
+                                            .to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            if !saw_terminal {
+                                exit = Err("runner event channel closed before completion".into());
+                            }
+                            break;
+                        },
+                    }
+                }
+                _ = poll.tick() => {
+                    // A parked root may never publish another terminal event.
+                    // Give exact runners a bounded chance to finish persistence
+                    // and usage accounting without resuming any parked work.
+                    if let Some(since) = stopping_since {
+                        if !invocation.active() || since.elapsed() >= Duration::from_secs(5) {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Startup grace: give the spawn a moment to register the runner.
+                    if started.elapsed() < Duration::from_secs(2) {
+                        continue;
+                    }
+                    if !saw_terminal && !invocation.active() {
+                        // Broadcast events can lag behind a failed runner.
+                        use bamboo_server::app_state::AgentStatus;
+                        if let Some(runner) = data.agent_runners.read().await.get(&session_id) {
+                            match &runner.status {
+                                AgentStatus::Error(message) => exit = Err(message.clone()),
+                                AgentStatus::Cancelled => cancelled = true,
+                                _ => continue,
+                            }
+                            break;
+                        }
+                    }
+                    if saw_terminal
+                        && last_event.elapsed() > Duration::from_millis(1200)
+                        && !invocation.active()
+                        && tree_quiescent(&data, &session_id).await
+                    {
+                        if builtin_team && !checked_stranded_review && events.is_empty() {
+                            checked_stranded_review = true;
+                            if data.child_completion_coordinator.recover_headless_review(&session_id).await {
+                                last_event = Instant::now();
+                                continue;
+                            }
+                        }
+                        if builtin_team && (!events.is_empty() || invocation.active()) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Segment quiescent. Stop on error or when using machine output.
+        // Otherwise resume through a pending question if one is parked, else done.
+        if cancelled || exit.is_err() || output.is_machine() {
+            break 'run;
+        }
+        let pending = data
+            .storage
+            .load_session(&session_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|session| session.pending_question);
+        let Some(pending) = pending else { break 'run };
+
+        let response = match before_stop(&mut stop, prompt_pending_response(&pending)).await {
+            Ok(response) => response,
+            Err(expired) => {
+                timed_out = expired;
+                cancelled = true;
+                break 'run;
+            }
+        };
+        let Some(response) = response else {
+            // Either EOF on a TTY or a headless gate with no submittable
+            // fail-closed answer (see `HeadlessPromptAction::Abort`). Either way,
+            // leave the question unanswered and exit — the gated tool never ran.
+            eprintln!("• leaving the question unanswered (headless, fail-closed)");
+            break 'run;
+        };
+
+        // Re-subscribe before resuming so no event of the resumed segment is lost.
+        events = data.get_session_event_sender(&session_id).await.subscribe();
+        terminal.enter(RunStage::Respond);
+        let respond = Box::pin(submit_response(
+            data.clone(),
+            web::Path::from(session_id.clone()),
+            web::Json(RespondRequest {
+                response,
+                expected_tool_call_id: Some(pending.tool_call_id.clone()),
+                model: model_selection.model.clone(),
+                provider: session_model_ref
+                    .as_ref()
+                    .map(|target| target.provider.clone())
+                    .or_else(|| model_selection.provider.clone()),
+                model_ref: session_model_ref
+                    .clone()
+                    .or_else(|| model_selection.model_ref.clone()),
+                reasoning_effort,
+            }),
+        ));
+        let resp = match before_stop(&mut stop, respond).await {
+            Ok(response) => response,
+            Err(expired) => {
+                timed_out = expired;
+                cancelled = true;
+                break 'run;
+            }
+        };
+        match resp {
+            Ok(http) if http.status().is_success() => terminal.enter(RunStage::Agent),
+            Ok(http) => {
+                if let Some(artifacts) = terminal.artifacts.as_mut() {
+                    artifacts.rejected(http.status().as_u16());
+                }
+                exit = Err(format!("respond rejected: HTTP {}", http.status()));
+                break 'run;
+            }
+            Err(error) => {
+                exit = Err(format!("respond failed: {error}"));
+                break 'run;
+            }
+        }
     }
-    .drive(args.skill_mode, args.timeout_secs, stop)
-    .await
+
+    // Machine output may leave the loop at a saved question. Determine the
+    // persisted outcome before granting a successful service handoff.
+    if cancelled || exit.is_err() {
+        invocation.cancel();
+    }
+    let final_session = data.storage.load_session(&session_id).await.ok().flatten();
+    let saved = final_session.as_ref().and_then(saved_interruption);
+    cancelled |= matches!(saved, Some(RunStatus::Cancelled));
+    let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
+    if paused {
+        exit = Err("run paused for input or approval in the saved session".into());
+    }
+
+    if builtin_team && exit.is_ok() && !paused && !cancelled {
+        if let Some(ReviewDelivery::Pending | ReviewDelivery::Ready) =
+            final_session.as_ref().and_then(review_delivery)
+        {
+            exit = Err("team_delivery: original member update is not acknowledged".into());
+        }
+    }
+
+    // Finish once per invocation, after any in-process approval resumes.
+    // Keep cancellation and the original deadline live through the drain.
+    if !cancelled && exit.is_ok() {
+        match before_stop(&mut stop, invocation.finish_transient_commands()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                terminal.cleanup_unconfirmed = true;
+                exit = Err("transient command cleanup unconfirmed".into());
+            }
+            Err(expired) => {
+                timed_out = expired;
+                cancelled = true;
+            }
+        }
+    }
+    if timed_out {
+        exit = Err(format!(
+            "timed out after {}s (cancelled)",
+            args.timeout_secs.unwrap_or_default()
+        ));
+    } else if cancelled && exit.is_ok() {
+        exit = Err("run cancelled".into());
+    }
+    if cancelled || exit.is_err() {
+        invocation.cancel();
+        if !invocation.drain_commands().await || invocation.active() {
+            terminal.cleanup_unconfirmed = true;
+            exit = Err(format!(
+                "{}; runner or command cleanup unconfirmed",
+                exit.err().unwrap_or_else(|| "cancelled".into())
+            ));
+        }
+    }
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.record_acceptance_review(
+            invocation.acceptance_guidance_after_commands(),
+            invocation.acceptance_review_after_commands(),
+            invocation.assumption_summary(),
+        );
+    }
+    // ---- final output ----
+    let final_reply = final_session.as_ref().and_then(|session| {
+        session
+            .messages
+            .iter()
+            .rev()
+            .find(|message| matches!(message.role, Role::Assistant))
+            .map(|message| message.content.clone())
+    });
+
+    if terminal.artifacts.is_some()
+        || terminal.recovery.is_some()
+        || matches!(output, OutputMode::Protocol)
+    {
+        terminal.termination = if timed_out {
+            Some(RunStatus::TimedOut)
+        } else if cancelled {
+            Some(RunStatus::Cancelled)
+        } else if paused {
+            Some(RunStatus::Paused)
+        } else {
+            None
+        };
+        if terminal.artifacts.is_some() {
+            terminal.artifact_session = final_session;
+        }
+    }
+    if output.is_machine() || terminal.artifacts.is_some() {
+        terminal.usage = runner.and_then(|runner| runner.terminal_usage());
+    }
+    if output.is_machine() {
+        terminal.reply = final_reply;
+    } else {
+        println!();
+        if !streamed_tokens {
+            if let Some(reply) = &final_reply {
+                println!("{reply}");
+            }
+        }
+        match &exit {
+            Ok(()) => eprintln!("✔ finished"),
+            Err(e) => eprintln!("✘ {e}"),
+        }
+        eprintln!("session: {session_id}");
+        eprintln!("continue with: bamboo -p \"<next message>\" -s {session_id}");
+    }
+    exit
 }
 
 fn saved_interruption(session: &Session) -> Option<RunStatus> {
@@ -652,6 +1402,215 @@ mod model_routing_tests;
 #[cfg(all(test, unix))]
 #[path = "headless_quiet_exec_tests.rs"]
 mod quiet_exec_tests;
+
+fn team_reply_saved(session: &Session) -> bool {
+    session.last_run_status().as_deref() == Some("completed")
+        && !matches!(
+            review_delivery(session),
+            Some(ReviewDelivery::Pending | ReviewDelivery::Ready)
+        )
+        && !session.has_runtime_wait()
+        && session.last_run_error().is_none()
+        && session.messages.last().is_some_and(|m| {
+            m.role == Role::Assistant
+                && m.phase
+                    .as_ref()
+                    .is_none_or(|phase| phase.as_str() == "final_answer")
+                && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && !m.content.trim().is_empty()
+                && !m
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta["output_truncated"] == true)
+        })
+}
+
+async fn settled_team_reply(state: &AppState, session_id: &str) -> bool {
+    use bamboo_server::app_state::AgentStatus;
+    let Some(run) = state
+        .agent_runners
+        .read()
+        .await
+        .get(session_id)
+        .filter(|r| matches!(r.status, AgentStatus::Completed))
+        .map(|r| r.run_id.clone())
+    else {
+        return false;
+    };
+    let Ok(Some(saved)) = state.storage.load_session(session_id).await else {
+        return false;
+    };
+    if !team_reply_saved(&saved) || saved.host_run_id().is_some_and(|id| id != run) {
+        return false;
+    }
+    let Ok(children) = state.storage.list_child_run_statuses(session_id).await else {
+        return false;
+    };
+    children.len() == 2
+        && children
+            .iter()
+            .all(|(_, status)| status.as_deref() == Some("completed"))
+        && state
+            .agent_runners
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|r| r.run_id == run && matches!(r.status, AgentStatus::Completed))
+}
+
+/// The tree is done when the root runner is not running, the root is not
+/// suspended waiting for children, and no child runner is still running.
+async fn tree_quiescent(state: &AppState, session_id: &str) -> bool {
+    use bamboo_server::app_state::AgentStatus;
+
+    {
+        let runners = state.agent_runners.read().await;
+        let busy = runners
+            .get(session_id)
+            .is_some_and(|r| matches!(r.status, AgentStatus::Running | AgentStatus::Pending));
+        if busy {
+            return false;
+        }
+    }
+    match state.storage.load_session(session_id).await {
+        Ok(Some(session)) => session
+            .agent_runtime_state
+            .as_ref()
+            .map(|s| s.waiting_for_children.is_none())
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
+/// The model/provider selection for a headless run, resolved into the fields
+/// the execute handler consumes ([`ExecuteRequest::model`],
+/// [`ExecuteRequest::provider`], [`ExecuteRequest::model_ref`]).
+///
+/// Both `model` and `model_ref` are populated for a chosen model so the request
+/// is well-formed for either server cascade (`features.provider_model_ref`
+/// on/off) and so `model_ref.provider` drives auxiliary-model resolution. What
+/// actually makes the pin authoritative, though, is persisting `model_ref` onto
+/// the SESSION before execute (see `run`) — session model is ranked first in
+/// both cascades, whereas the request's `model` alone is outranked by the
+/// provider's configured default in the legacy (default) cascade.
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+struct ModelSelection {
+    /// Provider name to pass through when no concrete model was chosen. The
+    /// handler resolves that provider's configured default model.
+    provider: Option<String>,
+    /// Bare model id — the legacy cascade's final fallback.
+    model: Option<String>,
+    /// A fully-resolved provider+model reference — the new cascade's
+    /// highest-priority "request" source.
+    model_ref: Option<bamboo_domain::ProviderModelRef>,
+}
+
+fn resolve_headless_target(
+    config: &bamboo_config::Config,
+    registry: &std::sync::Arc<bamboo_llm::ProviderRegistry>,
+    model_selection: &ModelSelection,
+) -> Result<Option<bamboo_domain::ProviderModelRef>, String> {
+    let mut session_model_ref = match (
+        model_selection.model_ref.clone(),
+        model_selection.provider.as_deref(),
+    ) {
+        (Some(model_ref), _) => Some(model_ref),
+        (None, Some(provider)) => {
+            let provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
+                config, provider, registry,
+            )
+            .map_err(|error| format!("resolve headless provider: {error}"))?;
+            let model = bamboo_engine::model_config_helper::get_default_model_for_provider(
+                config, &provider,
+            )
+            .map_err(|error| format!("resolve headless model: {error}"))?;
+            Some(bamboo_domain::ProviderModelRef::new(provider, model))
+        }
+        (None, None) => None,
+    };
+    if let Some(target) = session_model_ref.as_mut() {
+        target.provider = bamboo_engine::model_config_helper::resolve_provider_routing_key(
+            config,
+            &target.provider,
+            registry,
+        )
+        .map_err(|error| format!("resolve headless provider: {error}"))?;
+        bamboo_engine::model_config_helper::try_resolve_exact_model(config, registry, target)
+            .map_err(|error| format!("admit headless model: {error}"))?;
+    }
+    Ok(session_model_ref)
+}
+
+/// Reconcile `-m`/`--provider` into a [`ModelSelection`].
+///
+/// One model grammar for the whole `bamboo` binary — the same
+/// bare-model-on-default-provider rule `actor run` already uses:
+/// - `-m provider:model`         → ref(provider, model)
+/// - `--provider P` + `-m model` → ref(P, model)
+/// - `-m model` (bare)           → ref(default_provider, model)
+/// - `--provider P` (no `-m`)    → provider = P; `run` then resolves P's
+///                                 configured default model and pins that ref
+/// - neither                     → all defaults flow from the session/config
+///
+/// A `provider:model` spec whose provider conflicts with `--provider` is an error.
+fn resolve_model_selection(
+    model: &Option<String>,
+    provider: &Option<String>,
+    default_provider: &str,
+) -> Result<ModelSelection, String> {
+    let cli_provider = provider.as_deref().map(str::trim).filter(|p| !p.is_empty());
+
+    // Split an explicit `provider:model` spec, if any — shared grammar (#246).
+    let (spec_provider, bare_model) = match model.as_deref() {
+        Some(raw) => {
+            match crate::model_spec::parse_model_spec(raw).map_err(|e| format!("-m {e}"))? {
+                Some(parsed) => (parsed.provider, Some(parsed.model)),
+                None => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+
+    // Reconcile the provider named inside `-m provider:model` against `--provider`.
+    let chosen_provider = match (spec_provider, cli_provider) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+            return Err(format!(
+                "conflicting providers: -m specifies '{a}', --provider is '{b}' (drop one)"
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+
+    Ok(match (chosen_provider, bare_model) {
+        // A model id is present → resolve a concrete provider+model ref (new
+        // path) AND carry the bare model as the legacy-path fallback. A bare
+        // model with no provider binds to the configured default provider.
+        (provider, Some(model)) => {
+            let provider = provider.unwrap_or_else(|| default_provider.trim().to_string());
+            if provider.is_empty() {
+                return Err(format!(
+                    "-m '{model}': no provider given and no default provider is configured \
+                     (use `provider:model`, add `--provider`, or run `bamboo init`)"
+                ));
+            }
+            ModelSelection {
+                provider: None,
+                model: Some(model.clone()),
+                model_ref: Some(bamboo_domain::ProviderModelRef::new(provider, model)),
+            }
+        }
+        // Provider only → the handler picks that provider's default model.
+        (Some(provider), None) => ModelSelection {
+            provider: Some(provider),
+            model: None,
+            model_ref: None,
+        },
+        // Nothing specified → session/config defaults flow unchanged.
+        (None, None) => ModelSelection::default(),
+    })
+}
 
 #[derive(Default)]
 struct ReasoningProgress {
@@ -676,6 +1635,57 @@ impl ReasoningProgress {
             eprintln!("[thinking: {} chars]", self.chars);
             self.last_update = Some(now);
         }
+    }
+}
+
+/// Pretty-print one server event (typed `AgentEvent`, serialized form).
+/// Child (sub-agent) streams are shown indented under a `│` gutter.
+fn print_server_event(
+    value: &serde_json::Value,
+    streamed_tokens: &mut bool,
+    reasoning_progress: &mut ReasoningProgress,
+) {
+    use std::io::Write;
+    match value["type"].as_str().unwrap_or("") {
+        "token" => {
+            *streamed_tokens = true;
+            print!("{}", value["content"].as_str().unwrap_or(""));
+            let _ = std::io::stdout().flush();
+        }
+        "reasoning_token" => reasoning_progress.observe(value["content"].as_str().unwrap_or("")),
+        "tool_start" => eprintln!("\n⚙ {}", value["tool_name"].as_str().unwrap_or("tool")),
+        "tool_complete" => eprintln!("✔ tool done"),
+        "tool_error" => eprintln!("✘ tool error: {}", value["error"].as_str().unwrap_or("")),
+        "sub_agent_started" => {
+            eprintln!(
+                "\n┌ actor {} started",
+                value["child_session_id"].as_str().unwrap_or("?")
+            );
+        }
+        "sub_agent_completed" => {
+            eprintln!(
+                "└ actor {} {}",
+                value["child_session_id"].as_str().unwrap_or("?"),
+                value["status"].as_str().unwrap_or("done")
+            );
+        }
+        "sub_agent_event" => {
+            // Nested child event: surface its tokens/tools with a gutter.
+            let inner = &value["event"];
+            match inner["type"].as_str().unwrap_or("") {
+                "token" => {
+                    print!("{}", inner["content"].as_str().unwrap_or(""));
+                    let _ = std::io::stdout().flush();
+                }
+                "tool_start" => {
+                    eprintln!("\n│ ⚙ {}", inner["tool_name"].as_str().unwrap_or("tool"))
+                }
+                "tool_complete" => eprintln!("│ ✔ tool done"),
+                _ => {}
+            }
+        }
+        "error" => eprintln!("\n✘ {}", value["message"].as_str().unwrap_or("")),
+        _ => {}
     }
 }
 
@@ -930,4 +1940,29 @@ mod tests {
         let err = validate_timeout_secs(Some(0)).unwrap_err();
         assert!(err.contains("--timeout"), "got: {err}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn early_team_exit_requires_a_durable_complete_final_reply() {
+    let mut root = Session::new("root", "model");
+    root.add_message(Message::user("test"));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::assistant("answer", None));
+    assert!(!team_reply_saved(&root));
+    root.set_last_run_status("completed");
+    assert!(team_reply_saved(&root));
+    root.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
+    assert!(!team_reply_saved(&root));
+    root.metadata.remove("runtime.suspend_reason");
+    root.messages.last_mut().unwrap().metadata =
+        Some(serde_json::json!({"output_truncated": true}));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::assistant("", None));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::user("next"));
+    assert!(!team_reply_saved(&root));
 }

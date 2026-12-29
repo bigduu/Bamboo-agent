@@ -143,6 +143,7 @@ function github(request = gh, write = request) {
       "-f", `details_url=https://github.com/${repo}/actions/runs/${run}`)),
     merge: (number, head) => JSON.parse(write("--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
       "-f", "merge_method=merge", "-f", `sha=${head}`)),
+    close: number => JSON.parse(write("--method", "PATCH", `repos/${repo}/pulls/${number}`, "-f", "state=closed")),
     commit: (id) => JSON.parse(request(`repos/${repo}/git/commits/${id}`)),
     update: (number, head) => request("--method", "PUT", `repos/${repo}/pulls/${number}/update-branch`,
       "-f", `expected_head_sha=${head}`),
@@ -387,6 +388,7 @@ function run(argv, api = github(), env = process.env) {
     return scheduler.schedule(api, env, selectQueue, (server, dev, pr) =>
       pr.action === "admit" ? requestAdmission(server, dev, pr) : applyTurn(server, dev, pr));
   }
+  if (argv.length === 1 && flag === "--cleanup") return scheduler.cleanup(api, env);
   if (flag === "--batch") {
     if (api.serverEnabled?.()) throw new Error("Submit each reviewed head with --land for server batching");
     return batches.create(argv.slice(1), api, selectQueue);
@@ -423,7 +425,7 @@ if (require.main === module) {
     const { BAMBOO_QUEUE_TOKEN } = process.env;
     delete process.env.BAMBOO_QUEUE_TOKEN;
     const write = (...params) => callGitHub({ ...process.env, GH_TOKEN: BAMBOO_QUEUE_TOKEN }, ...params);
-    const api = args[0] === "--schedule" ? github(gh, write) : github();
+    const api = ["--schedule", "--cleanup"].includes(args[0]) ? github(gh, write) : github();
     console.log(run(args, api, { ...process.env, BAMBOO_QUEUE_TOKEN }));
   } catch (error) {
     console.error(error.message);

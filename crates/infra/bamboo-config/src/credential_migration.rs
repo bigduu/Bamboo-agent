@@ -1669,17 +1669,7 @@ fn install_section_split_migration_locked_inner(
     };
     let mut staging = Staging::create(data_dir)?;
     staging.credentials(&credential_candidate, credential_original.as_deref())?;
-    for file in &plan.files {
-        staging.add(
-            file.name,
-            &file.candidate,
-            file.original_present.then_some(file.original.as_slice()),
-            false,
-            Some(file.revision),
-            InstallMode::Migration,
-            None,
-        )?;
-    }
+    staging.sections(&plan.files)?;
     if let Some(compound) = plan.credential_plan.as_ref() {
         for cleanup in &compound.legacy_cleanups {
             let original = match &cleanup.original {
@@ -1759,6 +1749,65 @@ fn install_section_split_migration_locked_inner(
         activated: true,
         resumed,
     })
+}
+
+// The validated plan contains distinct filenames. Only stage *new* sections
+// concurrently in the private, uncommitted transaction. Keep backup encryption
+// on the migration thread, preserve manifest order and wait for every writer
+// before the directory sync and journal. Installation remains serialized.
+fn stage_sections(
+    stage: &Path,
+    backup: &Path,
+    files: &[crate::section_facade::PlannedSectionFile],
+    staged: &mut Vec<StagedFile>,
+) -> ConfigStoreResult<()> {
+    let write = |chunk: &[crate::section_facade::PlannedSectionFile]| {
+        let mut entries = Vec::with_capacity(chunk.len());
+        for file in chunk {
+            stage_file(
+                stage,
+                backup,
+                file.name,
+                &file.candidate,
+                file.original_present.then_some(file.original.as_slice()),
+                false,
+                Some(file.revision),
+                InstallMode::Migration,
+                None,
+                &mut entries,
+            )?;
+        }
+        Ok::<_, ConfigStoreError>(entries)
+    };
+    for group in files.chunk_by(|a, b| a.original_present == b.original_present) {
+        if group[0].original_present || group.len() < 4 {
+            staged.extend(write(group)?);
+            continue;
+        }
+        std::thread::scope(|scope| {
+            let mut chunks = group.chunks(group.len().div_ceil(4));
+            let first = chunks.next().expect("non-empty section group");
+            let workers: Vec<_> = chunks
+                .map(|part| {
+                    (
+                        part,
+                        std::thread::Builder::new().spawn_scoped(scope, move || write(part)),
+                    )
+                })
+                .collect();
+            staged.extend(write(first)?);
+            for (part, worker) in workers {
+                staged.extend(match worker {
+                    Ok(handle) => handle
+                        .join()
+                        .map_err(|_| std::io::Error::other("section staging worker panicked"))??,
+                    Err(_) => write(part)?,
+                });
+            }
+            Ok::<_, ConfigStoreError>(())
+        })?;
+    }
+    Ok(())
 }
 
 fn validate_section_split_plan(
@@ -7328,6 +7377,75 @@ fn parse_string_map(value: &Value) -> ConfigStoreResult<BTreeMap<String, String>
         .collect()
 }
 
+// The arguments mirror the durable manifest record at every call site; a
+// builder would obscure which original/candidate pair is covered by the hash.
+#[allow(clippy::too_many_arguments)]
+fn stage_file(
+    stage_dir: &Path,
+    backup_dir: &Path,
+    name: &str,
+    candidate: &[u8],
+    original: Option<&[u8]>,
+    sensitive: bool,
+    migration_generation: Option<u64>,
+    install_mode: InstallMode,
+    expected_revision: Option<u64>,
+    staged: &mut Vec<StagedFile>,
+) -> ConfigStoreResult<()> {
+    if !sensitive && original.is_none() && install_mode == InstallMode::Migration {
+        // A private, new migration candidate has no readers or earlier
+        // contents. Create exclusively and sync the bytes. All staging paths
+        // sync the entire directory after the writers finish and before the
+        // journal can reference it. Never use this for live config installs.
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(stage_dir.join(name))?;
+        output.write_all(candidate)?;
+        output.sync_all()?;
+    } else {
+        AtomicFileStore::new(stage_dir.join(name))
+            .sensitive(sensitive)
+            .write_bytes_without_backup(candidate)?;
+    }
+    if let Some(original) = original {
+        let plaintext = std::str::from_utf8(original).map_err(|_| {
+            ConfigStoreError::Validation("migration backup source is not valid UTF-8".to_string())
+        })?;
+        let encrypted = crate::encryption::encrypt(plaintext).map_err(|error| {
+            legacy_crypto_store_error(error, || "migration backup encryption failed".to_string())
+        })?;
+        let protected_backup = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "ciphertext": encrypted,
+        }))?;
+        AtomicFileStore::new(backup_dir.join(name))
+            .sensitive(true)
+            .write_bytes_without_backup(&protected_backup)?;
+    }
+    staged.push(StagedFile {
+        name: name.to_string(),
+        staged_name: name.to_string(),
+        sha256: sha256(candidate),
+        original_sha256: original.map(sha256),
+        original_present: Some(original.is_some()),
+        migration_generation,
+        sensitive,
+        install_mode,
+        expected_revision,
+        transaction_base_sha256: None,
+        touched_credential_refs: Vec::new(),
+        required_credential_refs: Vec::new(),
+        touched_env_names: Vec::new(),
+    });
+    Ok(())
+}
+
 #[derive(Debug)]
 struct ActiveExactSection {
     name: &'static str,
@@ -8060,9 +8178,16 @@ fn prepare_cluster_fabric_config_document(
                     Some(value),
                     "id",
                     "cluster node",
+                    &["state"],
                 )?
             } else if key == "clusters" {
-                merge_cluster_named_array(current_value.as_ref(), Some(value), "name", "cluster")?
+                merge_cluster_named_array(
+                    current_value.as_ref(),
+                    Some(value),
+                    "name",
+                    "cluster",
+                    &["description", "node_ids"],
+                )?
             } else {
                 Some(value.clone())
             };
@@ -8090,6 +8215,7 @@ fn merge_cluster_named_array(
     candidate: Option<&Value>,
     identity_key: &str,
     label: &str,
+    omissible_fields: &[&str],
 ) -> ConfigStoreResult<Option<Value>> {
     let Some(candidate) = candidate else {
         return Ok(None);
@@ -8125,6 +8251,12 @@ fn merge_cluster_named_array(
             .and_then(Value::as_str)
             .ok_or_else(|| ConfigStoreError::Validation(format!("{label} identity is invalid")))?;
         let mut merged_object = prior.remove(identity).unwrap_or_default();
+        // Each candidate is a full typed replacement. Serde omits empty
+        // membership and other cleared fields. Retaining those old values
+        // would silently undo a revocation on the next Host startup.
+        for field in omissible_fields {
+            merged_object.remove(*field);
+        }
         merged_object.extend(object.clone());
         merged.push(Value::Object(merged_object));
     }
@@ -15376,6 +15508,37 @@ mod tests {
     }
 
     #[test]
+    fn section_staging_keeps_order_and_waits_for_private_writes_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = default_section_split_plan(dir.path());
+        let files: Vec<_> = plan
+            .files
+            .into_iter()
+            .filter(|f| !f.original_present)
+            .collect();
+        assert!(files.len() >= 4);
+        let backup = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        stage_sections(stage.path(), backup.path(), &files, &mut entries).unwrap();
+        assert_eq!(entries.len(), files.len());
+        for (f, e) in files.iter().zip(entries) {
+            assert_eq!(f.name, e.name);
+            assert_eq!(
+                std::fs::read(stage.path().join(f.name)).unwrap(),
+                f.candidate
+            );
+        }
+        let broken = tempfile::tempdir().unwrap();
+        let collision = broken.path().join(files[0].name);
+        std::fs::write(&collision, b"previous").unwrap();
+        assert!(stage_sections(broken.path(), backup.path(), &files, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read(collision).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(backup.path()).unwrap().count(), 0);
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
+    }
+
+    #[test]
     fn recovery_only_resumes_pending_section_split_and_returns_true() {
         let _key = crate::encryption::set_test_encryption_key([0x45; 32]);
         let dir = tempfile::tempdir().unwrap();
@@ -18617,6 +18780,84 @@ mod tests {
         assert_eq!(fresh_revision, revision);
         assert!(fresh.cluster_fabric.node("failed-node").is_none());
         assert!(fresh.cluster_fabric.cluster("failed-cluster").is_none());
+    }
+
+    #[test]
+    fn clearing_last_cluster_member_survives_reopen_and_fences_stale_edits() {
+        let _key = crate::encryption::set_test_encryption_key([0xb6; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        crate::migrate_config_facade_layout(dir.path()).unwrap();
+        let (mut config, revision) = active_facade_config_and_cluster_revision(dir.path());
+        config
+            .cluster_fabric
+            .nodes
+            .push(cluster_test_node("member", crate::SshAuth::SystemSshConfig));
+        config.cluster_fabric.clusters.push(crate::Cluster {
+            name: "macs".into(),
+            node_ids: vec!["member".into()],
+            ..Default::default()
+        });
+        let initial = persist_cluster_fabric_credential_transaction_at_revision(
+            dir.path(),
+            &mut config,
+            &BTreeMap::from([(
+                "member".to_string(),
+                crate::ClusterNodeCredentialIntents::clear_all(),
+            )]),
+            revision,
+        )
+        .unwrap();
+        let mut stale = config.clone();
+        config.cluster_fabric.clusters[0].node_ids.clear();
+        let write = |config: &mut crate::Config, rev| {
+            persist_cluster_fabric_credential_transaction_at_revision(
+                dir.path(),
+                config,
+                &BTreeMap::new(),
+                rev,
+            )
+        };
+        let updated = write(&mut config, initial).unwrap();
+        assert_eq!(updated, initial + 1);
+        assert!(matches!(
+            write(&mut stale, initial),
+            Err(ConfigStoreError::Conflict { actual, .. }) if actual == updated
+        ));
+        let (mut fresh, revision) = active_facade_config_and_cluster_revision(dir.path());
+        assert_eq!(revision, updated);
+        assert!(fresh
+            .cluster_fabric
+            .cluster("macs")
+            .unwrap()
+            .node_ids
+            .is_empty());
+        assert_eq!(write(&mut fresh, updated).unwrap(), updated);
+    }
+
+    #[test]
+    fn cluster_replacements_clear_omitted_fields_but_preserve_unknown_fields() {
+        let mut config = crate::Config::default();
+        config
+            .cluster_fabric
+            .nodes
+            .push(cluster_test_node("member", crate::SshAuth::SystemSshConfig));
+        config.cluster_fabric.clusters.push(crate::Cluster {
+            name: "macs".into(),
+            ..Default::default()
+        });
+        let prior = serde_json::json!({"cluster_fabric": {
+            "clusters": [{"name":"macs","description":"old","node_ids":["member"],"future":42}],
+            "nodes": [{"id":"member","state":{},"extension":true}]
+        }});
+        let bytes =
+            prepare_cluster_fabric_config_document(&serde_json::to_vec(&prior).unwrap(), &config)
+                .unwrap();
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        let group = &saved["cluster_fabric"]["clusters"][0];
+        assert_eq!(group, &serde_json::json!({"name":"macs","future":42}));
+        let node = &saved["cluster_fabric"]["nodes"][0];
+        assert!(node.get("state").is_none());
+        assert_eq!(node["extension"], true);
     }
 
     #[test]

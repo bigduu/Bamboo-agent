@@ -18,7 +18,7 @@ use super::errors::{anthropic_error_response, AnthropicError};
 use super::forward::Endpoint;
 use super::resolution::resolve_model;
 
-pub(crate) use selected::selected_access_errors;
+pub(crate) use selected::error_body as selected_error_body;
 
 /// Keep selected requests on the exact Native run and ordinary requests on
 /// the original Messages extractor and provider path.

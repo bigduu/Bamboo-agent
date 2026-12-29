@@ -132,6 +132,32 @@ pub fn parse_markdown_skill(path: &Path, content: &str) -> SkillResult<SkillDefi
     build_skill(path, body, parse_frontmatter(&raw)?, false)
 }
 
+/// Parse a single file for owner import. Discovery can infer missing fields
+/// and interpret host workflow markers, neither of which is an import format.
+pub fn parse_instruction_import(id: &str, content: &str) -> SkillResult<SkillDefinition> {
+    if !is_valid_skill_id(id) || content.contains('\0') {
+        return Err(SkillError::Validation("Invalid instruction input".into()));
+    }
+    let (raw, body) = codex_frontmatter::split_frontmatter(content).map_err(validation_error)?;
+    let header = parse_frontmatter(&raw)?;
+    if body.trim().is_empty()
+        || header
+            .core
+            .name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        || header.core.metadata.as_ref().is_some_and(|metadata| {
+            metadata.get("workflow_definition_authoring").is_some()
+                || LEGACY_FLAGS.iter().any(|key| metadata.get(*key).is_some())
+        })
+    {
+        return Err(SkillError::Validation(
+            "Expected a named instruction Skill".into(),
+        ));
+    }
+    build_skill(&Path::new(id).join("SKILL.md"), body, header, false)
+}
+
 /// Parses an ordinary instruction from a captured SkillStore source.
 pub(super) fn parse_discovered_instruction_skill(
     path: &Path,

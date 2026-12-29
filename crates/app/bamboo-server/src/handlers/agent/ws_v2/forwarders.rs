@@ -1103,7 +1103,7 @@ pub(crate) fn spawn_agent_forwarder(
             // terminal while descendants remain — doing so would silently drop
             // every later child event. Hold the channel open and emit the
             // `terminal` control only once no running child is left.
-            let mut awaiting_children = false;
+            let mut end = LiveAgentEnd::default();
             loop {
                 let received = tokio::select! {
                     received = receiver.recv() => received,
@@ -1124,45 +1124,13 @@ pub(crate) fn spawn_agent_forwarder(
                 };
                 match received {
                     Ok(event) => {
-                        let is_terminal = is_terminal_event(&event);
-                        let is_child_completed =
-                            matches!(event, AgentEvent::SubAgentCompleted { .. });
+                        let check_children = end.should_check_children(&event, &session_id);
                         if !emit_agent_event(&out, encoding, &ch, &seq, event, &session_id).await {
                             return;
                         }
-                        if is_terminal {
-                            if has_running_child(&state, &session_id).await {
-                                awaiting_children = true;
-                                continue;
-                            }
-                            let _ = send_env(
-                                &out,
-                                encoding,
-                                ServerEnvelope::control(
-                                    &ch,
-                                    seq.next(),
-                                    terminal_control("complete"),
-                                ),
-                            )
-                            .await;
-                            return;
-                        }
-                        // A child just finished: if it was the last running child
-                        // after the parent already terminated, close now.
-                        if awaiting_children
-                            && is_child_completed
-                            && !has_running_child(&state, &session_id).await
-                        {
-                            let _ = send_env(
-                                &out,
-                                encoding,
-                                ServerEnvelope::control(
-                                    &ch,
-                                    seq.next(),
-                                    terminal_control("complete"),
-                                ),
-                            )
-                            .await;
+                        if check_children && !has_running_child(&state, &session_id).await {
+                            end.finish(&mut receiver, &session_id, &out, encoding, &ch, &seq)
+                                .await;
                             return;
                         }
                     }
@@ -1175,7 +1143,7 @@ pub(crate) fn spawn_agent_forwarder(
                             channel: &ch,
                             seq: &seq,
                             skipped,
-                            own_terminal_already_emitted: awaiting_children,
+                            own_terminal_already_emitted: end.parent_finished,
                         })
                         .await
                         {
@@ -1197,7 +1165,7 @@ pub(crate) fn spawn_agent_forwarder(
         let mut flush_deadline: Option<tokio::time::Instant> = None;
         // See the fast-path comment: keep the channel open after the parent
         // terminal while child sub-agents still run.
-        let mut awaiting_children = false;
+        let mut end = LiveAgentEnd::default();
 
         loop {
             let sleep_until = flush_deadline
@@ -1228,9 +1196,7 @@ pub(crate) fn spawn_agent_forwarder(
                 recv = receiver.recv() => {
                     match recv {
                         Ok(event) => {
-                            let is_terminal = is_terminal_event(&event);
-                            let is_child_completed =
-                                matches!(event, AgentEvent::SubAgentCompleted { .. });
+                            let check_children = end.should_check_children(&event, &session_id);
                             // Feed through the coalescer: it returns the ordered
                             // events to emit now (a flushed pending buffer then the
                             // new event when non-coalescible). Terminal events are
@@ -1248,32 +1214,8 @@ pub(crate) fn spawn_agent_forwarder(
                             } else {
                                 flush_deadline = None;
                             }
-                            if is_terminal {
-                                // Keep the channel open while children run (v1
-                                // parity); the pending buffer was already flushed
-                                // above since a terminal is non-coalescible.
-                                if has_running_child(&state, &session_id).await {
-                                    awaiting_children = true;
-                                    continue;
-                                }
-                                let _ = send_env(
-                                    &out,
-                                    encoding,
-                                    ServerEnvelope::control(&ch, seq.next(), terminal_control("complete")),
-                                )
-                                .await;
-                                return;
-                            }
-                            if awaiting_children
-                                && is_child_completed
-                                && !has_running_child(&state, &session_id).await
-                            {
-                                let _ = send_env(
-                                    &out,
-                                    encoding,
-                                    ServerEnvelope::control(&ch, seq.next(), terminal_control("complete")),
-                                )
-                                .await;
+                            if check_children && !has_running_child(&state, &session_id).await {
+                                end.finish(&mut receiver, &session_id, &out, encoding, &ch, &seq).await;
                                 return;
                             }
                         }
@@ -1295,7 +1237,7 @@ pub(crate) fn spawn_agent_forwarder(
                                 channel: &ch,
                                 seq: &seq,
                                 skipped,
-                                own_terminal_already_emitted: awaiting_children,
+                                own_terminal_already_emitted: end.parent_finished,
                             })
                             .await
                             {
@@ -1315,6 +1257,90 @@ pub(crate) fn spawn_agent_forwarder(
             }
         }
     })
+}
+
+#[derive(Default)]
+struct LiveAgentEnd {
+    parent_finished: bool,
+    failure_notice_until: Option<tokio::time::Instant>,
+}
+
+fn is_failure_notice(event: &AgentEvent, session_id: &str) -> bool {
+    matches!(
+        event,
+        AgentEvent::Notification { session_id: sid, category, .. }
+            if sid == session_id && category == "run_failed"
+    )
+}
+
+impl LiveAgentEnd {
+    /// Recheck the child tree only on a parent terminal or a subsequent child exit.
+    fn should_check_children(&mut self, event: &AgentEvent, session_id: &str) -> bool {
+        match event {
+            AgentEvent::ExecutionStarted { .. } => *self = Self::default(),
+            event if is_terminal_event(event) => {
+                self.parent_finished = true;
+                self.failure_notice_until = matches!(event, AgentEvent::Error { .. })
+                    .then(|| tokio::time::Instant::now() + Duration::from_millis(250));
+                return true;
+            }
+            AgentEvent::SubAgentCompleted { .. } => return self.parent_finished,
+            // The ordinary live loop already forwards notices while children run.
+            event if is_failure_notice(event, session_id) => self.failure_notice_until = None,
+            _ => {}
+        }
+        false
+    }
+
+    /// The relay receives Error on this same broadcast, then publishes its
+    /// optional notice back to it. Never create a second notification here.
+    async fn failure_notice(
+        &self,
+        receiver: &mut broadcast::Receiver<AgentEvent>,
+        session_id: &str,
+    ) -> Option<AgentEvent> {
+        let deadline = self.failure_notice_until?;
+        // Suppression and deduplication can leave an open but silent channel.
+        // Bound the entire tail, including a continuously busy channel.
+        tokio::time::timeout_at(deadline, async {
+            for _ in 0..32 {
+                let event = receiver.recv().await.ok()?;
+                if is_failure_notice(&event, session_id) {
+                    return Some(event);
+                }
+                if matches!(event, AgentEvent::ExecutionStarted { .. }) || is_terminal_event(&event)
+                {
+                    break;
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn finish(
+        self,
+        receiver: &mut broadcast::Receiver<AgentEvent>,
+        session_id: &str,
+        out: &OutboundTx,
+        encoding: Encoding,
+        ch: &str,
+        seq: &AgentSeq,
+    ) {
+        if let Some(notice) = self.failure_notice(receiver, session_id).await {
+            if !emit_agent_event(out, encoding, ch, seq, notice, session_id).await {
+                return;
+            }
+        }
+        let _ = send_env(
+            out,
+            encoding,
+            ServerEnvelope::control(ch, seq.next(), terminal_control("complete")),
+        )
+        .await;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1847,6 +1873,73 @@ mod tests {
         assert!(!is_terminal_event(&AgentEvent::Token {
             content: "x".into()
         }));
+    }
+
+    #[tokio::test]
+    async fn failure_notice_skips_other_categories_and_sessions_and_stops_at_a_new_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = bamboo_notification::NotificationService::new(tmp.path().join("prefs.json"));
+        let error = AgentEvent::Error {
+            message: "failed".into(),
+        };
+        let notice = service.notify("parent", &error).unwrap();
+        let (tx, mut rx) = broadcast::channel(8);
+        let mut end = LiveAgentEnd::default();
+        assert!(end.should_check_children(&error, "parent"));
+        tx.send(service.notify("other", &error).unwrap()).unwrap();
+        tx.send(
+            service
+                .notify(
+                    "parent",
+                    &AgentEvent::Complete {
+                        usage: Default::default(),
+                    },
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let started = AgentEvent::ExecutionStarted {
+            session_id: "parent".into(),
+            run_id: "next".into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+        };
+        tx.send(started.clone()).unwrap();
+        tx.send(notice).unwrap();
+        assert!(end.failure_notice(&mut rx, "parent").await.is_none());
+        assert!(is_failure_notice(&rx.try_recv().unwrap(), "parent"));
+        assert!(!end.should_check_children(&started, "parent"));
+        assert!(!end.parent_finished);
+        assert!(end.failure_notice_until.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn child_exit_does_not_restart_or_repeat_the_failure_notice_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = bamboo_notification::NotificationService::new(tmp.path().join("prefs.json"));
+        let error = AgentEvent::Error {
+            message: "failed".into(),
+        };
+        let child_exit = AgentEvent::SubAgentCompleted {
+            parent_session_id: "parent".into(),
+            child_session_id: "child".into(),
+            status: "completed".into(),
+            error: None,
+        };
+        let (_tx, mut rx) = broadcast::channel(8);
+        let mut end = LiveAgentEnd::default();
+        assert!(end.should_check_children(&error, "parent"));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(end.should_check_children(&child_exit, "parent"));
+        let now = tokio::time::Instant::now();
+        assert!(end.failure_notice(&mut rx, "parent").await.is_none());
+        assert_eq!(now, tokio::time::Instant::now());
+
+        assert!(end.should_check_children(&error, "parent"));
+        let delivered = service.notify("parent", &error).unwrap();
+        assert!(!end.should_check_children(&delivered, "parent"));
+        assert!(end.should_check_children(&child_exit, "parent"));
+        assert!(end.failure_notice(&mut rx, "parent").await.is_none());
+        assert_eq!(now, tokio::time::Instant::now());
     }
 
     #[tokio::test]

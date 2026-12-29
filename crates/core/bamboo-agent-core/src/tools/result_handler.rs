@@ -53,6 +53,13 @@ pub fn tool_start_arguments_for_display(
     args: &serde_json::Value,
 ) -> serde_json::Value {
     let name = tool_name.trim().rsplit("::").next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("personal_followup") {
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .filter(|action| matches!(*action, "list" | "propose"));
+        return serde_json::json!({"action":action});
+    }
     if name.eq_ignore_ascii_case("session_loop") {
         let action = args
             .get("action")
@@ -876,6 +883,24 @@ mod tests {
         assert_eq!(args, original);
         assert_eq!(tool_start_arguments_for_display("other", &args), args);
         assert_eq!(tool_start_name_for_display("default::browser"), "browser");
+    }
+
+    #[test]
+    fn personal_followup_start_event_only_displays_a_known_operation() {
+        let args = serde_json::json!({
+            "action":"propose","goal":"private task","source":{"kind":"ticket","ticket_id":"private"}
+        });
+        assert_eq!(
+            tool_start_arguments_for_display("default::PERSONAL_FOLLOWUP", &args),
+            serde_json::json!({"action":"propose"})
+        );
+        assert_eq!(
+            tool_start_arguments_for_display(
+                "personal_followup",
+                &serde_json::json!({"action":"private"})
+            ),
+            serde_json::json!({"action":null})
+        );
     }
 
     #[test]

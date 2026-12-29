@@ -780,8 +780,17 @@ turns, the latest tool result turn and plain turns with more user text than
 assistant text by UTF-8 byte count. A long reply can hide a short instruction
 from this heuristic. A later unrelated tool result can displace an earlier
 successful check. In this experiment, `never_compress` is also a preference.
-These preferences may exceed the soft target and yield to the effective
-input ceiling. Exact archival always keeps tool batches intact.
+These preferences may exceed the soft target. If keeping them together with
+fixed and system tokens would reach the effective compression trigger,
+Bamboo uses ordinary exact archival for this boundary. For example, with
+an 80% trigger and a 55% target, optional evidence cannot hold the window
+at 90%. The current request and unsafe tool groups remain protected, and
+the newest tool batch stays available when it fits the input limit.
+
+When mandatory content still raises the automatic target to or above the
+trigger, a warning reports the configured and effective targets, fixed
+and system costs, protected group costs and incomplete protocol counts
+and costs. These diagnostics exclude message text and identifiers.
 
 With input below 90% of the effective request limit and the context ledger
 within bounds, Bamboo defers an archive if expected input savings over the

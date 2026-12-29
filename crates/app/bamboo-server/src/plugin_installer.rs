@@ -176,6 +176,17 @@ pub(crate) struct PluginOperationGuard {
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
+impl Drop for PluginOperationGuard {
+    fn drop(&mut self) {
+        // A fork can temporarily retain the same open file description even
+        // with close-on-exec. Release the file lock before the process mutex.
+        // If unlocking fails, the last close still releases the lock.
+        if let Some(writer) = &self.writer {
+            let _ = writer.unlock();
+        }
+    }
+}
+
 /// AppState-backed [`PluginInstaller`]. See the module docs for the full
 /// design rationale (borrowing, path derivation, atomicity).
 pub struct ServerPluginInstaller {
@@ -244,8 +255,8 @@ impl ServerPluginInstaller {
         }
     }
 
-    /// Keep the same lock file across operations. Closing the descriptor on
-    /// drop (or process exit) releases ownership without unlinking a waiter.
+    /// Keep the same lock file across operations. The guard releases its
+    /// ownership without unlinking a waiter.
     pub(crate) async fn begin_mutation(&self) -> PluginResult<PluginOperationGuard> {
         use std::fs::TryLockError;
         use tokio::time::{sleep, Duration, Instant};

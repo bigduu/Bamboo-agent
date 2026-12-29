@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::patch_test_hooks;
 use super::{
-    is_session_running, load_for_patch, metadata_revision_exhausted, missing_session,
-    precondition_failed, AppState, PatchSessionRequest,
+    is_session_running, load_for_patch, metadata_revision_exhausted, precondition_failed,
+    session_not_found, AppState, PatchSessionRequest,
 };
 use crate::permission_audit::record_bamboo_runtime_permission_transition_metadata;
 use actix_web::{web, HttpResponse, Result};
@@ -59,7 +59,7 @@ pub(super) async fn apply(
     // under the physical writer lock to preserve concurrent runtime writes.
     let guard = state.persistence.acquire_lock(session_id).await;
     let Some(mut session) = load_for_patch(state, session_id, "config").await? else {
-        return Ok(Some(missing_session(session_id)));
+        return Ok(Some(session_not_found(session_id)));
     };
     #[cfg(test)]
     patch_test_hooks::pause_after_authoritative_fields(&patch_test_hooks::execution_profile_key(

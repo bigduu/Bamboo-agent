@@ -29,224 +29,223 @@ use super::init::PermissionChecker;
 use super::watchers::SessionWatchers;
 use super::{AgentRunner, ScheduleManager, ScheduleStore};
 
-// Install a single overlay at a time. The outermost tool wins exact-name
-// routing and each layer still delegates permission checks to its base.
-pub(super) fn with_tools<const N: usize>(
-    base: Arc<dyn ToolExecutor>,
-    tools: [Arc<dyn bamboo_agent_core::tools::Tool>; N],
-) -> Arc<dyn ToolExecutor> {
-    tools.into_iter().fold(base, with_tool)
-}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_base_tools(
+    config: Arc<RwLock<Config>>,
+    permission_checker: Arc<PermissionChecker>,
+    mcp_manager: Arc<McpServerManager>,
+    skill_manager: Arc<SkillManager>,
+    session_repo: bamboo_engine::SessionRepository,
+    session_store: Arc<SessionStoreV2>,
+    storage: Arc<dyn Storage>,
+    app_data_dir: PathBuf,
+    notification_service: Arc<bamboo_notification::NotificationService>,
+    session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
+    session_watchers: Arc<SessionWatchers>,
+    ledger_schedule_bridge: Arc<crate::schedule_app::LateBoundLedgerBridge>,
+    project_store: Arc<bamboo_projects::ProjectStore>,
+    account_sink: Arc<bamboo_engine::events::AccountEventSink>,
+    workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
+    tool_event_publisher: Arc<dyn ToolEventPublisher>,
+    memory_store: bamboo_memory::memory_store::MemoryStore,
+    session_messenger: Arc<bamboo_engine::SessionMessenger>,
+    agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
+    session_activation_router: Arc<bamboo_engine::SessionActivationRouter>,
+    root_creator: Option<
+        Arc<dyn bamboo_server_tools::session_control::root_creation::SessionRootCreatePort>,
+    >,
+    tickets: bamboo_engine::ticket_runtime::links::TicketSource,
+    diagnostics: Arc<crate::tools::diagnostics::DiagnosticsSource>,
+    workspace_scope_guard: Arc<dyn bamboo_server_tools::project_tools::WorkspaceScopeGuard>,
+    workspace_handoff_hook: Arc<dyn bamboo_server_tools::project_tools::WorkspaceHandoffHook>,
+    discussions: crate::discussions::Discussions,
+) -> (
+    Arc<dyn ToolExecutor>,
+    Arc<dyn bamboo_engine::external_agents::runtime::NativeToolCeilingSource>,
+) {
+    let ceiling_config = config.clone();
+    let ceiling_projects = project_store.clone();
+    // Initialize built-in tools with permission checks.
+    // If no permission config has been persisted yet, keep checks disabled for backward
+    // compatibility and opt-in behavior.
+    let builtin_executor = Arc::new(
+        bamboo_tools::BuiltinToolExecutor::new_with_config_and_permissions(
+            config.clone(),
+            permission_checker.clone(),
+        )
+        .with_tool_event_publisher(tool_event_publisher),
+    );
+    let builtin_tools: Arc<dyn ToolExecutor> = builtin_executor.clone();
 
-fn with_tool(
-    base: Arc<dyn ToolExecutor>,
-    tool: Arc<dyn bamboo_agent_core::tools::Tool>,
-) -> Arc<dyn ToolExecutor> {
-    Arc::new(crate::tools::OverlayToolExecutor::new(base, tool))
-}
+    // Create composite tool executor (builtin + MCP)
+    let mcp_tools = Arc::new(bamboo_mcp::executor::McpToolExecutor::new(
+        mcp_manager.clone(),
+        mcp_manager.tool_index(),
+    ));
 
-/// The shared surface has no scheduler, browser, deployment or root-run port.
-pub(super) struct BaseTools {
-    pub(super) config: Arc<RwLock<Config>>,
-    pub(super) permission_checker: Arc<PermissionChecker>,
-    pub(super) mcp_manager: Arc<McpServerManager>,
-    pub(super) skill_manager: Arc<SkillManager>,
-    pub(super) session_repo: bamboo_engine::SessionRepository,
-    pub(super) session_store: Arc<SessionStoreV2>,
-    pub(super) storage: Arc<dyn Storage>,
-    pub(super) app_data_dir: PathBuf,
-    pub(super) notification_service: Arc<bamboo_notification::NotificationService>,
-    pub(super) session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
-    pub(super) session_watchers: Arc<SessionWatchers>,
-    pub(super) ledger_schedule_bridge: Arc<crate::schedule_app::LateBoundLedgerBridge>,
-    pub(super) project_store: Arc<bamboo_projects::ProjectStore>,
-    pub(super) account_sink: Arc<bamboo_engine::events::AccountEventSink>,
-    pub(super) workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
-    pub(super) tool_event_publisher: Arc<dyn ToolEventPublisher>,
-    pub(super) memory_store: bamboo_memory::memory_store::MemoryStore,
-    pub(super) session_messenger: Arc<bamboo_engine::SessionMessenger>,
-    pub(super) agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
-    pub(super) session_activation_router: Arc<bamboo_engine::SessionActivationRouter>,
-    pub(super) root_creator:
-        Option<Arc<dyn bamboo_server_tools::session_control::root_creation::SessionRootCreatePort>>,
-    pub(super) tickets: bamboo_engine::ticket_runtime::links::TicketSource,
-    pub(super) diagnostics: Arc<crate::tools::diagnostics::DiagnosticsSource>,
-    pub(super) workspace_scope_guard:
-        Arc<dyn bamboo_server_tools::project_tools::WorkspaceScopeGuard>,
-    pub(super) workspace_handoff_hook:
-        Arc<dyn bamboo_server_tools::project_tools::WorkspaceHandoffHook>,
-    pub(super) discussions: crate::discussions::Discussions,
-}
+    let base: Arc<dyn ToolExecutor> = Arc::new(bamboo_mcp::executor::CompositeToolExecutor::new(
+        builtin_tools,
+        mcp_tools,
+    ));
 
-impl BaseTools {
-    pub(super) fn build(
-        self,
-    ) -> (
-        Arc<dyn ToolExecutor>,
-        Arc<dyn bamboo_engine::external_agents::runtime::NativeToolCeilingSource>,
-    ) {
-        let ceiling_config = self.config.clone();
-        let ceiling_projects = self.project_store.clone();
-        // Initialize built-in tools with permission checks.
-        // If no permission config has been persisted yet, keep checks disabled for backward
-        // compatibility and opt-in behavior.
-        let builtin_executor = Arc::new(
-            bamboo_tools::BuiltinToolExecutor::new_with_config_and_permissions(
-                self.config.clone(),
-                self.permission_checker.clone(),
-            )
-            .with_tool_event_publisher(self.tool_event_publisher),
-        );
-        let builtin_tools: Arc<dyn ToolExecutor> = builtin_executor.clone();
+    // Replace the framework Workspace tool with the Project-aware server
+    // overlay and expose the explicit Project registry tool. Overlay dispatch
+    // still delegates permission decisions to the built-in executor.
+    let workspace_tool = Arc::new(
+        crate::tools::ProjectWorkspaceTool::new_with_workspace_resolver(
+            session_repo.clone(),
+            project_store.clone(),
+            workspace_resolver.clone(),
+        )
+        .with_scope_guard(workspace_scope_guard)
+        .with_handoff_hook(workspace_handoff_hook),
+    );
+    let with_workspace: Arc<dyn ToolExecutor> =
+        Arc::new(crate::tools::OverlayToolExecutor::new(base, workspace_tool));
+    let ledger_store = account_sink.ledger_store(app_data_dir.clone());
+    let project_tool = Arc::new(
+        crate::tools::ProjectTool::new_with_workspace_resolver(
+            session_repo.clone(),
+            project_store.clone(),
+            workspace_resolver,
+        )
+        .with_account_sink(account_sink),
+    );
+    let with_project: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_workspace,
+        project_tool,
+    ));
 
-        // Create composite tool executor (builtin + MCP)
-        let mcp_tools = Arc::new(bamboo_mcp::executor::McpToolExecutor::new(
-            self.mcp_manager.clone(),
-            self.mcp_manager.tool_index(),
-        ));
-
-        let base: Arc<dyn ToolExecutor> = Arc::new(
-            bamboo_mcp::executor::CompositeToolExecutor::new(builtin_tools, mcp_tools),
-        );
-
-        // Replace the framework Workspace tool with the Project-aware server
-        // overlay and expose the explicit Project registry tool. Overlay dispatch
-        // still delegates permission decisions to the built-in executor.
-        let workspace_tool = Arc::new(
-            crate::tools::ProjectWorkspaceTool::new_with_workspace_resolver(
-                self.session_repo.clone(),
-                self.project_store.clone(),
-                self.workspace_resolver.clone(),
-            )
-            .with_scope_guard(self.workspace_scope_guard)
-            .with_handoff_hook(self.workspace_handoff_hook),
-        );
-        let with_workspace = with_tool(base, workspace_tool);
-        let ledger_store = self.account_sink.ledger_store(self.app_data_dir.clone());
-        let project_tool = Arc::new(
-            crate::tools::ProjectTool::new_with_workspace_resolver(
-                self.session_repo.clone(),
-                self.project_store.clone(),
-                self.workspace_resolver,
-            )
-            .with_account_sink(self.account_sink),
-        );
-        let with_project = with_tool(with_workspace, project_tool);
-
-        let memory_tool = Arc::new(
-            crate::tools::MemoryTool::with_store(self.session_repo.clone(), self.memory_store)
-                .with_project_store(self.project_store.clone()),
-        );
-        let with_memory = with_tool(with_project, memory_tool);
-        // One logical-session delivery plane serves Root, Child, nested Child and
-        // scheduled/headless executions through their shared Base tool surface.
-        let scoped_sender = Arc::new(
-            bamboo_server_tools::scoped_session_messaging::CanonicalSessionSendAdapter::new(
-                self.storage.clone(),
-                self.session_messenger.clone(),
+    let memory_tool = Arc::new(
+        crate::tools::MemoryTool::with_store(session_repo.clone(), memory_store)
+            .with_project_store(project_store.clone()),
+    );
+    let with_memory: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_project,
+        memory_tool,
+    ));
+    // One logical-session delivery plane serves Root, Child, nested Child and
+    // scheduled/headless executions through their shared Base tool surface.
+    let scoped_sender = Arc::new(
+        bamboo_server_tools::scoped_session_messaging::CanonicalSessionSendAdapter::new(
+            storage.clone(),
+            session_messenger.clone(),
+        ),
+    );
+    let session_message_tool = Arc::new(
+        bamboo_server_tools::SessionMessageTool::new(session_messenger.clone())
+            .with_scoped_sender(scoped_sender),
+    );
+    let coordination_tool = Arc::new(
+        bamboo_server_tools::session_coordination::SessionCoordinationTool::new(
+            Arc::new(
+                super::running_session_directory::ProjectRunningSessionDirectory {
+                    storage: storage.clone(),
+                    messenger: session_messenger.clone(),
+                    router: session_activation_router,
+                    runners: agent_runners,
+                },
             ),
-        );
-        let session_message_tool = Arc::new(
-            bamboo_server_tools::SessionMessageTool::new(self.session_messenger.clone())
-                .with_scoped_sender(scoped_sender),
-        );
-        let coordination_tool = Arc::new(
-            bamboo_server_tools::session_coordination::SessionCoordinationTool::new(
-                Arc::new(
-                    super::running_session_directory::ProjectRunningSessionDirectory {
-                        storage: self.storage.clone(),
-                        messenger: self.session_messenger.clone(),
-                        router: self.session_activation_router,
-                        runners: self.agent_runners,
-                    },
-                ),
-                self.storage.clone(),
-                self.session_messenger,
-            ),
-        );
-        // The shared factory installs this exact typed instance once, after the
-        // other Base overlays. A second message overlay would nest its single
-        // native permission-evaluation scope and consume/obscure the receipt.
+            storage.clone(),
+            session_messenger,
+        ),
+    );
+    // The shared factory installs this exact typed instance once, after the
+    // other Base overlays. A second message overlay would nest its single
+    // native permission-evaluation scope and consume/obscure the receipt.
 
-        // `ledger` sits in the base layer (not root-only) so headless reminder
-        // sessions fired by the schedule manager can read and transition the very
-        // record that woke them. The schedule bridge is late-bound: the scheduler
-        // is built after the tool chain, and the builder binds it once it's up.
-        let ledger_tool = Arc::new(
-            crate::tools::LedgerTool::with_store(self.session_repo.clone(), ledger_store)
-                .with_schedule_bridge(self.ledger_schedule_bridge)
-                .with_project_store(self.project_store.clone()),
-        );
-        let with_ledger = with_tool(with_memory, ledger_tool);
+    // `ledger` sits in the base layer (not root-only) so headless reminder
+    // sessions fired by the schedule manager can read and transition the very
+    // record that woke them. The schedule bridge is late-bound: the scheduler
+    // is built after the tool chain, and the builder binds it once it's up.
+    let ledger_tool = Arc::new(
+        crate::tools::LedgerTool::with_store(session_repo.clone(), ledger_store)
+            .with_schedule_bridge(ledger_schedule_bridge)
+            .with_project_store(project_store.clone()),
+    );
+    let with_ledger: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_memory,
+        ledger_tool.clone(),
+    ));
+    let with_ledger: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_ledger,
+        Arc::new(bamboo_server_tools::ledger::PersonalLedgerTool(ledger_tool)),
+    ));
 
-        let with_skills = crate::tools::assemble_legacy_skill_tools(
-            with_ledger.clone(),
-            self.skill_manager,
-            self.config.clone(),
-            self.session_repo,
-            Some(self.project_store),
-            Some(crate::tools::LegacySkillContextRegistry {
-                tools: with_ledger,
-                permission_config: self.permission_checker.permission_config(),
-            }),
-        );
+    let with_skills = crate::tools::assemble_legacy_skill_tools(
+        with_ledger.clone(),
+        skill_manager,
+        config.clone(),
+        session_repo,
+        Some(project_store),
+        Some(crate::tools::LegacySkillContextRegistry {
+            tools: with_ledger,
+            permission_config: permission_checker.permission_config(),
+        }),
+    );
 
-        // Manual compression and summary-free archive control are separate tools.
-        let with_context_controls = with_tools(
-            with_skills,
-            [
-                Arc::new(crate::tools::CompactContextTool),
-                Arc::new(crate::tools::ArchiveContextTool),
-            ],
-        );
+    // compact_context is available to all sessions for manual compression.
+    let compact_tool = Arc::new(crate::tools::CompactContextTool);
+    let with_compact: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_skills,
+        compact_tool,
+    ));
 
-        // notify is available to all sessions (including headless/scheduled runs
-        // with no live subscriber — that's the whole point of proactively
-        // alerting the owner) for proactively surfacing something outside the
-        // chat transcript.
-        let notify_dispatcher = Arc::new(crate::tools::ServerNotificationDispatcher::new(
-            self.notification_service,
-            self.session_event_senders,
-            self.session_watchers,
-            self.config.clone(),
-        ));
-        let base = with_tools(
-            with_context_controls,
-            [
-                Arc::new(crate::tools::NotifyTool::new(notify_dispatcher)),
-                Arc::new(crate::tools::diagnostics::BambooDiagnosticsTool::new(
-                    self.diagnostics,
-                )),
-            ],
-        );
-        // One real assembly serves Agent defaults, schedules and the Base supplied
-        // to Child execution. LocalChildTools still applies its own immutable
-        // native ceiling; registration here does not widen that separate boundary.
-        let base = assemble_framework_session_tools_with_tickets(
-            base,
-            builtin_executor.clone(),
-            self.session_store,
-            self.storage,
-            self.config,
-            self.root_creator,
-            FrameworkMessagingTools {
-                message: Some(session_message_tool),
-                coordination: Some(coordination_tool),
-            },
-            self.tickets,
-        );
-        let base = with_tool(
-            base,
-            Arc::new(crate::discussions::DiscussionTool(self.discussions)),
-        );
-        let ceiling = Arc::new(HostNativeToolCeiling {
-            builtin: builtin_executor.clone(),
-            base: base.clone(),
-            config: ceiling_config,
-            projects: ceiling_projects,
-        });
-        (base, ceiling)
-    }
+    // archive_context is a distinct summary-free retrieval-window control.
+    let archive_tool = Arc::new(crate::tools::ArchiveContextTool);
+    let with_context_controls: Arc<dyn ToolExecutor> = Arc::new(
+        crate::tools::OverlayToolExecutor::new(with_compact, archive_tool),
+    );
+
+    // notify is available to all sessions (including headless/scheduled runs
+    // with no live subscriber — that's the whole point of proactively
+    // alerting the owner) for proactively surfacing something outside the
+    // chat transcript.
+    let notify_dispatcher = Arc::new(crate::tools::ServerNotificationDispatcher::new(
+        notification_service,
+        session_event_senders,
+        session_watchers,
+        config.clone(),
+    ));
+    let notify_tool = Arc::new(crate::tools::NotifyTool::new(notify_dispatcher));
+    let with_notify: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_context_controls,
+        notify_tool,
+    ));
+
+    let base: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_notify,
+        Arc::new(crate::tools::diagnostics::BambooDiagnosticsTool::new(
+            diagnostics,
+        )),
+    ));
+    // One real assembly serves Agent defaults, schedules and the Base supplied
+    // to Child execution. LocalChildTools still applies its own immutable
+    // native ceiling; registration here does not widen that separate boundary.
+    let base = assemble_framework_session_tools_with_tickets(
+        base,
+        builtin_executor.clone(),
+        session_store,
+        storage,
+        config,
+        root_creator,
+        FrameworkMessagingTools {
+            message: Some(session_message_tool),
+            coordination: Some(coordination_tool),
+        },
+        tickets,
+    );
+    let base: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        base,
+        Arc::new(crate::discussions::DiscussionTool(discussions)),
+    ));
+    let ceiling = Arc::new(HostNativeToolCeiling {
+        builtin: builtin_executor.clone(),
+        base: base.clone(),
+        config: ceiling_config,
+        projects: ceiling_projects,
+    });
+    (base, ceiling)
 }
 
 /// Keep the actual instances and complete resolver assembled above. No Root
@@ -390,81 +389,79 @@ impl bamboo_engine::external_agents::runtime::NativeToolCeilingSource for HostNa
     }
 }
 
-/// Root-only ports. Storage, config and the workspace resolver come from
-/// the same child adapter that handles SubAgent calls.
-pub(super) struct RootTools {
-    pub(super) adapter: Arc<crate::tools::ChildSessionAdapter>,
-    pub(super) schedule_store: Arc<ScheduleStore>,
-    pub(super) schedule_manager: Arc<ScheduleManager>,
-    pub(super) session_messenger: Arc<bamboo_engine::SessionMessenger>,
-    pub(super) root_creator:
-        Arc<dyn bamboo_server_tools::session_control::root_creation::SupervisedRootCreatePort>,
-    pub(super) root_run:
-        Arc<dyn bamboo_server_tools::session_control::root_run::SupervisedRootRunPort>,
-    pub(super) provider_registry: Arc<bamboo_llm::ProviderRegistry>,
-    pub(super) broker: Option<bamboo_config::BrokerClientConfig>,
-    pub(super) fabric_deployer: Arc<bamboo_server_tools::FabricDeployer>,
-    pub(super) project_store: Arc<bamboo_projects::ProjectStore>,
-    pub(super) parent_request_replies: Arc<dyn bamboo_server_tools::ParentRequestReplyPort>,
-}
-
-impl RootTools {
-    pub(super) fn build(
-        self,
-        base_tools: Arc<dyn ToolExecutor>,
-    ) -> (
-        Arc<dyn ToolExecutor>,
-        Arc<dyn bamboo_agent_core::tools::Tool>,
-    ) {
-        let adapter = self.adapter;
-        let storage = adapter.storage.clone();
-        let session_store = adapter.session_store.clone();
-        let config = adapter.config.clone();
-        let workspace_resolver = adapter.workspace_resolver.clone();
-
-        // Root sessions can create and manage child sessions via unified SubAgent tool.
-        // The adapter satisfies both ports the tool depends on (`ChildSessionPort`
-        // for session lifecycle, `SubagentResolutionPort` for subagent_type config).
-        // The model catalog enables `action=list_models` + explicit `create.model`.
-        let sub_agent_tool = crate::tools::SubAgentTool::new(adapter.clone(), adapter.clone())
-            .with_model_catalog(Arc::new(crate::tools::RegistryModelCatalog::new(
-                self.provider_registry,
-            )))
-            .with_parent_request_replies(self.parent_request_replies);
-        let tools_with_sub_agent = with_tool(base_tools, Arc::new(sub_agent_tool.clone()));
-
-        // Root sessions can manage schedules via `scheduler`.
-        // Background schedule runs intentionally use `tools_for_schedules` above and therefore
-        // do not get this management tool by default.
-        let log_monitor_tool =
-            Arc::new(crate::schedule_app::log_monitor::SupervisorLogMonitorTool {
-                store: self.schedule_store.clone(),
-                storage: storage.clone(),
-                projects: self.project_store.clone(),
-                workspace: workspace_resolver.clone(),
-            });
-        let schedule_tasks_tool = Arc::new(crate::schedule_app::ScheduleTasksTool::new(
-            self.schedule_store,
-            self.schedule_manager,
-            session_store.clone(),
-            storage.clone(),
-            config.clone(),
-            self.project_store,
-            workspace_resolver,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_root_tools(
+    base_tools: Arc<dyn ToolExecutor>,
+    schedule_store: Arc<ScheduleStore>,
+    schedule_manager: Arc<ScheduleManager>,
+    session_store: Arc<SessionStoreV2>,
+    storage: Arc<dyn Storage>,
+    adapter: Arc<crate::tools::ChildSessionAdapter>,
+    session_messenger: Arc<bamboo_engine::SessionMessenger>,
+    root_creator: Arc<
+        dyn bamboo_server_tools::session_control::root_creation::SupervisedRootCreatePort,
+    >,
+    root_run: Arc<dyn bamboo_server_tools::session_control::root_run::SupervisedRootRunPort>,
+    config: Arc<RwLock<Config>>,
+    provider_registry: Arc<bamboo_llm::ProviderRegistry>,
+    broker: Option<bamboo_config::BrokerClientConfig>,
+    fabric_deployer: Arc<bamboo_server_tools::FabricDeployer>,
+    project_store: Arc<bamboo_projects::ProjectStore>,
+    workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
+    parent_request_replies: Arc<dyn bamboo_server_tools::ParentRequestReplyPort>,
+) -> (
+    Arc<dyn ToolExecutor>,
+    Arc<dyn bamboo_agent_core::tools::Tool>,
+) {
+    // Root sessions can create and manage child sessions via unified SubAgent tool.
+    // The adapter satisfies both ports the tool depends on (`ChildSessionPort`
+    // for session lifecycle, `SubagentResolutionPort` for subagent_type config).
+    // The model catalog enables `action=list_models` + explicit `create.model`.
+    let sub_agent_tool = crate::tools::SubAgentTool::new(adapter.clone(), adapter.clone())
+        .with_model_catalog(Arc::new(crate::tools::RegistryModelCatalog::new(
+            provider_registry,
+        )))
+        .with_parent_request_replies(parent_request_replies);
+    let tools_with_sub_agent: Arc<dyn ToolExecutor> =
+        Arc::new(crate::tools::OverlayToolExecutor::native_subagent(
+            base_tools,
+            Arc::new(sub_agent_tool.clone()),
         ));
-        let tools_with_schedule = with_tools(
-            tools_with_sub_agent,
-            [schedule_tasks_tool, log_monitor_tool],
-        );
 
-        // Session discovery and fresh Root creation already belong to the shared
-        // Base. The Supervisor control port keeps its separate legacy authority.
-        let tools_with_control = with_tool(
+    // Root sessions can manage schedules via `scheduler`.
+    // Background schedule runs intentionally use `tools_for_schedules` above and therefore
+    // do not get this management tool by default.
+    let log_monitor_tool = Arc::new(crate::schedule_app::log_monitor::SupervisorLogMonitorTool {
+        store: schedule_store.clone(),
+        storage: storage.clone(),
+        projects: project_store.clone(),
+        workspace: workspace_resolver.clone(),
+    });
+    let schedule_tasks_tool = Arc::new(crate::schedule_app::ScheduleTasksTool::new(
+        schedule_store,
+        schedule_manager,
+        session_store.clone(),
+        storage.clone(),
+        config.clone(),
+        project_store,
+        workspace_resolver,
+    ));
+    let tools_with_schedule: Arc<dyn ToolExecutor> = Arc::new(
+        crate::tools::OverlayToolExecutor::new(tools_with_sub_agent, schedule_tasks_tool),
+    );
+    let tools_with_schedule: Arc<dyn ToolExecutor> = Arc::new(
+        crate::tools::OverlayToolExecutor::new(tools_with_schedule, log_monitor_tool),
+    );
+
+    // Session discovery and fresh Root creation already belong to the shared
+    // Base. The Supervisor control port keeps its separate legacy authority.
+    let tools_with_control: Arc<dyn ToolExecutor> =
+        Arc::new(crate::tools::OverlayToolExecutor::new(
             tools_with_schedule,
             Arc::new(
-                bamboo_server_tools::SessionControlTool::new(self.session_messenger.clone())
-                    .with_root_creator(self.root_creator)
-                    .with_root_run(self.root_run)
+                bamboo_server_tools::SessionControlTool::new(session_messenger.clone())
+                    .with_root_creator(root_creator)
+                    .with_root_run(root_run)
                     .with_directory(Arc::new(
                         crate::app_state::supervisor_directory::SupervisorSessionDirectory::new(
                             storage.clone(),
@@ -472,56 +469,53 @@ impl RootTools {
                         ),
                     )),
             ),
-        );
+        ));
 
-        // Keep these exact-name compatibility calls registered. The per-session
-        // model catalog removes physical broker tools from Root/Child schemas.
-        let tools: Arc<dyn ToolExecutor> = match self.broker {
-            Some(b) if !b.endpoint.trim().is_empty() => {
-                let with_ask = with_tool(
-                    tools_with_control,
-                    Arc::new(
-                        crate::tools::AskAgentTool::new(b.endpoint.clone(), b.token.clone())
-                            .with_tls_ca_cert(b.tls_ca_cert.clone())
-                            .with_deployments(
-                                self.fabric_deployer.registry(),
-                                session_store.clone(),
-                            )
-                            .with_messenger(self.session_messenger),
-                    ),
-                );
-                // deploy_agent shares the fabric deployer's registry, so its
-                // list/stop covers cluster-deployed workers too (and vice versa).
-                let bamboo_bin =
-                    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bamboo"));
-                let with_deploy = with_tool(
+    // Keep these exact-name compatibility calls registered. The per-session
+    // model catalog removes physical broker tools from Root/Child schemas.
+    let tools: Arc<dyn ToolExecutor> = match broker {
+        Some(b) if !b.endpoint.trim().is_empty() => {
+            let with_ask: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+                tools_with_control,
+                Arc::new(
+                    crate::tools::AskAgentTool::new(b.endpoint.clone(), b.token.clone())
+                        .with_tls_ca_cert(b.tls_ca_cert.clone())
+                        .with_deployments(fabric_deployer.registry(), session_store.clone())
+                        .with_messenger(session_messenger),
+                ),
+            ));
+            // deploy_agent shares the fabric deployer's registry, so its
+            // list/stop covers cluster-deployed workers too (and vice versa).
+            let bamboo_bin =
+                std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bamboo"));
+            let with_deploy: Arc<dyn ToolExecutor> =
+                Arc::new(crate::tools::OverlayToolExecutor::new(
                     with_ask,
                     Arc::new(
                         crate::tools::DeployAgentTool::new(
                             b.endpoint,
                             b.token,
                             bamboo_bin,
-                            self.fabric_deployer.registry(),
+                            fabric_deployer.registry(),
                             config.clone(),
                         )
                         .with_tls_ca_cert(b.tls_ca_cert)
                         .with_actor_store(session_store)
                         .with_child_port(adapter),
                     ),
-                );
-                // `cluster`: progressive-disclosure inventory (list/describe/status)
-                // + dispatch (deploy/stop) via the SAME shared deploy engine.
-                with_tool(
-                    with_deploy,
-                    Arc::new(crate::tools::ClusterTool::new(config, self.fabric_deployer)),
-                )
-            }
-            _ => tools_with_control,
-        };
-        // Only the canonical tool passed to Child runners gets the Child schema.
-        // The Root overlay and coordinator keep the full catalog.
-        (tools, Arc::new(sub_agent_tool.for_child_catalog()))
-    }
+                ));
+            // `cluster`: progressive-disclosure inventory (list/describe/status)
+            // + dispatch (deploy/stop) via the SAME shared deploy engine.
+            Arc::new(crate::tools::OverlayToolExecutor::new(
+                with_deploy,
+                Arc::new(crate::tools::ClusterTool::new(config, fabric_deployer)),
+            ))
+        }
+        _ => tools_with_control,
+    };
+    // Only the canonical tool passed to Child runners gets the Child schema.
+    // The Root overlay and coordinator keep the full catalog.
+    (tools, Arc::new(sub_agent_tool.for_child_catalog()))
 }
 
 #[cfg(test)]

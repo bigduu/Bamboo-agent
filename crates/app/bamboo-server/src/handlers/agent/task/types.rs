@@ -25,28 +25,36 @@ pub struct TaskProgress {
 
 pub(super) fn to_task_list_response(
     session_id: String,
-    task_list: &TaskList,
+    task_list: Option<TaskList>,
     version: u64,
 ) -> TaskListResponse {
-    let completed = task_list
-        .items
+    let (title, items, created_at, updated_at) = match task_list {
+        Some(list) => (
+            Some(list.title),
+            list.items,
+            Some(list.created_at),
+            Some(list.updated_at),
+        ),
+        None => (None, Vec::new(), None, None),
+    };
+    let completed = items
         .iter()
         .filter(|item| matches!(item.status, TaskItemStatus::Completed))
         .count();
-    let total = task_list.items.len();
+    let total = items.len();
 
     TaskListResponse {
         session_id,
-        title: Some(task_list.title.clone()),
-        items: task_list.items.clone(),
+        title,
+        items,
         progress: TaskProgress {
             completed,
             total,
             percentage: completion_percentage(completed, total),
         },
         version,
-        created_at: Some(task_list.created_at),
-        updated_at: Some(task_list.updated_at),
+        created_at,
+        updated_at,
     }
 }
 
@@ -132,25 +140,36 @@ mod tests {
             ..TaskItem::default()
         };
 
-        let response = TaskListResponse {
-            session_id: "session-1".to_string(),
-            title: Some("My Task List".to_string()),
+        let list = TaskList {
+            session_id: "stored".into(),
+            title: "My Task List".into(),
             items: vec![item],
-            progress: TaskProgress {
-                completed: 1,
-                total: 1,
-                percentage: 100,
-            },
-            version: 3,
-            created_at: None,
-            updated_at: None,
+            created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+            updated_at: "2026-01-02T00:00:00Z".parse().unwrap(),
         };
 
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"session_id\":\"session-1\""));
-        assert!(json.contains("\"My Task List\""));
-        assert!(json.contains("\"percentage\":100"));
-        assert!(json.contains("\"version\":3"));
+        let response = to_task_list_response("session-1".into(), Some(list), 3);
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json["session_id"], "session-1");
+        assert_eq!(json["title"], "My Task List");
+        assert_eq!(json["items"][0]["id"], "item-1");
+        assert_eq!(json["progress"]["percentage"], 100);
+        assert_eq!(json["version"], 3);
+        assert_eq!(json["created_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(json["updated_at"], "2026-01-02T00:00:00Z");
+    }
+
+    #[test]
+    fn absent_list_keeps_the_session_and_version() {
+        let response = to_task_list_response("session-1".into(), None, 4);
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({
+                "session_id": "session-1", "version": 4, "items": [],
+                "title": null, "created_at": null, "updated_at": null,
+                "progress": { "completed": 0, "total": 0, "percentage": 0 }
+            })
+        );
     }
 
     #[test]

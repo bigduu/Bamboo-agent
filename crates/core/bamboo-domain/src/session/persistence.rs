@@ -16,9 +16,10 @@ pub enum RetrievalWindowCheckpointOutcome {
     Rebased,
 }
 
-/// Immutable execution provenance for an already-persisted untagged Child wait.
-/// This capability is captured once from the execution's initial snapshot; it
-/// is not Session metadata and must never be reconstructed at a later save.
+/// Immutable provenance for an already-persisted untagged Child wait.
+/// The reservation freezes its initial observation once. A bound Root writer
+/// can separately retain the confirmed publication of its own terminal wait.
+/// Neither may be inferred from a later caller snapshot or Session metadata.
 #[derive(Debug, Clone)]
 pub struct InheritedChildWait {
     session_id: String,

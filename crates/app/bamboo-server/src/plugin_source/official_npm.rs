@@ -152,11 +152,11 @@ pub(super) async fn stage(
     )
     .await?;
     flatten_if_single_subdir(staging).await?;
-    let raw = tokio::fs::read_to_string(staging.join("plugin.json")).await?;
-    if !sha256_hex(raw.as_bytes()).eq_ignore_ascii_case(&release.manifest_sha256) {
+    let raw = super::read_source_manifest(staging).await?;
+    if !sha256_hex(&raw).eq_ignore_ascii_case(&release.manifest_sha256) {
         return Err(invalid("manifest checksum mismatch"));
     }
-    let manifest = PluginManifest::parse_str(&raw)?;
+    let manifest = super::parse_source_manifest(&raw)?;
     if manifest.id != release.id
         || manifest.version != release.version
         || !manifest.artifacts.contains_key(os)

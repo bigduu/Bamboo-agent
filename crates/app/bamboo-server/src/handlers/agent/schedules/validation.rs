@@ -233,12 +233,14 @@ fn run_config_error(error: RunConfigError) -> HttpResponse {
             format!("failed to validate run_config.project_id: {source}"),
         ),
         RunConfigError::Workspace(error) => {
-            error.into_assignment_response().unwrap_or_else(|error| {
-                crate::error::json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to validate run_config.workspace_path: {error}"),
-                )
-            })
+            crate::project_context::project_workspace_error_response(error).unwrap_or_else(
+                |error| {
+                    crate::error::json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to validate run_config.workspace_path: {error}"),
+                    )
+                },
+            )
         }
     }
 }

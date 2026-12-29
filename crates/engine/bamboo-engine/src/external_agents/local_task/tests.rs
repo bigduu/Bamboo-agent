@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, oneshot, RwLock};
 const MODEL: &str = "local-test-model";
 const WAIT: Duration = Duration::from_secs(15);
 
+mod nested_wait;
 #[cfg(unix)]
 mod owned_bash_publication;
 mod writer_lifecycle;
@@ -35,7 +36,7 @@ async fn planned_update_waits_for_child_preparation_and_actual_finalization() {
     });
     lock(&runner.coordinators).push(finalizer);
     assert!(runner.try_hold_for_update().unwrap().is_none());
-    assert!(!runner.closed.load(Ordering::Acquire));
+    assert!(!runner.closed.is_cancelled());
     finish.send(()).unwrap();
     let hold = tokio::time::timeout(WAIT, async {
         loop {
@@ -72,7 +73,7 @@ async fn planned_update_refuses_a_child_finalizer_with_unconfirmed_completion() 
     .unwrap();
     assert!(error.to_string().contains("child publication unconfirmed"));
     assert!(runner.try_hold_for_update().is_err());
-    assert!(!runner.closed.load(Ordering::Acquire));
+    assert!(!runner.closed.is_cancelled());
 }
 
 #[tokio::test]

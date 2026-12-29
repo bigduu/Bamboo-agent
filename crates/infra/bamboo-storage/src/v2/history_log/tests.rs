@@ -91,6 +91,92 @@ async fn root_and_child_append_in_place_and_reopen_after_interrupted_tail() -> i
     Ok(())
 }
 
+// Simulate the writer winning the interval between reading session.json and
+// opening its JSONL generation. Only this temporary session participates.
+struct Rotations {
+    path: PathBuf,
+    revisions: std::collections::VecDeque<Vec<u8>>,
+}
+
+static ROTATIONS: std::sync::Mutex<Option<Rotations>> = std::sync::Mutex::new(None);
+
+pub(super) fn publish_next_revision(main: &Path) -> io::Result<()> {
+    let next = ROTATIONS
+        .lock()
+        .unwrap()
+        .as_mut()
+        .filter(|rotation| rotation.path == main)
+        .and_then(|rotation| rotation.revisions.pop_front());
+    if let Some(bytes) = next {
+        durable_atomic_write_blocking(main, &bytes, |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_root_read_outlives_repeated_history_replacement() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = SessionStoreV2::new(home.path().into()).await?;
+    let mut root = Session::new("active-history", "model");
+    root.add_message(Message::user("original"));
+    store.save_session(&root).await?;
+    let main = store.session_json_path(&root.id).await?.unwrap();
+    let mut revisions = std::collections::VecDeque::new();
+    for i in 1..=4 {
+        root.messages[0].content = format!("revision {i}");
+        revisions.push_back(crate::v2::compact_main::serialize_main(&root)?);
+    }
+    // Model a writer holding the same session across the publications.
+    let writer = store.acquire_session_maintenance_lock(&root.id).await?;
+    let lock = store
+        .session_write_locks
+        .get(&root.id)
+        .unwrap()
+        .value()
+        .clone();
+    let owners = Arc::strong_count(&lock);
+    *ROTATIONS.lock().unwrap() = Some(Rotations {
+        path: main.clone(),
+        revisions,
+    });
+    let mut read = Box::pin(store.load_session(&root.id));
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(
+        limit,
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
+            if Arc::strong_count(&lock) > owners {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("reader should wait for the same session's writer");
+    assert!(ROTATIONS
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .revisions
+        .is_empty());
+    drop(lock);
+    drop(writer);
+    assert_eq!(read.await?.unwrap().messages[0].content, "revision 4");
+
+    // A missing generation still referenced by Main must fail immediately,
+    // even while a writer owns the session.
+    let _writer = store.acquire_session_maintenance_lock(&root.id).await?;
+    fs::remove_file(stream(&main, Stream::Messages))?;
+    let error = tokio::time::timeout(limit, store.load_session(&root.id))
+        .await
+        .expect("stable damage must not wait for a writer")
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
 #[test]
 fn current_read_follows_retired_logs_but_rejects_broken_commits() -> io::Result<()> {
     let dir = tempfile::tempdir()?;

@@ -1,6 +1,6 @@
 # Bamboo
 
-**A high-performance AI agent harness in Rust.** Start in a terminal. Coordinate sessions with Supervisor.
+**A high-performance AI agent harness in Rust.** Use Personal Bot for everyday tasks and coordinate project work across sessions.
 
 [Quickstart](#try-it) · [Supervisor demo](#supervisor) · [Features](#features) · [Benchmarks](#benchmarks) · [Contribute](#contribute) · [简体中文](./README.zh-CN.md)
 
@@ -19,6 +19,18 @@
 CLI medians cover 12 paired runs with DeepSeek V4.1 Flash and fresh profiles. Both local release-mode builds from `dev` passed 12/12. Startup ends at the local gateway, before the first token.
 
 ## Supervisor
+
+**Personal Bot** is the default Supervisor conversation. Reopen it to pick up your history, write a draft or check your [personal agenda](./docs/supervisor-identity.md#personal-bot). Try a request like this one.
+
+> I’m waiting for Lin’s quote. Remind me tomorrow at 10 am Shanghai time to follow up. Draft a short message here.
+
+Personal Bot can save the task in your personal Ledger and schedule a reminder. You can ask to move the reminder, mark the task done or cancel it. Recording who owes you a reply does not start inbox monitoring or send the draft.
+
+For ongoing checks, open **Briefs & follow-ups**. You can set morning and evening briefings or ask “Watch the Windows acceptance ticket until it’s ready for review.” Check the proposed goal and source, then choose **Allow and start**. [Follow-ups](./docs/supervisor-identity.md#briefs-and-follow-ups) stop when Bamboo exits. Choose **Resume checks** after relaunch. Missed briefings are skipped.
+
+Open **Project goal** from a Project Manager conversation or its board. Set a goal and acceptance criteria. By default the Manager observes progress. You can authorize it to start eligible Ready Tickets within scope. Read updates and blockers in Personal Bot's **Project reports**. After Bamboo exits, resume each [Project Manager](./docs/supervisor-identity.md#project-manager-goals) explicitly.
+
+For project work, you can ask the same conversation to coordinate separate sessions.
 
 > Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
 
@@ -105,15 +117,18 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 
 | What you need | How to do it |
 | --- | --- |
-| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. The main session can call on the same members for follow-up batches. |
+| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. The main session can call on the same members for follow-up batches and check a specific member’s report after a clarification. |
 | Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on your work while each session keeps its own history. |
 | Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
 
 To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
 
+In a shared pool, set [permission limits per worker](./docs/config-reference.md#permission-limits-for-remote-workers). Bamboo balances work across eligible machines using their available slots.
+Bind a scheduled role to a [named cluster](./docs/config-reference.md#restrict-a-pool-to-a-cluster) to change which authorized Workers can receive new tasks while the Host is running.
+
 ### Keep a task moving
 
-- **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery).
+- **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery). [Adaptive retention](./docs/guides/GETTING_STARTED.md#try-adaptive-retrieval-windows) keeps extra evidence while it fits below the compression trigger.
 - **Track commitments.** Confirm a suggested [Ledger todo](./docs/guides/API.md#ledger-todos), change its due date, snooze a reminder or mark it done. Use [schedules](./docs/config-reference.md#schedules-schedulesjson) for recurring tasks and [workflows](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md) for repeatable steps.
 - **Remember decisions.** Ask [Jiandu](#local-memory) to save or retrieve a project decision across sessions. Project memory requires a project binding. Automatic recall is optional.
 

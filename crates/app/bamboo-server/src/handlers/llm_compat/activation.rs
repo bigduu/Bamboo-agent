@@ -7,11 +7,9 @@ use crate::{
     handlers::agent::{execute, run_output::SELECTED_OUTPUT_ON_ADMISSION, tickets},
 };
 use actix_web::{
-    body::{to_bytes, EitherBody, MessageBody},
-    dev::{ServiceRequest, ServiceResponse},
+    body::to_bytes,
     http::{header, header::HeaderMap, StatusCode},
-    middleware::Next,
-    web, Error, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
+    web, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
 };
 use bamboo_engine::runtime::execution::visible_messages::VisibleMessageStream;
 use serde_json::Value;
@@ -67,7 +65,7 @@ impl ActivatedRun {
     }
 }
 
-type VendorErrorBody = fn(StatusCode, Option<&str>, &str) -> Value;
+pub(crate) type VendorErrorBody = fn(StatusCode, Option<&str>, &str) -> Value;
 
 pub(crate) async fn format_admission_error(
     native: HttpResponse,
@@ -106,27 +104,6 @@ pub(crate) async fn format_admission_error(
         header::HeaderValue::from_static("no-store"),
     );
     head.set_body(body.to_string()).map_into_boxed_body()
-}
-
-/// Project access errors that arrive before a selected vendor handler.
-pub(crate) async fn format_selected_access_errors<B: MessageBody + 'static>(
-    request: ServiceRequest,
-    next: Next<B>,
-    selected: bool,
-    render: VendorErrorBody,
-) -> Result<ServiceResponse<EitherBody<B>>, Error> {
-    let response = next.call(request).await?;
-    if !selected
-        || !matches!(
-            response.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        )
-    {
-        return Ok(response.map_into_left_body());
-    }
-    let (request, response) = response.into_parts();
-    let response = format_admission_error(response.map_into_boxed_body(), render).await;
-    Ok(ServiceResponse::new(request, response).map_into_right_body())
 }
 
 pub(crate) fn requested(http: &HttpRequest) -> bool {

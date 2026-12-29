@@ -102,6 +102,10 @@ impl McpCommands {
 impl PluginCommands {
     pub(super) async fn run(self) -> anyhow::Result<()> {
         match self {
+            Self::Retained { data_dir, json } => {
+                let data = data_dir.unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
+                bamboo_agent::plugin_cli::retained(&data, json)
+            }
             Self::Install {
                 source,
                 sha256,

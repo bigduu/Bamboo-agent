@@ -44,8 +44,18 @@ impl Staging {
             .collect()
     }
 
-    // The arguments mirror the durable manifest record at every call site; a
-    // builder would obscure which original/candidate pair is covered by the hash.
+    pub(super) fn sections(
+        &mut self,
+        files: &[crate::section_facade::PlannedSectionFile],
+    ) -> ConfigStoreResult<()> {
+        stage_sections(
+            &self.stage_dir,
+            &self.backup_dir,
+            files,
+            &mut self.manifest.files,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add(
         &mut self,
@@ -57,43 +67,18 @@ impl Staging {
         install_mode: InstallMode,
         expected_revision: Option<u64>,
     ) -> ConfigStoreResult<&mut StagedFile> {
-        AtomicFileStore::new(self.stage_dir.join(name))
-            .sensitive(sensitive)
-            .write_bytes_without_backup(candidate)?;
-        if let Some(original) = original {
-            let plaintext = std::str::from_utf8(original).map_err(|_| {
-                ConfigStoreError::Validation(
-                    "migration backup source is not valid UTF-8".to_string(),
-                )
-            })?;
-            let encrypted = crate::encryption::encrypt(plaintext).map_err(|error| {
-                legacy_crypto_store_error(error, || {
-                    "migration backup encryption failed".to_string()
-                })
-            })?;
-            let protected_backup = serde_json::to_vec_pretty(&serde_json::json!({
-                "version": 1,
-                "ciphertext": encrypted,
-            }))?;
-            AtomicFileStore::new(self.backup_dir.join(name))
-                .sensitive(true)
-                .write_bytes_without_backup(&protected_backup)?;
-        }
-        self.manifest.files.push(StagedFile {
-            name: name.to_string(),
-            staged_name: name.to_string(),
-            sha256: sha256(candidate),
-            original_sha256: original.map(sha256),
-            original_present: Some(original.is_some()),
-            migration_generation,
+        stage_file(
+            &self.stage_dir,
+            &self.backup_dir,
+            name,
+            candidate,
+            original,
             sensitive,
+            migration_generation,
             install_mode,
             expected_revision,
-            transaction_base_sha256: None,
-            touched_credential_refs: Vec::new(),
-            required_credential_refs: Vec::new(),
-            touched_env_names: Vec::new(),
-        });
+            &mut self.manifest.files,
+        )?;
         Ok(self.manifest.files.last_mut().expect("file just staged"))
     }
 

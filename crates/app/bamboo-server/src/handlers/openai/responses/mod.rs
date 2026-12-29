@@ -12,7 +12,7 @@ use crate::{app_state::AppState, error::AppError};
 
 use super::types::{ResponsesCreateRequest, ResponsesToolParam};
 
-pub(crate) use selected::selected_responses_access_errors;
+pub(crate) use selected::error_body as selected_error_body;
 
 /// Only explicit activation selectors choose the strict extension schema.
 /// Ordinary Responses retain the original DTO, JSON limits and auth context.

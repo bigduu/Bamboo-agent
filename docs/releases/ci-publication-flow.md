@@ -224,9 +224,13 @@ successful output simply to consume it.
 ### Documentation on GitHub Pages
 
 The feature Documentation job runs Rustdoc once with all features and private
-items. It retains the original Pages TAR and a receipt with the tested merge,
-tree, workflow, Cargo inputs and file digests for 90 days. An earlier successful
-Documentation attempt can supply the site after a partial CI retry.
+items. It writes the [Pages archive layout](https://github.com/actions/upload-pages-artifact/blob/main/action.yml)
+with a `./` root, explicit parent directories before their children and paths
+such as `./index.html`. The receipt uses site-relative paths such as `index.html`.
+The job checks the layout and file digests before upload. It retains the
+original TAR and a receipt with the tested merge, tree, workflow, Cargo
+inputs and file digests for 90 days. An earlier successful Documentation
+attempt can supply the site after a partial CI retry.
 
 On a protected Main push, the Pages job checks the actual promotion and frozen
 tag. It uses the published `release-provenance.json` to identify the accepted
@@ -237,8 +241,11 @@ under a name unique to this deployment attempt. It repeats the source checks
 and checks the live Main tip immediately before deploying. A stale push,
 missing logs, expired upload or legacy loose-file site stops deployment.
 Keep the existing site in place. A transient error can be retried on the same
-current Main push. Missing original evidence requires a new accepted feature
-and normal release. Never rebuild documentation on Main.
+current Main push. If Pages repeatedly fails at `syncing_files`, inspect
+the original TAR with `tar -tf artifact.tar` and check the redirect with
+`tar -xOf artifact.tar ./index.html`. A malformed archive or missing original
+evidence requires a new accepted feature and normal release. Never rebuild
+or repack documentation on Main.
 
 Run `node --test --test-name-pattern='retained accepted feature site' scripts/ci-routing.test.cjs`
 to exercise the workflow contract and local archive and promotion cases.

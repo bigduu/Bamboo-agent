@@ -2,8 +2,8 @@ use crate::{app_state::AppState, error::AppError};
 use actix_web::{body::to_bytes, http::StatusCode, web};
 use bamboo_tools::BuiltinToolExecutor;
 
-use super::tools::{resolve_session_identifier, select_tools_by_allowlist, to_openai_tools};
-use super::types::FilteredToolsQuery;
+use super::tools::{resolve_session_identifier, select_tools_by_allowlist};
+use super::types::{FilteredToolsQuery, FilteredToolsResponse};
 
 #[test]
 fn resolve_session_identifier_prefers_session_id() {
@@ -53,20 +53,20 @@ fn select_tools_by_allowlist_filters_to_exact_tool_names() {
 }
 
 #[test]
-fn to_openai_tools_maps_function_fields() {
-    let mut all_tools = BuiltinToolExecutor::tool_schemas();
-    let first = all_tools
-        .drain(..1)
-        .next()
-        .expect("Builtin tools should not be empty");
-    let expected_name = first.function.name.clone();
-    let expected_description = first.function.description.clone();
-
-    let mapped = to_openai_tools(vec![first]);
-    assert_eq!(mapped.len(), 1);
-    assert_eq!(mapped[0].tool_type, "function");
-    assert_eq!(mapped[0].function.name, expected_name);
-    assert_eq!(mapped[0].function.description, expected_description);
+fn filtered_tools_preserve_builtin_function_fields() {
+    let tools = BuiltinToolExecutor::tool_schemas();
+    assert!(!tools.is_empty());
+    let expected: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": tool.function
+            })
+        })
+        .collect();
+    let response = serde_json::to_value(FilteredToolsResponse::new(tools)).unwrap();
+    assert_eq!(response["tools"].as_array().unwrap(), &expected);
 }
 
 #[actix_web::test]
@@ -808,4 +808,88 @@ async fn filtered_tools_rejects_runner_marker_when_pinned_snapshot_is_missing() 
     assert!(
         matches!(mismatch_error, AppError::BadRequest(message) if message.contains("does not match"))
     );
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn linked_skill_reads_converge_without_watcher_events() {
+    use actix_web::test;
+    use bamboo_skills::{SkillManager, SkillStoreConfig};
+    use serde_json::Value;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    let mut state = AppState::new(home.join("host")).await.unwrap();
+    let installed = home.join("profile/skills");
+    let library = home.join("library");
+    let bundle = library.join("linked-guide");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manager = SkillManager::with_linked_library_root(
+        SkillStoreConfig {
+            skills_dir: installed.clone(),
+            ..Default::default()
+        },
+        &library,
+    )
+    .unwrap();
+    // Load the initial publication without starting the native watcher.
+    manager.store().reload().await.unwrap();
+    state.skill_manager = Arc::new(manager);
+    let app = test::init_service(
+        actix_web::App::new()
+            .app_data(web::Data::new(state))
+            .configure(super::config),
+    )
+    .await;
+    let get = |uri: &str| {
+        let request = test::TestRequest::get().uri(uri).to_request();
+        let app = &app;
+        async move {
+            let response = test::call_service(app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            test::read_body_json::<Value, _>(response).await
+        }
+    };
+    let write = |version: &str| {
+        std::fs::write(bundle.join("SKILL.md"),
+            format!("---\nname: linked-guide\ndescription: linked-guide {version}\n---\nBody {version}\n")).unwrap();
+    };
+    write("first");
+    let link = installed.join("linked-guide");
+    symlink(&bundle, &link).unwrap();
+    tokio::time::pause();
+    let list = get("/skills?search=linked-guide").await;
+    assert_eq!(list["skills"][0]["description"], "linked-guide first");
+
+    write("second");
+    // A burst of detail reads shares the completed scan, without resetting
+    // the deadline. The next eligible read observes the external edit.
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        get("/skills/linked-guide").await["description"],
+        "linked-guide first"
+    );
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    let detail = get("/skills/linked-guide").await;
+    assert_eq!(detail["description"], "linked-guide second");
+
+    write("third");
+    let forced = get("/skills?search=linked-guide&refresh=true").await;
+    assert_eq!(forced["skills"][0]["description"], "linked-guide third");
+    std::fs::remove_file(link).unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let list = get("/skills?include_management=true&search=linked-guide").await;
+    assert_eq!(list["total"], 0);
+    assert!(list["management"].is_object());
+    let req = test::TestRequest::get()
+        .uri("/skills/linked-guide")
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, req).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(bundle.join("SKILL.md").is_file());
 }

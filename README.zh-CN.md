@@ -1,6 +1,6 @@
 # 班布 Bamboo
 
-**班布是用 Rust 编写的高性能 AI 智能体运行时。** 在终端交办任务，让 Supervisor 跨会话跟进。
+**班布是用 Rust 编写的高性能 AI 智能体运行时。** 让个人助手管理日常待办，跨会话跟进项目。
 
 [快速开始](#开始使用) · [Supervisor 演示](#supervisor) · [功能介绍](#功能介绍) · [评测](#评测) · [参与贡献](#参与贡献) · [English](./README.md)
 
@@ -19,6 +19,18 @@
 CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中位数。每次使用全新数据目录，两个本地 release 构建各通过 12/12。冷启动计时到本地网关收到任务为止，不含等待首个 token 的时间。
 
 ## Supervisor
+
+**Personal Bot（个人助手）** 沿用默认 Supervisor 会话和原来的聊天记录。可以直接让它起草消息、查[个人日程](./docs/supervisor-identity.md#personal-bot)，或试试这样交代一件事。
+
+> 我在等小林的报价。明天上海时间上午 10 点提醒我跟进，先在这里帮我写两句询问进度的话。
+
+助手可以把这件事记到个人 Ledger 里，设好一次提醒。你可以接着说“改到下午两点提醒”“已完成”或“取消”。记下在等谁回复，不会自动监听收件箱或发出草稿。
+
+要持续跟进，打开 **简报与主动跟进**。可以设置早晚简报，也可以说“帮我盯着 Windows 验收工单，能复核时告诉我”。核对目标和信息来源后，点 **允许并开始跟进**。退出 Bamboo 后检查随即停止，重新打开要点 **恢复检查**，错过的简报不补发。详情见[跟进范围与限制](./docs/supervisor-identity.md#briefs-and-follow-ups)。
+
+在项目经理会话或工单看板里打开 **项目目标**，写下目标和验收标准。默认只跟进进度。勾选 **允许自动派工** 后，经理才可以启动范围内符合条件的就绪工单。个人助手的 **项目报告** 汇总进展和需要你处理的问题。退出后自动检查停止，重启后按项目恢复。参见[项目经理的跟进范围](./docs/supervisor-identity.md#project-manager-goals)。
+
+需要分工时，也可以在同一段对话里交办项目任务。
 
 > 检查「项目名」的候选版本「提交号」。目标不明确时先问我。一个会话跑构建，另一个照着安装指南走一遍。把日志和遗漏的步骤交给我，由我决定是否发布。
 
@@ -110,6 +122,9 @@ bamboo -p "读 README.md，只返回测试命令。"
 | 管理有先后依赖的交付 | 把[项目工作](./docs/guides/PROJECT_WORK_BOARD.md)拆成工单，设置依赖，检查产物并[验收提交](./docs/guides/TICKET_CONTROLS.md)。派发受宿主策略和可用执行容量限制。 |
 
 需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。
+
+多台机器共用一个资源池时，可以[分别限定每台机器允许的权限模式](./docs/config-reference.md#permission-limits-for-remote-workers)。Bamboo 会先筛选符合要求的机器，再按执行槽位的占用比例分配任务。
+把角色绑定到[指定集群](./docs/config-reference.md#restrict-a-pool-to-a-cluster)后，可以在线调整哪些已授权的 Worker 能接收新任务。
 
 ### 让任务持续推进
 

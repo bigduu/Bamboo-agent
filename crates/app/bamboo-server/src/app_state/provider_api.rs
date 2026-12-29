@@ -85,6 +85,7 @@ impl AppState {
     }
 
     pub(crate) async fn finish_shutdown(&self, children_already_stopped: bool) {
+        self.proactive_shutdown.cancel();
         self.local_chats.drain().await;
         tracing::info!("Shutting down MCP servers...");
         // Stop the supervised MCP proxy service (issue #47) so its reconnect

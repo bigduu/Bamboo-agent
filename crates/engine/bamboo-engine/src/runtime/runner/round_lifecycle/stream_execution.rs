@@ -1,11 +1,10 @@
-mod execution;
+mod handoff;
 mod headless_receipts;
+mod input_ownership;
 mod prompt_frame;
 mod request_draft;
-mod request_envelope;
-mod stream_recovery;
+mod team_timing;
 
-pub(super) use execution::execute_llm_stream_with_summary_deadline;
 use request_draft::{CheckpointFit, RequestChange, RequestDraft};
 
 use std::borrow::Cow;
@@ -19,31 +18,45 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::planned_update::{StreamInterruption, StreamUpdateControl};
-use crate::runtime::runner::session_setup::prompt_envelope::LESSON_HEADING;
-use crate::runtime::runner::session_setup::prompt_setup::StablePrefixSection;
+use crate::runtime::runner::session_setup::prompt_envelope::{
+    build_active_workflow_context_block, build_agent_hook_context_block, build_child_tool_guidance,
+    build_conversation_summary_context_block, build_external_memory_context_block,
+    build_goal_context_block, build_history_boundary_context_block,
+    build_instruction_overlay_context_block, build_memory_usage_context_block,
+    build_plan_mode_context_block, build_plan_runtime_context_block,
+    build_project_resources_context_block, build_root_orchestration_context_block,
+    build_session_coordination_context_block, build_session_identity_context_block,
+    build_task_list_context_block, build_workspace_context_block, LESSON_HEADING,
+};
+use crate::runtime::runner::session_setup::prompt_setup::{
+    build_stable_prompt_frame, StablePrefixSection,
+};
 use crate::runtime::stream::reasoning_repetition::stop_repeated_reasoning;
-use crate::runtime::token_estimation::estimate_prompt_tokens;
 use bamboo_agent_core::agent::events::{ProviderPromptUsage, TokenBudgetUsage};
 use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolSchema};
 use bamboo_agent_core::{
     AgentError, AgentEvent, ContextBlock, ContextBlockPriority, ContextBlockStability,
     ContextBlockType, Message, MessagePhase, Role, Session,
 };
+use bamboo_compression::preparation::is_protected_history_omission_notice;
 use bamboo_compression::{PreparedContext, TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::{
-    CapabilityLoadingMode, CompressionEventKind, CompressionTriggerType, ModelContextEventKind,
-    ProviderModelCallUsage, ProviderUsageEvidence, ReasoningEffort, RuntimeSessionPersistence,
-    MAX_MODEL_CONTEXT_RENDERED_BYTES,
+    provider_transcript_boundary_sha256, CapabilityLoadingMode, CompressionEventKind,
+    CompressionTriggerType, ModelContextEventKind, ModelContextResetReason, ProviderFamily,
+    ProviderModelCallUsage, ProviderProtocol, ProviderUsageEvidence, ReasoningEffort,
+    RuntimeSessionPersistence, MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
+use bamboo_llm::cache::AnthropicHistoryCache;
 use bamboo_llm::provider::{
     native_transcript_protocol_for, CompletionDiagnostics, RequestToolSelection,
     ResponsesRequestOptions, OUTPUT_LIMIT_CONVERGENCE_HINT, REASONING_REPETITION_FINISH_REASON,
 };
 use bamboo_llm::{
     CacheTtl, Continuation, LLMProvider, LLMRequestOptions, PromptIR, ProviderVisibleToolFootprint,
-    ProviderVisibleToolSegmentKind, SegmentRole,
+    ProviderVisibleToolSegmentKind, Segment, SegmentRole,
 };
+use bamboo_tools::exposure::activated_discoverable_tools;
 use sha2::{Digest, Sha256};
 
 use super::context_preparation::{ProviderPreparedTokenCounter, RoundPreparation};
@@ -84,6 +97,7 @@ pub(super) fn is_interrupted_assistant_output(message: &Message) -> bool {
 const AGENT_LOOP_REQUEST_PURPOSE: &str = "agent_loop";
 const PROMPT_CACHE_KEY_DOMAIN: &[u8] = b"bamboo/openai/responses/prompt-cache-key/v1\0";
 const MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES: usize = 2;
+const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current user explicitly asks to set a fixed recurring task for this chat or to manage its loop. If the task or interval is unclear, ask the user. Require the current user's own request or confirmation before changing the loop, and confirm a change only after the tool succeeds.";
 #[cfg(test)]
 const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
     "Browser loaded. Its complete schema is in the tools for this request.";
@@ -1123,20 +1137,17 @@ pub(super) async fn project_request_usage_with_context_hash(
         loading_mode,
         true,
     );
-    let (envelope, history) = request_envelope::build(
+    let (envelope, history) = build_request_envelope_with_context_hashes(
         &mut shadow,
-        request_envelope::Inputs {
-            prepared_context,
-            config,
-            tool_schemas: effective_tool_schemas.as_ref(),
-            wire_tool_schemas: wire_schemas.as_ref(),
-            model,
-            loading_mode,
-            native_protocol: native_transcript_protocol_for(llm, model),
-            client_search: loading_mode == CapabilityLoadingMode::Progressive
-                && llm.uses_client_tool_search().await,
-            standalone_discovery: false,
-        },
+        prepared_context,
+        config,
+        effective_tool_schemas.as_ref(),
+        wire_schemas.as_ref(),
+        model,
+        loading_mode,
+        native_transcript_protocol_for(llm, model),
+        loading_mode == CapabilityLoadingMode::Progressive && llm.uses_client_tool_search().await,
+        false,
         None,
         context_hashes.as_deref_mut(),
     );
@@ -1244,23 +1255,21 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     wire_tool_schemas: &[ToolSchema],
     model: &str,
     loading_mode: CapabilityLoadingMode,
-    native_protocol: Option<bamboo_domain::ProviderProtocol>,
+    native_protocol: Option<ProviderProtocol>,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
 ) -> PreparedRequestEnvelope {
-    request_envelope::build(
+    build_request_envelope_with_context_hashes(
         session,
-        request_envelope::Inputs {
-            prepared_context,
-            config,
-            tool_schemas,
-            wire_tool_schemas,
-            model,
-            loading_mode,
-            native_protocol,
-            client_search: false,
-            standalone_discovery,
-        },
+        prepared_context,
+        config,
+        tool_schemas,
+        wire_tool_schemas,
+        model,
+        loading_mode,
+        native_protocol,
+        false,
+        standalone_discovery,
         request_advisories,
         None,
     )
@@ -1302,6 +1311,1192 @@ fn team_outcome(msg: &Message) -> bool {
             .metadata
             .as_ref()
             .is_some_and(|m| m["runtime_kind"] == "child_completion_resume")
+}
+
+/// Project only the provider copy. Never mutate the durable receipt or
+/// apply recovery instructions to user-supplied lookalikes.
+fn clipped_child_result(message: &Message) -> Option<String> {
+    use crate::session_app::child_result_frame::{clipped_result_notice, BUDGET_EVIDENCE_KEY};
+    if !team_outcome(message) || message.content_parts.is_some() {
+        return None;
+    }
+    let meta = message.metadata.as_ref()?;
+    let evidence = meta[BUDGET_EVIDENCE_KEY] == true
+        && meta["child_typed_result_included"] == true
+        && meta["child_final_response_included"] == false
+        && meta["hidden_from_ui"] == true
+        && meta["child_status"] == "completed"
+        && meta["child_completion_source_sha256"].is_string();
+    if (!evidence && meta["child_final_response_included"] != true)
+        || meta["child_output_truncated"] == true
+    {
+        return None;
+    }
+    clipped_result_notice(&message.content, meta["child_session_id"].as_str()?)
+}
+
+// Only existing, intact rows can shrink. Never restore content from an
+// envelope into a masked or compressed view, or use a name as authority.
+fn project_child_notices(
+    history: &mut headless_receipts::TranscriptProjection,
+    session: &Session,
+    config: &AgentLoopConfig,
+    messages: &[Message],
+) {
+    use crate::session_app::child_completion_coordinator::compact_read_notice;
+    use bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY;
+    use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
+    if session.session_inbox_admission().is_none()
+        || session.supervisor_management.is_some()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || session.spawn_depth != 0
+        || session.parent_session_id.is_some()
+        || session.parent_created_at.is_some()
+        || session.root_session_id != session.id
+        || session.is_project_manager_session()
+        || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return;
+    }
+    let mut candidates = std::collections::HashMap::new();
+    for row in messages.iter().filter(|m| team_outcome(m)) {
+        if candidates.insert(row.id.as_str(), Some(row)).is_some() {
+            return;
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    // A Project or supervised Worker may also have an ordinary Root identity.
+    // Only the current role matters here. Native leaf restrictions apply to Children.
+    let observed = SessionCapabilities::observe(
+        session,
+        config.capability_observations,
+        config.permission_mode.unwrap_or_default(),
+        config.guidance_active_run_id.as_deref(),
+        config.ticket_worker_plan.is_some(),
+        false,
+    );
+    if observed.role != SessionRole::Root {
+        return;
+    }
+    // Bound the durable side to the same window as has_team_history.
+    for row in session
+        .messages
+        .iter()
+        .rev()
+        .take(SESSION_INBOX_ADMITTED_CAPACITY + 1)
+    {
+        if let Some(prepared) = candidates.get_mut(row.id.as_str()) {
+            // A second durable match is ambiguous, even with the same text.
+            if prepared.take() != Some(row) {
+                history.child_notices.remove(&row.id);
+                continue;
+            }
+            if let Some(compact) = compact_read_notice(session, row) {
+                history
+                    .child_notices
+                    .insert(row.id.clone(), (row.content.clone(), compact));
+            }
+        }
+    }
+}
+
+/// Placement only. A retained team turn never grants permission or restores
+/// a target. Read the same bounded source window as the roster, including
+/// compressed messages that a budget refit can omit from the provider view.
+fn has_team_history(session: &Session) -> bool {
+    has_recent_team_turn(&session.messages)
+}
+
+fn has_recent_team_turn(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY + 1)
+        .any(|msg| match msg.role {
+            Role::Assistant => msg
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.function.name == "SubAgent"),
+            Role::User => team_outcome(msg),
+            _ => false,
+        })
+}
+
+fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
+    use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
+    if session.root_orchestration_only_enabled()
+        || session.is_project_manager_session()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return false;
+    }
+    let policy = SessionCapabilities::observe(
+        session,
+        config.capability_observations,
+        config.permission_mode.unwrap_or_default(),
+        config.guidance_active_run_id.as_deref(),
+        config.ticket_worker_plan.is_some(),
+        false,
+    );
+    policy.role == SessionRole::Root
+}
+
+// Unanchored events lead the reconciled transcript in ledger order. Never
+// search real messages for matching text, or project a superseded snapshot.
+fn project_initial_root_policy<'a>(
+    session: &Session,
+    block: &ContextBlock,
+    transcript: &'a mut [Message],
+) -> Option<&'a str> {
+    let state = session.model_context_state.as_ref()?;
+    let (index, event) = state
+        .events
+        .iter()
+        .take(bamboo_domain::MAX_MODEL_CONTEXT_EVENTS)
+        .take_while(|event| event.anchor_message_id.is_none())
+        .enumerate()
+        .find(|(_, event)| event.block_type == ContextBlockType::RootOrchestration)?;
+    let baseline = state.baselines.get(&event.block_type)?;
+    if event.epoch != state.prefix_epoch
+        || event.sequence != index as u64
+        || baseline.revision != event.revision
+        || baseline.content_sha256 != event.content_sha256
+    {
+        return None;
+    }
+    let message = transcript.get_mut(index).filter(|message| {
+        message.role == Role::User
+            && message.id == event.id
+            && message.content == event.rendered_text
+    })?;
+    message.content = event.initial_root_snapshot_text(&session.id, block)?;
+    Some(&message.content)
+}
+
+fn visible_user(message: &&Message) -> bool {
+    message.role == Role::User
+        && !crate::session_app::execute::is_hidden_from_ui(message)
+        && message
+            .metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+}
+
+// Only the last leading ledger event can follow the old turns. Check the whole
+// span against the actual prepared history, including the input at the far end:
+// an interleaved anchor (even one on the preceding reply) forbids this move.
+// Later events after this input stay in place, including every Task revision.
+fn initial_task_span(
+    session: &Session,
+    history: &[Message],
+    transcript: &[Message],
+    plain_team: bool,
+) -> Option<std::ops::Range<usize>> {
+    let state = session.model_context_state.as_ref()?;
+    // A scope reset can include tool changes. Use the durable reason for this
+    // epoch so an anchored update does not undo the placement mid-turn.
+    if plain_team
+        && (state.last_reset_reason != Some(ModelContextResetReason::CacheScopeChanged)
+            || state
+                .baselines
+                .contains_key(&ContextBlockType::RootOrchestration)
+            || state
+                .events
+                .iter()
+                .any(|e| e.block_type == ContextBlockType::RootOrchestration))
+    {
+        return None;
+    }
+    let (start, event) = state
+        .events
+        .iter()
+        .enumerate()
+        .find(|(_, event)| event.block_type == ContextBlockType::TaskSnapshot)?;
+    if state.events[..=start]
+        .iter()
+        .any(|e| e.anchor_message_id.is_some())
+        || event.kind != ModelContextEventKind::Snapshot
+        || event.epoch != state.prefix_epoch
+        || event.sequence != start as u64
+        || event.revision != 1
+        || event.supersedes_revision.is_some()
+        || event.id
+            != bamboo_domain::deterministic_model_context_event_id(
+                &session.id,
+                event.epoch,
+                event.block_type,
+                1,
+                &event.content_sha256,
+            )
+        || transcript.get(start)?.id != event.id
+    {
+        return None;
+    }
+
+    let current = history.iter().rposition(|m| visible_user(&m))?;
+    let input = &history[current];
+    let previous = history.get(current.checked_sub(1)?)?;
+    if !bamboo_domain::is_new_user_request(input)
+        || (plain_team && !has_recent_team_turn(&history[..current]))
+        || session.messages.iter().rfind(visible_user)?.id != input.id
+        || previous.role != Role::Assistant
+        || previous.phase == Some(MessagePhase::Commentary)
+        || crate::session_app::execute::is_hidden_from_ui(previous)
+        || previous
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+        || !history[..current].iter().any(|m| visible_user(&m))
+    {
+        return None;
+    }
+    let end = start + 1 + current;
+    (transcript.get(start + 1..=end)? == &history[..=current]).then_some(start..end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_envelope_with_context_hashes<'a>(
+    session: &mut Session,
+    prepared_context: &PreparedContext,
+    config: &AgentLoopConfig,
+    tool_schemas: &[ToolSchema],
+    wire_tool_schemas: &[ToolSchema],
+    model: &str,
+    loading_mode: CapabilityLoadingMode,
+    native_protocol: Option<ProviderProtocol>,
+    client_search: bool,
+    standalone_discovery: bool,
+    request_advisories: impl IntoIterator<Item = &'a str>,
+    mut context_hashes: Option<&mut ProjectionContextHashes>,
+) -> (
+    PreparedRequestEnvelope,
+    headless_receipts::TranscriptProjection,
+) {
+    let mut history = headless_receipts::for_request(
+        session,
+        &prepared_context.messages,
+        wire_tool_schemas,
+        native_protocol,
+        standalone_discovery,
+        config.context_management.strategy,
+    );
+    if !standalone_discovery
+        && native_protocol.is_none()
+        && session.provider_transcript.groups().is_empty()
+        && session_previous_response_id(session).is_none()
+    {
+        project_child_notices(&mut history, session, config, &prepared_context.messages);
+    }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        for (id, (_, projected)) in &history.child_notices {
+            hash_projection_part(&mut hashes.live, b"child-read-notice");
+            hash_projection_part(&mut hashes.live, id.as_bytes());
+            hash_projection_part(&mut hashes.live, projected.as_bytes());
+        }
+        for (call, preview) in &history.arguments {
+            hash_projection_part(&mut hashes.live, b"archived-arguments");
+            hash_projection_part(&mut hashes.live, call.as_bytes());
+            hash_projection_part(&mut hashes.live, preview.marker.as_bytes());
+        }
+        for (id, (_, projected)) in &history.results {
+            hash_projection_part(&mut hashes.live, id.as_bytes());
+            hash_projection_part(&mut hashes.live, projected.as_bytes());
+        }
+    }
+    let gemini_native = native_protocol == Some(ProviderProtocol::GeminiGenerateContentV1Beta);
+    let requested_family = if gemini_native {
+        Some(ProviderFamily::Gemini)
+    } else {
+        ProviderFamily::from_provider_type(config.provider_type.as_deref())
+            .filter(|family| *family != ProviderFamily::Gemini)
+    };
+    let requested_protocol = requested_family.map(|family| match family {
+        ProviderFamily::OpenAi | ProviderFamily::Copilot => ProviderProtocol::OpenAiResponsesV1,
+        ProviderFamily::Anthropic => ProviderProtocol::AnthropicMessages2023_06_01,
+        ProviderFamily::Gemini => ProviderProtocol::GeminiGenerateContentV1Beta,
+    });
+    let requested_provider_boundary_sha256 = provider_transcript_boundary_sha256(
+        config.provider_name.as_deref(),
+        if gemini_native {
+            Some("gemini")
+        } else {
+            config.provider_type.as_deref()
+        },
+    );
+    let had_prior_provider_route = session.provider_transcript.active_family().is_some()
+        || session.provider_transcript.active_protocol().is_some()
+        || session
+            .provider_transcript
+            .active_provider_boundary_sha256()
+            .is_some()
+        || !session.provider_transcript.groups().is_empty();
+    let provider_route_changed = match (
+        requested_family,
+        requested_protocol,
+        requested_provider_boundary_sha256.as_deref(),
+    ) {
+        (Some(family), Some(protocol), Some(boundary)) => session
+            .activate_provider_transcript_route(family, protocol, boundary)
+            .expect("canonical provider family/protocol/boundary must be valid"),
+        _ => session.deactivate_provider_transcript_route(),
+    };
+    let provider_changed = provider_route_changed && had_prior_provider_route;
+    if provider_changed {
+        session.reset_model_context_epoch(ModelContextResetReason::ProviderSwitch);
+    }
+    let activated = crate::runtime::runner::session_setup::tool_schemas::effective_guide_activation(
+        config, session,
+    );
+    // Native client search sends only Core definitions until a validated
+    // lookup can be replayed on this route. Keep the complete eligible catalog
+    // for provider lowering and dispatch. Hosted search can use it in one turn.
+    let callable = client_search.then(|| {
+        crate::runtime::runner::loop_execution::effective_callable_set_for_round(
+            session,
+            wire_tool_schemas,
+            loading_mode,
+        )
+    });
+    let env_context = crate::runtime::context::build_env_prompt_context();
+    let stable_frame = build_stable_prompt_frame(
+        session,
+        config,
+        tool_schemas,
+        wire_tool_schemas.iter().filter(|schema| {
+            callable
+                .as_ref()
+                .is_none_or(|set| set.contains_execution_name(&schema.function.name))
+        }),
+        &activated,
+    );
+    let stable_instructions = stable_frame.instructions();
+
+    // Host-owned context (task list, plan state, summary) is
+    // reconciled into durable typed events. Initial snapshots lead the real
+    // transcript; later changes append after the prior request boundary.
+    // Session identity leads this run so a newly seeded ledger places it
+    // immediately after the invariant tool-guide prefix. It deliberately does
+    // not participate in `build_compression_context_blocks`: a fork/copy must
+    // never inherit a stale Session ID through generated summary text.
+    let mut sticky_root_policy = None;
+    let mut plain_root_task = false;
+    let mut context_blocks = vec![build_session_identity_context_block(session)];
+    let selected_ordinary_root =
+        session.root_orchestration_prompt_enabled() && ordinary_projection_root(session, config);
+    let mut orchestration = build_root_orchestration_context_block(session, selected_ordinary_root);
+    let supervisor_policy_digest = orchestration
+        .as_ref()
+        .filter(|_| session.supervisor_incarnation_id().is_some())
+        .map(bamboo_domain::model_context_block_sha256);
+    // Work creation receipts cover the first input. Attach review guidance to
+    // the model context of the bound Worker without rewriting that input.
+    let handoff = if config.ticket_worker_plan.is_some() {
+        Some(ContextBlock::new(
+            ContextBlockType::RootOrchestration,
+            ContextBlockPriority::High,
+            ContextBlockStability::RoundDynamic,
+            "Work Delivery Evidence",
+            bamboo_orchestration::managed_work::WORK_HANDOFF_GUIDANCE,
+        ))
+    } else {
+        bamboo_orchestration::managed_session::worker_handoff_context(
+            session,
+            config.guidance_active_run_id.as_deref(),
+        )
+    };
+    if let Some(handoff) = handoff {
+        if let Some(block) = orchestration.as_mut() {
+            block.content.push_str("\n\n");
+            block.content.push_str(&handoff.content);
+        } else {
+            orchestration = Some(handoff);
+        }
+    } else if requested_family == Some(ProviderFamily::OpenAi)
+        && native_protocol.is_none()
+        && super::uses_sticky_fallback(loading_mode)
+        && (selected_ordinary_root
+            || (orchestration.is_none()
+                && session
+                    .task_list
+                    .as_ref()
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())
+                && ordinary_projection_root(session, config)))
+    {
+        // OpenAI sticky fallback without an explicit native protocol can use
+        // Chat or Responses. Project only the selected Root policy, never a
+        // Worker handoff. Native replay is still resolved at its own anchors.
+        if selected_ordinary_root {
+            sticky_root_policy = orchestration.clone();
+        } else {
+            plain_root_task = true;
+        }
+    }
+    context_blocks.extend(orchestration);
+    let newly_activated = activated_discoverable_tools(session)
+        .difference(&activated)
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    if !newly_activated.is_empty() {
+        let schemas = tool_schemas
+            .iter()
+            .filter(|schema| {
+                newly_activated.contains(&bamboo_domain::canonical_tool_name(&schema.function.name))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let guide_context = bamboo_tools::guide::context::GuideBuildContext {
+            activated_discoverable_tools: newly_activated,
+            include_best_practices: false,
+            max_examples_per_tool: 1,
+            ..bamboo_tools::guide::context::GuideBuildContext::from_system_prompt(
+                &stable_instructions,
+            )
+        };
+        let content = bamboo_tools::guide::EnhancedPromptBuilder::build(
+            Some(config.tool_registry.as_ref()),
+            &schemas,
+            &guide_context,
+        );
+        if !content.is_empty() {
+            context_blocks.push(ContextBlock::new(
+                ContextBlockType::ToolGuide,
+                ContextBlockPriority::High,
+                ContextBlockStability::RoundDynamic,
+                "Activated Tool Guidance",
+                content,
+            ));
+        }
+    }
+    let active_workflow = build_active_workflow_context_block(session);
+    let workflow_is_active = active_workflow.is_some();
+    context_blocks.extend(active_workflow);
+    if let Some(block) = build_project_resources_context_block(session) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = build_task_list_context_block(session) {
+        context_blocks.push(block);
+    }
+    // Session goal rides the volatile tail (built directly from the active goal),
+    // NOT injected into the system message — so a goal change never invalidates
+    // the cached system prefix (goal-leak fix).
+    if let Some(block) = build_goal_context_block(config.active_goal()) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = build_agent_hook_context_block(session) {
+        context_blocks.push(block);
+    }
+    // Plan runtime + plan mode blocks are built DIRECTLY from session state (the
+    // active PlanModeState + persisted plan artifacts), not reparsed from markers
+    // injected into the system message — so the system prefix stays cache-stable
+    // across plan transitions.
+    if let Some(block) = build_plan_runtime_context_block(session, config.app_data_dir.as_deref()) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = build_plan_mode_context_block(session) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = super::continuity::user_sources(
+        session,
+        config.context_management.strategy,
+        history_actions_callable(
+            session,
+            wire_tool_schemas,
+            &["read_around", "search_current"],
+        ),
+        &prepared_context.messages,
+    ) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = build_conversation_summary_context_block(session) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = build_history_boundary_context_block(session) {
+        context_blocks.push(block);
+    }
+
+    let mut system_remainder_messages = Vec::new();
+    let mut conversation_messages = Vec::new();
+    let mut protected_history_notice = None;
+    let superseded = crate::session_app::child_session::delivery::superseded(
+        session,
+        &prepared_context.messages,
+    );
+    for message in &prepared_context.messages {
+        if !superseded.is_empty() && team_outcome(message) && superseded.contains(&message.id) {
+            continue;
+        }
+        if is_protected_history_omission_notice(message) {
+            let mut notice = message.clone();
+            notice.role = Role::User;
+            protected_history_notice = Some(notice);
+        } else if matches!(message.role, Role::System) {
+            if let Some(remainder_message) =
+                derive_system_remainder_message(message, &stable_instructions)
+            {
+                system_remainder_messages.push(remainder_message);
+            }
+        } else {
+            let mut visible = message.clone();
+            if let Some(redirect) = clipped_child_result(message) {
+                visible.content = redirect;
+            }
+            conversation_messages.push(visible);
+        }
+    }
+    // Reuse only the compiled head. The live catalog, workspace, authority,
+    // memory and growing transcript still reconcile on every projection.
+    let head = config.frame_manager.resolve(
+        session,
+        model,
+        requested_provider_boundary_sha256.as_deref(),
+        &stable_frame,
+    );
+    let mut lane_system = head.system_text.clone();
+    let mut system_blocks = head.blocks.clone();
+    let stable_prefix_messages: Vec<_> = head.guide.iter().cloned().collect();
+    let mut cache_plan = head.cache_plan();
+
+    if let Some(skill) = session.metadata.get("skill.context").filter(|skill| {
+        let skill = skill.trim();
+        let suggestions_only = config.compact_read_context
+            && !standalone_discovery
+            && config.sdk_skill_execution_host.is_none()
+            && session.kind == bamboo_domain::SessionKind::Root
+            && crate::session_app::child_session::dispatch_schema::omits_suggestions(
+                session,
+                wire_tool_schemas,
+            );
+        !workflow_is_active
+            && !suggestions_only
+            && !skill.is_empty()
+            && skill != bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
+    }) {
+        context_blocks.push(ContextBlock::new(
+            ContextBlockType::SkillContext,
+            ContextBlockPriority::High,
+            ContextBlockStability::RoundDynamic,
+            "Available Skills",
+            skill.as_str(),
+        ));
+    }
+    if let Some(env) = env_context {
+        context_blocks.push(ContextBlock::new(
+            ContextBlockType::EnvSnapshot,
+            ContextBlockPriority::High,
+            ContextBlockStability::SessionStable,
+            "Environment Snapshot",
+            env,
+        ));
+    }
+    if let Some(block) = build_workspace_context_block(session) {
+        context_blocks.push(block);
+    }
+    if let Some(block) = build_instruction_overlay_context_block(session) {
+        context_blocks.push(block);
+    }
+
+    let mut real_transcript = system_remainder_messages;
+    real_transcript.extend(conversation_messages);
+    bamboo_compression::project_file_change_results(&mut real_transcript);
+    let mut cache_scope = serde_json::json!({
+        // Retire old generated epochs that preserved withdrawn memory snapshots.
+        "external_memory_projection_version": 3,
+        "model": model,
+        "provider_boundary_sha256": &requested_provider_boundary_sha256,
+        "system": &lane_system,
+        "stable_prefix": stable_prefix_messages
+            .iter()
+            .map(|message| (&message.role, message.content.as_str()))
+            .collect::<Vec<_>>(),
+        "tools": tool_schemas,
+    });
+    // A removal event alone would still send the previous summary snapshot.
+    // Retire that prefix once when the message archive has no visible body,
+    // including after a tool-only pass. Ordinary summary edits stay incremental.
+    if !context_blocks
+        .iter()
+        .any(|block| block.block_type == ContextBlockType::ConversationSummary)
+        && session
+            .compression_events
+            .iter()
+            .rev()
+            .find(|event| event.kind != CompressionEventKind::RetrievalWindow)
+            .is_some_and(|event| event.kind == CompressionEventKind::MessageSummary)
+    {
+        cache_scope["withheld_message_summary_version"] = 1.into();
+    }
+    // A superseded quote must leave the append-only context ledger too.
+    if let Some(block) = context_blocks
+        .iter()
+        .find(|b| b.block_type == ContextBlockType::UserConstraints)
+    {
+        cache_scope["user_sources_sha256"] =
+            bamboo_domain::model_context_block_sha256(block).into();
+    }
+    if let Some(digest) = supervisor_policy_digest {
+        // Refresh the generated prefix when the role policy changes. Current
+        // route facts stay outside the scope and the durable transcript.
+        cache_scope["supervisor_policy_sha256"] = digest.into();
+    }
+    // Keep the encoding in the cache boundary. A later task with the very
+    // same tools can still require the ordinary event format.
+    let compact_read = config.compact_read_context
+        && !standalone_discovery
+        && (matches!(
+            (session.kind, tool_schemas, wire_tool_schemas),
+            (
+                bamboo_domain::SessionKind::Root | bamboo_domain::SessionKind::Child,
+                [],
+                []
+            )
+        ) || matches!((session.kind, tool_schemas, wire_tool_schemas),
+            (kind, [tool], [wire]) if tool.function.name == wire.function.name
+                && matches!((kind, tool.function.name.as_str()),
+                    (bamboo_domain::SessionKind::Child, "Read")
+                        | (bamboo_domain::SessionKind::Root, "SubAgent"))));
+    if compact_read {
+        cache_scope["read_orientation_version"] = 3.into();
+    }
+    let scope_digest = |scope: &serde_json::Value| {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(scope).expect("cache scope is serializable"),
+        ))
+    };
+    // A client search sends Deferred definitions in chronological results,
+    // outside the stable prefix. Keep exact catalog membership in the scope:
+    // removing a tool or changing a Core definition still resets the epoch.
+    let client_scope = client_search
+        && requested_family == Some(ProviderFamily::OpenAi)
+        && loading_mode == CapabilityLoadingMode::Progressive;
+    if client_scope {
+        for (entry, schema) in cache_scope["tools"]
+            .as_array_mut()
+            .expect("schema list")
+            .iter_mut()
+            .zip(tool_schemas)
+        {
+            if bamboo_domain::ClassifiedToolIdentity::from_schema_name(&schema.function.name)
+                .is_some_and(|id| {
+                    id.loading_class() == bamboo_domain::CapabilityLoadingClass::Deferred
+                })
+            {
+                *entry =
+                    serde_json::json!({"deferred":schema.function.name,"type":schema.schema_type});
+            }
+        }
+    }
+    let cache_scope_sha256 = scope_digest(&cache_scope);
+    // Upgrade an existing prefix only if every field of the previous full
+    // catalog scope still matches. Never infer an old definition from a name.
+    let legacy_scope = session
+        .model_context_state
+        .as_ref()
+        .and_then(|state| state.cache_scope_sha256.as_deref())
+        .filter(|previous| client_scope && *previous != cache_scope_sha256)
+        .map(|_| {
+            cache_scope["tools"] = serde_json::json!(tool_schemas);
+            scope_digest(&cache_scope)
+        });
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        // The archive plan already identifies the summary and history boundary.
+        // Hash the remaining inputs before reconciliation assigns event IDs.
+        let archive_block = |block: &&ContextBlock| {
+            matches!(
+                block.block_type,
+                ContextBlockType::ConversationSummary | ContextBlockType::HistoryBoundary
+            )
+        };
+        if let Some(fixed) = hashes.fixed.as_mut() {
+            fixed.update(cache_scope_sha256.as_bytes());
+            hash_projection_context_blocks(fixed, context_blocks.iter().filter(archive_block));
+        }
+        hash_projection_context_blocks(
+            &mut hashes.live,
+            context_blocks.iter().filter(|block| !archive_block(block)),
+        );
+    }
+    let ledger = super::context_ledger::reconcile_with_digests(
+        &config.message_digests,
+        session,
+        context_blocks,
+        &real_transcript,
+        super::context_ledger::ProjectionScope {
+            key: cache_scope_sha256,
+            legacy: legacy_scope.as_deref(),
+            compact_read,
+        },
+        prepared_context.truncation_occurred,
+    );
+    let mut model_transcript = ledger.transcript;
+    let projected_policy = if let Some(text) = sticky_root_policy
+        .as_ref()
+        .and_then(|policy| project_initial_root_policy(session, policy, &mut model_transcript))
+    {
+        if let Some(hashes) = context_hashes.as_deref_mut() {
+            hash_projection_part(&mut hashes.live, text.as_bytes());
+        }
+        true
+    } else {
+        false
+    };
+    let ledger_context = build_external_memory_context_block(session);
+    let has_ledger_context = ledger_context.is_some();
+    let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut lessons_sha256 = None;
+    let mut catalog_guidance = Vec::new();
+    let mut tool_guidance = Vec::new();
+    let mut trimmed_history_reference = None;
+    let mut live_routes = None;
+    let mut wake_routes = None;
+    if !standalone_discovery {
+        let permission_mode = config.permission_mode.unwrap_or_default();
+        let guidance = crate::runtime::runner::session_setup::capabilities::guidance(
+            session,
+            config,
+            tool_schemas,
+            wire_tool_schemas,
+            loading_mode,
+        );
+        // The roster and current Task version share one bounded guide. Keep
+        // it after history between roster observations and even when the
+        // current plan has no remaining ready steps.
+        let live_root = requested_family == Some(ProviderFamily::OpenAi)
+            && super::uses_sticky_fallback(loading_mode)
+            && session.authority_identity.is_ordinary()
+            && !session.is_project_manager_session()
+            && (guidance.root_task_visible
+                || (guidance.team_chat_callable && has_team_history(session)));
+        if live_root
+            || session.supervisor_incarnation_id().is_some()
+            || requested_family == Some(ProviderFamily::Anthropic)
+        {
+            live_routes = guidance.routes;
+            // Pending results are the Parent's current input. Keep the guide
+            // before the first of them, after any prior reply or tool batch.
+            if live_root {
+                if let Some(first) = real_transcript
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.role == Role::User && !bamboo_domain::is_new_user_request(m))
+                    .filter(|m| team_outcome(m))
+                    .last()
+                {
+                    wake_routes = live_routes.take().map(|guide| (&first.id, guide));
+                }
+            }
+        } else {
+            tool_guidance.extend(guidance.routes);
+        }
+        let plain_team = plain_root_task
+            && guidance.team_chat_callable
+            && session.allows_model_tool_execution("Task")
+            && wire_tool_schemas
+                .iter()
+                .any(|schema| schema.function.name == "Task");
+        if (projected_policy || plain_team)
+            && !prepared_context.truncation_occurred
+            && prepared_context.compressed_message_ids.is_empty()
+            && protected_history_notice.is_none()
+            && session.provider_transcript.groups().is_empty()
+        {
+            if let Some(span) =
+                initial_task_span(session, &real_transcript, &model_transcript, plain_team)
+            {
+                if let Some(hashes) = context_hashes.as_deref_mut() {
+                    let task = &model_transcript[span.start];
+                    let input = &model_transcript[span.end];
+                    hash_projection_part(&mut hashes.live, b"task-before-input");
+                    hash_projection_part(&mut hashes.live, task.content.as_bytes());
+                    hash_projection_part(&mut hashes.live, input.id.as_bytes());
+                }
+                model_transcript[span].rotate_left(1);
+            }
+        }
+        trimmed_history_reference =
+            build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
+        // Sticky OpenAI requests with the same tool surface can share these instructions
+        // across siblings and wakes, before the first Session-specific event ID.
+        // Keep them live: a lookup or permission change can alter either guide.
+        let share_catalog_guidance = requested_family == Some(ProviderFamily::OpenAi)
+            && native_protocol.is_none()
+            && super::uses_sticky_fallback(loading_mode)
+            && session.authority_identity.is_ordinary();
+        let memory = build_memory_usage_context_block(
+            session,
+            tool_schemas,
+            wire_tool_schemas,
+            loading_mode,
+            permission_mode,
+        );
+        let memory = memory.map(|guide| {
+            lessons_sha256 = guide.lessons_sha256;
+            guide.block
+        });
+        let coordination = build_session_coordination_context_block(
+            session,
+            tool_schemas,
+            wire_tool_schemas,
+            loading_mode,
+            permission_mode,
+        );
+        // Memory can embed Project or Session data. Keep that content with
+        // the other Session guidance, after the identity and workspace.
+        if share_catalog_guidance
+            && session.project_dream_context.is_none()
+            && session.lesson_context.is_none()
+        {
+            catalog_guidance.extend(memory);
+        } else {
+            tool_guidance.extend(memory);
+        }
+        if share_catalog_guidance {
+            catalog_guidance.extend(coordination);
+        } else {
+            tool_guidance.extend(coordination);
+        }
+        tool_guidance.extend(guidance.project);
+    }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        if let Some(fixed) = hashes.fixed.as_mut() {
+            hash_projection_context_blocks(fixed, &trimmed_history_reference);
+        }
+        hash_projection_context_blocks(&mut hashes.live, &catalog_guidance);
+        if let Some((anchor, guide)) = &wake_routes {
+            hash_projection_part(&mut hashes.live, b"team-wake");
+            hash_projection_part(&mut hashes.live, anchor.as_bytes());
+            hash_projection_context_blocks(&mut hashes.live, [guide]);
+        }
+        hash_projection_context_blocks(
+            &mut hashes.live,
+            current_context.iter().chain(&tool_guidance),
+        );
+    }
+    if matches!(
+        requested_family,
+        Some(ProviderFamily::OpenAi | ProviderFamily::Copilot)
+    ) && session.kind == bamboo_domain::SessionKind::Root
+        && session.authority_identity.is_ordinary()
+        && !tool_guidance.is_empty()
+    {
+        // Full Responses requests can reuse earlier input when the current tool
+        // guidance stays at the first User boundary. Rebuild it on every
+        // request so a capability change replaces or removes it immediately.
+        let anchor = real_transcript
+            .iter()
+            .find(visible_user)
+            .or_else(|| real_transcript.first());
+        let index = anchor
+            .and_then(|anchor| {
+                model_transcript
+                    .iter()
+                    .position(|message| message.id == anchor.id)
+            })
+            .unwrap_or(0);
+        model_transcript.splice(
+            index..index,
+            tool_guidance
+                .drain(..)
+                .map(|block| block.render_runtime_context_message()),
+        );
+    }
+    if let Some(reference) = trimmed_history_reference {
+        current_context.insert(usize::from(has_ledger_context), reference);
+    }
+    current_context.extend(tool_guidance);
+    // Live context and omission notices stay outside the generated ledger.
+    // Present them before the current User request.
+    let has_current_context = !current_context.is_empty() || protected_history_notice.is_some();
+    let external_memory_message_id = if !has_current_context {
+        None
+    } else {
+        // Tool continuations then end with the same call/results as before.
+        let anchor = real_transcript
+            .iter()
+            .rev()
+            .find(visible_user)
+            .or_else(|| real_transcript.first());
+        let index = anchor
+            .and_then(|anchor| {
+                model_transcript
+                    .iter()
+                    .rposition(|message| message.id == anchor.id)
+            })
+            .unwrap_or(0);
+        model_transcript.splice(
+            index..index,
+            current_context
+                .into_iter()
+                .map(|block| block.render_runtime_context_message())
+                .chain(protected_history_notice),
+        );
+        // Anthropic moves this ID to the live tail and leaves its tool
+        // guidance with the context preceding the current User request.
+        has_ledger_context.then(|| model_transcript[index].id.clone())
+    };
+    if !catalog_guidance.is_empty() {
+        model_transcript.splice(
+            ..0,
+            catalog_guidance
+                .into_iter()
+                .map(|block| block.render_runtime_context_message()),
+        );
+    }
+    cache_plan.anthropic_history = real_transcript.last().map(|newest| {
+        let previous_message_id = ledger
+            .prior_message_count
+            .checked_sub(1)
+            .and_then(|index| real_transcript.get(index))
+            .filter(|prior| prior.id != newest.id)
+            .map(|prior| prior.id.clone());
+        AnthropicHistoryCache {
+            newest_message_id: newest.id.clone(),
+            previous_message_id,
+            external_memory_message_id,
+        }
+    });
+    // One-shot advice follows the tool batch on the wire. It is not an item in
+    // the durable transcript, where dropping it would reset the cache epoch.
+    let live_tail_start = model_transcript.len();
+    model_transcript.extend(request_advisories.into_iter().map(Message::user));
+    if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
+        model_transcript.push(block.render_runtime_context_message());
+    }
+    if standalone_discovery {
+        model_transcript.push(Message::user(
+            "This request is for tool discovery only. Call discover_capabilities once by itself. Continue the task using the returned definition in the next round.",
+        ));
+    } else if let Some(block) = live_routes {
+        model_transcript.push(block.render_runtime_context_message());
+    }
+    if !standalone_discovery && bamboo_tools::tools::exec_command::evaluation::enabled() {
+        model_transcript.push(Message::user(
+            "Evaluation workspace\nUse only authorized task inputs and resources. Do not search for \
+             hidden answers, grader files, agent logs, credentials or controller metadata. \
+             Build independent checks from the request. Use the worker's TMPDIR when available \
+             for scratch work, and deliver requested results in their actual destinations.",
+        ));
+    }
+    let mcp_result = !standalone_discovery && completed_mcp_batch(&real_transcript, tool_schemas);
+    if !standalone_discovery
+        && !mcp_result
+        && comparison_available(session, config, wire_tool_schemas)
+    {
+        model_transcript.push(Message::user(
+            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
+             Test the most consequential uncertain premise first. Use exec_command.assumption \
+             with distinct predictions for one independent observation. Revisit contradictions. \
+             Neither shared_literal nor inconclusive confirms a prediction. \
+             Before changing a working result, preserve it and test the proposal separately on \
+             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
+             Optional Python 3.8+ checks in exec_command for material gaps only\n\
+             import os, runpy\n\
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
+             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
+             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
+             For omissions or transformations, map rule names to affected ID lists\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
+             independent probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Pass evidence={'A': proof} to the audit when relevant.\n\
+             For performance objectives, compare repeat-safe functions on the same inputs. \
+             Check each full result against an independent expectation before comparing medians.\n\
+             print(h['compare']({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
+             Verify the selected delivery and disclose remaining gaps.",
+        ));
+    }
+    if bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .and_then(|scope| scope.input_copy(&session.id))
+        .is_some()
+    {
+        model_transcript.push(Message::user(
+            "Host input protection\nA private pre-run backup is retained locally. Ordinary exec_command \
+             has a separate temporary working copy under the BAMBOO_INPUT_COPY environment variable. \
+             Before opening fragile inputs, use this copy, including related files, for probes and repairs. \
+             Even inspection can change or discard data. Check the variable and files first: hidden, \
+             sensitive and linked entries may be absent. Restore damaged inputs only where authorized. \
+             Verify and save requested outputs in the actual workspace before finishing. The copy is \
+             temporary. Existing permissions and task constraints still apply.",
+        ));
+    }
+    if let Some(deadline) = config.run_deadline {
+        // Sample only the caller's explicit clock. A fresh reading belongs to
+        // this request, outside the durable ledger and the cacheable prefix.
+        let remaining = deadline.remaining();
+        let advice = if remaining <= deadline.delivery_reserve() {
+            " Stop optional experiments. Save and verify the best valid result now where authorized. Report any unmet requirements."
+        } else {
+            " Reserve time to verify delivery. Keep any authorized output in place while refining it."
+        };
+        model_transcript.push(Message::user(format!(
+            "Host execution deadline\nTime remaining: {}s.{advice}",
+            remaining.as_secs()
+        )));
+    }
+    if let Some(block) =
+        build_exec_session_continuation_context_block(session, wire_tool_schemas, config)
+    {
+        // This snapshot is current request context, never a second durable
+        // handle inventory. Keeping it outside the ledger also removes every
+        // stale ID from the next request as soon as its terminal poll consumes it.
+        model_transcript.push(block.render_runtime_context_message());
+    }
+    if mcp_result {
+        model_transcript.push(Message::user(MCP_RESULT_GUIDANCE));
+    }
+    if let Some(hashes) = context_hashes.as_deref_mut() {
+        let tail = &model_transcript[live_tail_start..];
+        hashes.live.update((tail.len() as u64).to_be_bytes());
+        for message in tail {
+            // These are all runtime user messages. Their text includes the
+            // typed guidance and excludes synthetic message IDs or timestamps.
+            hash_projection_part(&mut hashes.live, message.content.as_bytes());
+        }
+    }
+
+    // The single canonical request: stable prefix followed by one chronological
+    // model transcript. Legacy lanes remain supported by PromptIR for external
+    // callers, but the normal engine path no longer rebuilds them per round.
+    let provider_transcript_groups = requested_family
+        .zip(requested_protocol)
+        .zip(requested_provider_boundary_sha256.as_deref())
+        .map(|((family, protocol), boundary)| {
+            session
+                .provider_transcript
+                .replayable_groups(family, protocol, boundary)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    // Loop guidance is specific to this request and leaves the durable prompt
+    // and its cache prefix intact when the next turn uses a different surface.
+    let loop_guidance = config
+        .paced_loop_turn
+        .as_ref()
+        .and_then(|turn| turn.system_guidance.as_deref())
+        .or_else(|| {
+            tool_schemas
+                .iter()
+                .any(|schema| {
+                    schema.function.name
+                        == bamboo_agent_core::tools::context::SESSION_LOOP_TOOL_NAME
+                })
+                .then_some(SESSION_LOOP_CONTROL_GUIDANCE)
+        });
+    if let Some(guidance) = loop_guidance {
+        if !lane_system.is_empty() {
+            lane_system.push_str("\n\n");
+        }
+        lane_system.push_str(guidance);
+        if !system_blocks.is_empty() {
+            system_blocks.push(
+                bamboo_domain::PromptBlock::new(
+                    "paced_loop",
+                    ContextBlockType::CoreDirectives,
+                    guidance,
+                )
+                .with_stability(ContextBlockStability::RoundDynamic),
+            );
+        }
+    }
+    let mut ir = PromptIR {
+        system_text: lane_system,
+        system_blocks,
+        segments: vec![
+            Segment::new(SegmentRole::StablePrefix, stable_prefix_messages),
+            Segment::new(SegmentRole::ModelTranscript, model_transcript),
+        ],
+        provider_transcript_groups,
+        cache: cache_plan,
+        continuation: None,
+    };
+    if let Some(hash) = context_hashes
+        .as_deref_mut()
+        .and_then(|hashes| hashes.fixed.as_mut())
+    {
+        hash.update([
+            loading_mode as u8,
+            native_protocol.map_or(u8::MAX, |protocol| protocol as u8),
+        ]);
+        hash_projection_part(hash, ir.system_text.as_bytes());
+        let wire_shape = serde_json::to_vec(&(
+            wire_tool_schemas,
+            &ir.system_blocks,
+            &ir.provider_transcript_groups,
+        ))
+        .expect("provider request shape is serializable");
+        hash_projection_part(hash, &wire_shape);
+    }
+    // Project history against precisely the definitions used for this request.
+    // A discovery-only correction exposes no historical tools. A split may omit
+    // the synthetic gateway, which is not an eligible catalog definition.
+    let history_catalog = if standalone_discovery {
+        &[]
+    } else {
+        tool_schemas
+    };
+    let mut results = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
+        session,
+        history_catalog,
+        wire_tool_schemas,
+        loading_mode,
+    );
+    results.extend(history.results);
+    history.results = results;
+    if let Some(transcript) = ir
+        .segments
+        .iter_mut()
+        .find(|segment| segment.role == SegmentRole::ModelTranscript)
+    {
+        // Tail advisories can be user-role rows. They are not new turns and
+        // cannot participate in validating or projecting a historical pair.
+        history.apply(&mut transcript.messages[..live_tail_start]);
+        if let Some((anchor, guide)) = wake_routes {
+            let index = transcript
+                .messages
+                .iter()
+                .rposition(|m| &m.id == anchor)
+                .unwrap_or(0);
+            transcript
+                .messages
+                .insert(index, guide.render_runtime_context_message());
+        }
+        // The live turn boundary must not enter the archive or the ledger.
+        if let Some((anchor, guide)) =
+            super::continuity::failed_turn::boundary(config, session, &real_transcript)
+        {
+            if let Some(index) =
+                super::continuity::failed_turn::unique_index(&transcript.messages, anchor)
+            {
+                if let Some(hashes) = context_hashes {
+                    hash_projection_part(&mut hashes.live, b"failed-turn");
+                    hash_projection_part(&mut hashes.live, anchor.id.as_bytes());
+                    hash_projection_context_blocks(&mut hashes.live, [&guide]);
+                }
+                transcript
+                    .messages
+                    .insert(index, guide.render_runtime_context_message());
+            }
+        }
+    }
+
+    (
+        PreparedRequestEnvelope {
+            lessons_sha256,
+            ir,
+            stable_prefix_sections: stable_frame.into_sections(),
+            ledger_changed: ledger.changed || provider_changed,
+            prefix_epoch: ledger.prefix_epoch,
+            prefix_reset_reason: ledger.reset_reason,
+        },
+        history,
+    )
 }
 
 #[cfg(test)]
@@ -1713,6 +2908,1799 @@ fn child_may_report(session: &Session) -> bool {
                 .as_ref()
                 .is_some_and(|calls| calls.iter().any(|call| call.function.name == "SubAgent"))
         })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_llm_stream_with_summary_deadline(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    llm: &Arc<dyn LLMProvider>,
+    mut prepared_context: PreparedContext,
+    mut evidence: Option<super::context_preparation::EvidenceCandidate>,
+    tool_schemas: &[ToolSchema],
+    frame: &LlmStreamFrame<'_>,
+    round: &RoundPreparation,
+) -> Result<(StreamExecutionOutput, RequestRetryLog), AgentError> {
+    // Bind frame fields as locals so the rest of the function body stays unchanged.
+    let event_tx = frame.event_tx;
+    let cancel_token = frame.cancel_token;
+    let mut budget = frame.budget.clone();
+    let model = frame.model;
+    let provider_name = frame.provider_name;
+    let provider_type = frame.provider_type;
+    let reasoning_effort = frame.reasoning_effort;
+    let session_id = frame.session_id;
+
+    let llm_started_at = std::time::Instant::now();
+    let base_tool_schemas = tool_schemas;
+    let mut refit_pass = 0;
+    let disconnect = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.disconnect);
+    let resume = disconnect.and_then(|receipt| receipt.get());
+    let resuming = resume.is_some();
+    // Only the pipeline can grant a direct, single-Read member this permit.
+    let member_read = disconnect.is_some()
+        && config.compact_read_context
+        && session.kind == bamboo_domain::SessionKind::Child;
+
+    let task_split = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.task_split);
+    let standalone_discovery = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.standalone_discovery);
+    let acceptance = frame
+        .output_limit_recovery
+        .map(|policy| policy.acceptance)
+        .unwrap_or_default();
+    let buffer_acceptance = acceptance.buffers_reply();
+    let tools_disabled = frame
+        .output_limit_recovery
+        .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
+    // Stateful chaining is gated on the request policy: a `store=false` turn is
+    // never persisted upstream, so its id must not be sent back (it would 400
+    // with `previous_response_not_found`) nor kept in session metadata.
+    let responses_policy = engine_responses_policy();
+    let continuation_enabled = bamboo_domain::ChildContextBinding::from_session(session)
+        .map_err(|error| AgentError::Budget(error.to_string()))?
+        .is_none()
+        && task_split.is_none()
+        && !tools_disabled
+        && responses_continuation_enabled(&responses_policy, provider_type);
+    let pending_observation = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.pending_observation);
+    let mut checkpoint_reprepares = 0usize;
+    let mut observation_progress_hint = frame.observation_progress_hint;
+    let child_batch_wait = frame
+        .output_limit_recovery
+        .is_some_and(|p| p.child_batch_wait);
+    let mut consider_team = !standalone_discovery
+        && !tools_disabled
+        && task_split.is_none()
+        && !resuming
+        && !buffer_acceptance
+        && observation_progress_hint.is_none()
+        && (config.team_recheck.is_some()
+            || child_batch_wait
+            || session.root_orchestration_prompt_enabled());
+    // Keep recovery advice out of durable history. The first request may
+    // have spent a substantial part of its budget on private inference.
+    // Avoid asking the model to reconstruct any lost private reasoning.
+    let mut resume_hint = if resuming
+        && member_read
+        && session
+            .messages
+            .last()
+            .is_some_and(|m| m.role == Role::Tool)
+    {
+        Some("Use the completed Read above. Return the requested report only. Do not call any tools.")
+    } else {
+        (resuming && config.run_deadline.is_some()).then_some(
+        "Host inference recovery\nUse completed results already present. Do not repeat side effects. Take the smallest useful authorized step now. Save verifiable progress before extended analysis, or finish concisely if the evidence suffices.",
+    )
+    };
+    let recovery = frame.output_limit_recovery.and_then(|policy| policy.retry);
+    let convergence_hint = task_split.map(|split| split.advisory).or_else(|| {
+        recovery
+            .is_some_and(|retry| retry.is_convergence())
+            .then_some(OUTPUT_LIMIT_CONVERGENCE_HINT)
+    });
+    let private_plan = task_split.is_some_and(|split| split.private_plan);
+    let (
+        mut prepared_envelope,
+        previous_response_id,
+        final_usage,
+        output_plan,
+        required_tool,
+        mut tool_dispatch,
+        projected_schemas,
+        mut draft,
+        observation_checkpoint,
+    ) = loop {
+        let (required_tool, loading_mode, selection) = if tools_disabled {
+            (
+                None,
+                CapabilityLoadingMode::LegacyFullCatalog,
+                RequestToolSelection::Disabled,
+            )
+        } else {
+            let required_tool = required_tool_for_session(session);
+            let (loading_mode, selection) =
+                request_tool_policy(llm.as_ref(), model, required_tool).await?;
+            (required_tool, loading_mode, selection)
+        };
+        let effective_schemas =
+            select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
+        let tool_schemas = effective_schemas.as_ref();
+        // Keep only the winning projection across refits. A borrowed view
+        // means the dispatch catalog itself is the exact wire representation.
+        let projected = match request_tool_schemas_for_loading_mode(
+            session,
+            tool_schemas,
+            loading_mode,
+            task_split.is_none(),
+        ) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(schemas) => Some(schemas),
+        };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
+        let projected = if standalone_discovery {
+            Some(discovery_correction_schemas(wire_schemas)?.to_vec())
+        } else {
+            projected
+        };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
+        // Owned (not borrowed) so the immutable borrow of `session` ends here and
+        // the drift diagnostic below can take `&mut session`.
+        let previous_response_id = if continuation_enabled {
+            session_previous_response_id(session).map(str::to_string)
+        } else {
+            None
+        };
+        // Capability discovery and summary-only requests can narrow the
+        // catalog after preparation. Re-check the actual wire on every pass,
+        // including after a checkpoint rebase, before using archived bytes.
+        if evidence.is_some()
+            && (previous_response_id.is_some()
+                || standalone_discovery
+                || tools_disabled
+                || !history_slice_callable(session, wire_schemas))
+        {
+            evidence = None;
+        }
+        let request_context = evidence
+            .as_ref()
+            .map_or(&prepared_context, |item| &item.context);
+        let team_hint = if consider_team && recovery.is_none() {
+            use crate::runtime::runner::session_setup::capabilities;
+            capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
+                .or_else(|| {
+                    if child_batch_wait {
+                        capabilities::child_wait_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else if config.team_recheck.is_none()
+                        && matches!(selection, RequestToolSelection::Automatic)
+                    {
+                        input_ownership::advisory(
+                            session,
+                            config,
+                            request_context,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if config.team_recheck.is_some()
+                        || child_batch_wait
+                        || !matches!(selection, RequestToolSelection::Automatic)
+                    {
+                        return None;
+                    }
+                    handoff::advice(session, config, request_context, wire_schemas)
+                })
+        } else {
+            None
+        };
+        let mut draft = RequestDraft::begin(session);
+        let session = &mut *draft.session;
+        let mut observation_checkpoint = None;
+        let (prepared_envelope, history) = build_request_envelope_with_context_hashes(
+            session,
+            request_context,
+            config,
+            tool_schemas,
+            wire_schemas,
+            model,
+            loading_mode,
+            native_transcript_protocol_for(llm, model),
+            loading_mode == CapabilityLoadingMode::Progressive
+                && llm.uses_client_tool_search().await,
+            standalone_discovery,
+            observation_progress_hint
+                .into_iter()
+                .chain(team_hint.as_deref())
+                .chain(convergence_hint)
+                .chain(resume_hint)
+                .chain(acceptance.advisory()),
+            None,
+        );
+        // `prepare_round_context` reserves the already-durable ledger history. The
+        // reconciliation above can append a new host-state snapshot, so verify the
+        // exact final IR again before checkpoint/provider dispatch. Failing closed
+        // preserves the context-window contract without committing an unsendable
+        // ledger candidate.
+        let tool_footprint = match llm
+            .provider_visible_tool_footprint(
+                &prepared_envelope.ir,
+                wire_schemas,
+                model,
+                required_tool,
+            )
+            .await
+        {
+            Ok(footprint) => footprint,
+            Err(error) => {
+                if evidence.take().is_some() {
+                    continue;
+                }
+                return Err(AgentError::LLM(format!(
+                    "provider-visible tool footprint projection failed before dispatch: {error}"
+                )));
+            }
+        };
+        let mut final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
+        if round.fit_at_dispatch {
+            // Optional scheduling advice must give way before history refitting.
+            if team_hint.is_some()
+                && (final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
+                    || final_usage.input_tokens > budget.max_request_input_tokens())
+            {
+                consider_team = false;
+                continue;
+            }
+            if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
+                round
+                    .deadline
+                    .finish(crate::runtime::context_compaction::recovery::Dispatch::CannotFit);
+                return Err(AgentError::Budget(format!(
+                    "projected model-context ledger exceeds byte limit: ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
+                    final_usage.ledger_rendered_bytes
+                )));
+            }
+            if final_usage.input_tokens > budget.max_request_input_tokens() {
+                final_usage.prepared_message_input_tokens =
+                    history.message_tokens(&prepared_context.messages);
+                draft.restore();
+                prepared_context = super::context_preparation::refit_provider_request(
+                    draft.session,
+                    config,
+                    prepared_context,
+                    &budget,
+                    &final_usage,
+                    &mut refit_pass,
+                    &round.deadline,
+                )?;
+                super::context_preparation::verify_fitted_history(
+                    draft.session,
+                    &prepared_context,
+                    &round.deadline,
+                    &mut None,
+                )?;
+                continue;
+            }
+            tracing::debug!(target:"bamboo.request_preparation",phase="dispatch_fit",
+                refit_pass, "Budget checked against the outgoing request");
+        }
+        drop(history);
+        let output_plan = super::token_budget::RoundOutputPlan::resolve(
+            &budget,
+            final_usage.input_tokens,
+            recovery.and_then(|retry| retry.output_limit()),
+            config.run_budget.max_total_tokens,
+        );
+        let window_limit = output_plan.window_limit;
+        let output_limit = output_plan.output_limit();
+        let mut request_input_limit = u64::from(output_plan.input_limit);
+        if bamboo_domain::ChildContextBinding::from_session(session)
+            .map_err(|error| AgentError::Budget(error.to_string()))?
+            .is_some()
+        {
+            request_input_limit =
+                request_input_limit.min(u64::from(prepared_context.token_usage.budget_limit));
+        }
+        let retry_exceeds_run_budget = output_plan.retry_exceeds_run_budget(
+            frame.output_limit_recovery,
+            resuming,
+            final_usage.input_tokens,
+        );
+        let cannot_fit = u64::from(final_usage.input_tokens) > request_input_limit
+            || window_limit == Some(0)
+            || output_limit == Some(0);
+        let evidence_over_budget = evidence.as_ref().is_some_and(|item| {
+            let reserve = super::context_preparation::late_bound_tool_schema_reserve(
+                session,
+                wire_schemas,
+                &final_usage,
+                &TiktokenTokenCounter::default(),
+            );
+            !reserve.is_ok_and(|tokens| {
+                final_usage.input_tokens.saturating_add(tokens) <= item.input_ceiling
+            })
+        });
+        if cannot_fit
+            || evidence_over_budget
+            || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
+            || retry_exceeds_run_budget
+        {
+            if team_hint.is_some() {
+                consider_team = false;
+                continue;
+            }
+            // Roll back the speculative envelope and try the intact baseline
+            // once before dropping an advisory or reporting pressure.
+            if evidence.take().is_some() {
+                continue;
+            }
+            // Keep the original request when the optional advisory exceeds
+            // the available context.
+            if resume_hint.take().is_some() {
+                continue;
+            }
+            if observation_progress_hint.take().is_some() {
+                continue;
+            }
+            if retry_exceeds_run_budget {
+                return Err(AgentError::Budget(
+                    if resuming {
+                        "stream retry would exceed the remaining run token budget"
+                    } else {
+                        "output-limit retry would exceed the remaining run token budget"
+                    }
+                    .into(),
+                ));
+            }
+            if budget.output_token_limit() == Some(0) {
+                return Err(AgentError::Budget(
+                    "resolved model limits permit no output tokens".into(),
+                ));
+            }
+            if cannot_fit
+                && (window_limit.is_some() || budget.context_window_is_estimate)
+                && recovery.is_none()
+                && final_usage.ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
+            {
+                return Err(AgentError::LLMOverflow(format!(
+                    "projected input {} leaves too little output space in the model window (input limit {})",
+                    final_usage.input_tokens, request_input_limit
+                )));
+            }
+            return Err(AgentError::Budget(format!(
+                "final known provider-visible request exceeds ledger-safe limits: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_known_segments={}, tool_schema_late_bound_segments={}, tool_schema_bytes={}, tool_schema_chars={}, ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
+                final_usage.message_input_tokens,
+                final_usage.tool_schema_input_tokens,
+                final_usage.input_tokens,
+                final_usage.tool_schema_segment_count,
+                final_usage.tool_schema_late_bound_segment_count,
+                final_usage.tool_schema_serialized_bytes,
+                final_usage.tool_schema_serialized_chars,
+                final_usage.ledger_rendered_bytes,
+            )));
+        }
+        // Context events and provider-native changes must be durable before
+        // dispatch. Even an unchanged ledger must flush a pending observation.
+        let pending = pending_observation.filter(|_| checkpoint_reprepares == 0);
+        if prepared_envelope.ledger_changed || pending.is_some() {
+            if let Some(persistence) = config.persistence.as_ref() {
+                if checkpoint_reprepares >= MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES {
+                    return Err(AgentError::LLM(format!(
+                        "model-context request could not stabilize after {MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES} append-safe checkpoint reprepares"
+                    )));
+                }
+                // Capture what this checkpoint could adopt that the provider would
+                // observe. The comparison below separates a bookkeeping-only
+                // checkpoint from one that genuinely moved the request.
+                let reusable_fit = recovery.is_none()
+                    && !resuming
+                    && !standalone_discovery
+                    && !tools_disabled
+                    && session.kind == bamboo_domain::SessionKind::Root
+                    && session.authority_identity.is_ordinary()
+                    && session
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == Role::Tool)
+                    && evidence.is_none()
+                    && !prepared_context.truncation_occurred
+                    && session.force_manual_compression.is_none()
+                    && session.messages.iter().all(|m| {
+                        !m.compressed && m.content_parts.is_none() && m.image_ocr.is_none()
+                    })
+                    && draft.transcript_extension();
+                let paired_read = reusable_fit
+                    && previous_response_id.is_none()
+                    && task_split.is_none()
+                    && pending.is_some_and(|round| round.complete(draft.session));
+                if paired_read && !child_may_report(draft.session) {
+                    observation_checkpoint = Some(persistence.as_ref());
+                } else {
+                    // Settle a team observation before starting the provider.
+                    // An append then uses the same bounded reprepare as any
+                    // other pre-dispatch checkpoint, without replaying Read.
+                    let fit = if paired_read {
+                        CheckpointFit::TeamObservation
+                    } else if reusable_fit {
+                        CheckpointFit::Reusable
+                    } else {
+                        CheckpointFit::Rebuild
+                    };
+                    let change = draft.checkpoint(persistence.as_ref(), fit)
+                        .await.map_err(|error| {
+                            let message = format!("model-context ledger checkpoint failed before provider dispatch: {error}");
+                            if paired_read {
+                                AgentError::LLMNonRetryable(message)
+                            } else {
+                                AgentError::LLM(message)
+                            }
+                        })?;
+                    if cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
+                    let session = &mut *draft.session;
+                    checkpoint_reprepares += 1;
+                    // Changed input invalidates both text fitting and paid descriptions.
+                    if change == RequestChange::Transcript {
+                        if recovery.is_some() {
+                            return Err(AgentError::LLMNonRetryable(
+                                "output-limit recovery context changed before dispatch".into(),
+                            ));
+                        }
+                        config.vision_description_reuse.clear();
+                    } else if change == RequestChange::Unchanged
+                        && super::token_budget::resolve_token_budget(
+                            session,
+                            config,
+                            model,
+                            llm.as_ref(),
+                        )
+                        .await
+                            == budget
+                    {
+                        if cancel_token.is_cancelled() {
+                            return Err(AgentError::Cancelled);
+                        }
+                        // Reconcile again, including fresh tool authority, provider-visible
+                        // footprint and final budget checks. Only the fit is carried over.
+                        tracing::debug!(target:"bamboo.request_preparation",phase="reuse_text_fit","retained unchanged post-checkpoint context");
+                        continue;
+                    }
+                    let reprepared = if recovery.is_some() {
+                        Box::pin(
+                            super::context_preparation::prepare_output_limit_recovery_context(
+                                session,
+                                config,
+                                model,
+                                session_id,
+                                base_tool_schemas,
+                                llm,
+                            ),
+                        )
+                        .await?
+                    } else {
+                        Box::pin(
+                            super::context_preparation::prepare_round_context_with_summary_deadline(
+                                session,
+                                config,
+                                model,
+                                session_id,
+                                effective_schemas.as_ref(),
+                                llm,
+                                Some((event_tx, cancel_token)),
+                                round,
+                            ),
+                        )
+                        .await?
+                    };
+                    refit_pass = 0;
+                    budget = reprepared.budget;
+                    prepared_context = reprepared.prepared_context;
+                    evidence = reprepared.evidence;
+                    continue;
+                }
+            }
+        }
+        if observation_checkpoint.is_none() {
+            draft.accept();
+        }
+        let fallback_discovery = wire_schemas
+            .iter()
+            .any(|tool| tool.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME);
+        break (
+            prepared_envelope,
+            previous_response_id,
+            final_usage,
+            output_plan,
+            required_tool,
+            RoundToolDispatch {
+                host_tool_origin: None,
+                desktop_error: None,
+                reads: Vec::new(),
+                mode: loading_mode,
+                catalog: effective_schemas.into_owned(),
+                fallback_discovery,
+                selection,
+            },
+            projected,
+            draft,
+            observation_checkpoint,
+        );
+    };
+    let session = &mut *draft.session;
+    if let Some(recovered) = evidence {
+        tracing::debug!(%session_id, recovered_messages = recovered.context.messages.len() - prepared_context.messages.len(),
+            "recovered an archived evidence turn for this request");
+        prepared_context = recovered.context;
+    }
+    let tool_schemas = projected_schemas
+        .as_deref()
+        .unwrap_or(&tool_dispatch.catalog);
+    // Freeze the already-reconciled request's Session before the following
+    // diagnostic-only mutations. The final IR, schemas and options below are
+    // then retained by the very same pinned provider future; no retry may
+    // rebuild them from this snapshot.
+    let live_bootstrap = match (
+        config.live_bootstrap_host.as_ref(),
+        config.persistence.as_ref(),
+        config.session_inbox.as_ref(),
+    ) {
+        (Some(host), Some(persistence), Some(inbox)) if recovery.is_none() => persistence
+            .root_actor_writer()
+            .filter(|owner| {
+                owner.fence.actor_id == session.id
+                    && owner.created_at == session.created_at
+                    && session.kind == bamboo_domain::SessionKind::Root
+                    && session.authority_identity.is_ordinary()
+            })
+            .and_then(|owner| {
+                live_bootstrap_snapshot(session).map(|snapshot| {
+                    (
+                        host.clone(),
+                        persistence.clone(),
+                        inbox.clone(),
+                        owner,
+                        snapshot,
+                    )
+                })
+            }),
+        _ => None,
+    };
+    // Side-channel diagnostic: record whether the cacheable stable prefix drifted
+    // from the previous round (esp. shrinks, which drop cached content). Never
+    // affects what is sent below.
+    super::prefix_drift::record_prefix_drift(
+        session,
+        config.app_data_dir.as_deref(),
+        &prepared_envelope.stable_prefix_sections,
+    );
+    // Set the stateful Responses continuation on the IR (boundary = the last
+    // assistant turn in the model transcript) BEFORE planning, so the provider — or
+    // the default lowering — derives the delta itself from addressable runs and the
+    // plan's wire label reflects it.
+    if let Some(response_id) = previous_response_id.as_deref() {
+        let last_committed_assistant_id = prepared_envelope
+            .ir
+            .run(SegmentRole::ModelTranscript)
+            .iter()
+            .rev()
+            .find(|message| matches!(message.role, Role::Assistant))
+            .map(|message| message.id.clone());
+        prepared_envelope.ir.continuation = Some(Continuation {
+            previous_response_id: response_id.to_string(),
+            last_committed_assistant_id,
+        });
+    }
+
+    // Single home for turning the canonical envelope into a concrete provider
+    // request (request POLICY + observability). The ledger keeps every previously
+    // emitted item byte-stable while appending real turns and context events.
+    let mut planned = plan_llm_request(
+        &prepared_envelope,
+        session_id,
+        reasoning_effort,
+        tool_schemas.len(),
+        required_tool,
+        final_usage,
+    );
+    // A compact report is tied to one Read receipt. Sibling members
+    // still run in parallel and the parent's dispatch remains batched.
+    let single_read = config.compact_read_context
+        && session.kind == bamboo_domain::SessionKind::Child
+        && matches!(tool_schemas,[only] if only.function.name=="Read");
+    if task_split.is_some() || standalone_discovery || single_read {
+        planned.request_options.parallel_tool_calls = Some(false);
+    }
+    if !continuation_enabled {
+        tracing::debug!(
+            "[{}] Responses API previous_response_id disabled (store={:?}, provider={})",
+            session_id,
+            responses_policy.store,
+            provider_name.unwrap_or("unknown")
+        );
+    }
+    // Structured, inspectable record of how this request was rendered.
+    planned.render.log(session_id);
+    persist_request_render_metadata(session, &planned.render);
+
+    let mut timeout_context = crate::runtime::stream::handler::StreamTimeoutContext::new(
+        config.stream_timeout,
+        provider_name,
+        Some(model),
+    )
+    .allow_turn_retry_before_semantic_output()
+    .begin_request();
+
+    // ONE canonical dispatch: every provider renders the IR. The default lowering
+    // (chat / continuation-delta) and the provider overrides (Anthropic block-native
+    // system, OpenAI/Copilot Responses view) all derive their wire from this IR.
+    // The provider future itself is covered by the same transport-idle policy as
+    // the returned stream. This bounds proxies that accept the request but never
+    // return response headers, a phase the per-frame watchdog cannot observe.
+    if let Some(binding) = bamboo_domain::ChildContextBinding::from_session(session)
+        .map_err(|error| AgentError::Budget(error.to_string()))?
+    {
+        // Check the provider-bound IR after reconciliation/checkpoint/reprepare,
+        // rather than treating a retained Session message as proof of delivery.
+        binding
+            .validate_messages(&session.id, &prepared_envelope.ir.body_chat())
+            .map_err(|error| AgentError::Budget(error.to_string()))?;
+        if prepared_envelope.ir.continuation.is_some() {
+            return Err(AgentError::Budget(
+                bamboo_domain::ChildContextPacketError::Invalid.to_string(),
+            ));
+        }
+    }
+    if cancel_token.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    // Start only at the actual dispatch boundary: failed prompt preflight is
+    // not an LLM request. The same span remains alive through stream consumption.
+    let observation =
+        bamboo_infrastructure::telemetry::Observation::llm(provider_type, model, session_id);
+    // Capture once after preflight, from the same immutable IR, schemas and
+    // policy used for dispatch. The local processor never exports hashes.
+    let journal_enabled =
+        crate::token_usage_log::COLLECTION_ENABLED && config.persistence.is_some();
+    let frame_snapshot =
+        (journal_enabled || observation.is_recording() || config.frame_manager.project_affinity)
+            .then(|| {
+                prompt_frame::capture(
+                    &prepared_envelope.ir,
+                    tool_schemas,
+                    &planned.request_options,
+                    session.created_at.timestamp_micros(),
+                )
+            })
+            .flatten()
+            .map(Arc::new);
+    if let (Some(frame), Some(responses)) =
+        (&frame_snapshot, planned.request_options.responses.as_mut())
+    {
+        if let Some(key) = config.frame_manager.project_key(
+            session,
+            config.app_data_dir.as_deref(),
+            (provider_name, provider_type, model),
+            frame,
+        ) {
+            responses.prompt_cache_key = Some(key);
+        }
+    }
+    let model_started = observation.is_recording().then(std::time::Instant::now);
+    if model_started.is_some() {
+        let cache = bamboo_compression::counter::token_count_cache_stats();
+        observation.token_cache_snapshot(cache.hits, cache.misses, cache.entries);
+    }
+    let call_uuid = uuid::Uuid::new_v4();
+    let call_id = call_uuid.to_string();
+    let team_timing = team_timing::capture(session, config, &prepared_envelope.ir);
+    observation.model_call_id(&call_id);
+    let trace_ids = observation.trace_ids();
+    let mut usage_guard = ModelUsageGuard {
+        runner: config.hook_runner.clone(),
+        selected_output: crate::runtime::execution::visible_messages::SELECTED_MODEL_USAGE_OUTPUT
+            .try_with(Arc::clone)
+            .ok(),
+        metrics: config.metrics_collector.as_ref(),
+        metrics_session_id: session_id,
+        call_id: call_uuid,
+        receipt: config
+            .persistence
+            .as_deref()
+            .filter(|persistence| {
+                let managed_child = session.kind == bamboo_domain::SessionKind::Child
+                    && (config.ticket_worker_plan.is_some()
+                        || session
+                            .metadata
+                            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY));
+                persistence.records_model_call_usage()
+                    && !crate::ticket_runtime::is_managed_work_root(session)
+                    && !managed_child
+            })
+            .map(|persistence| ModelUsageWriter {
+                persistence,
+                provider_id: provider_name.or(provider_type),
+                model_id: model,
+            }),
+        session_birth: session.created_at,
+        root_session_id: bamboo_infrastructure::telemetry::session_reference(
+            &session.root_session_id,
+        ),
+        snapshot: bamboo_infrastructure::telemetry::session_reference(session_id).map(
+            |session_id| bamboo_domain::ModelCallUsage {
+                schema_version: 1,
+                event_id: call_id.clone(),
+                call_id: call_id.clone(),
+                run_id: bamboo_infrastructure::telemetry::current_run_id(&session_id),
+                session_id,
+                provider: provider_type.and_then(bamboo_infrastructure::telemetry::safe_provider),
+                model: bamboo_infrastructure::telemetry::safe_identifier(model),
+                status: bamboo_domain::ModelCallStatus::Cancelled,
+                trace_id: trace_ids.as_ref().map(|ids| ids.0.clone()),
+                span_id: trace_ids.map(|ids| ids.1),
+                usage: None,
+            },
+        ),
+    };
+    let (http_retry_observer, live_offer) = if live_bootstrap.is_some() {
+        let (observer, receiver) =
+            bamboo_llm::retry::InitialHttpRetryObserver::with_live_bootstrap();
+        (observer, Some(receiver))
+    } else {
+        (
+            Arc::new(bamboo_llm::retry::InitialHttpRetryObserver::default()),
+            None,
+        )
+    };
+    let retry_log = RequestRetryLog {
+        observer: http_retry_observer.clone(),
+        call_id: call_uuid,
+        accepted: false,
+    };
+    let progress_events = event_tx.clone();
+    http_retry_observer.report_progress(move |retry| {
+        let _ = progress_events.try_send(AgentEvent::UpstreamRetryScheduled {
+            http_status: retry.status,
+            retry_delay_ms: retry.delay.as_millis().min(u128::from(u64::MAX)) as u64,
+        });
+    });
+    let (connection_tx, connection_rx) = watch::channel(ConnectionRetryState::default());
+    http_retry_observer.report_connection_retry(move |delay| {
+        let retry_at = delay
+            .and_then(|delay| chrono::Duration::from_std(delay).ok())
+            .and_then(|delay| chrono::Utc::now().checked_add_signed(delay));
+        connection_tx.send_replace(ConnectionRetryState {
+            waiting: delay.is_some(),
+            retry_at,
+        });
+    });
+    let window_limit = output_plan.window_limit;
+    let output_limit = output_plan.output_limit();
+    let recovery = recovery.map(|retry| match window_limit {
+        Some(limit) => retry.tighten_output_limit(limit),
+        None => retry,
+    });
+    tracing::debug!(
+        session_id,
+        input_tokens = final_usage.input_tokens,
+        output_source = ?output_plan.source,
+        requested_output_tokens = output_plan.requested,
+        output_tokens = window_limit.or(output_limit),
+        provider_default_output = output_limit.is_none(),
+        safety_margin = budget.safety_margin,
+        "Computed output allowance for the projected model request"
+    );
+    let measurement_scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .filter(|s| s.measures_chat_input(session_id));
+    let mut completion = CompletionDiagnostics::for_agent_round(recovery)
+        .with_masking_conversation(session)
+        .with_chat_input_measurement(measurement_scope.is_some())
+        .with_private_stream_retry(
+            disconnect.is_some() && !resuming && previous_response_id.is_none(),
+        )
+        .with_model_window_limit(window_limit)
+        .with_provider_default_output(output_limit.is_none())
+        .with_tools_disabled(tools_disabled);
+    if prepared_envelope.lessons_sha256.is_some() {
+        if let Some(lines) = &session.lesson_context {
+            completion = completion.with_prompt_lines(LESSON_HEADING, lines);
+        }
+    }
+    let changes = config
+        .session_model_router
+        .as_ref()
+        .and_then(|router| router.sessions.get(session_id))
+        .filter(|entry| entry.read().created_at == session.created_at)
+        .map(|entry| entry.model_selection_changes());
+    // The provider bootstrap includes checkpoint and registration futures.
+    // Keep that state off the stack as it crosses both select loops.
+    if resuming
+        && config
+            .run_deadline
+            .is_some_and(|d| d.remaining() <= d.delivery_reserve())
+    {
+        return Err(AgentError::Budget(
+            "stream retry would consume the delivery reserve".into(),
+        ));
+    }
+    // Both the private checkpoint window and the accepted stream belong
+    // to one request. They share the same admission checks, read slots and
+    // pending work. A changed request source discards the whole plan.
+    // A single structured explicit workflow has a fail-closed first step: the
+    // model must call load_skill before any answer tokens become user-visible.
+    // Keep that first stream silent; the pipeline verifies and executes the
+    // model-issued call, then later rounds stream normally once activation is
+    // mirrored into the runner-owned Session.
+    let activation_pending =
+        crate::runtime::runner::session_setup::legacy_instruction::explicit_activation_pending(
+            session,
+        );
+    // The opt-in evidence check must publish only the final, checked answer.
+    // A cap summary also stays private until its completion is validated.
+    let private_delivery_reply = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.private_delivery_reply);
+    let visible = !activation_pending
+        && !buffer_acceptance
+        && !config.features_final_evidence_check
+        && !private_plan
+        && !tools_disabled
+        && !private_delivery_reply;
+    let desktop = frame
+        .output_limit_recovery
+        .and_then(|p| p.desktop)
+        .filter(|_| {
+            visible
+                && !resuming
+                && super::uses_sticky_fallback(tool_dispatch.mode)
+                && llm.native_transcript_protocol(model).is_none()
+                && required_tool.is_none()
+                && task_split.is_none()
+                && !standalone_discovery
+        });
+    // At this point the final request and its policy-checked wire catalog
+    // are frozen. Only the independently authorized launch can run in parallel.
+    let immediate = desktop
+        .filter(|_| observation_checkpoint.is_none() && previous_response_id.is_none())
+        .and_then(|d| {
+            super::super::desktop::Launch::immediate(session, tool_schemas).map(|l| (d, l))
+        });
+    let mut started_launch = None;
+    let read_plan = frame
+        .output_limit_recovery
+        .and_then(|p| p.observation_tools)
+        .filter(|_| visible && !resuming && tool_schemas.iter().any(|s| s.function.name == "Read"))
+        .and_then(|plan| {
+            super::super::streamed_reads::StreamReads::new(config, session, plan.tools, plan.policy)
+        });
+    let mut reads = read_plan.map(Box::new);
+    let bootstrap = Box::pin(async {
+        let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
+            config.upstream_retry,
+            crate::runtime::stream::handler::await_stream_bootstrap_observed(
+                bamboo_llm::provider::scope_completion_diagnostics(completion.clone(), async {
+                    round
+                        .deadline
+                        .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
+                    super::image_request::chat(&completion);
+                    if desktop.is_some() {
+                        tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider request");
+                    }
+                    if let Some(timing) = &team_timing {
+                        timing.request(call_uuid);
+                    }
+                    let request = llm.chat_stream_ir(
+                        &prepared_envelope.ir,
+                        tool_schemas,
+                        output_limit,
+                        model,
+                        Some(&planned.request_options),
+                    );
+                    match resume {
+                        Some(retry) => {
+                            let request = retry.permit.scope(request);
+                            if let Some(run) = config.run_deadline {
+                                let available =
+                                    run.remaining().saturating_sub(run.delivery_reserve());
+                                tokio::time::timeout(available, request)
+                                    .await
+                                    .map_err(|_| {
+                                        bamboo_llm::LLMError::RequestFailed(
+                                            "stream replacement reached the delivery reserve"
+                                                .into(),
+                                        )
+                                    })?
+                            } else {
+                                request.await
+                            }
+                        }
+                        None => request.await,
+                    }
+                }),
+                cancel_token,
+                session_id,
+                &timeout_context,
+                http_retry_observer.clone(),
+            ),
+        ));
+        tokio::pin!(bootstrap);
+        if let Some((executor, launch)) = immediate {
+            // A pre-launch snapshot cannot be offered for live replacement
+            // after the tool checkpoint. Cancellation still owns both futures.
+            drop(live_offer);
+            tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova explicit launch");
+            let (window, response) = tokio::join!(
+                executor.start(
+                    &launch,
+                    draft.session,
+                    config,
+                    llm,
+                    event_tx,
+                    &tool_dispatch,
+                    cancel_token
+                ),
+                async {
+                    let response = bootstrap.await;
+                    tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider ready");
+                    response
+                }
+            );
+            started_launch = Some((launch, window));
+            return response;
+        }
+        if let Some(writer) = observation_checkpoint {
+            let confirmed = async {
+                let change = draft
+                    .checkpoint(writer, CheckpointFit::Reusable)
+                    .await
+                    .map_err(|error| {
+                        AgentError::LLMNonRetryable(format!(
+                            "observation checkpoint failed before response: {error}"
+                        ))
+                    })?;
+                if change != RequestChange::Unchanged {
+                    return Err(AgentError::LLMNonRetryable(
+                        "observation checkpoint adopted a different request source; response discarded".into()
+                    ));
+                }
+                tracing::debug!(target:"bamboo.session_persistence",phase="observation_confirmed",
+                    "Paired observation committed before exposing response");
+                Ok(())
+            };
+            if let Some(response) = super::super::observation::receive_while_committing(
+                bootstrap.as_mut(),
+                confirmed,
+                cancel_token,
+                reads.as_deref_mut(),
+            )
+            .await?
+            {
+                return Ok(response);
+            }
+        }
+        let mut live_guard: Option<Box<dyn Send>> = None;
+        let result = match (live_bootstrap, live_offer) {
+            (Some((host, persistence, inbox, owner, snapshot)), Some(receiver)) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => Err(AgentError::Cancelled),
+                    result = &mut bootstrap => result,
+                    received = receiver => {
+                        if let Ok(offer) = received {
+                            let checkpoint = tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => Err(std::io::Error::other("run cancelled")),
+                                result = persistence.checkpoint_live_bootstrap(&snapshot, inbox.clone(), offer.gate()) => result,
+                            };
+                            if let Ok(proof) = checkpoint {
+                                if offer.matches_proof(&proof) && !cancel_token.is_cancelled() {
+                                    let registered = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => Err(std::io::Error::other("run cancelled")),
+                                        result = host.register(owner, proof, persistence, inbox, offer) => result,
+                                    };
+                                    if let Ok(guard) = registered {
+                                        live_guard = Some(guard);
+                                    }
+                                }
+                            }
+                        }
+                        bootstrap.await
+                    }
+                }
+            }
+            _ => bootstrap.await,
+        };
+        drop(live_guard);
+        result
+    });
+    let bootstrap_result =
+        forward_connection_retries(event_tx, cancel_token, connection_rx, async {
+            match changes {
+                Some(revisions) => http_retry_observer
+                    .at_request_revision(
+                        config.session_model_revision.unwrap_or_default(),
+                        revisions,
+                        bootstrap,
+                    )
+                    .await
+                    .ok_or(AgentError::ModelSelectionChanged),
+                None => Ok(bootstrap.await),
+            }
+        })
+        .await;
+    let session = &mut *draft.session;
+    let stream = bootstrap_result?.and_then(|result| {
+        result.map_err(|error| {
+            if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {
+                if let Some(diagnostic) = http_retry_observer
+                    .terminal_diagnostic()
+                    .filter(|d| d.matches_error_message(&error.to_string()))
+                {
+                    // The existing terminal Session checkpoint carries this
+                    // safe receipt. No provider error text enters the DTO.
+                    session.record_llm_request_diagnostic(diagnostic);
+                }
+            }
+            if matches!(
+                error,
+                bamboo_llm::provider::LLMError::RequestFailed(_)
+                    | bamboo_llm::provider::LLMError::Auth(_)
+            ) {
+                // Authentication types outrank text in an upstream body:
+                // even overflow-looking text cannot authorize another call.
+                return AgentError::LLMNonRetryable(error.to_string());
+            }
+            // Request or response body errors can happen after request
+            // bytes were sent. Their source text must not trigger model
+            // context recovery that replays the request.
+            let body_failure = is_http_body_failure(&error);
+            let message = format_provider_error(error);
+            if body_failure {
+                AgentError::LLMNonRetryable(message)
+            } else if is_llm_overflow_error(&message) {
+                AgentError::LLMOverflow(message)
+            } else if http_retry_observer.request_budget_managed() {
+                // Terminal auth, request-validation and transport failures
+                // must not reset the same provider-owned request budget.
+                AgentError::LLMNonRetryable(message)
+            } else {
+                AgentError::LLM(message)
+            }
+        })
+    });
+    let stream = match stream {
+        Ok(stream) => stop_repeated_reasoning(stream, completion.clone()),
+        Err(error) => {
+            // Bootstrap did not return an accepted stream. Notify the
+            // existing dispatch observer without committing a provider receipt.
+            let _ = usage_guard.publish(usage_status(&error), None);
+            observation.finish(crate::runtime::runner::telemetry_error_outcome(&error));
+            if started_launch.is_some() && !matches!(error, AgentError::Cancelled) {
+                return Err(AgentError::LLMNonRetryable(format!(
+                    "Stream failed after Nova launch: {error}"
+                )));
+            }
+            return Err(error);
+        }
+    };
+    if desktop.is_some() && started_launch.is_none() {
+        tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider ready");
+    }
+    // Use only the map produced by this accepted bootstrap. Filter visible
+    // tokens before either realtime delivery or buffered transcript assembly.
+    let stream = completion.masking_stream(timeout_context.observe_answer_before_masking(stream));
+    let stream: bamboo_llm::LLMStream = if let Some(model_started) = model_started {
+        let mut started = Some(model_started);
+        Box::pin(stream.inspect(move |chunk| {
+            if let Some(start) = started {
+                if matches!(chunk, Ok(bamboo_llm::LLMChunk::Token(text)) if !text.is_empty()) {
+                    bamboo_infrastructure::telemetry::record_first_model_text(start.elapsed());
+                    started = None;
+                }
+            }
+        }))
+    } else {
+        stream
+    };
+    let provider_manages_retry_budget = http_retry_observer.request_budget_managed();
+    // Never restart a spent connector policy or a stateful continuation.
+    let fresh_permit = http_retry_observer
+        .stream_retry_permit()
+        .filter(|_| completion.allows_private_stream_retry());
+    timeout_context.stage_initial_reasoning = fresh_permit.is_some();
+    timeout_context.stream_diagnostics = Some(completion.clone());
+    let permit = fresh_permit
+        .as_deref()
+        .or_else(|| resume.map(|retry| retry.permit.as_ref()));
+    if let Some(permit) = permit.filter(|_| config.run_deadline.is_some() || member_read) {
+        // A member may only inherit cancellation, without the root's clock.
+        // Never renew its connector budget. Bound silence before and during
+        // staged private output. A barrier restores the ordinary wait. Keep
+        // speculative tool work ineligible even if its scope later expands.
+        let remaining = permit.remaining();
+        let available = config.run_deadline.map_or(remaining, |run| {
+            remaining.min(run.remaining().saturating_sub(run.delivery_reserve()))
+        });
+        timeout_context.allocate_private_wait(
+            available,
+            std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
+            (member_read && reads.is_none()).then_some(std::time::Duration::from_secs(15)),
+        );
+        // The parent's first token can take longer than a member's. Only
+        // tighten inactivity *after* a private delta, under the existing
+        // run deadline and dispatch permit. Never reissue public text.
+        if disconnect.is_some()
+            && !resuming
+            && config.compact_read_context
+            && session.kind == bamboo_domain::SessionKind::Root
+            && config.run_budget.max_total_tokens.is_none()
+            && reads.is_none()
+            && !standalone_discovery
+            && (base_tool_schemas.is_empty()
+                || crate::session_app::child_session::dispatch_schema::is_read_projection(
+                    base_tool_schemas,
+                ))
+        {
+            timeout_context.cap_staged_idle(std::time::Duration::from_secs(15));
+        }
+    }
+    if provider_manages_retry_budget {
+        timeout_context.managed_response_established();
+        timeout_context.request_activity = Some(http_retry_observer.subscribe_request_activity());
+    }
+
+    // A planning projection or HTTP rejection never counts as an accepted stream.
+    if let Some(scope) = measurement_scope {
+        if let Some(input) = completion.chat_input() {
+            scope.record_chat_input(session_id, input);
+        }
+    }
+    // Authorize receipt reads from this accepted view only, excluding
+    // preparation passes and requests which never established a stream.
+    if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
+        .filter(|s| s.has_receipt_archive(session_id))
+    {
+        let arguments = scope.has_argument_archive(session_id);
+        for row in prepared_envelope.ir.run(SegmentRole::ModelTranscript) {
+            if arguments && row.role == Role::Assistant {
+                for call in row.tool_calls.iter().flatten() {
+                    if call.function.name == "exec_command" {
+                        scope.record_argument_preview(
+                            session_id,
+                            &call.id,
+                            &call.function.arguments,
+                        );
+                    }
+                }
+            }
+            if row.role == Role::Tool && row.content.contains("\"context_preview\"") {
+                if let Ok(receipt) = serde_json::from_str(&row.content) {
+                    scope.record_receipt_preview(session_id, &receipt);
+                }
+            }
+        }
+    }
+
+    // A successful stream bootstrap is the first point at which the final
+    // provider-visible PromptIR is known to have been accepted. Capture the
+    // typed fresh-selection snapshot once here; retries with the same round id
+    // are harmless because SQLite atomically preserves the first snapshot.
+    // Historical compact text already present in the append-only context ledger
+    // is intentionally not reparsed or backfilled into this round's observation.
+    if let (Some(collector), Some(exposure)) = (
+        config.metrics_collector.as_ref(),
+        frame.prompt_memory_exposure,
+    ) {
+        collector.prompt_memory_exposure(exposure.provenance.observation(
+            exposure.round_id,
+            session_id,
+            chrono::Utc::now(),
+        ));
+    }
+
+    let accepted_lessons = frame.prompt_memory_exposure.and_then(|exposure| {
+        let lessons = exposure.provenance.accepted_lessons(
+            prepared_envelope.lessons_sha256,
+            &completion.visible_prompt_lines(),
+        )?;
+        if let Some(collector) = &config.metrics_collector {
+            collector.record_prompt_lessons(lessons.counts());
+        }
+        Some((exposure.round_id, lessons))
+    });
+
+    // Carry the last completed provider result through prompt preparation. A
+    // newly prepared budget is not evidence of a real zero-cache provider
+    // response, so consumers must not flash it as Cache 0%.
+    let previous_cache_read_input_tokens = session
+        .token_usage
+        .as_ref()
+        .map(|usage| usage.cache_read_input_tokens)
+        .unwrap_or(0);
+    let previous_provider_prompt_usage = session
+        .token_usage
+        .as_ref()
+        .and_then(|usage| usage.provider_prompt_usage)
+        .map(|mut usage| {
+            usage.retained_from_previous_call = true;
+            usage
+        });
+
+    // Send token budget update AFTER LLM call succeeds.
+    // This timing gives frontend time to subscribe to /events endpoint.
+    let usage = TokenBudgetUsage {
+        system_tokens: prepared_context.token_usage.system_tokens,
+        summary_tokens: prepared_context.token_usage.summary_tokens,
+        window_tokens: prepared_context.token_usage.window_tokens,
+        total_tokens: prepared_context.token_usage.total_tokens,
+        max_context_tokens: budget.max_context_tokens,
+        budget_limit: prepared_context.token_usage.budget_limit,
+        truncation_occurred: prepared_context.truncation_occurred,
+        segments_removed: prepared_context.segments_removed,
+        prompt_cached_tool_outputs: prepared_context.prompt_cached_tool_outputs,
+        prompt_cached_tool_tokens_saved: prepared_context.prompt_cached_tool_tokens_saved,
+        thinking_tokens: 0,
+        cache_read_input_tokens: previous_cache_read_input_tokens,
+        provider_prompt_usage: previous_provider_prompt_usage,
+        context_pressure: budget.context_pressure(final_usage.input_tokens),
+    };
+
+    session.token_usage = Some(usage.clone());
+
+    // The gauge is replaceable. Never hold an accepted provider stream
+    // or delay its accounting behind a saturated display queue.
+    let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
+
+    let update = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.immediate_update)
+        .and_then(|committed| StreamInterruption::for_session(session, config, committed));
+    let update_control = update.as_ref().map(|_| StreamUpdateControl::default());
+    let stream: bamboo_llm::LLMStream = if desktop.is_some() {
+        let id = session.id.clone();
+        let mut pending = true;
+        Box::pin(stream.inspect(move |chunk| {
+            use bamboo_llm::LLMChunk;
+            if pending && matches!(chunk, Ok(LLMChunk::ToolCallsIndexed(_) | LLMChunk::ToolCalls(_) | LLMChunk::Token(_))) {
+                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%id,"Nova first model delta");
+                pending = false;
+            }
+        }))
+    } else {
+        stream
+    };
+    let (stream, mut launch_rx) = if desktop.is_some() && started_launch.is_none() {
+        super::super::desktop::Launch::observe(session, tool_schemas, stream)
+    } else {
+        (stream, None)
+    };
+    let (stream_output_result, launched) = {
+        let consume = observation.scope(
+            crate::runtime::stream::handler::consume_llm_stream_for_round(
+                stream,
+                visible.then_some(event_tx),
+                cancel_token,
+                session_id,
+                &timeout_context,
+                update_control.as_ref(),
+                reads.as_deref_mut(),
+            ),
+        );
+        tokio::pin!(consume);
+        // Pause at the first verified app token. Keep consuming the same provider
+        // response concurrently with the ordinary checkpointed tool execution.
+        let first = async {
+            if let Some(rx) = launch_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    result=rx=>if let Ok(launch)=result{return Err(launch)},
+                    output=&mut consume=>return Ok(output),
+                }
+            }
+            Ok((&mut consume).await)
+        };
+        let first = if let Some((update, control)) = update.as_ref().zip(update_control.as_ref()) {
+            update
+                .drive(first, session, config, cancel_token, control)
+                .await?
+        } else {
+            first.await
+        };
+        match first {
+            Ok(output) => {
+                if started_launch.is_some() {
+                    tracing::info!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova argument stream finished");
+                }
+                (output, started_launch)
+            }
+            Err(launch) => {
+                if cancel_token.is_cancelled()
+                    || update.as_ref().is_some_and(StreamInterruption::committed)
+                {
+                    return Err(AgentError::Cancelled);
+                }
+                let d = desktop.expect("launch observer requires a dispatch context");
+                let (window, output) = tokio::join!(
+                    d.start(
+                        &launch,
+                        session,
+                        config,
+                        llm,
+                        event_tx,
+                        &tool_dispatch,
+                        cancel_token
+                    ),
+                    async {
+                        let output = (&mut consume).await;
+                        tracing::info!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova argument stream finished");
+                        output
+                    }
+                );
+                (output, Some((launch, window)))
+            }
+        }
+    };
+    if observation.is_recording() {
+        if let Some((typed_text, full_json)) = completion.gemini_decode_counts() {
+            observation.gemini_decode_counts(typed_text, full_json);
+        }
+    }
+    let mut stream_output = match stream_output_result {
+        Ok(output) => output,
+        Err(mut failure) => {
+            // The gateway can reject an otherwise successful HTTP request
+            // in the opening SSE event. Retain the same typed, matched receipt
+            // used by the bootstrap path if that shared budget is exhausted.
+            if let AgentError::LLM(message) = &failure.error {
+                if let Some(diagnostic) = http_retry_observer
+                    .terminal_diagnostic()
+                    .filter(|d| d.matches_error_message(message))
+                {
+                    session.record_llm_request_diagnostic(diagnostic);
+                }
+            }
+            // A user can cancel a Messages response after it reports counters but
+            // before the stream delivers a terminal usage chunk to the consumer.
+            let usage = failure
+                .partial_output
+                .provider_usage
+                .or_else(|| match &failure.error {
+                    AgentError::Cancelled => completion.pending_messages_usage().map(Into::into),
+                    _ => None,
+                });
+            let _ = usage_guard
+                .finish(usage_status(&failure.error), usage, &completion)
+                .await?;
+            if let Some(reported) = reported_token_usage(usage) {
+                observation.model_usage(&reported);
+            }
+            if update.as_ref().is_some_and(StreamInterruption::committed) {
+                observation.finish(crate::runtime::runner::telemetry_error_outcome(
+                    &failure.error,
+                ));
+                if let Some(identity) = failure.partial_output.visible_message.filter(|_| visible) {
+                    let _ = event_tx
+                        .send(AgentEvent::VisibleMessageDiscard {
+                            message_id: identity.message_id,
+                        })
+                        .await;
+                }
+                return Err(failure.error);
+            }
+            if launched.is_some() {
+                return Err(match failure.error {
+                    AgentError::Cancelled => AgentError::Cancelled,
+                    _ => AgentError::LLMNonRetryable(
+                        "Stream interrupted after launch. Stopped before input.".into(),
+                    ),
+                });
+            }
+            // A generic SSE/body error is no safer to replay than a watchdog
+            // expiry once text, reasoning or a tool-call delta was observed.
+            let replay_unsafe = provider_manages_retry_budget
+                || !failure.partial_output.content.is_empty()
+                || !failure.partial_output.reasoning_content.is_empty()
+                || !failure.partial_output.partial_tool_calls.is_empty();
+            failure.error = match failure.error {
+                AgentError::LLM(message) if replay_unsafe => AgentError::LLMNonRetryable(message),
+                other => other,
+            };
+            if failure.partial_output.plain_text_only {
+                if let AgentError::StreamTimeout(timeout) = &mut failure.error {
+                    let partial = &failure.partial_output;
+                    let usage = super::canonical_token_usage(
+                        partial.provider_usage,
+                        partial.input_tokens,
+                        partial.output_tokens,
+                        u64::from(final_usage.input_tokens),
+                        crate::runtime::token_estimation::estimate_completion_tokens(
+                            &partial.content,
+                            &[],
+                        ),
+                    );
+                    timeout.record_interrupted_attempt_tokens(
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                    );
+                }
+            }
+            observation.finish(crate::runtime::runner::telemetry_error_outcome(
+                &failure.error,
+            ));
+            // The wire frame, consumer and physical request policy must all
+            // agree. Keep the same bounded reasons for audit as for admission.
+            let retry = disconnect.ok_or("scope").and_then(|receipt| {
+                if resuming {
+                    return Err("replacement");
+                }
+                if cancel_token.is_cancelled() {
+                    return Err("cancelled");
+                }
+                if let Some(reason) = completion.private_stream_retry_block() {
+                    return Err(reason);
+                }
+                let permit = http_retry_observer.check_stream_retry()?;
+                failure.partial_output.private_stream_retry?;
+                Ok((receipt, permit))
+            });
+            if let Ok((receipt, permit)) = retry {
+                let partial = &failure.partial_output;
+                // A dropped stream may never send its usage trailer. Include
+                // discarded arguments in the estimate without finalizing calls.
+                let counter = TiktokenTokenCounter::default();
+                let mut estimate = counter.count_text(&partial.reasoning_content);
+                for call in &partial.partial_tool_calls {
+                    estimate = estimate
+                        .saturating_add(counter.count_text(&call.name))
+                        .saturating_add(counter.count_text(&call.arguments));
+                }
+                let usage = super::canonical_token_usage(
+                    completion.observed_provider_usage().or(usage),
+                    partial.input_tokens,
+                    partial.output_tokens,
+                    u64::from(final_usage.input_tokens),
+                    u64::from(estimate),
+                );
+                // The provider error receipt has already committed. Keep the
+                // unissued reasoning out of history and every future request.
+                if receipt
+                    .set(super::DisconnectRetry { usage, permit })
+                    .is_ok()
+                {
+                    return Err(failure.error);
+                }
+            } else if let Err(reason) = retry {
+                if !matches!(
+                    failure.partial_output.private_stream_retry,
+                    Err("not_disconnect" | "interrupted")
+                ) && (disconnect.is_some()
+                    || bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                        .is_some_and(|scope| scope.owns_live_root(session_id)))
+                {
+                    let (claims, remaining) = http_retry_observer.stream_retry_budget();
+                    tracing::warn!(
+                        "headless_stream_disconnect: denied reason={} managed_requests={} connector_remaining_ms={}",
+                        reason,
+                        claims,
+                        remaining.unwrap_or_default().as_millis(),
+                    );
+                }
+            }
+            let appended = !private_plan
+                && !buffer_acceptance
+                && !tools_disabled
+                && !private_delivery_reply
+                && append_interrupted_assistant_output(
+                    session,
+                    *failure.partial_output,
+                    &failure.error,
+                );
+            if appended {
+                tracing::warn!(
+                    "[{}] Preserved interrupted partial assistant output in the live transcript",
+                    session_id
+                );
+            }
+            return Err(failure.error);
+        }
+    };
+
+    if let Some((launch, window)) = launched {
+        // The provider completed even when the launch was cancelled or the
+        // final call changed. Settle its receipt and return the original error
+        // alongside the attempt usage, before admission of any further input.
+        tool_dispatch.desktop_error = window
+            .and_then(|window| launch.bind(&mut stream_output.tool_calls, window))
+            .err();
+    }
+    let finish_reason = completion.finish_reason();
+    let incomplete_recovery = recovery.is_some() && !completion.has_recovery_completion();
+    let (status, outcome) =
+        if finish_reason == REASONING_REPETITION_FINISH_REASON || incomplete_recovery {
+            (
+                bamboo_domain::ModelCallStatus::Error,
+                bamboo_infrastructure::telemetry::Outcome::ProviderError,
+            )
+        } else {
+            (
+                bamboo_domain::ModelCallStatus::Success,
+                bamboo_infrastructure::telemetry::Outcome::Success,
+            )
+        };
+    let response_rejected = tool_dispatch.desktop_error.is_some()
+        || finish_reason == REASONING_REPETITION_FINISH_REASON
+        || super::rejected_output_limit(
+            &stream_output,
+            finish_reason,
+            task_split.is_some() || tools_disabled,
+        );
+    if team_timing.is_some() {
+        team_timing::reply(
+            call_uuid,
+            &stream_output.tool_calls,
+            response_rejected || incomplete_recovery,
+        );
+    }
+    // Receipt classification conveys no dispatch permission. The policy
+    // pipeline rechecks the actual calls after any response transformations.
+    let read_usage = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.observation_tools)
+        .filter(|_| {
+            matches!(status, bamboo_domain::ModelCallStatus::Success)
+                && !response_rejected
+                && !config
+                    .hook_runner
+                    .has_hooks_for(bamboo_domain::AgentHookPoint::AfterModelCallUsage)
+        })
+        .filter(|plan| {
+            super::super::observation::Observation::eligible(
+                config,
+                plan.tools,
+                session,
+                &stream_output,
+            )
+        })
+        .map(|plan| plan.receipt);
+    if !response_rejected && matches!(status, bamboo_domain::ModelCallStatus::Success) {
+        if let Some(reads) = reads {
+            tool_dispatch.reads = reads.completed;
+        }
+    }
+    // Only hook-free native observations can publish in-memory counters
+    // independently of the receipt. Keep the exact provider evidence.
+    let pending = read_usage.and_then(|receipt| {
+        usage_guard
+            .provider_call(&status, stream_output.provider_usage, &completion)
+            .map(|(_, call)| (receipt, call))
+    });
+    let model_call = if pending.is_some() {
+        usage_guard.publish(status, stream_output.provider_usage)
+    } else {
+        usage_guard
+            .finish(status, stream_output.provider_usage, &completion)
+            .await?
+    };
+    if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
+        observation.model_usage(&usage);
+    }
+    if let Some(frame) = frame_snapshot
+        .as_ref()
+        .filter(|_| observation.is_recording())
+    {
+        observation.finish_with_frame(
+            outcome,
+            Arc::clone(frame),
+            prepared_envelope.prefix_epoch,
+            prepared_envelope.prefix_reset_reason,
+            (provider_name, provider_type, model),
+        );
+    } else {
+        observation.finish(outcome);
+    }
+
+    if (config.features_final_evidence_check || buffer_acceptance)
+        && !activation_pending
+        && !response_rejected
+        && !tools_disabled
+        && !private_delivery_reply
+        && !stream_output.tool_calls.is_empty()
+    {
+        if stream_output.visible_message.is_none() && !stream_output.reasoning_content.is_empty() {
+            let message = Message::assistant(String::new(), None);
+            stream_output.visible_message =
+                Some(crate::runtime::stream::handler::VisibleMessageIdentity {
+                    message_id: message.id,
+                    created_at: message.created_at,
+                });
+        }
+        if let Some(identity) = stream_output.visible_message.as_ref() {
+            crate::runtime::stream::handler::publish_buffered_response(
+                event_tx,
+                identity,
+                &stream_output.content,
+                Some(&stream_output.reasoning_content),
+            )
+            .await;
+        }
+    }
+
+    // Update session token usage with actual output/thinking/cache stats from the LLM response.
+    if let Some(ref mut usage) = session.token_usage {
+        usage.thinking_tokens = stream_output.thinking_tokens as u32;
+        usage.cache_read_input_tokens = stream_output.cache_read_input_tokens as u32;
+        let provider_prompt_usage = ProviderPromptUsage {
+            input_tokens: stream_output.input_tokens,
+            cache_creation_input_tokens: stream_output.cache_creation_input_tokens,
+            cache_read_input_tokens: stream_output.cache_read_input_tokens,
+            retained_from_previous_call: false,
+        };
+        // This legacy DTO has no per-field unknown representation. Avoid
+        // publishing an exact-looking cache ratio when the authoritative
+        // provider snapshot omitted or invalidated its input or cache count.
+        let prompt_fields_known = stream_output.provider_usage.is_none_or(|snapshot| {
+            snapshot.input_tokens.is_some() && snapshot.cache_read_input_tokens.is_some()
+        });
+        usage.provider_prompt_usage = (prompt_fields_known
+            && provider_prompt_usage.total_input_tokens() > 0)
+            .then_some(provider_prompt_usage);
+    }
+
+    if let Some(usage) = session.token_usage.clone() {
+        let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
+    }
+
+    let cache_write_input_tokens = stream_output
+        .provider_usage
+        .and_then(|usage| usage.cache_write_input_tokens)
+        .unwrap_or(0);
+    if stream_output.cache_creation_input_tokens > 0
+        || stream_output.cache_read_input_tokens > 0
+        || cache_write_input_tokens > 0
+    {
+        tracing::info!(
+            "[{}] Provider prompt cache: creation={}, read={}, write={}, output={}, thinking={}",
+            session_id,
+            stream_output.cache_creation_input_tokens,
+            stream_output.cache_read_input_tokens,
+            cache_write_input_tokens,
+            stream_output.output_tokens,
+            stream_output.thinking_tokens,
+        );
+    }
+
+    // The optional analytics log shares the same turn-owned writer.
+    if let Some(persistence) = config.persistence.as_ref() {
+        // Capture values at completion, serialize only on the log writer. Native
+        // observations can now start their receipt and admission before JSON work.
+        let record = journal_enabled.then(|| {
+            crate::token_usage_log::TokenUsageRecord::new(
+                chrono::Utc::now().to_rfc3339(),
+                session_id,
+                model,
+                provider_name.unwrap_or(""),
+                session.messages.len(),
+                session.token_usage.as_ref(),
+                stream_output.cache_creation_input_tokens,
+                stream_output.cache_read_input_tokens,
+                cache_write_input_tokens,
+                stream_output.input_tokens,
+                stream_output.output_tokens,
+                stream_output.thinking_tokens,
+                context_management_telemetry(session, config),
+            )
+        });
+        if let Some((receipt, call)) = pending {
+            let persistence = Arc::clone(persistence);
+            let session_id = session_id.to_owned();
+            let birth = usage_guard.session_birth;
+            let diagnostic = record.map(|record| {
+                let persistence = Arc::clone(&persistence);
+                async move {
+                    append_usage_log(persistence.as_ref(), record, model_call, frame_snapshot).await
+                }
+            });
+            receipt.start(
+                async move {
+                    let id = call.call_id;
+                    persistence
+                        .publish_observation_usage(&session_id, birth, call)
+                        .await
+                        .map_err(|error| usage_error(id, error))
+                },
+                diagnostic,
+            )?;
+        } else if let Some(record) = record {
+            append_usage_log(persistence.as_ref(), record, model_call, frame_snapshot).await;
+        }
+    }
+
+    if !response_rejected
+        && !incomplete_recovery
+        && !private_plan
+        && (!standalone_discovery || !stream_output.tool_calls.is_empty())
+    {
+        let response_id = stream_output.response_id.as_deref().map(str::trim);
+        // A discarded draft must not become the next provider request's prefix.
+        let provisional =
+            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
+        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
+            Some(id) => {
+                session.metadata.insert(
+                    SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),
+                    id.to_string(),
+                );
+            }
+            None => {
+                session
+                    .metadata
+                    .remove(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+            }
+        }
+    }
+
+    // Bind only this successful attempt. Failed/replaced drafts without a
+    // matching committed assistant message remain unreadable to the Host.
+    if let (Some((round_id, lessons)), Some(store)) =
+        (accepted_lessons, &config.project_dream_store)
+    {
+        if !response_rejected && !incomplete_recovery && !private_plan && !private_delivery_reply {
+            // Tool-only turns have no streamed text but do commit an assistant.
+            if !stream_output.tool_calls.is_empty() && stream_output.visible_message.is_none() {
+                let message = Message::assistant(String::new(), None);
+                stream_output.visible_message =
+                    Some(crate::runtime::stream::handler::VisibleMessageIdentity {
+                        message_id: message.id,
+                        created_at: message.created_at,
+                    });
+            }
+            if let Some(reply) = &stream_output.visible_message {
+                store.record_lesson_exposure(lessons.for_reply(
+                    session,
+                    round_id,
+                    &reply.message_id,
+                    &stream_output.content,
+                ));
+            }
+        }
+    }
+
+    let llm_duration = llm_started_at.elapsed().as_millis();
+    let prompt_tokens = if response_rejected || recovery.is_some() {
+        u64::from(final_usage.input_tokens)
+    } else {
+        crate::runtime::token_estimation::estimate_prompt_tokens(&prepared_context.messages)
+    };
+
+    Ok((
+        (
+            stream_output,
+            llm_duration,
+            prompt_tokens,
+            completion,
+            tool_dispatch,
+        ),
+        retry_log,
+    ))
 }
 
 #[cfg(test)]

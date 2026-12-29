@@ -363,6 +363,111 @@ pub fn has_named_profile(session: &Session) -> bool {
     session.metadata.contains_key(NAMED_PROFILE_BINDING_KEY)
 }
 
+/// Host-generated packet for ordinary named assignments. Ticket creators
+/// and callers with explicit context use their own packets.
+pub(super) fn default_context() -> bamboo_domain::ChildContextPacket {
+    bamboo_domain::ChildContextPacket {
+                version: 1,
+                objective: "Complete the task described in task_brief.".into(),
+                constraints: Vec::new(),
+                acceptance: vec!["Complete the assigned task; report concrete evidence, verification and remaining blockers.".into()],
+                non_goals: Vec::new(),
+                necessary_user_instructions: Vec::new(),
+                recorded_decisions: Vec::new(),
+                source_user_message_ids: Vec::new(),
+                background_message_ids: Vec::new(),
+            }
+}
+
+/// Match the entire installed packet, including the initial task (also on
+/// follow-up), parent lifetime and child budget. A required packet with
+/// extra constraints or background needs a model turn before any Read.
+pub(super) fn default_read_context(parent: &Session, child: &Session) -> Option<String> {
+    let binding = read_binding(child).ok()??;
+    let role = child.subagent_type()?;
+    if binding.source != "builtin"
+        || binding.name != role
+        || !matches!(
+            role.as_str(),
+            "implementer" | "explorer" | "reviewer" | "independent-reviewer"
+        )
+        || !binding.tools.iter().any(|tool| tool == "Read")
+    {
+        return None;
+    }
+    let packet = bamboo_domain::ChildContextBinding::from_session(child).ok()??;
+    let resolved = default_context()
+        .resolve(parent, child.metadata.get("assignment_prompt")?)
+        .ok()?;
+    let assignment = super::helpers::format_child_assignment(
+        &child.title,
+        child.metadata.get("responsibility")?,
+        &role,
+        &resolved.required_brief,
+    );
+    let mut expected =
+        bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, resolved).ok()?;
+    expected.bind_host_budget(child).ok()?;
+    (expected.assignment_sha256 == packet.assignment_sha256)
+        .then_some(expected.payload.required_assignment)
+}
+
+/// A reviewer tag in a chat message does not confer this role. Require the
+/// matching frozen inspection profile and its actual, inherited Read grant.
+pub(super) fn bound_read_reviewer(session: &Session) -> bool {
+    let Some(role) = session.subagent_type() else {
+        return false;
+    };
+    matches!(role.as_str(), "reviewer" | "independent-reviewer")
+        && read_binding(session).is_ok_and(|binding| {
+            binding.is_some_and(|b| b.name == role && b.tools.iter().any(|t| t == "Read"))
+        })
+}
+
+/// A free-form role on an ordinary compact chat is a label. It must not
+/// disable host report checks, confer a profile, or replace a named profile.
+/// The caller still verifies the live parent, Read-only contract, launch
+/// receipt and assignment. Keep private and special-purpose roles out.
+pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool {
+    let Some(role) = child.subagent_type() else {
+        return false;
+    };
+    match role.as_str() {
+        "worker" | "explorer" => read_binding(child).is_ok_and(|binding| {
+            binding.is_none_or(|b| b.name == role && b.tools.iter().any(|t| t == "Read"))
+        }),
+        "reviewer" | "independent-reviewer" => {
+            bound_read_reviewer(child) && super::delivery::requires_full_read(parent)
+        }
+        ""
+        | "guardian"
+        | "planner"
+        | TICKET_CREATOR_ROLE
+        | crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE => false,
+        _ => {
+            if child.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+                || role.len() > 128
+                || role.trim() != role
+                || !super::delivery::dispatch_only(parent)
+            {
+                return false;
+            }
+            match read_binding(child) {
+                Ok(None) => role != "implementer",
+                Ok(Some(b)) => {
+                    b.name == role
+                        && b.tools.iter().any(|t| t == "Read")
+                        && ((role == "implementer" && b.source == "builtin")
+                            || b.tools
+                                .iter()
+                                .all(|t| INSPECTION_TOOLS.contains(&t.as_str())))
+                }
+                Err(_) => false,
+            }
+        }
+    }
+}
+
 pub(crate) fn is_ticket_creator(session: &Session) -> bool {
     read_binding(session).is_ok_and(|binding| {
         binding.is_some_and(|binding| {
@@ -374,6 +479,9 @@ pub(crate) fn is_ticket_creator(session: &Session) -> bool {
         })
     })
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_explorer;
 
 #[cfg(test)]
 mod tests {
@@ -428,6 +536,180 @@ mod tests {
         child.add_message(Message::system(prompt));
         profile.bind(&mut child, parent).unwrap();
         child
+    }
+
+    fn builtin(parent: &Session, name: &str, task: &str) -> Session {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
+            &home,
+            None,
+            NamedAgentLimits::default(),
+        )
+        .unwrap();
+        let id = catalog
+            .metadata()
+            .entries
+            .iter()
+            .find_map(|row| row.identity.as_ref().filter(|id| id.name == name))
+            .unwrap()
+            .clone();
+        let profile = ResolvedChildProfile::from_catalog(
+            id.clone(),
+            catalog.get(&id).unwrap(),
+            parent,
+            "openai",
+        )
+        .unwrap();
+        let mut child = bound(profile, parent);
+        child.set_subagent_type(name);
+        child
+            .metadata
+            .insert("assignment_prompt".into(), task.into());
+        child
+            .metadata
+            .insert("responsibility".into(), "check".into());
+        child
+    }
+
+    fn install_context(
+        parent: &Session,
+        mut child: Session,
+        context: bamboo_domain::ChildContextPacket,
+    ) -> Session {
+        let data = context
+            .resolve(parent, &child.metadata["assignment_prompt"])
+            .unwrap();
+        let assignment = super::super::helpers::format_child_assignment(
+            &child.title,
+            "check",
+            &child.subagent_type().unwrap(),
+            &data.required_brief,
+        );
+        let mut binding =
+            bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, data).unwrap();
+        binding.bind_host_budget(&child).unwrap();
+        binding.install(&mut child).unwrap();
+        child.add_message(binding.assignment_message());
+        child
+    }
+
+    pub(crate) fn test_explorer(parent: &Session, task: &str) -> Session {
+        install_context(parent, builtin(parent, "explorer", task), default_context())
+    }
+
+    #[test]
+    fn direct_read_requires_the_exact_default_builtin_packet() {
+        let parent = Session::new("parent", "model");
+        for name in ["implementer", "explorer", "reviewer"] {
+            let child = builtin(&parent, name, "Read ledger.log");
+            assert!(default_read_context(&parent, &child).is_none());
+            let install = |context| install_context(&parent, child.clone(), context);
+            let member = install(default_context());
+            assert_eq!(
+                default_read_context(&parent, &member).unwrap(),
+                member.messages.last().unwrap().content
+            );
+            let mut context = default_context();
+            context.constraints.push("Wait for approval.".into());
+            assert!(default_read_context(&parent, &install(context)).is_none());
+            let mut tampered = member.clone();
+            tampered
+                .messages
+                .last_mut()
+                .unwrap()
+                .content
+                .push_str(" extra");
+            assert!(default_read_context(&parent, &tampered).is_none());
+            let mut tampered = member.clone();
+            tampered
+                .metadata
+                .insert("assignment_prompt".into(), "Read other.log".into());
+            assert!(default_read_context(&parent, &tampered).is_none());
+            let mut other = parent.clone();
+            other.created_at += chrono::Duration::seconds(1);
+            assert!(default_read_context(&other, &member).is_none());
+            let mut custom = member;
+            let raw = custom.metadata.get_mut(NAMED_PROFILE_BINDING_KEY).unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            value["source"] = serde_json::json!("global");
+            *raw = value.to_string();
+            assert!(default_read_context(&parent, &custom).is_none());
+        }
+    }
+
+    #[test]
+    fn compact_labels_require_an_ordinary_dispatch_and_keep_reserved_roles_bound() {
+        let mut parent = Session::new("parent", "model");
+        let mut child = Session::new_child_of("member", &parent, "model", "Member");
+        child.set_subagent_type("analyst");
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        assert!(!supports_member_report(&parent, &child));
+        parent.add_message(Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.",
+        ));
+        for label in ["analyst", "auditor", "数据提取"] {
+            child.set_subagent_type(label);
+            assert!(supports_member_report(&parent, &child));
+        }
+        child.metadata.remove("spawned_by");
+        assert!(!supports_member_report(&parent, &child));
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        for name in [
+            "reviewer",
+            "independent-reviewer",
+            "implementer",
+            "guardian",
+            "planner",
+            TICKET_CREATOR_ROLE,
+            crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE,
+        ] {
+            child.set_subagent_type(name);
+            assert!(!supports_member_report(&parent, &child));
+        }
+        child.set_subagent_type("analyst");
+        child
+            .metadata
+            .insert(NAMED_PROFILE_BINDING_KEY.into(), "{}".into());
+        assert!(!supports_member_report(&parent, &child));
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
+            &home,
+            None,
+            NamedAgentLimits::default(),
+        )
+        .unwrap();
+        let id = catalog
+            .metadata()
+            .entries
+            .iter()
+            .find_map(|row| row.identity.as_ref().filter(|id| id.name == "implementer"))
+            .unwrap()
+            .clone();
+        let profile = ResolvedChildProfile::from_catalog(
+            id.clone(),
+            catalog.get(&id).unwrap(),
+            &parent,
+            "openai",
+        )
+        .unwrap();
+        let mut child = bound(profile, &parent);
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        child.set_subagent_type("implementer");
+        assert!(supports_member_report(&parent, &child));
+        child.set_subagent_type("analyst");
+        assert!(!supports_member_report(&parent, &child));
+        child.set_subagent_type("implementer");
+        child.model = "changed".into();
+        assert!(!supports_member_report(&parent, &child));
     }
 
     #[test]
@@ -520,7 +802,22 @@ mod tests {
                 ),
             )
             .unwrap();
-            let child = bound(selected(&home, name, &parent), &parent);
+            let mut child = bound(selected(&home, name, &parent), &parent);
+            child.set_subagent_type(name.to_owned());
+            assert_eq!(bound_read_reviewer(&child), name != "explorer");
+            let mut wrong_role = child.clone();
+            wrong_role.set_subagent_type(
+                if name == "reviewer" {
+                    "independent-reviewer"
+                } else {
+                    "reviewer"
+                }
+                .to_owned(),
+            );
+            assert!(!bound_read_reviewer(&wrong_role));
+            let mut unbound = child.clone();
+            unbound.metadata.remove(NAMED_PROFILE_BINDING_KEY);
+            assert!(!bound_read_reviewer(&unbound));
             assert!(!read_binding(&child).unwrap().unwrap().read_only);
             assert_eq!(
                 named_profile_tool_names(&child).unwrap().unwrap(),
@@ -540,8 +837,26 @@ mod tests {
                     _ => changed.messages[0].content = "role removed".into(),
                 }
                 assert!(validate_named_profile(&changed).is_err());
+                assert!(!bound_read_reviewer(&changed));
             }
         }
+    }
+
+    #[test]
+    fn reviewer_without_a_frozen_read_grant_cannot_report_a_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        std::fs::write(
+            home.join("agents/reviewer.md"),
+            definition("reviewer", "tools:\n  allow: [Glob]\n  deny: [Read]"),
+        )
+        .unwrap();
+        let parent = Session::new("profile-parent", "parent-model");
+        let mut child = bound(selected(&home, "reviewer", &parent), &parent);
+        child.set_subagent_type("reviewer".to_owned());
+        assert!(validate_named_profile(&child).is_ok());
+        assert!(!bound_read_reviewer(&child));
     }
 
     #[test]

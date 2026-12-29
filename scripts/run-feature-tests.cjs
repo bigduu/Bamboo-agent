@@ -686,9 +686,22 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The test-utils gate and additive cases are unchanged.
 // #5126 keeps revocation tests in default Tickets (packages-0) and
 // Orchestration (packages-3). The test-utils gates and additive cases are unchanged.
-// Five existing test-utils guards moved with V2 full-save publication.
-// Storage and provider regressions retain their default test owners.
-const FEATURE_SOURCE_SHA256 = "5625f3e1f32be33c0761c3e07e84710e8cea434d9ebb410ac37e3e2c7a6f97ee";
+// #5174 adds ordinary parent-question regressions in Orchestration (packages-3)
+// and Server Tools (packages-4). The test-utils gates and additive cases are unchanged.
+// #5198 keeps section staging tests in default Config (packages-4) and
+// wait and checkpoint tests in default Storage (packages-0). The four
+// feature contexts and 22 additive cases are unchanged.
+// #5194 adds unconditional Manager goal and activation paths to ticket_application
+// and agent_spawn. Tests stay with server-app-state, server-other, server-tests-1
+// and packages-2/3. All four feature contexts and 22 additive cases are unchanged.
+// #5253 updates two placement literals in the default ticket_runtime_files
+// capacity test. The ticket-runtime-fixtures case, all four feature contexts
+// and the 22 additive cases retain their existing owners.
+// #5275 covers scheduled parent cluster constraints and durable member
+// removal under default config tests. Four contexts and 22 additive cases remain.
+// #5338 shares credential recovery across normal and fault-injection builds.
+// The four feature contexts and their 22 additive tests keep their owners.
+const FEATURE_SOURCE_SHA256 = "060f611feec6f006f3a45e6218dc0c79de8ac756fcfe4977f2a85c649870982f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -89,6 +89,13 @@ pub async fn get_reuse_draft_candidate_preview(
     }
 }
 
+async fn refresh_linked_listing(store: &bamboo_skills::SkillStore) -> Result<(), AppError> {
+    store
+        .refresh_linked_listing()
+        .await
+        .map_err(|_| AppError::InternalError(anyhow::anyhow!("Linked Skill listing unavailable")))
+}
+
 /// GET /skills - List all skills
 pub async fn list_skills(
     state: web::Data<AppState>,
@@ -101,11 +108,10 @@ pub async fn list_skills(
 
     let refresh = query.refresh.unwrap_or(false);
     let include_disabled = query.include_disabled.unwrap_or(false);
-    let disabled_skill_ids = {
-        let config = state.config.read().await;
-        config.disabled_skill_ids()
-    };
     let store = state.skill_manager.as_ref().store();
+    if !refresh {
+        refresh_linked_listing(store).await?;
+    }
     let (skills, management) = if query.include_management.unwrap_or(false) {
         let (mut skills, catalog, quality) = store
             .skills_catalog_and_quality_snapshot(None, refresh)
@@ -119,6 +125,7 @@ pub async fn list_skills(
             .await;
         (skills, None)
     };
+    let disabled_skill_ids = state.config.read().await.disabled_skill_ids();
     let skills = skills
         .into_iter()
         .filter(|skill| include_disabled || !disabled_skill_ids.contains(&skill.id))
@@ -176,6 +183,7 @@ pub async fn get_skill(
 ) -> Result<HttpResponse, AppError> {
     let id = path.into_inner();
     let store = state.skill_manager.as_ref().store();
+    refresh_linked_listing(store).await?;
     let skill = store
         .get_skill(&id)
         .await

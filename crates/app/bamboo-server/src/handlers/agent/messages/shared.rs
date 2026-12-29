@@ -31,14 +31,8 @@ pub(super) async fn editable_session(
         .load_session(session_id)
         .await
         .map_err(|e| json_internal_server_error(format!("Failed to load session: {e}")))?;
-    Ok(session.ok_or_else(|| {
-        HttpResponse::NotFound()
-            .json(serde_json::json!({
-                "error": error_value("Session not found"),
-                "session_id": session_id,
-            }))
-            .into()
-    }))
+    Ok(session
+        .ok_or_else(|| crate::handlers::agent::sessions::session_not_found(session_id).into()))
 }
 
 pub(super) fn missing_message(session_id: &str, message_id: &str) -> HttpResponse {

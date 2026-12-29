@@ -1,7 +1,9 @@
 //! The `bamboo plugin install|list|remove|update` CLI — a thin HTTP client
 //! over a running `bamboo serve` instance's `/api/v1/plugins` routes.
 //!
-//! Mirrors the `bamboo mcp ...` verb pattern in [`crate::admin_cli`]: this
+//! The separate offline inspection command reads local directory metadata only.
+//!
+//! Online management mirrors the `bamboo mcp ...` verb pattern in [`crate::admin_cli`]: this
 //! module only builds request bodies, resolves the base URL (via the shared
 //! [`ConnArgs`]) and pretty-prints responses. The server (built in parallel
 //! against the same frozen contract) is the single source of truth for
@@ -300,6 +302,38 @@ pub async fn install(
             server_error_message(&body)
         );
     }
+}
+
+/// Inspect local plugin transaction directories without invoking the server.
+pub fn retained(data: &Path, json: bool) -> anyhow::Result<()> {
+    use bamboo_server::plugin_source::retained::{inspect, Status};
+
+    let report = inspect(data)
+        .map_err(|e| anyhow::anyhow!("Cannot inspect local plugin directories ({})", e.kind()))?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!("Retained plugin directories (read only)");
+    for row in &report.entries {
+        let detail = match row.status {
+            Status::Measured => format!("{} bytes", row.logical_bytes.expect("measured size")),
+            Status::Unverified => "unverified".into(),
+            Status::Changed => "changed during scan".into(),
+            Status::Limit => "scan limit reached".into(),
+        };
+        println!("{:>20}  {}", detail, row.name);
+    }
+    println!(
+        "{} entries shown, {} logical bytes measured",
+        report.entries.len(),
+        report.logical_bytes
+    );
+    if !report.complete {
+        println!("Incomplete scan. Some names, entries or sizes could not be verified ({} malformed names).", report.unrecognized_names);
+    }
+    println!("Staging may be active. Preserve backups and unresolved entries for recovery.");
+    Ok(())
 }
 
 /// `bamboo plugin list [--json]` — `GET /api/v1/plugins`.

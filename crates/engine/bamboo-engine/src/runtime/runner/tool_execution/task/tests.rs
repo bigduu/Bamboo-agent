@@ -1235,6 +1235,12 @@ async fn task_write_returns_refs_for_saved_steps_and_accepts_separate_evidence()
 
 #[tokio::test]
 async fn replan_moves_method_without_detaching_the_registered_requirement() {
+    for method_field in ["approach", "activeForm"] {
+        check_replan_method_write(method_field).await;
+    }
+}
+
+async fn check_replan_method_write(method_field: &str) {
     use bamboo_domain::{ConditionWait, TaskEvidence};
     use bamboo_orchestration::delivery_targets as targets;
     use bamboo_tools::TaskTool;
@@ -1279,7 +1285,7 @@ async fn replan_moves_method_without_detaching_the_registered_requirement() {
     let (tx, mut rx) = mpsc::channel(8);
     let (mut call, result) = task_call_and_result();
     let edit = json!({"replan":{"expected_version":5,"reason":"quota","changes":[
-        {"id":"deliver","approach":"Stream smaller batches","priority":"high","dependsOn":["preflight"]},
+        {"id":"deliver",(method_field):"Stream smaller batches","priority":"high","dependsOn":["preflight"]},
         {"id":"preflight","content":"Check available space","parentId":"second"}
     ]}});
     for (i,args) in [edit.clone(),edit,json!({"tasks":[{"content":"rewrite","status":"completed"}]}),
@@ -1287,6 +1293,9 @@ async fn replan_moves_method_without_detaching_the_registered_requirement() {
         call.function.arguments=args.to_string();
         let outcome=maybe_handle_taskwrite(&call,&result,&mut session,"replan",&tx,&config,&mut tracker).await.unwrap();
         assert_eq!(outcome.success,i==0,"{}",outcome.result);
+        if i == 1 {
+            assert!(outcome.result.contains("Stale Task revision"));
+        }
         assert_eq!(targets::pending(&session),lease);
     }
     assert!(matches!(

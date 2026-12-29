@@ -39,7 +39,8 @@ fn timed_out(
 ) -> StreamHandlingFailure {
     let mut partial = state.into_interrupted_output();
     if context.private_retry_available(still_private)
-        && matches!(&error, AgentError::StreamTimeout(t) if !t.semantic_output_started())
+        && matches!(&error, AgentError::StreamTimeout(t) if !t.semantic_output_started()
+            || context.private_idle_wait(still_private).is_some())
     {
         partial.private_stream_retry = Ok(());
     }
@@ -143,7 +144,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             Some(last_semantic) => (
                 StreamTimeoutPhase::SemanticIdle,
                 last_semantic,
-                timeout_duration(policy.semantic_idle_timeout_secs),
+                timeout_context.semantic_idle_wait(staging),
             ),
             None => (
                 StreamTimeoutPhase::FirstSemantic,
@@ -200,9 +201,12 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                 let now = tokio::time::Instant::now() - paused;
                 // Polling the adapter can record a raw barrier without yielding
                 // a chunk. Recheck the deadline before expiring the reservation.
-                if last_semantic_at.is_none() && now < transport_deadline
-                    && now < started_at + timeout_context.first_semantic_wait(staging)
-                {
+                let current_wait = if last_semantic_at.is_some() {
+                    timeout_context.semantic_idle_wait(staging)
+                } else {
+                    timeout_context.first_semantic_wait(staging)
+                };
+                if now < transport_deadline && now < semantic_origin + current_wait {
                     continue;
                 }
                 let (phase, deadline) = if transport_deadline <= semantic_deadline {
@@ -307,8 +311,10 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                 last_semantic_at = Some(now);
             } else if !replaced
                 && now >= semantic_deadline
-                && (last_semantic_at.is_some()
-                    || now >= started_at + timeout_context.first_semantic_wait(staging))
+                && match last_semantic_at {
+                    Some(last) => now >= last + timeout_context.semantic_idle_wait(staging),
+                    None => now >= started_at + timeout_context.first_semantic_wait(staging),
+                }
             {
                 // A synchronously-ready stream of keepalives must not starve the
                 // semantic timer merely because `stream.next()` is intentionally

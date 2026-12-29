@@ -711,7 +711,12 @@ never rotates identities to work around authentication.
 On a recognized disconnect, ordinary interactive and headless Chat Completions
 runs may retry once before answer text starts. Bamboo discards unpublished
 reasoning and indexed client function fragments. Only a successfully
-completed stream can dispatch those tools. See [upstream retries](guides/upstream-retries.md).
+completed stream can dispatch those tools. A direct member of a verified local
+Read team is also eligible during its first private inference before Read,
+provided Read is the only exposed tool, the command scope belongs to its
+parent if present, and no total token budget was set. The same connector
+permit, cancellation and deadline checks apply. This does not replay a Read,
+a corrective report or a completed assignment. See [upstream retries](guides/upstream-retries.md).
 
 ### OpenAI-compatible proxy heartbeats
 
@@ -773,7 +778,7 @@ Headless acceptance reminders do not request early archival.
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
-| `retrieval_window.adaptive_remaining_rounds` | unset | Opt in to [adaptive evidence retention](guides/GETTING_STARTED.md#try-adaptive-retrieval-windows). These preferences yield to the input ceiling. |
+| `retrieval_window.adaptive_remaining_rounds` | unset | Opt in to [adaptive evidence retention](guides/GETTING_STARTED.md#try-adaptive-retrieval-windows). Optional evidence yields when the retained footprint reaches the effective compression trigger. |
 | `retrieval_window.semantic_recovery` | `false` | [Local MiniLM fallback](guides/GETTING_STARTED.md#recover-a-paraphrased-question-locally) on adaptive lexical misses. Requires the verified offline pack and current-session history read access. |
 | `retrieval_window.min_recent_user_turns` | `0` (legacy) | Accepted for compatibility with existing configuration and archive receipts. No value pins recent turns. |
 | `retrieval_window.trigger_usage_ratio` | `0.80` (legacy) | Compatibility input only. When the shared field is absent, a stricter legacy value migrates to the common trigger for every strategy. Explicit shared fields take precedence. |
@@ -1062,6 +1067,20 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+In an ordinary Standard session, handle quick checks locally unless the user
+requests delegation. Reuse a suitable member for related work. Named local
+profiles such as `explorer`, `reviewer` and `implementer` are leaf roles. Use
+`explorer` for a self-contained read-only investigation. If the investigation
+itself needs a team, start a default Worker with `SubAgent` and `intent=chat`.
+An existing leaf cannot become a coordinator through a follow-up.
+Omit `role` and `target` when creating this Worker. This selects the default
+route without guaranteeing permission to create a child. Check the Worker's
+own `SubAgent.create` capability before expecting a second level. Access to
+an existing conversation alone does not allow a new assignment.
+Explicitly authorize the scope and budget for further delegation in `message`.
+The Worker still needs permission and access to `SubAgent`. With the Root at
+depth 0, `subagents.max_spawn_depth` must be at least 2 for a grandchild.
+
 Set per-Root budgets on every Host sharing the store and restart them together.
 For example, set `max_admitted_per_root` to 2, `max_child_births_per_root` to 8
 and `max_child_activations_per_root` to 20 for two concurrent leases across up
@@ -1112,6 +1131,92 @@ creating a run. The parent can retry with a new launch generation.
 | `remote_placements` / `schedulable_placements` | Pin a role to a remote route or select an eligible worker from a scoped pool. A fixed route takes precedence. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
 
+### Permission limits for remote workers
+
+Add `allowed_permission_modes` to each worker's `host_capabilities` in the
+scoped broker peer policy. Configure both machines explicitly when they have
+different permissions. For example, a review worker could use the first list
+below and a development worker the second.
+
+| Worker | `allowed_permission_modes` |
+|---|---|
+| Review | `["plan", "default"]` |
+| Development | `["plan", "default", "acceptEdits"]` |
+
+The broker matches the **effective** mode after Host policy resolution.
+Modes are exact values. The other supported values are `"dontAsk"`, `"auto"`
+and `"bypassPermissions"`. An empty list blocks all execution. Omission keeps
+the legacy behavior without this additional filter. Null and unknown modes
+are invalid. Update the Host and broker before enabling this field.
+
+The list limits admission to fenced Runs. An explicitly restricted target
+also rejects ordinary Run, Ask and Task execution. The list grants no OS
+permissions, credentials or tools. Configure project, workspace, network,
+executor and tool requirements separately. The `tools` list describes
+placement capabilities. Keep execution restrictions on each worker.
+
+The Host discovers connected, authorized destinations for each pool request.
+It selects and reserves capacity atomically by active slots divided by
+configured slots. At equal load it prefers narrower mode and tool lists,
+then fewer previous reservations, then stable host identity. Counts refer to
+this Host's registry. Use one slot per serial runtime and independent
+authenticated parent mailboxes for concurrent routes. One mailbox has one
+reply reader. Each worker advertising slots needs a unique `host` identity
+across the brokers used by the same Host registry. A scoped broker rejects
+duplicate capacity identities at startup.
+
+If capacity or presence changes before reservation, the Host can query the
+pool twice more after 100 ms and 300 ms. It never changes the requested
+mode, redirects a pinned worker or resends a Run after possible delivery.
+When every candidate fails the mode check, the placement decision reports
+`permission_mode` and no Run is dispatched.
+
+### Restrict a pool to a cluster
+
+Use a Cluster Fabric group to narrow a scheduled role's authorized pool.
+For example, to keep builds on the team's Macs, set the following fields
+on an existing `subagents.schedulable_placements` entry. Retain its WSS
+endpoint, token environment variable, CA and placement requirements.
+
+```json
+{
+  "role": "builder",
+  "pool": "build-workers",
+  "broker_parent": {
+    "parent_mailbox": "build-parent",
+    "parent_role": "host",
+    "cluster": "team-macs"
+  }
+}
+```
+
+1. Register one node per isolated Worker in Cluster Fabric. Set
+   `deploy.default_role` to `build-workers` and add the nodes to `team-macs`.
+   Each Worker needs a unique identity, private data directory and checkout.
+2. In the scoped broker policy set each Worker peer's `host` to the **full
+   node ID** and its role to the pool. Grant the parent presence and fenced
+   Run access to the intended destinations. Give each serial Worker one
+   slot and set its permission modes. Start the scoped Workers separately.
+   Inventory changes do not launch processes or distribute credentials.
+3. Load the role bindings at Host startup. For four concurrent routes, use
+   four distinct roles with four independently authorized parent mailboxes
+   and credentials. Each can target the same cluster. Allow enough Child
+   concurrency and Root admissions. One mailbox has one reply reader.
+
+The Host reads current group membership for each selection and checks it
+again before dispatch. Only enabled, trusted nodes with a unique ID and
+matching pool qualify. Broker authorization, live presence, capacity, task
+permissions and environment checks still apply. Use the revision-checked
+node and cluster settings to change membership while the Host runs. Removing
+a member blocks new dispatches through this binding. Already accepted work
+can finish. Rotate or revoke broker access separately when needed.
+
+An empty, missing or ambiguous group has no eligible members. An embedded
+runner without a live configuration source cannot dispatch cluster-bound
+work. Omit `broker_parent.cluster` for the original pool behavior. Fixed
+routes take precedence and do not use this filter. Restart the Host to
+change the configured role, cluster binding or parent credentials.
+
 ### Private broker certificates
 
 For an external WSS broker, set `tls_ca_cert` beside `endpoint` in the
@@ -1157,6 +1262,10 @@ Check the decision’s own timestamp, role and pool before using the result.
   candidates. Their reasons appear in `blockers`.
 - `missing_tools` lists up to 16 required tool names. If it includes
   `session_message.send`, review the operator policy for the intended worker.
+- For a bound cluster, `cluster_members` counts enabled, trusted inventory
+  records for this pool at selection, including offline nodes.
+  `cluster_membership` in `blockers` indicates an excluded identity.
+  A paused or untrusted member can report `paused` or `trust`.
 - `dispatched` means the broker acknowledged the fenced Run. Completion and
   model activity are separate events. An unconfirmed delivery can still be
   pending. Check the original Run before considering another submission.
@@ -1292,6 +1401,18 @@ auto-reconnect backoff (`enabled`, `initial_backoff_ms`, `max_backoff_ms`,
 the server's advertised tools are actually exposed (empty `allowed_tools` =
 all allowed). Run `bamboo mcp --help` for the management commands.
 For SDK integration, see the [MCP client example](../examples/mcp_client.rs).
+
+When Bamboo starts with saved MCP settings, an unreachable server stays
+enabled and reports a connection error. Other servers can still publish
+their tools. For example, if a remote document service is offline, you can
+keep using a local filesystem server. Reconnect the document service when
+it recovers, or disable it to keep its settings without starting it.
+
+Adding an enabled server, enabling a server, or replacing a live connection
+still requires successful initialization. If Bamboo returns
+`mcp_initialization_failed`, the previous settings and live tools remain in
+effect. Save a new server with `enabled: false` to configure it before it is
+reachable.
 
 Set `task_tools` on a server to list the exact original names of non-interactive
 tools that can use the [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).

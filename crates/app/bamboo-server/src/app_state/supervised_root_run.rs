@@ -700,6 +700,11 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn personal_ledger_supervisor_manages_a_followup_via_the_installed_scheduler() {
+        super::super::observer_subscriptions::tests::exercise_supervisor_personal_ledger().await;
+    }
+
+    #[actix_web::test]
     async fn supervisor_log_monitor_creates_session_notifies_on_new_lines_and_stops() {
         super::super::observer_subscriptions::tests::exercise_supervisor_log_monitor().await;
     }
