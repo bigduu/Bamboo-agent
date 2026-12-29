@@ -81,7 +81,7 @@ pub fn format_child_assignment_with_background(
     // checks still govern whether a Worker can actually start a Child.
     let (split, paths, verify) = if subagent_type == "worker" {
         (
-            "Delegate only if needed with explicit assignment authorization. Set one owner per input before reading.",
+            "Do your part. Assign only subtasks with explicit assignment authorization. Set one owner per input before reading.",
             " Read your own files directly. Skip directory probes for known paths.",
             "Verify each criterion from delivered evidence first. Read delegated inputs only for gaps, conflicts, changes or required checks.",
         )

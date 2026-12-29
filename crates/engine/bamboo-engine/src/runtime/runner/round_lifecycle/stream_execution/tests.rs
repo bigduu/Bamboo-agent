@@ -7186,7 +7186,7 @@ fn nested_branch_advice_on_the_worker_wire_is_bound_to_the_live_depth_limit() {
         dispatch_schema::description(),
         dispatch_schema::parameters(),
     )];
-    let marker = "delegate one substantial independent branch";
+    let marker = "Honor named roles.";
     for (depth, expected) in [(2, 1), (1, 0), (2, 1)] {
         config.capability_observations.max_spawn_depth = Some(depth);
         let envelope = super::build_request_envelope_reconciled_for_loading_mode(

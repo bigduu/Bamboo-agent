@@ -96,7 +96,7 @@ async fn nested_branch_advice_requires_a_new_worker_and_a_callable_untargeted_ch
         let view = guidance(session, cfg, &catalog, wire, mode);
         let state = facts(&view);
         let text = view.routes.unwrap().content;
-        let advice = text.contains("delegate one substantial independent branch");
+        let advice = text.contains("Honor named roles.");
         if advice {
             assert_eq!(state["SubAgent.create"], "callable");
             assert!(text.contains("explicitly authorized") && text.contains("budget"));
@@ -192,6 +192,53 @@ async fn nested_branch_advice_requires_a_new_worker_and_a_callable_untargeted_ch
     assert!(!available(&resumed, &cfg));
     worker.advance_child_launch_generation().unwrap();
     assert!(!available(&worker, &cfg));
+}
+
+#[tokio::test]
+async fn deeper_workers_keep_their_assignment_without_losing_authorized_routes() {
+    let cfg = config(4);
+    let mut chat = schema("SubAgent", &[]);
+    chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
+    let catalog = [chat];
+    let mut parent = Session::new("root", "model");
+    for depth in 1..=4 {
+        let mut worker =
+            Session::new_child_of(format!("worker-{depth}"), &parent, "model", "Worker");
+        worker.set_subagent_type("worker");
+        worker.advance_child_launch_generation().unwrap();
+        worker.add_message(bamboo_agent_core::Message::user("PRIVATE assignment"));
+        assert_eq!(worker.spawn_depth, depth);
+        let show = |s: &Session| {
+            guidance(
+                s,
+                &cfg,
+                &catalog,
+                &catalog,
+                CapabilityLoadingMode::StickyFallback,
+            )
+        };
+        let view = show(&worker);
+        let state = facts(&view);
+        let text = view.routes.unwrap().content;
+        assert_eq!(text.contains("Honor named roles."), depth == 1);
+        assert_eq!(
+            text.contains("Keep your role. Avoid full handoffs."),
+            matches!(depth, 2 | 3)
+        );
+        assert!(!text.contains("delegate one substantial independent branch"));
+        assert_eq!(state["SubAgent.wait"], "callable");
+        if depth < 4 {
+            assert_eq!(state["SubAgent.create"], "callable");
+            assert!(text.contains("explicitly authorized") && text.contains("budget"));
+        } else {
+            assert_eq!(state["SubAgent.create"]["blocked"], "depth_limit");
+        }
+        let mut followup = worker.clone();
+        followup.advance_child_launch_generation().unwrap();
+        let resumed = show(&followup).routes.unwrap().content;
+        assert!(!resumed.contains("Keep your role.") && !resumed.contains("Honor named roles."));
+        parent = worker;
+    }
 }
 
 #[tokio::test]
@@ -497,10 +544,7 @@ fn project_reports_and_worker_advice_stay_with_their_roles_in_a_shared_catalog()
         let _ = facts(&view);
         let text = view.routes.unwrap().content;
         assert_eq!(text.contains("project_reports"), reports);
-        assert_eq!(
-            text.contains("delegate one substantial independent branch"),
-            branch
-        );
+        assert_eq!(text.contains("Honor named roles."), branch);
     }
 }
 
