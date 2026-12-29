@@ -64,13 +64,21 @@ impl CompositeExternalChildRunner {
         }
     }
 
-    fn native_only(&self) -> bool {
+    fn native_backend(&self) -> bool {
         self.runners.len() == 1
             || (self.runners.len() == 2
                 && self
                     .paired_routes
                     .as_ref()
-                    .is_some_and(|routes| routes.dormant()))
+                    .is_some_and(|routes| routes.paired_only))
+    }
+
+    fn native_only(&self) -> bool {
+        self.native_backend()
+            && self
+                .paired_routes
+                .as_ref()
+                .is_none_or(|routes| routes.dormant())
     }
 
     async fn check_observer_route(&self, session: &bamboo_domain::Session) -> Result<(), String> {
@@ -229,14 +237,17 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
     fn try_hold_native_children_for_update(
         &self,
     ) -> std::io::Result<Option<super::local_task::NativeChildUpdateHold>> {
-        if !self.native_only() {
+        if !self.native_backend() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "Planned updates require one native Child backend",
             ));
-        };
+        }
+        if !self.native_only() {
+            return Ok(None);
+        }
         let hold = self.runners[0].try_hold_native_children_for_update()?;
-        // First pairing and this hold are serialized by the same permits.
+        // Every transition out of native-only mode takes the same permits.
         Ok(hold.filter(|_| self.native_only()))
     }
 

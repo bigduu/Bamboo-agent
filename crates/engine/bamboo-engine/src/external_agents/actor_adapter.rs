@@ -542,7 +542,7 @@ impl RemoteSubscriptions {
 
 #[derive(Clone)]
 struct ScopedPlacementRoute {
-    paired: Option<Arc<ResolvedSchedulablePlacement>>,
+    paired: Option<super::paired_routes::PairedRun>,
     endpoint: String,
     token: String,
     ca_cert_file: PathBuf,
@@ -1695,6 +1695,7 @@ pub struct ActorChildRunner {
 
 struct PendingDurableChildLink {
     link: Box<dyn bamboo_subagent::ChildLink>,
+    _paired_activity: Option<Arc<()>>,
     /// Captured from this Host frame pump after canonical nested-wait checks.
     /// The map key binds it to the exact Child birth and activation Run.
     host_nested_wait_handoff: bool,
@@ -2669,13 +2670,12 @@ impl ActorChildRunner {
                     .paired_routes
                     .as_ref()
                     .ok_or_else(remote_broker_unavailable)?;
-                let current = routes.current.read().await;
-                let placement = current
-                    .routes
-                    .get(&spec.identity.role)
+                let run = routes
+                    .begin(&spec.identity.role)
+                    .await
                     .ok_or_else(remote_broker_unavailable)?;
-                let mut route = Self::pool_route(placement)?;
-                route.paired = Some(placement.clone());
+                let mut route = Self::pool_route(&run.grant)?;
+                route.paired = Some(run);
                 Ok(Some(route))
             }
         }
@@ -2718,7 +2718,7 @@ impl ActorChildRunner {
         route: &ScopedPlacementRoute,
         cancel: &CancellationToken,
     ) -> Result<Option<AdmissionInventory<'_>>, AgentError> {
-        if let Some(grant) = &route.paired {
+        if let Some(run) = &route.paired {
             let routes = self
                 .paired_routes
                 .as_ref()
@@ -2727,7 +2727,7 @@ impl ActorChildRunner {
                 _ = cancel.cancelled() => return Err(AgentError::Cancelled),
                 current = routes.current.read() => current,
             };
-            if !snapshot.admits(grant) {
+            if !snapshot.admits(&run.grant) {
                 return Err(remote_broker_unavailable());
             }
             Ok(Some(AdmissionInventory::Paired(snapshot)))
@@ -4606,6 +4606,9 @@ impl ExternalChildRunner for ActorChildRunner {
                         key,
                         PendingDurableChildLink {
                             link: client,
+                            _paired_activity: strict_remote
+                                .and_then(|route| route.paired.as_ref())
+                                .map(|run| run.activity.clone()),
                             host_nested_wait_handoff,
                             strict_history,
                             strict_history_required: local_history_tools.is_some(),
@@ -11120,6 +11123,7 @@ mod tests {
         runner.pending_durable_links.lock().await.insert(
             (session.id.clone(), session.created_at, "run-1".into()),
             PendingDurableChildLink {
+                _paired_activity: None,
                 link: Box::new(DurableAckProbe {
                     calls: calls.clone(),
                     fail: false,
@@ -11560,6 +11564,7 @@ mod tests {
             runner.pending_durable_links.lock().await.insert(
                 (child.id.clone(), child.created_at, "run-1".into()),
                 PendingDurableChildLink {
+                    _paired_activity: None,
                     link: Box::new(DurableAckProbe {
                         calls: calls.clone(),
                         fail: true,
@@ -20370,6 +20375,25 @@ mod tests {
             .await
             .unwrap();
         assert!(actor.admission_inventory(&route, &cancel).await.is_err());
+        assert!(!routes.dormant(), "the revoked Run is still draining");
+        let calls = Arc::new(AtomicUsize::new(0));
+        insert_ack_probe(&actor, &session, &calls, TerminalStatus::Completed).await;
+        let key = (session.id.clone(), session.created_at, "run-1".to_string());
+        actor
+            .pending_durable_links
+            .lock()
+            .await
+            .get_mut(&key)
+            .unwrap()
+            ._paired_activity = Some(route.paired.as_ref().unwrap().activity.clone());
+        drop(route);
+        assert!(!routes.dormant(), "a broker checkpoint is still pending");
+        actor
+            .confirm_durable_child_delivery(&session, "run-1", false)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(routes.dormant());
         let revoked = actor.build_spec(&session, &job_for(&session.id));
         assert!(matches!(revoked.placement, Placement::Schedulable { .. }));
         assert!(actor.scoped_placement_route(&revoked).await.is_err());

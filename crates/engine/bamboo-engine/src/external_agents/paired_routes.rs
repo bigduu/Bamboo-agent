@@ -23,11 +23,20 @@ fn role_bit(role: &str) -> u8 {
 }
 
 pub(super) struct PairedRoutes {
-    /// Only a dormant actor has no other remote routing responsibility.
+    /// This actor has no startup routes other than live pairing.
     pub(super) paired_only: bool,
     conflicts: u8,
     claimed: AtomicU8,
+    activity: Arc<()>,
     pub(super) current: RwLock<Snapshot>,
+}
+
+#[derive(Clone)]
+pub(super) struct PairedRun {
+    pub(super) grant: Arc<ResolvedSchedulablePlacement>,
+    /// Keeps the Host out of native-only mode until the final broker ACK.
+    /// The checkpoint can retain this without retaining grant credentials.
+    pub(super) activity: Arc<()>,
 }
 
 #[derive(Default)]
@@ -73,12 +82,26 @@ impl PairedRoutes {
             paired_only,
             conflicts,
             claimed: AtomicU8::new(0),
+            activity: Arc::new(()),
             current: Default::default(),
         }
     }
 
     pub(super) fn dormant(&self) -> bool {
-        self.paired_only && self.claimed.load(Ordering::Acquire) == 0
+        // Claiming a role is permanent, but the backend can become idle
+        // again. New activity requires a published grant under this lock.
+        self.paired_only
+            && self.current.try_read().is_ok_and(|current| {
+                current.routes.is_empty() && Arc::strong_count(&self.activity) == 1
+            })
+    }
+
+    pub(super) async fn begin(&self, role: &str) -> Option<PairedRun> {
+        let current = self.current.read().await;
+        Some(PairedRun {
+            grant: current.routes.get(role)?.clone(),
+            activity: self.activity.clone(),
+        })
     }
 
     /// Synchronous route selection cannot depend on a contended inventory
@@ -127,7 +150,10 @@ impl PairedRoutes {
         }
 
         let mut current = self.current.write().await;
-        let _hold = if mask & !self.claimed.load(Ordering::Acquire) != 0 {
+        // Reopening a stopped pairing must also respect a planned update
+        // that may now hold the native preparation permits.
+        let activating = mask != 0 && current.routes.is_empty();
+        let _hold = if activating || mask & !self.claimed.load(Ordering::Acquire) != 0 {
             Some(
                 native
                     .try_hold_native_children_for_update()
@@ -247,6 +273,10 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
             .await
             .unwrap();
         assert!(!host.supports_native_ticket_budget());
+        assert!(host
+            .try_hold_native_children_for_update()
+            .unwrap()
+            .is_none());
         assert!(!host.supports_native_child_startup(&session));
         assert!(host.should_handle(&session).await);
         assert!(host.supports_native_child_startup(&child("swarm-05")));
@@ -257,6 +287,8 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
             .await
             .unwrap();
         assert!(host.pool_bindings().unwrap().is_empty());
+        assert!(host.supports_native_ticket_budget());
+        assert!(host.supports_native_child_startup(&child("worker")));
         assert!(!host.supports_native_child_startup(&session));
         let job = SpawnJob {
             parent_session_id: "root".into(),
@@ -278,6 +310,35 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
             .blockers
             .contains(&PlacementBlocker::RouteUnavailable));
         assert_eq!(session.metadata["requested_pool"], POOL);
+    }
+
+    #[tokio::test]
+    async fn stopped_pairing_restores_native_updates_and_respects_the_hold_on_reopening() {
+        let host = runner(&Config::default());
+        let (_cert, grant, inventory) = fixture();
+        let grants = vec![grant];
+        host.set_paired_routes(grants.clone(), inventory.clone())
+            .await
+            .unwrap();
+        host.set_paired_routes(vec![], Default::default())
+            .await
+            .unwrap();
+        let update = host.try_hold_native_children_for_update().unwrap().unwrap();
+        assert!(host
+            .set_paired_routes(grants.clone(), inventory.clone())
+            .await
+            .is_err());
+        assert!(host.supports_native_ticket_budget());
+        assert!(host.pool_bindings().unwrap().is_empty());
+        assert!(!host.supports_native_child_startup(&child(ROLES[0])));
+        drop(update);
+        host.set_paired_routes(grants, inventory).await.unwrap();
+        assert!(!host.supports_native_ticket_budget());
+        host.set_paired_routes(vec![], Default::default())
+            .await
+            .unwrap();
+        assert!(host.supports_native_ticket_budget());
+        assert!(!host.supports_native_child_startup(&child(ROLES[0])));
     }
 
     #[tokio::test]
@@ -335,6 +396,14 @@ KGJ9IXFok70CIBp/zzJykZpphVir1Yjx/OoKRCHr4lV54ukVJSBC91DV
         }
         assert!(!host.supports_native_child_startup(&child(ROLES[0])));
         assert!(host.supports_native_child_startup(&child("worker")));
+        host.set_paired_routes(vec![], Default::default())
+            .await
+            .unwrap();
+        assert!(
+            !host.supports_native_ticket_budget(),
+            "the configured P2 route is still present"
+        );
+        assert!(host.try_hold_native_children_for_update().is_err());
     }
 
     pub(in crate::external_agents) fn fixture() -> (
