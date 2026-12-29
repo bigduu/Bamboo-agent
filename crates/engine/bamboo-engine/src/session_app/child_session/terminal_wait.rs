@@ -122,8 +122,73 @@ fn admitted_assignment(
         count += 1;
         tail = rest;
     }
-    let input = tail.last()?;
-    if (!before_answer && count == 0) || input.id != id.as_str() || !complete(input) {
+    if !before_answer && count == 0 {
+        return None;
+    }
+    match_admitted(
+        parent,
+        child,
+        messages,
+        id,
+        tail.last()?,
+        &history[tail.len()..],
+    )
+}
+
+/// Keep the coordinator's batch proof separate from single-Read adoption.
+/// The caller has already located the final batch and checked its activation.
+pub(super) fn batch_assignment(
+    parent: &Session,
+    child: &Session,
+    before: &[Message],
+    initial: &str,
+) -> Option<ReadAssignment> {
+    let (input, earlier) = before.split_last()?;
+    if input.role != Role::User || !complete(input) {
+        return None;
+    }
+    // A new dispatch can already be queued while the explorer is sealing
+    // the preceding answer. Do not apply that batch to the next assignment.
+    let messages = current_request(parent);
+    let queued = messages
+        .iter()
+        .rev()
+        .filter_map(receipt)
+        .find(|r| r["actor_id"] == child.id && !r["delivery_message_id"].is_null());
+    if let Some(id) = child
+        .session_inbox_admission()
+        .and_then(|s| s.latest_admitted_id())
+    {
+        if queued?["delivery_message_id"] != id.as_str() {
+            return None;
+        }
+        return match_admitted(
+            parent,
+            child,
+            messages,
+            id,
+            input,
+            &child.messages[before.len()..],
+        );
+    }
+    if queued.is_some()
+        || input.content != initial
+        || earlier.iter().any(|m| m.role != Role::System)
+    {
+        return None;
+    }
+    read_assignment(parent, child)
+}
+
+fn match_admitted(
+    parent: &Session,
+    child: &Session,
+    messages: &[Message],
+    id: &bamboo_domain::SessionMessageId,
+    input: &Message,
+    subsequent: &[Message],
+) -> Option<ReadAssignment> {
+    if input.id != id.as_str() || !complete(input) {
         return None;
     }
     let peer: SessionMessageEnvelope =
@@ -132,9 +197,7 @@ fn admitted_assignment(
         || !matches!(&peer.source, SessionMessageSource::Session { session_id } if session_id == &parent.id)
         || peer.target_session_id != child.id
         || peer.thread_id.is_some()
-        || history[tail.len()..]
-            .iter()
-            .any(|m| m.created_at < peer.created_at)
+        || subsequent.iter().any(|m| m.created_at < peer.created_at)
         || !bamboo_domain::is_matching_session_message(input, &peer)
         || !matches!(&peer.body, SessionMessageBody::Content(body) if body.text == input.content && body.parts.is_empty() && body.skill_request.is_none())
     {
