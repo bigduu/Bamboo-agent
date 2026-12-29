@@ -941,7 +941,7 @@ fn child_notice_body(
         return message;
     }
     let read = committed.and_then(|(child, source)| {
-        super::child_session::result_projection::read_observation(parent, child, source)
+        super::child_session::result_projection::read_observation(parent, child, source, remaining)
     });
     if let Some(value) = projection {
         let exact = value["view"] == "typed_result"
@@ -1019,6 +1019,8 @@ fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
     // just one part of a split with the parent and remains unverified.
     let next = if remaining > 0 {
         "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
+    } else if host.get("consecutive_reads").is_some() {
+        "Match the assignment. Merge only supported fields from this unverified reply. Recheck only gaps, conflicts, changes or required checks."
     } else {
         READ_GUIDANCE
     };
