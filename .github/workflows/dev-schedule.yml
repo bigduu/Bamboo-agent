@@ -48,3 +48,12 @@ jobs:
           BAMBOO_QUEUE_TOKEN: ${{ steps.app.outputs.token }}
           BAMBOO_QUEUE_CLIENT_ID: ${{ vars.BAMBOO_QUEUE_CLIENT_ID }}
         run: node scripts/dev-queue.cjs --schedule
+      - name: Close superseded integrations already delivered to dev
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BAMBOO_QUEUE_TOKEN: ${{ steps.app.outputs.token }}
+          BAMBOO_QUEUE_CLIENT_ID: ${{ vars.BAMBOO_QUEUE_CLIENT_ID }}
+        run: node scripts/dev-queue.cjs --cleanup
