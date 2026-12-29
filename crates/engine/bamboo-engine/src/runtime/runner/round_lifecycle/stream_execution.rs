@@ -1,3 +1,4 @@
+mod handoff;
 mod headless_receipts;
 mod input_ownership;
 mod prompt_frame;
@@ -3098,6 +3099,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     } else {
                         None
                     }
+                })
+                .or_else(|| {
+                    if config.team_recheck.is_some()
+                        || child_batch_wait
+                        || !matches!(selection, RequestToolSelection::Automatic)
+                    {
+                        return None;
+                    }
+                    handoff::advice(session, config, request_context, wire_schemas)
                 })
         } else {
             None

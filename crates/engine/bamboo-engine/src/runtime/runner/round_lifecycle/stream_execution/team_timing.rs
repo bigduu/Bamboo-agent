@@ -60,7 +60,7 @@ fn bounded_calls(calls: &[ToolCall]) -> bool {
             .is_some()
 }
 
-fn bounded(row: &Message) -> bool {
+pub(super) fn bounded(row: &Message) -> bool {
     row.content.len() <= MAX_BYTES
         && row.content_parts.as_ref().is_none_or(Vec::is_empty)
         && row
