@@ -1,5 +1,6 @@
 mod handoff;
 mod headless_receipts;
+mod input_ownership;
 mod prompt_frame;
 mod request_draft;
 mod team_timing;
@@ -1273,53 +1274,6 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         None,
     )
     .0
-}
-
-// First decision of a newly admitted chat only. A retained user row on
-// resume is not enough. Check the execution's writer and current input, and
-// require the same unmodified human message in this provider projection.
-fn first_chat_decision(
-    session: &Session,
-    config: &AgentLoopConfig,
-    context: &PreparedContext,
-) -> bool {
-    if !session.root_orchestration_prompt_enabled()
-        || session.task_list.is_some()
-        || !config.prior_team.is_empty()
-        || session.conversation_summary.is_some()
-        || session.has_runtime_wait()
-        || session.has_pending_question()
-        || session.has_pending_injected_messages()
-        || session.agent_runtime_state.as_ref().is_some_and(|state| {
-            state.round.current_round != 0
-                || state.round.total_tool_calls != 0
-                || state.round.total_subagents_spawned != 0
-        })
-        || config.active_goal().is_some()
-        || config.effective_counted_loop().is_some()
-        || config.paced_loop_turn.is_some()
-        || context.truncation_occurred
-        || !context.compressed_message_ids.is_empty()
-        || !ordinary_projection_root(session, config)
-    {
-        return false;
-    }
-    let Some((input, before)) = session.messages.split_last() else {
-        return false;
-    };
-    let Some(cursor) = session.session_inbox_admission() else {
-        return false;
-    };
-    cursor.len() == 1
-        && cursor.last_observed_sequence == 1
-        && cursor.last_admitted_sequence == 1
-        && before.iter().all(|row| row.role == Role::System)
-        && !input.compressed
-        && input.compression_level == 0
-        && context.messages.last() == Some(input)
-        && super::continuity::admitted_user(session, input)
-        && crate::runtime::managers::lifecycle::root_human_input_receipt(config, session)
-            .is_some_and(|receipt| receipt.generation == 1 && receipt.id.as_str() == input.id)
 }
 
 /// Only offer shell-specific checks when the bound executor owns the shell
@@ -3133,11 +3087,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         )
                     } else if config.team_recheck.is_none()
                         && matches!(selection, RequestToolSelection::Automatic)
-                        && first_chat_decision(session, config, request_context)
                     {
-                        capabilities::input_ownership_advisory(
+                        input_ownership::advisory(
                             session,
                             config,
+                            request_context,
                             tool_schemas,
                             wire_schemas,
                             loading_mode,
