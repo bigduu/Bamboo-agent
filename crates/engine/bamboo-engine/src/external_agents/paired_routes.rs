@@ -357,6 +357,49 @@ pub(super) mod tests {
         )
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn native_shutdown_releases_ticket_writer_with_pairing_runner_still_alive() {
+        use bamboo_tickets::{ScopeBinding, TicketService};
+        let root = tempfile::tempdir().unwrap();
+        let binding = ScopeBinding {
+            scope_id: "writer-lifecycle/root".into(),
+            supervisor_session_id: "root".into(),
+            binding_revision: 1,
+        };
+        let service = Arc::new(TicketService::open(root.path(), binding.clone()).unwrap());
+        let writer = Arc::downgrade(&service);
+        let host = runner(&Config::default());
+        host.set_ticket_service(Some(service.clone()));
+        assert_eq!(writer.strong_count(), 2, "only native and fixture owners");
+        host.shutdown().await.unwrap();
+        host.set_ticket_service(Some(service.clone()));
+        drop(service);
+        assert!(writer.upgrade().is_none());
+        let reopened = Arc::new(TicketService::open(root.path(), binding).unwrap());
+        drop(host);
+
+        // An existing actor with startup routes keeps its prior binding.
+        let mut config = Config::default();
+        config
+            .subagents_mut()
+            .schedulable_placements
+            .push(SchedulablePlacement {
+                role: "reviewer".into(),
+                pool: "ordinary".into(),
+                ..Default::default()
+            });
+        let mixed = runner(&config);
+        mixed.set_ticket_service(Some(reopened.clone()));
+        assert_eq!(
+            Arc::strong_count(&reopened),
+            3,
+            "native, configured actor and fixture"
+        );
+        mixed.set_ticket_service(None);
+        assert_eq!(Arc::strong_count(&reopened), 1);
+    }
+
     fn child(role: &str) -> Session {
         let mut session = Session::new_child("child", "root", "model", "Child");
         session

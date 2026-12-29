@@ -2944,6 +2944,15 @@ impl ExternalChildRunner for ActorChildRunner {
     }
 
     fn set_ticket_service(&self, service: Option<Arc<bamboo_tickets::TicketService>>) {
+        // A pairing-only actor cannot run Tickets. Only the native runner
+        // owns this writer and releases it after its confirmed shutdown.
+        if self
+            .paired_routes
+            .as_ref()
+            .is_some_and(|routes| routes.paired_only)
+        {
+            return;
+        }
         *self.ticket_service.lock().recover_poison() = service;
     }
 
