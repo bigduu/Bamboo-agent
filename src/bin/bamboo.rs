@@ -125,9 +125,16 @@ struct Cli {
     #[arg(long = "skill-mode")]
     skill_mode: Option<String>,
 
-    /// With -p: cancel the run if it hasn't finished within this many seconds
+    /// With -p, cancel the whole run after this many seconds
     /// (wall clock; counts any permission-gate round trips). Cancels the same
     /// way Ctrl-C does, then exits non-zero. The runner sees the remaining time.
+    /// Each HTTP attempt has a separate response headers deadline.
+    ///
+    /// By default, Bamboo waits up to 180s for response headers on each attempt
+    /// (BAMBOO_LLM_RETRY_ATTEMPT_TIMEOUT_MS). A timeout can trigger a resend
+    /// while the run still has time left. The total retry budget for one bounded
+    /// request defaults to 600s (BAMBOO_LLM_RETRY_TOTAL_BUDGET_MS).
+    /// Both variables take milliseconds. Explicit llm_retry settings take precedence.
     #[arg(long = "timeout", value_name = "SECONDS")]
     timeout: Option<u64>,
 
@@ -2604,6 +2611,32 @@ fn serialize_config_for_cli(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeout_help_distinguishes_the_run_from_request_limits() {
+        use clap::CommandFactory;
+
+        let mut command = super::Cli::command();
+        let short = command.render_help().to_string();
+        let long = command.render_long_help().to_string();
+        for help in [&short, &long] {
+            let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains("whole run"));
+            assert!(text.contains("response headers deadline"));
+        }
+        let defaults = bamboo_llm::retry::InitialRequestLimits::default();
+        for (variable, limit) in [
+            (
+                "BAMBOO_LLM_RETRY_ATTEMPT_TIMEOUT_MS",
+                defaults.attempt_timeout,
+            ),
+            ("BAMBOO_LLM_RETRY_TOTAL_BUDGET_MS", defaults.total_budget),
+        ] {
+            assert!(long.contains(variable));
+            assert!(long.contains(&format!("{}s", limit.as_secs())));
+        }
+        assert!(long.contains("llm_retry"));
+    }
+
     #[test]
     fn headless_prompt_accepts_hyphen_prefixed_task_text() {
         use clap::Parser;

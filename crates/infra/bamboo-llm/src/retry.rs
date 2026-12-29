@@ -233,7 +233,8 @@ async fn send_managed_attempt(
             LLMError::RequestFailed("initial response headers timed out".into()),
             true,
             deadline,
-        ),
+        )
+        .with_headers_timeout(attempt_timeout),
     }
 }
 
@@ -300,17 +301,26 @@ struct RetryAttempt<T> {
     result: T,
     retry: bool,
     status: Option<StatusCode>,
+    // Only the timer around the headers future can identify this deadline.
+    // A transport error can also be a timeout, with a different cause.
+    headers_timeout: Option<Duration>,
     retry_after: Option<Duration>,
     deadline: Option<Instant>,
     observation: Option<AttemptObservation>,
 }
 
 impl<T> RetryAttempt<T> {
+    fn with_headers_timeout(mut self, timeout: Duration) -> Self {
+        self.headers_timeout = Some(timeout);
+        self
+    }
+
     fn final_result(result: T) -> Self {
         Self {
             result,
             retry: false,
             status: None,
+            headers_timeout: None,
             retry_after: None,
             deadline: None,
             observation: None,
@@ -324,6 +334,7 @@ impl<E> RetryAttempt<Result<Response, E>> {
         Self {
             retry: is_retryable_status(status),
             status: Some(status),
+            headers_timeout: None,
             retry_after: parse_retry_after_with_date(&response),
             deadline,
             observation: None,
@@ -401,6 +412,18 @@ where
                 status.as_u16(),
                 index.saturating_add(1),
                 attempt_limit,
+                delay.as_millis()
+            );
+        } else if let Some(timeout) = outcome.headers_timeout {
+            connection_wait.wait(delay);
+            let timeout_ms = diagnostics::millis(timeout);
+            let next_attempt = index.saturating_add(2);
+            tracing::warn!(
+                retry_trigger = "headers_timeout",
+                attempt_timeout_ms = timeout_ms,
+                next_attempt,
+                "[{provider}] response headers deadline of {timeout_ms}ms reached on attempt {}. Scheduling attempt {next_attempt} in {}ms",
+                index.saturating_add(1),
                 delay.as_millis()
             );
         } else {

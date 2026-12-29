@@ -468,11 +468,16 @@ async fn stalled_first_headers_retry_within_the_same_budget_then_return_unread_s
     let cfg = config(4);
     let session = uuid::Uuid::new_v4().to_string();
     let budget = short_budget(&cfg, &session);
-    let response = run(&server, &cfg, &budget).await.unwrap();
-    assert_eq!(
-        response.into_response().text().await.unwrap(),
-        "unread SSE body"
-    );
+    let log = retry_log(async {
+        let response = run(&server, &cfg, &budget).await.unwrap();
+        assert_eq!(
+            response.into_response().text().await.unwrap(),
+            "unread SSE body"
+        );
+    })
+    .await;
+    assert!(log.contains("response headers deadline of 250ms"));
+    assert!(log.contains("next_attempt=2;"));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests[0].body, requests[1].body);
@@ -805,6 +810,7 @@ async fn generic_retry_start_carries_the_attempt_and_delay() {
         assert_eq!(server.received_requests().await.unwrap().len(), 3);
         assert_eq!(observer.retry_counts(), (2, false));
         assert_eq!(log.matches("LLM HTTP retry started").count(), 2);
+        assert!(!log.contains("response headers deadline"));
         assert!(log.contains("attempt=2;retry_delay_ms="));
         let delay = observer.last().unwrap().delay.as_millis();
         assert!(
@@ -844,6 +850,9 @@ async fn header_timeout_reports_the_retry_that_reaches_the_server() {
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     assert_eq!(log.matches("LLM HTTP retry started").count(), 1);
     assert!(log.contains("attempt=2;retry_delay_ms="), "{log}");
+    assert!(log.contains("response headers deadline of 500ms"), "{log}");
+    assert!(log.contains("attempt_timeout_ms=500;"));
+    assert!(log.contains("next_attempt=2;"));
 }
 
 #[tokio::test(flavor = "current_thread")]
