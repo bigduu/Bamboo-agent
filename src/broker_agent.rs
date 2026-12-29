@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::subagent_worker::BambooRuntimeExecutor;
 
+mod paired;
+
 /// Install a graceful-stop signal handler and return the [`CancellationToken`]
 /// it trips: SIGTERM (or ctrl_c, if SIGTERM can't be installed / on non-unix)
 /// wired into [`bamboo_broker::serve_executor_with_shutdown`] so the worker
@@ -130,6 +132,16 @@ fn resolve_bus(
 /// Connect to the broker and serve until the connection drops or a graceful
 /// stop signal (SIGTERM/ctrl_c) has been received and in-flight work drained.
 pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
+    run_with_admission(args, None).await
+}
+
+pub async fn run_with_admission(
+    args: BrokerAgentArgs,
+    mode: Option<bamboo_domain::PermissionMode>,
+) -> Result<(), String> {
+    if mode.is_some() && !args.scoped_worker {
+        return Err("paired execution requires a scoped worker".into());
+    }
     if args.scoped_worker
         && (!args.broker.starts_with("wss://")
             || args.role.as_deref().is_none_or(|r| r.trim().is_empty())
@@ -360,16 +372,19 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
         .scoped_worker
         .then(|| std::env::var_os("BAMBOO_WORKER_ISOLATED_CHECKOUT"))
         .flatten();
-    let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match isolated
+    let isolated = isolated
         .as_deref()
         .map(|mode| {
             mode.to_str()
                 .ok_or("invalid BAMBOO_WORKER_ISOLATED_CHECKOUT")
         })
-        .transpose()?
-    {
-        Some("1") => Arc::new(BambooRuntimeExecutor::build_with_checkout_cache(spec).await?),
-        Some("projects") => {
+        .transpose()?;
+    let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match (mode, isolated) {
+        (Some(mode), None) => Arc::new(paired::build(spec, mode).await?),
+        (None, Some("1")) => {
+            Arc::new(BambooRuntimeExecutor::build_with_checkout_cache(spec).await?)
+        }
+        (None, Some("projects")) => {
             let unscoped = BambooRuntimeExecutor::build(&spec).await?;
             let mut project = spec;
             project.storage_dir = Some(
@@ -383,18 +398,30 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                 isolated: BambooRuntimeExecutor::build_with_checkout_cache(project).await?,
             })
         }
-        None | Some("0") => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
+        (None, None | Some("0")) => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
         _ => return Err("unsupported BAMBOO_WORKER_ISOLATED_CHECKOUT".into()),
     };
-    bamboo_broker::serve_executor_full(
+    let admission = mode.map(|mode| {
+        let (subscribed, ready) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if ready.await.is_ok() {
+                println!("BAMBOO_PAIRED_SUBSCRIBED");
+            }
+        });
+        bamboo_broker::PairedAdmission { mode, subscribed }
+    });
+    bamboo_broker::serve_with_admission(
         &args.broker,
         me,
         &args.token,
         executor,
         shutdown,
         tls_config,
+        None,
+        admission,
     )
     .await
+    .map(|_| ())
     .map_err(|e| format!("broker-agent failed: {e}"))
 }
 

@@ -459,6 +459,9 @@ pub struct BambooRuntimeExecutor {
     /// Whether this worker enforces the typed read-only child boundary through
     /// its host-provisioned tool denylist and ReadOnlyCommandChecker.
     read_only_child: bool,
+    /// In a paired session the local owner's Plan policy still applies on
+    /// top of the read-only tool surface, including forced confirmations.
+    paired_permissions: bool,
     initial_input_release_required: bool,
     required_child_context: bool,
     child_creation_identity: bool,
@@ -503,12 +506,14 @@ fn provisioned_permission_resolution(
 /// mutating and shell tools are absent, while ReadOnlyCommandChecker hard-denies
 /// even an unadvertised/direct shell call. Keep the approval layer in Auto so
 /// dedicated read tools need no human response; the checker's platform hard-deny
-/// executes before Auto/Bypass and remains authoritative.
+/// executes before Auto/Bypass and remains authoritative. Paired Plan workers
+/// retain the local owner's confirmation policy on those dedicated reads.
 fn bamboo_runtime_execution_permission_mode(
     read_only_child: bool,
+    paired_permissions: bool,
     audited: bamboo_domain::PermissionModeResolution,
 ) -> bamboo_domain::PermissionMode {
-    if read_only_child {
+    if read_only_child && !paired_permissions {
         bamboo_domain::PermissionMode::Auto
     } else {
         audited.effective
@@ -542,6 +547,11 @@ fn validate_native_startup(spec: &ProvisionSpec) -> Result<(), String> {
 }
 
 impl BambooRuntimeExecutor {
+    pub(crate) fn with_paired_permissions(mut self) -> Self {
+        self.paired_permissions = true;
+        self
+    }
+
     /// Keep the operator's cache out of project skills, default paths and
     /// run-time workspace fallback. Each private checkout borrows only local
     /// objects and retains the existing read-only tool policy.
@@ -1009,6 +1019,7 @@ impl BambooRuntimeExecutor {
             spawn_depth: spec.identity.depth,
             provisioned_permission,
             read_only_child: spec.capabilities.read_only_enforced(),
+            paired_permissions: false,
             initial_input_release_required: spec.capabilities.initial_input_release_required,
             required_child_context: spec.capabilities.required_child_context,
             child_creation_identity: spec.capabilities.child_creation_identity,
@@ -1691,6 +1702,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
             config.publish_persistent_policy(context.revision, &policy);
             config.set_mode(bamboo_runtime_execution_permission_mode(
                 self.read_only_child,
+                self.paired_permissions,
                 permission_resolution,
             ));
             policy_revision = context.revision;
@@ -1704,6 +1716,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
         } else if let Some(config) = self.permission_config.as_ref() {
             config.set_mode(bamboo_runtime_execution_permission_mode(
                 self.read_only_child,
+                self.paired_permissions,
                 permission_resolution,
             ));
         }
@@ -2746,8 +2759,12 @@ mod tests {
             );
             assert_eq!(audited.effective, bamboo_domain::PermissionMode::Plan);
             assert_eq!(
-                bamboo_runtime_execution_permission_mode(true, audited),
+                bamboo_runtime_execution_permission_mode(true, false, audited),
                 bamboo_domain::PermissionMode::Auto
+            );
+            assert_eq!(
+                bamboo_runtime_execution_permission_mode(true, true, audited),
+                bamboo_domain::PermissionMode::Plan
             );
         }
 
@@ -2756,7 +2773,7 @@ mod tests {
             bamboo_domain::PermissionMode::AcceptEdits,
         );
         assert_eq!(
-            bamboo_runtime_execution_permission_mode(false, ordinary),
+            bamboo_runtime_execution_permission_mode(false, false, ordinary),
             bamboo_domain::PermissionMode::AcceptEdits
         );
     }
@@ -2888,6 +2905,7 @@ mod tests {
                 bamboo_domain::PermissionMode::Default,
             ),
             read_only_child: false,
+            paired_permissions: false,
             initial_input_release_required: false,
             required_child_context: false,
             child_creation_identity: false,
