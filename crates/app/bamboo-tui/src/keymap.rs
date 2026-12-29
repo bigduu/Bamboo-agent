@@ -1240,38 +1240,39 @@ impl Keymap {
         Some(format!("Key sequence '{display}' timed out"))
     }
 
-    pub(crate) fn hint(&self, context: ActionContext, action: ActionId) -> String {
-        let labels = self
-            .bindings
+    fn binding_labels(
+        &self,
+        action: ActionId,
+        context: Option<ActionContext>,
+    ) -> impl Iterator<Item = String> + '_ {
+        self.bindings
             .iter()
-            .filter(|binding| binding.context == context && binding.action == action)
-            .map(|binding| binding.sequence.display())
-            .collect::<Vec<_>>();
-        if labels.is_empty() {
-            "unbound".to_string()
-        } else {
-            labels.join("/")
-        }
+            .filter(move |b| b.action == action && context.is_none_or(|c| b.context == c))
+            .map(|b| b.sequence.display())
+    }
+
+    fn joined_hint(&self, action: ActionId, context: Option<ActionContext>) -> Option<String> {
+        self.binding_labels(action, context)
+            .reduce(|mut labels, next| {
+                labels.push('/');
+                labels.push_str(&next);
+                labels
+            })
+    }
+
+    pub(crate) fn hint(&self, context: ActionContext, action: ActionId) -> String {
+        self.joined_hint(action, Some(context))
+            .unwrap_or_else(|| "unbound".to_string())
     }
 
     pub(crate) fn primary_hint(&self, context: ActionContext, action: ActionId) -> String {
-        self.bindings
-            .iter()
-            .find(|binding| binding.context == context && binding.action == action)
-            .map_or_else(
-                || "unbound".to_string(),
-                |binding| binding.sequence.display(),
-            )
+        self.binding_labels(action, Some(context))
+            .next()
+            .unwrap_or_else(|| "unbound".to_string())
     }
 
     pub(crate) fn action_hint(&self, action: ActionId) -> Option<String> {
-        let labels = self
-            .bindings
-            .iter()
-            .filter(|binding| binding.action == action)
-            .map(|binding| binding.sequence.display())
-            .collect::<Vec<_>>();
-        (!labels.is_empty()).then(|| labels.join("/"))
+        self.joined_hint(action, None)
     }
 
     pub(crate) fn help_entries(&self) -> Vec<HelpEntry> {
