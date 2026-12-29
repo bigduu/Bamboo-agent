@@ -142,7 +142,7 @@ impl TaskLoopContext {
                 .all(|item| graph.state(&item.id).is_some_and(|s| s.completed))
     }
 
-    fn graph(&self) -> bamboo_domain::TaskGraph<'_> {
+    pub(super) fn graph(&self) -> bamboo_domain::TaskGraph<'_> {
         bamboo_domain::TaskGraph::from_nodes(self.items.iter().map(|item| {
             bamboo_domain::TaskNode {
                 id: &item.id,

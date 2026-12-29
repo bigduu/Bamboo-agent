@@ -12,7 +12,7 @@ pub(super) async fn build_success_result(
     event_tx: &mpsc::Sender<AgentEvent>,
     session_id: &str,
     prompt_tokens: u64,
-    generation: u64,
+    ctx: &super::TaskLoopContext,
 ) -> TaskEvaluationResult {
     tracing::info!(
         "[{}] Task evaluation completed: {} tokens, {} tool calls",
@@ -21,7 +21,8 @@ pub(super) async fn build_success_result(
         stream_output.tool_calls.len()
     );
 
-    let updates = parse_item_updates_from_tool_calls(&stream_output.tool_calls);
+    let mut updates = parse_item_updates_from_tool_calls(&stream_output.tool_calls);
+    super::super::retain_eligible_updates(ctx, &mut updates);
     let reasoning = summarize_updates(&updates);
 
     if !stream_output.content.trim().is_empty() {
@@ -40,7 +41,7 @@ pub(super) async fn build_success_result(
             session_id: session_id.to_string(),
             updates_count: updates.len(),
             reasoning: reasoning.clone(),
-            generation: Some(generation),
+            generation: Some(ctx.version),
         })
         .await;
 
