@@ -10,8 +10,8 @@ use bamboo_skills::clone_publication::{
     MAX_CLONE_MARKER_RECORDS, MAX_CLONE_RELATIVE_PATH_BYTES,
 };
 use bamboo_skills::store::builtin::{builtin_clone_bundle_digest, BuiltinSkillFile};
-#[cfg(unix)]
 use bamboo_storage::session_merge::SessionLockGuard;
+#[cfg(unix)]
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir as CapDir, File as CapFile, OpenOptions as CapOpenOptions};
 use fs2::FileExt;
