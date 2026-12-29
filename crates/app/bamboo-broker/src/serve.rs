@@ -157,6 +157,7 @@ where
         idle_timeout,
         CancellationToken::new(),
         false,
+        None,
     )
     .await
 }
@@ -172,6 +173,7 @@ async fn serve_mailbox_full_with_lifecycle_and_owner_loss<H, Fut>(
     idle_timeout: Option<Duration>,
     owner_loss: CancellationToken,
     environment_lease_v1: bool,
+    subscribed: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> BrokerResult<ServeExitReason>
 where
     H: Fn(InboxMessage, CancellationToken) -> Fut + Send + Sync + 'static,
@@ -184,6 +186,26 @@ where
         client.subscribe_environment_lease_v1().await?;
     } else {
         client.subscribe().await?;
+    }
+    if let Some(signal) = subscribed {
+        let role = me
+            .role
+            .as_deref()
+            .ok_or_else(|| crate::BrokerError::Protocol("missing paired role".into()))?;
+        let present = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.observe_host(&me.session_id, role),
+        )
+        .await
+        .map_err(|_| crate::BrokerError::Protocol("paired subscription timeout".into()))??;
+        if !present.is_some_and(|p| {
+            p.mailbox == me.session_id && p.role == me.role && p.environment_lease_v1
+        }) {
+            return Err(crate::BrokerError::Protocol(
+                "paired subscription unavailable".into(),
+            ));
+        }
+        let _ = signal.send(());
     }
     serve_loop_with_timeouts_and_owner_loss(
         &mut client,
@@ -1128,6 +1150,42 @@ pub async fn serve_executor_full_with_lifecycle<E>(
 where
     E: bamboo_subagent::ChildExecutor + ?Sized,
 {
+    serve_with_admission(
+        endpoint,
+        me,
+        token,
+        executor,
+        shutdown,
+        tls_config,
+        idle_timeout,
+        None,
+    )
+    .await
+}
+
+/// A paired worker only accepts fenced, non-project work matching the
+/// permission explicitly selected on this machine. This boundary is local,
+/// even if a different broker implementation sends a broader Run.
+pub struct PairedAdmission {
+    pub mode: bamboo_domain::PermissionMode,
+    pub subscribed: tokio::sync::oneshot::Sender<()>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_admission<E>(
+    endpoint: &str,
+    me: AgentRef,
+    token: &str,
+    executor: Arc<E>,
+    shutdown: CancellationToken,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    idle_timeout: Option<Duration>,
+    admission: Option<PairedAdmission>,
+) -> BrokerResult<ServeExitReason>
+where
+    E: bamboo_subagent::ChildExecutor + ?Sized,
+{
+    let paired_mode = admission.as_ref().map(|a| a.mode);
     let (uplink, _uplink_owners) =
         ActorBrokerUplink::connect(endpoint, &me, token, &tls_config).await?;
     let context: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>> =
@@ -1169,6 +1227,14 @@ where
             let fatal_uplink = fatal_uplink.clone();
             let owner_loss = handler_owner_loss.clone();
             async move {
+                if paired_mode.is_some()
+                    && !matches!(
+                        msg.kind,
+                        InboxKind::FencedRun | InboxKind::Steer | InboxKind::ApprovalReply
+                    )
+                {
+                    return Handled::LeaveAndDisconnect;
+                }
                 let _execution_slot = if matches!(
                     msg.kind,
                     InboxKind::Run
@@ -1207,6 +1273,7 @@ where
                             fatal_uplink,
                             owner_loss,
                             environment_lease_v1,
+                            paired_mode,
                         )
                         .await
                     }
@@ -1294,6 +1361,7 @@ where
         idle_timeout,
         owner_loss,
         environment_lease_v1,
+        admission.map(|a| a.subscribed),
     )
     .await
 }
@@ -1458,6 +1526,7 @@ async fn handle_run<E>(
     fatal_uplink: CancellationToken,
     owner_loss: CancellationToken,
     environment_lease_v1: bool,
+    paired_mode: Option<bamboo_domain::PermissionMode>,
 ) -> Handled
 where
     E: bamboo_subagent::ChildExecutor + ?Sized,
@@ -1509,6 +1578,11 @@ where
             }
         }
     };
+    if let Some(mode) = paired_mode {
+        if msg.kind != InboxKind::FencedRun || !paired_run_allowed(&spec, mode) {
+            return reject_leased_run(me, &msg, uplink, "paired_permission_mismatch").await;
+        }
+    }
     if msg.kind == InboxKind::Run
         && spec
             .permission_policy
@@ -1910,6 +1984,21 @@ where
     } else {
         Handled::LeaveAndDisconnect
     }
+}
+
+fn paired_run_allowed(
+    spec: &bamboo_subagent::RunSpec,
+    mode: bamboo_domain::PermissionMode,
+) -> bool {
+    spec.project_id.is_none()
+        && spec.permission_policy.as_ref().is_some_and(|p| {
+            !p.inherit_session_grants
+                && p.workspace_path.is_none()
+                && p.environment_lease.is_some()
+                && !p.effective_mode.is_empty()
+                && p.resolved_modes()
+                    .is_ok_and(|(_, effective)| effective == mode)
+        })
 }
 
 async fn reject_leased_run(
@@ -2680,10 +2769,41 @@ mod tests {
             CancellationToken::new(),
             CancellationToken::new(),
             true,
+            None,
         )
         .await;
         assert!(matches!(handled, Handled::LeaveAndDisconnect));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn paired_worker_requires_a_typed_matching_mode_and_lease() {
+        use bamboo_domain::PermissionMode;
+        let mut run:bamboo_subagent::RunSpec=serde_json::from_value(serde_json::json!({
+            "assignment":"paired job",
+            "permission_policy":{
+                "revision":1,"bypass_permissions":false,"session_id":"child","policy":{},
+                "requested_mode":"default","effective_mode":"plan",
+                "environment_lease":{
+                    "version":1,"actor_id":"child","activation_run_id":"a","execution_epoch":1,
+                    "admit_before":Utc::now()+chrono::Duration::minutes(2),
+                    "git_commit":"a".repeat(40),"content_sha256":"b".repeat(64),"workspace_relpath":"."
+                }
+            }
+        })).unwrap();
+        assert!(paired_run_allowed(&run, PermissionMode::Plan));
+        assert!(!paired_run_allowed(&run, PermissionMode::BypassPermissions));
+        run.permission_policy
+            .as_mut()
+            .unwrap()
+            .inherit_session_grants = true;
+        assert!(!paired_run_allowed(&run, PermissionMode::Plan));
+        run.permission_policy
+            .as_mut()
+            .unwrap()
+            .inherit_session_grants = false;
+        run.permission_policy.as_mut().unwrap().environment_lease = None;
+        assert!(!paired_run_allowed(&run, PermissionMode::Plan));
     }
 
     async fn serve_retry_run<E>(
@@ -2734,6 +2854,7 @@ mod tests {
                         fatal,
                         owner_loss,
                         false,
+                        None,
                     )
                     .await
                 }

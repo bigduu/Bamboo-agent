@@ -410,6 +410,16 @@ impl<'a> ChildStartupWait<'a> {
 /// External child session runtimes emit events and respect the cancel token.
 #[async_trait::async_trait]
 pub trait ExternalChildRunner: Send + Sync {
+    /// Atomically replace this Host's approved pairing routes and membership.
+    /// The supplied parent credentials are in-memory transport authority only.
+    async fn set_paired_routes(
+        &self,
+        _routes: Vec<(bamboo_config::SchedulablePlacement, String)>,
+        _inventory: bamboo_config::cluster_fabric::ClusterFabricConfig,
+    ) -> Result<(), String> {
+        Err("This Child backend does not support pairing".into())
+    }
+
     /// Role to pool routing in this runner, independent of worker eligibility.
     /// None means the mapping cannot be represented safely and completely.
     fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {

@@ -170,6 +170,7 @@ impl BambooRuntimeExecutor {
         if let Some(config) = config {
             config.set_mode(bamboo_runtime_execution_permission_mode(
                 self.read_only_child,
+                self.paired_permissions,
                 permission_resolution,
             ));
         }

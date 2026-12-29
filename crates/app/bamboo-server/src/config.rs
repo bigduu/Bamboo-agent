@@ -334,7 +334,7 @@ impl CorsAllowlist {
     }
 }
 
-fn is_local_dev_origin(origin: &str) -> bool {
+pub(crate) fn is_local_dev_origin(origin: &str) -> bool {
     let Some(("http" | "https", authority)) = origin.split_once("://") else {
         return origin == "tauri://localhost";
     };

@@ -888,7 +888,7 @@ pub(crate) fn bootstrap_access_snapshot(
 
 /// Explicit local settings operations accept the usual open-Host flow, but
 /// do not treat loopback as a credential on a protected Host.
-pub(super) fn authorize_manual_local_integration(req: &HttpRequest, config: &Config) -> bool {
+pub(crate) fn authorize_manual_local_integration(req: &HttpRequest, config: &Config) -> bool {
     if !request_is_authorized(req, config) {
         return false;
     }
