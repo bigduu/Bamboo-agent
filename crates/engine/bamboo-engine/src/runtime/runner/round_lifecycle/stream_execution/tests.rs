@@ -31,6 +31,7 @@ use chrono::Utc;
 use super::super::PromptMemoryExposureFrame;
 
 mod child_notice;
+mod handoff;
 mod input_ownership;
 mod lesson_exposure;
 mod selected_root_prefix;

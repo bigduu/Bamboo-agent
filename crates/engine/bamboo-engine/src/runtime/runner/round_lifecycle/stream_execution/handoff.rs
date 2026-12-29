@@ -1,0 +1,142 @@
+//! Two points at which Root can avoid retracing a delegated branch. Use the
+//! current transcript only. A chat receipt is not proof of ongoing work, and
+//! a report from a reused actor need not answer its latest assignment.
+use super::{
+    ordinary_projection_root, team_outcome, team_timing, AgentLoopConfig, Message, PreparedContext,
+    Role, Session, ToolSchema,
+};
+use crate::runtime::managers::lifecycle::ordinary_root_writer;
+use crate::session_app::{
+    child_completion_coordinator::admitted_child_report,
+    child_session::team_review::{accepted_chat, completion_key},
+};
+use std::collections::HashSet;
+
+const ASSIGNED: &str = "[Input ownership] Leave the last batch's accepted chat assignments to their owners, including linked inputs. Advance separate work. Revisit assigned inputs for gaps, conflicts, changes or required checks.";
+const DELIVERED: &str = "[Member findings] Match the unverified report to this turn's assignment. Combine supported findings with your own work now if sufficient. Reopen only specific gaps, conflicts, changed inputs or required checks.";
+
+// The Host can resume from a Child outcome without a new Human activation.
+// Bind the exact sequence of inbox rows starting at the latest human input,
+// including any intervening outcomes. Never reach into another request.
+fn current_turn<'a>(session: &'a Session, context: &PreparedContext) -> Option<&'a [Message]> {
+    let rows = &session.messages[session.messages.len().saturating_sub(96)..];
+    let start = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
+    let turn = &rows[start..];
+    let input = &turn[0];
+    let cursor = session.session_inbox_admission()?;
+    let first = cursor.receipt_for(&input.id)?;
+    if cursor.last_observed_sequence != cursor.last_admitted_sequence
+        || !turn.iter().all(|row| {
+            team_timing::bounded(row)
+                && !row.compressed
+                && row.compressed_by_event_id.is_none()
+                && row.compression_level == 0
+        })
+        || !context.messages.ends_with(turn)
+        || !super::super::continuity::admitted_user(session, input)
+        || !cursor
+            .admissions_since(&first.id)
+            .map(|item| item.id.as_str())
+            .eq(turn
+                .iter()
+                .filter(|r| r.role == Role::User)
+                .map(|r| r.id.as_str()))
+    {
+        return None;
+    }
+    Some(&turn[1..])
+}
+
+pub(super) fn advice(
+    session: &Session,
+    config: &AgentLoopConfig,
+    context: &PreparedContext,
+    wire: &[ToolSchema],
+) -> Option<String> {
+    let last = session.messages.last()?;
+    // Ordinary Read-only batches need no cursor, policy or transcript work.
+    let dispatched = last.role == Role::Tool
+        && session
+            .messages
+            .iter()
+            .rev()
+            .take(33)
+            .take_while(|row| row.role == Role::Tool)
+            .any(|row| {
+                row.metadata
+                    .as_ref()
+                    .is_some_and(|m| m["tool_name"] == "SubAgent")
+            });
+    if !(team_outcome(last) || dispatched)
+        || !session.root_orchestration_prompt_enabled()
+        || session.task_list.is_some()
+        || session.has_runtime_wait()
+        || session.has_pending_question()
+        || session.has_pending_injected_messages()
+        || config.active_goal().is_some()
+        || config.effective_counted_loop().is_some()
+        || config.paced_loop_turn.is_some()
+        || context.truncation_occurred
+        || !session.allows_model_tool_execution("Read")
+        || !wire.iter().any(|tool| tool.function.name == "Read")
+        || !ordinary_projection_root(session, config)
+    {
+        return None;
+    }
+    ordinary_root_writer(config, session)?;
+    let rows = current_turn(session, context)?;
+    let mut owners = HashSet::new();
+    let mut reports = HashSet::new();
+    let mut pending: &[bamboo_domain::ToolCall] = &[];
+    let mut batch = false;
+    let mut chat = false;
+    for (i, row) in rows.iter().enumerate() {
+        match row.role {
+            Role::Assistant if pending.is_empty() => {
+                pending = row.tool_calls.as_deref()?;
+                batch = !pending.is_empty();
+                chat = false;
+            }
+            Role::Tool => {
+                let (call, remaining) = pending.split_first()?;
+                pending = remaining;
+                let meta = row.metadata.as_ref()?;
+                if call.id.is_empty()
+                    || row.tool_call_id.as_deref() != Some(&call.id)
+                    || meta["tool_name"] != call.function.name
+                {
+                    return None;
+                }
+                let success = row.tool_success == Some(true) && meta["success"] == true;
+                if success && call.function.name == "SubAgent" {
+                    if let Some(actor) = accepted_chat(rows, i) {
+                        if !owners.insert(actor) {
+                            return None;
+                        }
+                        chat = true;
+                        continue;
+                    }
+                }
+                batch &= success && call.function.name == "Read";
+            }
+            Role::User if team_outcome(row) && pending.is_empty() => {
+                let (actor, complete) = admitted_child_report(session, row)?;
+                let meta = row.metadata.as_ref()?;
+                if !complete
+                    || meta["child_output_truncated"] == true
+                    || !owners.contains(&actor)
+                    || !reports.insert(actor.clone())
+                {
+                    return None;
+                }
+                completion_key(meta, &actor, &session.id)?;
+            }
+            _ => return None,
+        }
+    }
+    if team_outcome(last) {
+        Some(DELIVERED.into())
+    } else {
+        (pending.is_empty() && batch && chat).then(|| ASSIGNED.into())
+    }
+}

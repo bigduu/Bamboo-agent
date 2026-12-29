@@ -23,7 +23,7 @@ fn input(root: &mut Session, n: u64) {
     root.session_inbox_admission_mut().record(input.id, n);
 }
 
-fn fixture() -> Session {
+pub(super) fn fixture() -> Session {
     let mut root = read_notice_parent("private-answer", true, 0);
     let report = root.messages.pop().unwrap();
     let metadata = report.metadata.as_ref().unwrap();
