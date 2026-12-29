@@ -253,7 +253,7 @@ const ROOT_ORCHESTRATION_INTRO: &str = "Own task boundaries, ordering, progress,
 
 // Keep the choice stable across planning, dispatch and resumption. It neither
 // reserves a slot nor changes the tools or permissions available to the Root.
-const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user instructions and scope. Keep quick checks local. If allowed, delegate one independent multi-step check and do another in parallel. Reuse suitable members. Respect capacity and budget. Sequence dependencies and conflicts. Own the outcome.";
+const STANDARD_ROOT_ALLOCATION: &str = "Before reading, choose who does each part. Follow user instructions and scope. Keep quick checks local. If allowed, split independent work when requested or worth the coordination cost. Reuse suitable members. Respect capacity and budget. Sequence dependencies and conflicts. Own the outcome.";
 
 const ROOT_ORCHESTRATION_GUIDANCE: &str = "Give each child scope, non-goals, required evidence, and a budget. Explicitly authorize scoped nested delegation when useful.\n\
 Inspect authoritative child progress and results. Correct the same child's assignment and confirm receipt.\n\

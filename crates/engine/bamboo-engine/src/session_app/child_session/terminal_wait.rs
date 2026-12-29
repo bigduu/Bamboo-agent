@@ -213,11 +213,6 @@ fn match_admitted(
     let (i, reply) = receipts.next()?;
     let call = chat_call(messages, i)?;
     let target = call.args["target"].as_str()?;
-    let prior = target.strip_prefix("prior/").is_some_and(|s| {
-        s.len() == 16
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    });
     // The resolved ActorId and exact inbox ID come from the Host receipt,
     // including for a prior/... address. Never resolve it again here.
     if receipts.next().is_some()
@@ -225,12 +220,20 @@ fn match_admitted(
         || call.called_at > peer.created_at
         || peer.created_at > reply.created_at
         || call.args.get("role").is_some()
-        || !(target == child.id || prior)
+        || !(target == child.id || prior_address(target))
         || call.assignment.message != input.content
     {
         return None;
     }
     Some(call.assignment)
+}
+
+fn prior_address(target: &str) -> bool {
+    target.strip_prefix("prior/").is_some_and(|s| {
+        s.len() == 16
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
 }
 
 fn complete(message: &Message) -> bool {
@@ -284,6 +287,21 @@ pub(super) enum ReviewReceipt {
 }
 
 pub(super) fn review_receipt(messages: &[Message], index: usize) -> Option<ReviewReceipt> {
+    parse_receipt(messages, index, Purpose::Review)
+}
+
+/// An accepted chat can prompt an ownership reminder. It cannot advance
+/// an explicit review plan or establish that the assignment is complete.
+pub(super) fn handoff_receipt(messages: &[Message], index: usize) -> Option<ReviewReceipt> {
+    parse_receipt(messages, index, Purpose::Handoff)
+}
+
+enum Purpose {
+    Review,
+    Handoff,
+}
+
+fn parse_receipt(messages: &[Message], index: usize, purpose: Purpose) -> Option<ReviewReceipt> {
     let result = receipt(&messages[index])?;
     let (args, position, assistant) = paired_call(messages, index)?;
     if assistant.created_at > messages[index].created_at {
@@ -324,12 +342,25 @@ pub(super) fn review_receipt(messages: &[Message], index: usize) -> Option<Revie
     let call = compact_chat(args, position, assistant)?;
     let followup = match result["observed_status"].as_str()? {
         "running_in_background" if call.args.get("target").is_none() => false,
-        "queued"
-            if call.args["target"] == actor
-                && result["delivery_message_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty()) =>
-        {
+        "queued" => {
+            let target = call.args["target"].as_str()?;
+            let delivery = result["delivery_message_id"].as_str()?;
+            // The Host resolves a prior address against the current input
+            // under the launch lock. Only use its paired ActorId, never the
+            // address as an identity. Handoff rows start after that input,
+            // with one ordered tool receipt per call in the first batch.
+            if target != actor {
+                if !matches!(purpose, Purpose::Handoff)
+                    || index != position + 1
+                    || !prior_address(target)
+                    || call.args.get("role").is_some()
+                    || bamboo_domain::SessionMessageId::parse(delivery).is_err()
+                {
+                    return None;
+                }
+            } else if delivery.is_empty() {
+                return None;
+            }
             true
         }
         _ => return None,

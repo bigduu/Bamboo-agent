@@ -291,15 +291,76 @@ pub(in crate::session_app) fn coordinator_read_count(
     Some(n)
 }
 
+pub(in crate::session_app) const MAX_CONSECUTIVE_READS: usize = 8;
+
+/// The last Read was already checked by read_before_answer. A consecutive
+/// series attests only to calls in this run, never coverage or correctness.
+/// Keep the single-Read receipt if any adjacent pair is ambiguous.
+fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usize> {
+    let [history @ .., request, receipt, answer] = child.messages.as_slice() else {
+        return None;
+    };
+    if !history
+        .last()
+        .is_some_and(|m| m.role == bamboo_domain::Role::Tool)
+    {
+        return None;
+    }
+    if request.created_at > receipt.created_at || receipt.created_at > answer.created_at {
+        return None;
+    }
+    let mut ids = vec![receipt.tool_call_id.as_deref()?];
+    let mut paths = vec![last_path.to_owned()];
+    let mut next = request.created_at;
+    let mut before = history;
+    while let [rest @ .., call, result] = before {
+        if result.role != bamboo_domain::Role::Tool {
+            break;
+        }
+        let [tool] = call.tool_calls.as_deref()? else {
+            return None;
+        };
+        if ids.len() >= MAX_CONSECUTIVE_READS
+            || call.role != bamboo_domain::Role::Assistant
+            || !intact(call)
+            || call.created_at > result.created_at
+            || result.created_at > next
+            || ids.contains(&tool.id.as_str())
+        {
+            return None;
+        }
+        let path = successful_read(tool, result, run)?;
+        if paths.contains(&path) {
+            return None;
+        }
+        paths.push(path);
+        ids.push(&tool.id);
+        next = call.created_at;
+        before = rest;
+    }
+    (ids.len() > 1).then_some(ids.len())
+}
+
 /// Only Host facts are emitted here. The ordinal counts every sibling call
 /// in the dispatch, in model order. It carries neither arguments nor paths.
 pub(crate) fn read_observation(
     parent: &Session,
     child: &Session,
     source: &crate::execution::ChildCompletionSource,
+    remaining: usize,
 ) -> Option<Value> {
     let path = read_before_answer(parent, child, source)?;
     let mut evidence = json!({"read_succeeded":true});
+    if remaining == 0
+        && matches!(
+            child.subagent_type().as_deref(),
+            Some("worker" | "explorer")
+        )
+    {
+        if let Some(n) = consecutive_reads(child, &source.activation_run_id, &path) {
+            evidence["consecutive_reads"] = json!(n);
+        }
+    }
     if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
         if super::delivery::Report::validated_reply(parent, child, &assignment.message, &path) {
             evidence["report_validated"] = json!(true);

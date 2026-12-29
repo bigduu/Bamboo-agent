@@ -6,7 +6,7 @@ use super::{
     Session, SessionMessageBody, READ_RECEIPT_PREFIX, RESULT_END, RESULT_GUARD,
 };
 use crate::session_app::child_session::result_projection::{
-    MAX_CHILD_RESULT_BYTES, SHORT_ANSWER_BYTES,
+    MAX_CHILD_RESULT_BYTES, MAX_CONSECUTIVE_READS, SHORT_ANSWER_BYTES,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,12 @@ fn has_read_receipt(suffix: &str, remaining: usize) -> Option<()> {
     let (raw, hint) = suffix.strip_prefix(READ_RECEIPT_PREFIX)?.split_once(". ")?;
     let receipt = parse_host_json(raw)?;
     let mut expected = json!({"read_succeeded": true});
+    if let Some(count) = receipt["consecutive_reads"].as_u64() {
+        if remaining != 0 || !(2..=MAX_CONSECUTIVE_READS as u64).contains(&count) {
+            return None;
+        }
+        expected["consecutive_reads"] = json!(count);
+    }
     if receipt["path_in_assignment"] == true {
         expected["path_in_assignment"] = json!(true);
     }
