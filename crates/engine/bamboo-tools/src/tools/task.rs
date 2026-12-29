@@ -24,13 +24,14 @@ enum TaskWrite {
 fn invalid_task_args(reason: impl std::fmt::Display) -> ToolError {
     let details = json!({"schema": TaskTool::new().parameters_schema()});
     ToolError::InvalidArguments(format!(
-        "Invalid Task args: {reason}. Use tasks for full replacement (content required), updates for status changes (id required, no content), or replan with expected_version from the current Task revision.\n{details}"
+        "Invalid Task args: {reason}. Use tasks for full replacement (content required) or updates for status changes (id required, no content). For a replan, set replan.expected_version to the current Task revision.\n{details}"
     ))
 }
 
 impl TaskWrite {
     fn parse(args: serde_json::Value) -> Result<Self, ToolError> {
-        let args: TaskArgsRaw = serde_json::from_value(args).map_err(invalid_task_args)?;
+        let args: TaskArgsRaw =
+            serde_path_to_error::deserialize(args).map_err(invalid_task_args)?;
         if let Some(edit) = args.replan {
             if args.tasks.is_some() || args.updates.is_some() {
                 return Err(invalid_task_args("replan must be used alone"));
@@ -729,6 +730,56 @@ mod tests {
 
         assert!(result.success);
         assert!(result.result.contains("1 items"));
+    }
+
+    #[tokio::test]
+    async fn task_argument_path_locates_the_misplaced_revision_and_accepts_the_correction() {
+        let tool = TaskTool::new();
+        let mut args = json!({"replan":{"reason":"change approach","changes":[
+            {"id":"a","approach":"measure"},
+            {"id":"b","expected_version":2,"approach":"verify"}
+        ]}});
+        let err = tool
+            .invoke(args.clone(), ToolCtx::none("t"))
+            .await
+            .expect_err("a revision belongs on the plan");
+        let message = err.to_string();
+        let reason = message.lines().next().unwrap();
+        assert!(
+            reason.contains("replan.changes[1].expected_version"),
+            "{reason}"
+        );
+        assert!(reason.contains("unknown field"), "{reason}");
+        assert!(reason.contains("replan.expected_version"), "{reason}");
+        assert_eq!(diagnostic(err)["schema"], tool.parameters_schema());
+
+        let revision = args["replan"]["changes"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_version")
+            .unwrap();
+        args["replan"]["expected_version"] = revision;
+        tool.invoke(args, ToolCtx::none("t")).await.unwrap();
+    }
+
+    #[test]
+    fn task_argument_path_identifies_nested_elements_and_missing_field_containers() {
+        for (args, path) in [
+            (
+                json!({"tasks":[{"content":"test","status":"pending","dependsOn":["a",2]}]}),
+                "tasks[0].dependsOn[1]",
+            ),
+            (
+                json!({"updates":[{"id":"a","status":"pending"},{"id":"b","status":42}]}),
+                "updates[1].status",
+            ),
+            (json!({"updates":[{"status":"pending"}]}), "updates[0]"),
+        ] {
+            let err = TaskTool::task_list_from_args(&args, "session").unwrap_err();
+            let message = err.to_string();
+            let reason = message.lines().next().unwrap();
+            assert!(reason.contains(path), "{reason}");
+        }
     }
 
     #[tokio::test]

@@ -1747,6 +1747,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "serde_path_to_error",
  "sha2 0.10.9",
  "shlex",
  "tempfile",
