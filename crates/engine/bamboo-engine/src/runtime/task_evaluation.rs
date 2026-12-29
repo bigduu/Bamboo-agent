@@ -35,6 +35,49 @@ pub struct TaskItemUpdate {
     pub criteria_met: Option<Vec<String>>,
 }
 
+/// Evaluate every suggestion against the same snapshot. Finishing one step
+/// in a response cannot make another step eligible in that response.
+pub(super) fn retain_eligible_updates(
+    ctx: &super::task_context::TaskLoopContext,
+    updates: &mut Vec<TaskItemUpdate>,
+) {
+    use std::collections::HashSet;
+
+    if updates.is_empty() {
+        return;
+    }
+    let graph = ctx.graph();
+    if graph.validate().is_err() {
+        updates.clear();
+        return;
+    }
+    let mut active = HashSet::new();
+    let mut unfinished_groups = HashSet::new();
+    for item in &ctx.items {
+        let state = graph.state(&item.id).expect("validated Task");
+        if item.status == TaskItemStatus::InProgress
+            && state.waiting_on.is_empty()
+            && state.held_by.is_none()
+        {
+            active.insert(item.id.as_str());
+        }
+        if let Some(parent) = item.parent_id.as_deref() {
+            if !state.completed {
+                unfinished_groups.insert(parent);
+            }
+        }
+    }
+    updates.retain(|update| {
+        let id = update.item_id.as_str();
+        let eligible = match update.status {
+            TaskItemStatus::Completed => !unfinished_groups.contains(id),
+            TaskItemStatus::Blocked => true,
+            _ => false,
+        };
+        eligible && active.remove(id)
+    });
+}
+
 pub(crate) use executor::evaluate_task_progress_with_dispatch;
 pub use executor::{evaluate_task_progress, TaskEvaluationFrame};
 pub use message_builder::build_task_evaluation_messages;

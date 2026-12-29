@@ -100,31 +100,8 @@ pub(super) async fn maybe_handle_taskwrite(
         Ok(pair) => pair,
         Err(error) => return Some(ToolResult::text(false, error.to_string())),
     };
-    let graph = bamboo_domain::TaskGraph::new(&task_list.items);
-    if let Err(error) = graph.validate() {
-        return Some(ToolResult::text(
-            false,
-            format!("Invalid Task graph. {error}"),
-        ));
-    }
-    for item in &task_list.items {
-        let state = graph.state(&item.id).expect("validated Task");
-        let invalid = match item.status {
-            bamboo_domain::TaskItemStatus::InProgress => {
-                !state.waiting_on.is_empty() || state.held_by.is_some()
-            }
-            bamboo_domain::TaskItemStatus::Completed => !state.completed,
-            _ => false,
-        };
-        if invalid {
-            return Some(ToolResult::text(
-                false,
-                format!(
-                    "Resolve prerequisites and unfinished children before advancing Task {}",
-                    item.id
-                ),
-            ));
-        }
+    if let Err(error) = crate::runtime::runner::task_lifecycle::validate_task_progress(&task_list) {
+        return Some(ToolResult::text(false, error));
     }
     if status_update {
         let outcome = apply_status_updates(

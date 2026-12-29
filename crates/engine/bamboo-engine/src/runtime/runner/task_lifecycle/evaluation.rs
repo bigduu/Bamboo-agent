@@ -328,19 +328,19 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
         return TaskEvaluationApplyOutcome::stale(usage);
     }
 
-    if evaluation.evaluation_result.needs_evaluation
-        && !evaluation.evaluation_result.updates.is_empty()
-    {
+    let mut updates = evaluation.evaluation_result.updates;
+    crate::runtime::task_evaluation::retain_eligible_updates(ctx, &mut updates);
+    if evaluation.evaluation_result.needs_evaluation && !updates.is_empty() {
         tracing::info!(
             "[{}] Applying async task evaluation from round {} with {} update(s)",
             session_id,
             evaluation.round_number,
-            evaluation.evaluation_result.updates.len()
+            updates.len()
         );
     }
 
     let mut applied_updates = 0usize;
-    for update in evaluation.evaluation_result.updates {
+    for update in updates {
         let mut status = update.status.clone();
         let mut notes = update.notes.clone();
         let mut evidence = update.evidence.clone();
@@ -670,41 +670,117 @@ mod tests {
         assert_eq!(live_item.description, "Competing same-generation winner");
     }
 
+    fn matching_evaluation(
+        session: &Session,
+        context: &TaskLoopContext,
+        targets: &[(&str, TaskItemStatus)],
+    ) -> AsyncTaskEvaluationResult {
+        AsyncTaskEvaluationResult {
+            metrics_round_id: "matching-evaluation".to_string(),
+            round_number: 2,
+            based_on_task_context_version: context.version,
+            based_on_task_list: session.task_list.clone().unwrap(),
+            task_list_title: Some("Eval Tasks".to_string()),
+            evaluation_result: crate::runtime::task_evaluation::TaskEvaluationResult {
+                needs_evaluation: true,
+                updates: targets
+                    .iter()
+                    .map(
+                        |(id, status)| crate::runtime::task_evaluation::TaskItemUpdate {
+                            item_id: id.to_string(),
+                            status: status.clone(),
+                            notes: Some("done".to_string()),
+                            evidence: Some("tests passed".to_string()),
+                            blocker: None,
+                            criteria_met: None,
+                        },
+                    )
+                    .collect(),
+                reasoning: "complete".to_string(),
+                prompt_tokens: 12,
+                completion_tokens: 6,
+            },
+            finished_at: Utc::now(),
+            error: None,
+            metrics_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            metrics_terminal: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn task_evaluation_uses_the_original_group_and_step_states_for_the_entire_batch() {
+        use TaskItemStatus::{Blocked, Completed, InProgress, Pending};
+
+        let (mut session, _) = session_with_single_in_progress_task();
+        let items = &mut session.task_list.as_mut().unwrap().items;
+        for (id, status) in [
+            ("child", InProgress),
+            ("done", Completed),
+            ("ready", Pending),
+            ("held", Blocked),
+            ("check", InProgress),
+            ("stuck", InProgress),
+        ] {
+            items.push(TaskItem {
+                id: id.into(),
+                parent_id: (id == "child").then(|| "task-1".into()),
+                status,
+                ..Default::default()
+            });
+        }
+        items
+            .iter_mut()
+            .find(|item| item.id == "check")
+            .unwrap()
+            .completion_criteria
+            .push("reviewed".into());
+        let mut ctx = TaskLoopContext::from_session(&session);
+        let evaluation = matching_evaluation(
+            &session,
+            ctx.as_ref().unwrap(),
+            &[
+                ("child", Completed),
+                ("task-1", Completed),
+                ("done", Blocked),
+                ("ready", Completed),
+                ("held", Completed),
+                ("check", Completed),
+                ("stuck", Blocked),
+                ("unknown", Completed),
+            ],
+        );
+        let outcome =
+            apply_task_evaluation_result(&mut ctx, &mut session, "task-eval-session", evaluation);
+        assert_eq!(outcome.applied_updates, 3);
+        let ctx = ctx.unwrap();
+        let item = |id: &str| ctx.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(item("child").status, Completed);
+        assert_eq!(item("check").status, InProgress);
+        assert!(item("check").notes.contains("reviewed"));
+        assert_eq!(item("stuck").status, Blocked);
+        for (id, status) in [
+            ("task-1", InProgress),
+            ("done", Completed),
+            ("ready", Pending),
+            ("held", Blocked),
+        ] {
+            assert_eq!(item(id).status, status);
+            assert!(item(id).notes.is_empty());
+            assert!(item(id).evidence.is_empty());
+        }
+    }
+
     #[test]
     fn apply_task_evaluation_result_applies_matching_results() {
         let (mut session, context) = session_with_single_in_progress_task();
         let mut maybe_context = Some(context.clone());
-        let based_on_task_list = session.task_list.clone().expect("task list");
-
+        let evaluation =
+            matching_evaluation(&session, &context, &[("task-1", TaskItemStatus::Completed)]);
         let outcome = apply_task_evaluation_result(
             &mut maybe_context,
             &mut session,
             "task-eval-session",
-            AsyncTaskEvaluationResult {
-                metrics_round_id: "matching-evaluation".to_string(),
-                round_number: 2,
-                based_on_task_context_version: context.version,
-                based_on_task_list,
-                task_list_title: Some("Eval Tasks".to_string()),
-                evaluation_result: crate::runtime::task_evaluation::TaskEvaluationResult {
-                    needs_evaluation: true,
-                    updates: vec![crate::runtime::task_evaluation::TaskItemUpdate {
-                        item_id: "task-1".to_string(),
-                        status: TaskItemStatus::Completed,
-                        notes: Some("done".to_string()),
-                        evidence: Some("tests passed".to_string()),
-                        blocker: None,
-                        criteria_met: None,
-                    }],
-                    reasoning: "complete".to_string(),
-                    prompt_tokens: 12,
-                    completion_tokens: 6,
-                },
-                finished_at: Utc::now(),
-                error: None,
-                metrics_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                metrics_terminal: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            },
+            evaluation,
         );
 
         assert!(!outcome.stale);

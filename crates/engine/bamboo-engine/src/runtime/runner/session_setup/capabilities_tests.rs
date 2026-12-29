@@ -1,3 +1,6 @@
+#[path = "worker_assignment_tests.rs"]
+mod worker_assignment;
+
 use super::*;
 use bamboo_agent_core::tools::FunctionSchema;
 use bamboo_domain::{PermissionMode, SessionPermissionMode, PROJECT_MANAGER_SESSION_HINT};

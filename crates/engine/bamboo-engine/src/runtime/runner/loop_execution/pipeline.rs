@@ -2346,7 +2346,7 @@ async fn apply_completed_task_evaluation(
         &state.session_id,
         result.clone(),
     );
-    let mut persistence_error = None;
+    let mut apply_error = None;
     if !apply_outcome.stale && apply_outcome.applied_updates > 0 {
         if let Some(ref ctx) = staged_task_context {
             let task_list_title = result
@@ -2363,7 +2363,12 @@ async fn apply_completed_task_evaluation(
             task_list.session_id.clone_from(&session.id);
             let new_version = ctx.version.to_string();
             let expected_version = result.based_on_task_context_version.to_string();
-            let persisted = if let Some(persistence) = config.persistence.as_ref() {
+            let persisted = if let Err(error) =
+                crate::runtime::runner::task_lifecycle::validate_task_progress(&task_list)
+            {
+                apply_error = Some(error);
+                false
+            } else if let Some(persistence) = config.persistence.as_ref() {
                 match persistence
                     .update_task_list_control_plane_if_version(
                         &state.session_id,
@@ -2381,7 +2386,7 @@ async fn apply_completed_task_evaluation(
                             state.session_id,
                             error
                         );
-                        persistence_error = Some(error.to_string());
+                        apply_error = Some(error.to_string());
                         false
                     }
                 }
@@ -2404,7 +2409,7 @@ async fn apply_completed_task_evaluation(
                         version: event_version,
                     })
                     .await;
-            } else {
+            } else if apply_error.is_none() {
                 apply_outcome.stale = true;
                 tracing::debug!(
                     "[{}] Dropping evaluated Task update because durable generation {} no longer matches",
@@ -2417,7 +2422,7 @@ async fn apply_completed_task_evaluation(
 
     let (metrics_status, completed_at, metrics_error) = if let Some(error) = result.error.clone() {
         (MetricsRoundStatus::Error, result.finished_at, Some(error))
-    } else if let Some(error) = persistence_error {
+    } else if let Some(error) = apply_error {
         (MetricsRoundStatus::Error, Utc::now(), Some(error))
     } else if apply_outcome.stale {
         (
@@ -18539,6 +18544,143 @@ mod tests {
                 Ok(LLMChunk::Done),
             ])))
         }
+    }
+
+    #[tokio::test]
+    async fn task_evaluation_cannot_finish_an_unstarted_dependent() {
+        use crate::runtime::runner::{task_lifecycle, tool_execution};
+        use bamboo_agent_core::ToolResult;
+        use bamboo_domain::TaskItemStatus;
+        use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+        use serde_json::json;
+
+        let id = "task-eval-prerequisite";
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let mut session = Session::new(id, "model");
+        let plan = bamboo_tools::TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"a","content":"Draft outline","status":"in_progress"},
+                {"id":"pending","content":"Proofread outline","status":"pending","dependsOn":["a"]}
+            ]}),
+            id,
+        )
+        .unwrap();
+        session.set_task_list(plan);
+        session.set_task_list_version_meta("1");
+        store.save_session(&session).await.unwrap();
+        let config = crate::runtime::config::AgentLoopConfig {
+            persistence: Some(Arc::new(LockedSessionStore::new(store))),
+            ..Default::default()
+        };
+        let mut state = e2e_loop_state(id);
+        state.task_context = TaskLoopContext::from_session(&session);
+        let (tx, mut rx) = mpsc::channel(16);
+        let complete = |target: &str| {
+            let mut call = tool_call(target, "Task");
+            call.function.arguments =
+                json!({"updates":[{"id":target,"status":"completed"}]}).to_string();
+            call
+        };
+        let ack = ToolResult::text(true, "Validated");
+        let rejected = tool_execution::maybe_handle_taskwrite(
+            &complete("pending"),
+            &ack,
+            &mut session,
+            id,
+            &tx,
+            &config,
+            &mut state.task_context,
+        )
+        .await
+        .unwrap();
+        assert!(!rejected.success);
+        assert!(rejected.result.contains("Resolve prerequisites"));
+
+        let request = task_lifecycle::build_async_task_evaluation_request(
+            &state.task_context,
+            &session,
+            id,
+            1,
+            Some("model"),
+            None,
+            Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let result = task_lifecycle::execute_async_task_evaluation(
+            request,
+            Arc::new(CompletedTaskEvaluationProvider),
+            tx.clone(),
+            1,
+            None,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+        assert!(result.error.is_none());
+        assert!(result.evaluation_result.needs_evaluation);
+        state.task_evaluation.completed = Some(result);
+        super::apply_completed_task_evaluation(&mut session, &tx, &config, &mut state).await;
+
+        let reopen = || async {
+            SessionStoreV2::new(directory.path().into())
+                .await
+                .unwrap()
+                .load_session(id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let saved = reopen().await;
+        let plan = saved.task_list.as_ref().unwrap();
+        assert_eq!(plan.items[1].status, TaskItemStatus::Pending);
+        assert_eq!(
+            plan.items
+                .iter()
+                .filter(|t| t.status == TaskItemStatus::Completed)
+                .count(),
+            0
+        );
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("1"));
+        assert_eq!(state.task_context.as_ref().unwrap().version, 1);
+        let mut evaluated = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AgentEvent::TaskEvaluationCompleted {
+                    updates_count,
+                    reasoning,
+                    ..
+                } => {
+                    assert_eq!(updates_count, 0);
+                    assert!(!reasoning.contains("pending -> completed"));
+                    evaluated = true;
+                }
+                AgentEvent::TaskListUpdated { .. } => panic!("unexpected task update"),
+                _ => {}
+            }
+        }
+        assert!(evaluated);
+
+        let accepted = tool_execution::maybe_handle_taskwrite(
+            &complete("a"),
+            &ack,
+            &mut session,
+            id,
+            &tx,
+            &config,
+            &mut state.task_context,
+        )
+        .await
+        .unwrap();
+        assert!(accepted.success, "{}", accepted.result);
+        let saved = reopen().await;
+        let plan = saved.task_list.as_ref().unwrap();
+        assert_eq!(plan.items[0].status, TaskItemStatus::Completed);
+        assert_eq!(plan.items[1].status, TaskItemStatus::Pending);
+        assert!(!TaskLoopContext::from_session(&saved)
+            .unwrap()
+            .is_all_completed());
     }
 
     #[tokio::test]

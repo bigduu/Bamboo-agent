@@ -134,12 +134,8 @@ where
         consume_llm_stream_silent_with_context(stream, &cancel_token, session_id, &timeout_context)
             .await?;
 
-    Ok(outcomes::build_success_result(
-        stream_output,
-        event_tx,
-        session_id,
-        prompt_tokens,
-        ctx.version,
+    Ok(
+        outcomes::build_success_result(stream_output, event_tx, session_id, prompt_tokens, ctx)
+            .await,
     )
-    .await)
 }

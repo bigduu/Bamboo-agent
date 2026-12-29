@@ -559,6 +559,163 @@ pub(super) mod read_adoption {
     }
 
     #[test]
+    fn series_entry_needs_the_fresh_launch_and_exact_first_path() {
+        let task = "Read `private-1` and follow its references";
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("compare independent findings"));
+        parent.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "start".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: json!({"message":task}).to_string(),
+                },
+            }]),
+        ));
+        let mut child = read_child(&parent, "worker");
+        child
+            .metadata
+            .insert("assignment_prompt".into(), task.into());
+        child
+            .metadata
+            .insert("responsibility".into(), "check".into());
+        child.messages[0].content = crate::session_app::child_session::format_child_assignment(
+            &child.title,
+            "check",
+            "worker",
+            task,
+        );
+        for n in 1..4 {
+            prepend_read(&mut child, n);
+        }
+        let mut receipt = Message::tool_result(
+            "start",
+            json!({"actor_id":child.id,"observed_status":"running_in_background"}).to_string(),
+        );
+        receipt.metadata = Some(json!({"tool_name":"SubAgent"}));
+        parent.add_message(receipt);
+        let present = |parent: &Session, mut child: Session, remaining| {
+            ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
+            let completion = typed_test_completion(&child);
+            let answer = completion.source.as_ref().unwrap().result(&child, parent);
+            let message = completed_child_notice(
+                parent,
+                Some(&child),
+                &completion,
+                remaining,
+                answer.as_deref(),
+                None,
+            );
+            child_completion_envelope(&completion, child.created_at, answer, &message)
+                .to_provider_message()
+                .unwrap()
+                .content
+        };
+        let notice = present(&parent, child.clone(), 0);
+        let (_, body) = notice.split_once(RESULT_GUARD).unwrap();
+        let (data, hint) = body.split_once(RESULT_END).unwrap();
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(data["host_observation"]["first_path_mentioned"], true);
+        assert_eq!(data["host_observation"]["consecutive_reads"], 4);
+        assert_eq!(data["untrusted_text"], "Total is 451");
+        assert!(hint.contains("unverified reply"));
+        assert!(hint.contains("Reread only for gaps, conflicts, changes or required checks"));
+        assert!(!notice.contains("private-"));
+        assert!(!notice.contains("report_validated"));
+        assert!(!present(&parent, child.clone(), 1).contains("first_path_mentioned"));
+        for case in [
+            "substring",
+            "different input",
+            "unrelated user",
+            "later dispatch",
+        ] {
+            let (mut p, mut c) = (parent.clone(), child.clone());
+            match case {
+                "substring" => {
+                    c.messages[1].tool_calls.as_mut().unwrap()[0]
+                        .function
+                        .arguments = json!({"file_path":"private"}).to_string()
+                }
+                "different input" => c.messages[0].content.push_str(" Another directive"),
+                "unrelated user" => p.add_message(Message::user("new task")),
+                "later dispatch" => {
+                    let mut queued = p.messages[2].clone();
+                    queued.content = json!({"actor_id":c.id,"observed_status":"queued","delivery_message_id":"another"}).to_string();
+                    p.add_message(queued);
+                }
+                _ => unreachable!(),
+            }
+            let notice = present(&p, c, 0);
+            assert!(notice.contains(r#""consecutive_reads":4"#), "{case}");
+            assert!(!notice.contains("first_path_mentioned"), "{case}");
+            assert!(!notice.contains("Reread only for gaps"), "{case}");
+        }
+    }
+
+    #[test]
+    fn default_explorer_entry_survives_a_bounded_typed_delivery() {
+        let task = "Trace `private-1`";
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("compare independent findings"));
+        parent.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "launch".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: json!({"role":"explorer","message":task}).to_string(),
+                },
+            }]),
+        ));
+        let mut child =
+            crate::session_app::child_session::named_profile::test_explorer(&parent, task);
+        child.advance_child_launch_generation().unwrap();
+        child.set_host_run_id("current-run");
+        let mut receipt = Message::tool_result(
+            "launch",
+            json!({"actor_id":child.id,"observed_status":"running_in_background"}).to_string(),
+        );
+        receipt.metadata = Some(json!({"tool_name":"SubAgent"}));
+        parent.add_message(receipt);
+        let sample = read_child(&parent, "worker");
+        child
+            .messages
+            .extend_from_slice(&sample.messages[sample.messages.len() - 3..]);
+        prepend_read(&mut child, 1);
+        child.set_last_run_status("completed");
+        ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
+        let completion = typed_test_completion(&child);
+        let answer = completion.source.as_ref().unwrap().result(&child, &parent);
+        let mut projection = sealed_child_report(&completion, &child, &parent).unwrap();
+        let mut report = completed_child_notice(
+            &parent,
+            Some(&child),
+            &completion,
+            0,
+            answer.as_deref(),
+            Some(&projection),
+        );
+        let mut envelope =
+            child_completion_envelope(&completion, child.created_at, answer, &report);
+        assert!(bound_typed_child_delivery(
+            &mut envelope,
+            &mut report,
+            &mut projection,
+            &completion,
+            0
+        ));
+        parent.add_message(envelope.to_provider_message().unwrap());
+        parent.session_inbox_admission_mut().record(envelope.id, 1);
+        let text = compact_read_notice(&parent, parent.messages.last().unwrap()).unwrap();
+        assert!(text.contains(r#""first_path_mentioned":true"#));
+        assert!(text.contains("Total is 451"));
+        assert!(!text.contains("private-"));
+    }
+
+    #[test]
     fn followup_read_uses_admitted_assignment_even_after_wait() {
         for (kind, target) in [("worker", "worker"), ("explorer", "prior/0123456789abcdef")] {
             let mut parent = Session::new("parent", "model");
@@ -647,6 +804,34 @@ pub(super) mod read_adoption {
                 .contains("gaps, conflicts or required checks"));
             assert!(!message.content.contains("private-"));
             assert!(fits_child_result_budget(&message));
+
+            // A reused member can follow links from a newly assigned entry.
+            // Bind the first Read to the peer input, never the original launch.
+            let mut series = child.clone();
+            for n in 1..4 {
+                prepend_read(&mut series, n);
+            }
+            let first = series.messages[read + 1].tool_calls.as_mut().unwrap();
+            first[0].function.arguments = json!({"file_path":"private-path"}).to_string();
+            let last = series.messages.len() - 3;
+            series.messages[last].tool_calls.as_mut().unwrap()[0]
+                .function
+                .arguments = json!({"file_path":"private-final"}).to_string();
+            ChildCompletionSource::prepare(&mut series, "current-run", &Default::default());
+            let note = present(&parent, &series);
+            assert!(
+                note.content.contains(r#""first_path_mentioned":true"#),
+                "{kind}"
+            );
+            assert!(!note.content.contains("path_in_assignment"));
+            assert!(!note.content.contains("private-"));
+            assert!(fits_child_result_budget(&note));
+            let mut stale = parent.clone();
+            stale.messages[2].content =
+                stale.messages[2].content.replace(peer.id.as_str(), "other");
+            assert!(!present(&stale, &series)
+                .content
+                .contains("first_path_mentioned"));
 
             // A retry is part of this inbox assignment only for the narrow
             // local contract. Neither a new task nor another tool may bridge
