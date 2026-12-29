@@ -170,7 +170,9 @@ async fn selected_gemini_completion_streams_live_and_replays_exact_measured_resu
     let home = tempfile::tempdir().unwrap();
     // Normalized input includes tool prompts and normalized output includes thinking.
     let provider = CompletionProvider::new(Some((15 + 2, 4 + 1)), false);
-    let state = gemini_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Gemini
+        .state(home.path(), provider.clone())
+        .await;
     let id = "gemini-completion-live";
     seed(&state, id).await;
     let sibling = chat(&state, id, "UNSELECTED_GEMINI_SIBLING").await;
@@ -236,7 +238,9 @@ async fn selected_gemini_completion_rejects_overrides_and_omits_unknown_usage() 
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = CompletionProvider::new(None, false);
-    let state = gemini_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Gemini
+        .state(home.path(), provider.clone())
+        .await;
     let id = "gemini-completion-validation";
     seed(&state, id).await;
     let input = chat(&state, id, "An admitted input").await;
@@ -301,7 +305,9 @@ async fn selected_gemini_completion_preserves_scoped_refusals_with_gemini_error_
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = CompletionProvider::new(None, false);
-    let state = gemini_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Gemini
+        .state(home.path(), provider.clone())
+        .await;
     let id = "gemini-completion-access";
     seed(&state, id).await;
     let input = chat(&state, id, "An owned input").await;
@@ -359,7 +365,9 @@ async fn selected_gemini_completion_streams_cancellation_and_provider_failure_wi
     ] {
         let home = tempfile::tempdir().unwrap();
         let provider = CompletionProvider::new(None, fail);
-        let state = gemini_state(home.path(), provider.clone()).await;
+        let state = ReceiptApi::Gemini
+            .state(home.path(), provider.clone())
+            .await;
         let id = "gemini-completion-terminal";
         seed(&state, id).await;
         let input = chat(&state, id, "GEMINI_TERMINAL_PROOF").await;

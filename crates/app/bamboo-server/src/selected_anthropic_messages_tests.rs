@@ -223,7 +223,9 @@ async fn selected_anthropic_messages_live_text_and_usage_survive_native_read_and
     let read_path = workspace.join("proof.txt");
     std::fs::write(&read_path, READ_RESULT).unwrap();
     let provider = MessagesProvider::new(Reply::Read(read_path));
-    let state = anthropic_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(home.path(), provider.clone())
+        .await;
     let id = "selected-anthropic-replay";
     seed_workspace(&state, id, &workspace).await;
     let sibling = chat(&state, id, "UNSELECTED_SIBLING_INPUT").await;
@@ -321,7 +323,9 @@ async fn selected_anthropic_messages_reports_unknown_usage_and_rejects_request_o
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = MessagesProvider::new(Reply::Text);
-    let state = anthropic_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(home.path(), provider.clone())
+        .await;
     let id = "selected-anthropic-validation";
     seed(&state, id).await;
     let input = chat(&state, id, "An actual input").await;
@@ -438,7 +442,7 @@ async fn selected_anthropic_messages_cancellation_and_failure_send_error_events(
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = MessagesProvider::new(Reply::Text);
-    let state = anthropic_state(home.path(), provider).await;
+    let state = ReceiptApi::Messages.state(home.path(), provider).await;
     let id = "selected-anthropic-cancel";
     seed(&state, id).await;
     let input = chat(&state, id, "Cancel this run").await;
@@ -467,7 +471,9 @@ async fn selected_anthropic_messages_cancellation_and_failure_send_error_events(
 
     let failure_home = tempfile::tempdir().unwrap();
     let provider = MessagesProvider::new(Reply::Failure);
-    let state = anthropic_state(failure_home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(failure_home.path(), provider.clone())
+        .await;
     let id = "selected-anthropic-failure";
     seed(&state, id).await;
     let input = chat(&state, id, "The provider returns an error").await;
@@ -508,7 +514,9 @@ async fn selected_anthropic_messages_keeps_native_approval_outside_the_vendor_to
     std::fs::create_dir(&workspace).unwrap();
     let path = workspace.join("draft.txt");
     let provider = MessagesProvider::new(Reply::AskWrite(path.clone()));
-    let state = anthropic_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(home.path(), provider.clone())
+        .await;
     state
         .permission_checker
         .permission_config()
