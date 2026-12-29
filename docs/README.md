@@ -36,13 +36,39 @@ Task-oriented, kept current with the shipped codebase.
 
 ## Remote sub-agents
 
-- [Pair a LAN worker and verify a Swarm run](swarm-pairing.md)
-
+- [Swarm pairing](../crates/app/bamboo-server/src/pairing/mod.rs) and [scoped worker policy](../src/broker_agent/paired.rs)
 - [Host Child execution](../crates/engine/bamboo-engine/src/external_agents/local_task.rs) and [Actor adapter](../crates/engine/bamboo-engine/src/external_agents/actor_adapter.rs)
 - [Worker provisioning](../crates/infra/bamboo-subagent/src/provision.rs) and [discovery](../crates/infra/bamboo-subagent/src/discovery.rs)
 - [Broker protocol](../crates/app/bamboo-broker/src/proto.rs) and [server](../crates/app/bamboo-broker/src/server.rs)
 - [Delegation](../crates/app/bamboo-server-tools/src/deploy_agent.rs), [mailbox requests](../crates/app/bamboo-server-tools/src/ask_agent.rs), and [request tests](../crates/app/bamboo-server-tools/tests/ask_agent_tool.rs)
 - [Fixed remote Worker acceptance tests](../tests/actor_dispatch/remote_broker_activation.rs) and [delivery tracker](https://github.com/bigduu/Bamboo-agent/issues/791)
+
+### Pair a Worker on the LAN
+
+1. Open **Settings → Clusters** locally on the Host and the Worker. Use a
+   trusted private IPv4 network with direct TCP access to the Host. Select an
+   interface and create an invitation on the Host. The SSH deployment flow
+   and its saved inventory stay separate.
+2. Paste the full link in the Worker’s Join field, or enable discovery on the
+   Host, select it in the nearby list and enter its fingerprint separately.
+   Discovery uses mDNS. Neither flow needs a public directory.
+3. Select a clean, dedicated Git checkout and a permission mode. The commit,
+   file contents and workspace-relative path must match the Host at execution.
+   The Worker uses its own SubAgent model or its chat default. Tool access runs
+   under the local OS account. Only join a trusted Host, which handles
+   interactive approvals and receives task output.
+4. Type the six digits from the Worker on the Host. A wrong code consumes the
+   invitation. Each link lasts five minutes and admits one Worker. Wait for
+   online status before dispatching.
+5. In a non-project chat at the matching checkout, ask for simultaneous tasks
+   on `swarm-01` and `swarm-02`. Match the Workers’ selected permission modes.
+   Inspect placement and verify each Child's result. The Host offers four roles
+   through `swarm-04`, a single slot per Worker and 16 enrollments per session.
+
+Cancel closes the invitation. Revoke removes one member. Leave shuts down the
+Worker. Stop ends the cluster. A Host session lasts up to 24 hours and ends on
+restart. Revoke disconnected devices before reusing their labels. A previously
+paired role stays reserved until restart to prevent a fallback to local execution.
 
 ## Historical references
 
