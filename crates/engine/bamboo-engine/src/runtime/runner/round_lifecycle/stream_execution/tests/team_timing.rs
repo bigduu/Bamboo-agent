@@ -31,15 +31,16 @@ pub(super) fn fixture() -> Session {
     *root.session_inbox_admission_mut() = Default::default();
     input(&mut root, 1);
     let chat = proposal("SubAgent", json!({"message":"private-assignment"}));
+    let call_id = chat.id.clone();
+    root.add_message(Message::assistant("", Some(vec![chat])));
     let mut receipt = Message::tool_result(
-        &chat.id,
+        call_id,
         json!({
             "actor_id":metadata["child_session_id"], "observed_status":"running_in_background"
         })
         .to_string(),
     );
     receipt.metadata = Some(json!({"tool_name":"SubAgent","success":true}));
-    root.add_message(Message::assistant("", Some(vec![chat])));
     root.add_message(receipt);
     root.session_inbox_admission_mut().record(
         serde_json::from_value(metadata["session_message"]["id"].clone()).unwrap(),
