@@ -561,21 +561,37 @@ async fn completed_connector_never_exports_an_overlapping_active_store() {
 
 #[cfg(unix)]
 #[actix_web::test]
-async fn memory_alias_overlap_and_unresolvable_alias_are_unavailable() {
+async fn memory_alias_overlapping_the_plugin_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("bamboo");
     let plugin_dir = data_dir.join("plugins/jiandu");
     tokio::fs::create_dir_all(&plugin_dir).await.unwrap();
     let alias = dir.path().join("selected-memory");
     std::os::unix::fs::symlink(&plugin_dir, &alias).unwrap();
-    let state = isolated_state(data_dir.clone(), alias.clone()).await;
+    let state = isolated_state(data_dir, alias.clone()).await;
     let report = setup(&state, mac(), &accepted_catalog()).await.unwrap();
     assert_eq!(report.install.reason, Some("memory_root_overlaps_plugin"));
     assert!(report.external_client.is_none());
-    tokio::fs::remove_file(&alias).await.unwrap();
-    std::os::unix::fs::symlink(dir.path().join("absent-target"), &alias).unwrap();
-    let state = isolated_state(data_dir, alias).await;
+    assert_eq!(std::fs::read_link(alias).unwrap(), plugin_dir);
+}
+
+// A live Host can still write to its selected root. Never unlink that root
+// to construct another case while its background work can recreate the path.
+#[cfg(unix)]
+#[actix_web::test]
+async fn memory_alias_with_a_missing_target_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("bamboo");
+    tokio::fs::create_dir_all(data_dir.join("plugins/jiandu"))
+        .await
+        .unwrap();
+    let alias = dir.path().join("selected-memory");
+    let missing = dir.path().join("absent-target");
+    std::os::unix::fs::symlink(&missing, &alias).unwrap();
+    let state = isolated_state(data_dir, alias.clone()).await;
     let report = setup(&state, mac(), &accepted_catalog()).await.unwrap();
     assert_eq!(report.install.reason, Some("memory_root_unavailable"));
     assert!(report.external_client.is_none());
+    assert_eq!(std::fs::read_link(alias).unwrap(), missing);
+    assert!(!missing.try_exists().unwrap());
 }

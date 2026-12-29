@@ -1112,6 +1112,35 @@ and delivery separately from exact answer quality. Compare versions within
 each mode, including interrupted turns in the success denominator and
 failed attempts in the measured cost.
 
+### Six-turn acceptance
+
+Run `python3 -B scripts/team_investigation_gate.py < paired.json` offline.
+Supply JSON with the preassigned list of distinct integer `seeds` and a
+`rows` array. Include exactly one observation for each seed, turn 1–6 and
+arm (`base` and `candidate`). A seed identifies one matched session pair.
+Each session runs all six turns in order. Keep the inputs, model, permissions
+and budgets paired. Run only the autonomous `open` workload here.
+
+```json
+{"arm":"base","seed":17,"turn":1,"kind":"open","status":"ok","useful":true,"calls":8,"billed_calls":8,"usd_micro":3192}
+```
+
+Populate rows from trusted evaluation results, never from a model's
+self-assessment. Use `ok` only for a correct answer on a normal turn with
+intact tool evidence, `failed` for errors and wrong answers, and `missing`
+for an unstarted tail after interruption. Credit `useful` only on successful
+turns with verified, disjoint contributions per `team_engineering.score`.
+Count requests at all depths. Include charges for failures. Record the count
+of uniquely matched billing records and their sum in integer microdollars.
+
+Exit 0 requires at least as many correct turns **and** fully correct
+sessions, more useful turns, lower total spending and lower spending per
+success. Missing turns count as failures. A missing turn, a zero-request
+failure, incomplete billing or an undefined baseline cost per success
+prevents acceptance. Exit 1 reports unmet criteria. Exit 2 rejects malformed
+or unpaired data. Inspect the paired gains and losses separately. A pass is
+a sample result and does not establish statistical non-inferiority.
+
 ## Paired Agent Team runs
 
 Run the offline checks on Python 3.9+ with
