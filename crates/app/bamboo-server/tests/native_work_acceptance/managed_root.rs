@@ -3665,6 +3665,23 @@ async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
     let first = allocate("first");
     let invoke =
         |args, success| project_tool(&state, &supervisor, "work_project_manager", args, success);
+    let grant = |args: Value| async {
+        let gate = invoke(args, true).await;
+        let resource = gate["permission_request"]["resource"]
+            .as_str()
+            .expect("allocation requires explicit permission");
+        assert!(resource.starts_with("work_project_manager allocate_worktree "));
+        state
+            .permission_checker
+            .permission_config()
+            .unwrap()
+            .grant_scoped_session_permission(
+                &supervisor.id,
+                bamboo_tools::permission::PermissionType::ExecuteCommand,
+                resource,
+            );
+    };
+    grant(first.clone()).await;
     let error = invoke(first.clone(), false).await;
     assert!(error.to_string().contains("root"), "{error}");
     let dest = root.join("allocations");
@@ -3678,15 +3695,29 @@ async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
         .insert(project.id.to_string(), dest.to_string_lossy().into_owned());
     let mut stale = first.clone();
     stale["expected_record_revision"] = json!(123456);
+    grant(stale.clone()).await;
     invoke(stale, false).await;
     let mut foreign = first.clone();
     foreign["repo"] = json!(workspace.worktree);
+    grant(foreign.clone()).await;
     invoke(foreign, false).await;
     assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
-    let selected = invoke(first.clone(), true).await;
+    let concurrent =
+        || invoke_project_tool(&state, &supervisor, "work_project_manager", first.clone());
+    let (left, right) = tokio::join!(concurrent(), concurrent());
+    let won = [left.unwrap(), right.unwrap()]
+        .into_iter()
+        .find_map(|outcome| match outcome {
+            ToolOutcome::Completed(result) if result.success => Some(result.result),
+            _ => None,
+        })
+        .expect("one allocation must commit");
+    let selected: Value = serde_json::from_str(&won).unwrap();
     let replay = invoke(first.clone(), true).await;
     assert_eq!(selected, replay);
-    let second = invoke(allocate("second"), true).await;
+    let other = allocate("second");
+    grant(other.clone()).await;
+    let second = invoke(other, true).await;
     assert_ne!(
         selected["workspace"]["worktree"],
         second["workspace"]["worktree"]
