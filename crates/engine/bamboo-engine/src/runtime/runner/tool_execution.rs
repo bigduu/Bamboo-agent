@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bamboo_tools::parallel::{Access, Reservations};
-use futures::stream::{FuturesOrdered, StreamExt};
+use futures::stream::FuturesOrdered;
 use tokio::sync::mpsc;
 
 use crate::runtime::config::AgentLoopConfig;
@@ -85,6 +85,7 @@ fn build_task_compression_hint(
     (!hint.is_empty()).then_some(hint)
 }
 
+mod admitted;
 mod child_inspection;
 mod clarification;
 mod condition_wait;
@@ -990,6 +991,7 @@ async fn execute_round_tool_calls_inner(
             let pressure = build_context_pressure(session);
             let mut resources = Reservations::default();
             let mut pending = FuturesOrdered::new();
+            let mut shared_reads_only = true;
             for call in &tool_calls[next_index..] {
                 let admitted = per_call::resolve_callable_for_session(
                     session_behavior_version,
@@ -1019,6 +1021,10 @@ async fn execute_round_tool_calls_inner(
                     break;
                 };
                 let command = call.function.name == "exec_command";
+                // A pending after-tool hook may still abort. Never advance
+                // writes or commands while applying a preceding outcome.
+                shared_reads_only &=
+                    !command && matches!(access, Access::Read(_) | Access::WorkspaceRead);
                 // A read-only request has no resource dependencies.
                 let reservation = may_write.then(|| resources.reserve(access));
                 let root_session_id = root_session_id.as_str();
@@ -1123,90 +1129,94 @@ async fn execute_round_tool_calls_inner(
                 // resource independently of transcript order and compression.
                 let task_hint = build_task_compression_hint(task_context);
                 let mut stop = false;
-                while let Some(completion) = pending.next().await {
+                let mut window = admitted::Admitted::new(pending, shared_reads_only);
+                while let Some(completion) = window.next().await {
                     let (completed_call, outcome, prepared, started, admitted_execution_name) =
                         completion?;
                     next_index += 1;
-                    boxed_for_debug(|| {
-                        policy_guard.learning.observe(
-                            session,
-                            config,
-                            tools.as_ref(),
-                            session_flags.plan_read_only,
-                            &outcome,
-                        )
-                    })
-                    .await;
-                    policy_guard.observe_raw_observation(completed_call, &outcome.result);
-                    policy_guard.child_inspections.observe(
-                        completed_call,
-                        &outcome.result,
-                        outcome
-                            .portable_tool
-                            .as_ref()
-                            .map(|tool| tool.execution_name()),
-                    );
-                    let empty_running_poll = metrics_collector.and_then(|_| {
-                        quiet_poll::measure_poll(
-                            completed_call,
-                            &outcome,
-                            admitted_execution_name.as_deref(),
-                        )
-                    });
-                    let fingerprint = policy::dispatched_tool_fingerprint(completed_call, &outcome);
-                    let max_tool_tokens = outcome.output_cap.unwrap_or(output_cap).unwrap_or(0);
-                    let outcome = output_compressor::finish_compression(
-                        &completed_call.function.name,
-                        &completed_call.function.arguments,
-                        session_id,
-                        outcome,
-                        max_tool_tokens,
-                        pressure,
-                        task_hint.as_ref(),
-                        prepared,
-                    )
-                    .await;
-                    let should_break = boxed_for_debug(|| {
-                        per_call::apply_tool_execution_outcome(
-                            per_call::ToolExecutionApplyContext {
-                                policy_guard,
-                                admitted_execution_name: admitted_execution_name.as_deref(),
-                                empty_running_poll,
-                                tool_call: completed_call,
-                                event_tx,
-                                metrics_collector: metrics_collector.filter(|_| started),
-                                session_id,
-                                round_id,
-                                round,
+                    let apply = admitted::application(|| async {
+                        boxed_for_debug(|| {
+                            policy_guard.learning.observe(
                                 session,
-                                tools,
-                                session_flags,
                                 config,
-                                runtime_state,
-                                task_context,
-                                state: &mut state,
-                            },
-                            outcome,
-                            fingerprint,
-                        )
-                    })
-                    .await?;
-
-                    boxed_for_debug(|| {
-                        maybe_apply_mid_turn_context_compression_after_tool(
-                            session,
-                            config,
-                            llm,
-                            event_tx,
+                                tools.as_ref(),
+                                session_flags.plan_read_only,
+                                &outcome,
+                            )
+                        })
+                        .await;
+                        policy_guard.observe_raw_observation(completed_call, &outcome.result);
+                        policy_guard.child_inspections.observe(
+                            completed_call,
+                            &outcome.result,
+                            outcome
+                                .portable_tool
+                                .as_ref()
+                                .map(|tool| tool.execution_name()),
+                        );
+                        let empty_running_poll = metrics_collector.and_then(|_| {
+                            quiet_poll::measure_poll(
+                                completed_call,
+                                &outcome,
+                                admitted_execution_name.as_deref(),
+                            )
+                        });
+                        let fingerprint =
+                            policy::dispatched_tool_fingerprint(completed_call, &outcome);
+                        let max_tool_tokens = outcome.output_cap.unwrap_or(output_cap).unwrap_or(0);
+                        let outcome = output_compressor::finish_compression(
+                            &completed_call.function.name,
+                            &completed_call.function.arguments,
                             session_id,
-                            compression_model_name,
-                            &completed_call.id,
-                            tool_schemas,
+                            outcome,
+                            max_tool_tokens,
+                            pressure,
+                            task_hint.as_ref(),
+                            prepared,
                         )
-                    })
-                    .await;
+                        .await;
+                        let should_break = boxed_for_debug(|| {
+                            per_call::apply_tool_execution_outcome(
+                                per_call::ToolExecutionApplyContext {
+                                    policy_guard,
+                                    admitted_execution_name: admitted_execution_name.as_deref(),
+                                    empty_running_poll,
+                                    tool_call: completed_call,
+                                    event_tx,
+                                    metrics_collector: metrics_collector.filter(|_| started),
+                                    session_id,
+                                    round_id,
+                                    round,
+                                    session,
+                                    tools,
+                                    session_flags,
+                                    config,
+                                    runtime_state,
+                                    task_context,
+                                    state: &mut state,
+                                },
+                                outcome,
+                                fingerprint,
+                            )
+                        })
+                        .await?;
 
-                    stop |= should_break;
+                        boxed_for_debug(|| {
+                            maybe_apply_mid_turn_context_compression_after_tool(
+                                session,
+                                config,
+                                llm,
+                                event_tx,
+                                session_id,
+                                compression_model_name,
+                                &completed_call.id,
+                                tool_schemas,
+                            )
+                        })
+                        .await;
+                        Ok::<_, AgentError>(should_break)
+                    });
+                    stop |= window.while_applying(apply).await?;
                 }
                 if stop {
                     break;
@@ -1294,6 +1304,7 @@ async fn execute_round_tool_calls_inner(
 #[cfg(test)]
 mod tests {
     mod child_question;
+    mod parallel_progress;
 
     use super::{
         execute_round_tool_calls, is_shared_read, legacy_effective_callable_set,
