@@ -330,8 +330,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let inventory =
-            |config| PoolInventory::from_config(config, "wss://broker", "worker", Some("macs"));
+        fn inventory(config: &bamboo_config::Config) -> PoolInventory {
+            PoolInventory::from_config(config, "wss://broker", "worker", Some("macs"))
+        }
         assert_eq!(
             inventory(&config).blocker("node-1", "mini"),
             Some(ClusterMembership)
