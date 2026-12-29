@@ -649,7 +649,7 @@ fn scoped_error() -> BrokerError {
 }
 async fn peer_deadline(peer: Option<&CapturedPeer>) {
     match peer {
-        Some(peer) => tokio::time::sleep_until(peer.deadline).await,
+        Some(peer) => peer.expired().await,
         None => std::future::pending().await,
     }
 }

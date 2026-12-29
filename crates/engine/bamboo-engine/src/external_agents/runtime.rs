@@ -15,6 +15,7 @@ use super::a2a_adapter::A2AExternalChildRunner;
 use super::actor_adapter::{ActorChildRunner, ChildApprovalReviewer, CodexRunTokenAuthority};
 use super::actor_executor;
 use super::config::{parse_external_agents, ExternalAgentProtocol};
+use super::paired_routes::PairedRoutes;
 
 /// Host-owned observation of its actual concrete tool surface at activation.
 /// The caller cannot submit a resolved ceiling through the public tool schema.
@@ -50,6 +51,7 @@ pub fn requires_legacy_child_runtime(config: &Config) -> bool {
 /// Composite router that delegates to the first matching external child runner.
 pub struct CompositeExternalChildRunner {
     runners: Vec<Arc<dyn ExternalChildRunner>>,
+    paired_routes: Option<Arc<PairedRoutes>>,
     store: std::sync::RwLock<Option<Arc<bamboo_storage::SessionStoreV2>>>,
 }
 
@@ -57,8 +59,26 @@ impl CompositeExternalChildRunner {
     pub fn new(runners: Vec<Arc<dyn ExternalChildRunner>>) -> Self {
         Self {
             runners,
+            paired_routes: None,
             store: Default::default(),
         }
+    }
+
+    fn native_backend(&self) -> bool {
+        self.runners.len() == 1
+            || (self.runners.len() == 2
+                && self
+                    .paired_routes
+                    .as_ref()
+                    .is_some_and(|routes| routes.paired_only))
+    }
+
+    fn native_only(&self) -> bool {
+        self.native_backend()
+            && self
+                .paired_routes
+                .as_ref()
+                .is_none_or(|routes| routes.dormant())
     }
 
     async fn check_observer_route(&self, session: &bamboo_domain::Session) -> Result<(), String> {
@@ -86,6 +106,18 @@ impl CompositeExternalChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for CompositeExternalChildRunner {
+    async fn set_paired_routes(
+        &self,
+        routes: Vec<(bamboo_config::SchedulablePlacement, String)>,
+        inventory: bamboo_config::cluster_fabric::ClusterFabricConfig,
+    ) -> Result<(), String> {
+        self.paired_routes
+            .as_ref()
+            .ok_or("Pairing requires a live Host with the native Child backend")?
+            .replace(routes, inventory, self.runners[0].as_ref())
+            .await
+    }
+
     fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
         let mut bindings = std::collections::BTreeMap::new();
         for runner in &self.runners {
@@ -199,19 +231,24 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
     fn supports_native_ticket_budget(&self) -> bool {
         // Deliberately conservative for this native-only first slice. Mixed
         // process/remote routers retain their existing explicit dispatch path.
-        self.runners.len() == 1 && self.runners[0].supports_native_ticket_budget()
+        self.native_only() && self.runners[0].supports_native_ticket_budget()
     }
 
     fn try_hold_native_children_for_update(
         &self,
     ) -> std::io::Result<Option<super::local_task::NativeChildUpdateHold>> {
-        let [runner] = self.runners.as_slice() else {
+        if !self.native_backend() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "Planned updates require one native Child backend",
             ));
-        };
-        runner.try_hold_native_children_for_update()
+        }
+        if !self.native_only() {
+            return Ok(None);
+        }
+        let hold = self.runners[0].try_hold_native_children_for_update()?;
+        // Every transition out of native-only mode takes the same permits.
+        Ok(hold.filter(|_| self.native_only()))
     }
 
     fn set_local_child_skill_factory(
@@ -596,6 +633,7 @@ fn build_external_child_runner_internal(
     let agents = parse_external_agents(config);
 
     let mut runners: Vec<Arc<dyn ExternalChildRunner>> = Vec::new();
+    let mut paired_routes = None;
 
     // Ordinary native Child executions stay in this Host process. The old
     // Worker/broker implementation remains available only for explicit legacy
@@ -610,21 +648,28 @@ fn build_external_child_runner_internal(
             live_provider_config.clone(),
             native_tool_ceiling.clone(),
         ) {
-            Ok(runner) => runners.push(runner),
+            Ok(runner) => runners.push(Arc::new(runner)),
             Err(error) => tracing::error!("explicit legacy child runner unavailable: {error}"),
         }
     } else {
+        let has_remote = !config.subagents().remote_placements.is_empty()
+            || !config.subagents().schedulable_placements.is_empty();
+        // A live Host may approve its first pairing after startup. Install
+        // a dormant actor with the usual late-bound Host hooks. No worker,
+        // broker connection or background task starts on this path.
+        paired_routes = live_provider_config
+            .as_ref()
+            .map(|_| Arc::new(PairedRoutes::new(config, !has_remote)));
         runners.push(Arc::new(
             super::local_task::LocalTaskChildRunner::new(
                 config,
                 native_tool_ceiling.clone(),
                 permission_config.clone(),
             )
-            .with_approval(approval_registry.clone(), approval_reviewer.clone()),
+            .with_approval(approval_registry.clone(), approval_reviewer.clone())
+            .with_paired_routes(paired_routes.clone()),
         ));
-        if !config.subagents().remote_placements.is_empty()
-            || !config.subagents().schedulable_placements.is_empty()
-        {
+        if has_remote || paired_routes.is_some() {
             match build_local_actor_runner(
                 config,
                 approval_registry.clone(),
@@ -634,8 +679,13 @@ fn build_external_child_runner_internal(
                 live_provider_config.clone(),
                 native_tool_ceiling.clone(),
             ) {
-                Ok(runner) => runners.push(runner),
-                Err(error) => tracing::error!("explicit remote child route unavailable: {error}"),
+                Ok(runner) => {
+                    runners.push(Arc::new(runner.with_paired_routes(paired_routes.clone())))
+                }
+                Err(error) => {
+                    paired_routes = None;
+                    tracing::error!("remote child route unavailable: {error}");
+                }
             }
         }
     }
@@ -767,7 +817,9 @@ fn build_external_child_runner_internal(
         runners.push(Arc::new(A2AExternalChildRunner::new(client, profile)));
     }
 
-    Arc::new(CompositeExternalChildRunner::new(runners))
+    let mut composite = CompositeExternalChildRunner::new(runners);
+    composite.paired_routes = paired_routes;
+    Arc::new(composite)
 }
 
 /// Classify the resolved local launch without granting execution authority.
@@ -796,7 +848,7 @@ fn build_local_actor_runner(
     codex_run_tokens: Option<Arc<dyn CodexRunTokenAuthority>>,
     live_provider_config: Option<Arc<tokio::sync::RwLock<Config>>>,
     native_tool_ceiling: Option<Arc<dyn NativeToolCeilingSource>>,
-) -> Result<Arc<dyn ExternalChildRunner>, String> {
+) -> Result<ActorChildRunner, String> {
     let sub = config.subagents();
 
     let (worker_bin, worker_args) = match &sub.worker_bin {
@@ -829,7 +881,13 @@ fn build_local_actor_runner(
         worker_args,
         fabric_dir,
         executor,
-        extract_provider_credentials(config),
+        // Live actors resolve the provider at activation. A dormant actor
+        // should not retain another copy of startup credentials.
+        if live_provider_config.is_some() {
+            Vec::new()
+        } else {
+            extract_provider_credentials(config)
+        },
         config.effective_default_provider().to_string(),
         sub.max_concurrent
             .unwrap_or(super::actor_adapter::DEFAULT_MAX_CONCURRENT_ACTORS),
@@ -863,7 +921,7 @@ fn build_local_actor_runner(
     if let Some(config) = live_provider_config {
         runner = runner.with_live_provider_config(config);
     }
-    Ok(Arc::new(runner))
+    Ok(runner)
 }
 
 pub(super) fn valid_placement_identifier(value: &str) -> bool {
@@ -906,9 +964,43 @@ fn valid_scoped_broker_endpoint(value: &str) -> bool {
 fn resolved_broker_token(name: Option<&str>) -> Option<String> {
     name.filter(|name| !name.is_empty() && name.len() <= 256)
         .and_then(|name| std::env::var(name).ok())
-        .filter(|token| {
-            (32..=256).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic())
+        .filter(|token| valid_broker_token(token))
+}
+
+fn valid_broker_token(token: &str) -> bool {
+    (32..=256).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+pub(super) fn resolve_schedulable_placement(
+    p: &bamboo_config::SchedulablePlacement,
+    token: Option<String>,
+) -> super::actor_adapter::ResolvedSchedulablePlacement {
+    let valid = valid_placement_identifier(&p.pool)
+        && valid_scoped_broker_endpoint(&p.registry_url)
+        && token.as_deref().is_some_and(valid_broker_token)
+        && p.ca_cert_file.as_ref().is_some_and(|path| {
+            bamboo_broker::client_config_trusting_cert(std::path::Path::new(path)).is_ok()
         })
+        && p.broker_parent.as_ref().is_some_and(|parent| {
+            valid_placement_identifier(&parent.parent_mailbox)
+                && valid_placement_identifier(&parent.parent_role)
+        })
+        && p.placement_requirements
+            .as_ref()
+            .is_some_and(valid_placement_requirements);
+    super::actor_adapter::ResolvedSchedulablePlacement {
+        pool: p.pool.clone(),
+        host_label: None,
+        endpoint: p.registry_url.clone(),
+        token: if valid { token } else { None },
+        ca_cert_file: p.ca_cert_file.as_ref().map(std::path::PathBuf::from),
+        broker_parent: if valid { p.broker_parent.clone() } else { None },
+        requirements: if valid {
+            p.placement_requirements.clone()
+        } else {
+            None
+        },
+    }
 }
 
 /// Resolve every configured role, including invalid legacy entries. An explicit
@@ -920,33 +1012,7 @@ fn resolve_schedulable_placements(
     let mut out = std::collections::HashMap::new();
     for p in placements {
         let token = resolved_broker_token(p.token_env.as_deref());
-        let valid = valid_placement_identifier(&p.pool)
-            && valid_scoped_broker_endpoint(&p.registry_url)
-            && p.token_env.is_some()
-            && token.is_some()
-            && p.ca_cert_file.as_ref().is_some_and(|path| {
-                bamboo_broker::client_config_trusting_cert(std::path::Path::new(path)).is_ok()
-            })
-            && p.broker_parent.as_ref().is_some_and(|parent| {
-                valid_placement_identifier(&parent.parent_mailbox)
-                    && valid_placement_identifier(&parent.parent_role)
-            })
-            && p.placement_requirements
-                .as_ref()
-                .is_some_and(valid_placement_requirements);
-        let resolved = super::actor_adapter::ResolvedSchedulablePlacement {
-            pool: p.pool.clone(),
-            host_label: None,
-            endpoint: p.registry_url.clone(),
-            token: if valid { token } else { None },
-            ca_cert_file: p.ca_cert_file.as_ref().map(std::path::PathBuf::from),
-            broker_parent: if valid { p.broker_parent.clone() } else { None },
-            requirements: if valid {
-                p.placement_requirements.clone()
-            } else {
-                None
-            },
-        };
+        let resolved = resolve_schedulable_placement(p, token);
         if out.insert(p.role.clone(), resolved).is_some() {
             // Ambiguous authority is unavailable, regardless of entry order.
             if let Some(route) = out.get_mut(&p.role) {

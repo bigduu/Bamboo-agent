@@ -4,7 +4,7 @@
 //! without growing a single monolithic file.
 
 mod access_control;
-pub(crate) use access_control::is_local_request;
+pub(crate) use access_control::{authorize_manual_local_integration, is_local_request};
 mod bamboo_config;
 mod cluster_fabric;
 mod config_share;

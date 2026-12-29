@@ -275,6 +275,7 @@ async fn assert_run_watermark(
             CancellationToken::new(),
             CancellationToken::new(),
             false,
+            None,
         );
         let receive = async {
             let mut next_seq = 1;
