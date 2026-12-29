@@ -278,6 +278,15 @@ with no bypass actors. The scheduler verifies the resulting parents and
 tested tree. `node scripts/dev-source.cjs latest` reports the source and
 each member's original CI run.
 
+After scheduling, the queue App closes its own obsolete integration PRs
+once every original member commit is an ancestor of the current dev tip.
+It checks the signed integration commit, manifest and parents, then reads
+dev and the PR again before closing. Drafts and partially delivered
+batches stay open. CI failure or a timeout alone never triggers closure.
+Cleanup lists open PRs separately so it can still run if the admission
+snapshot exceeds 100 PRs. The scheduler log links the original members.
+Branches are left intact.
+
 #### Operate the scheduler
 
 Install the private Bamboo Dev Queue bigduu App only on this repository
