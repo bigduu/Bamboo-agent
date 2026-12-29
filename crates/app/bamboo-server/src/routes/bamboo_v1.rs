@@ -29,6 +29,24 @@ use crate::handlers::{command, settings, skill, tools, workflow_runs, workspace}
 /// during development). Nesting inside the ONE scope `agent_routes` already
 /// owns is the only pattern that works here.
 pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
+    const WORKFLOW_DEF: &str = "/bamboo/workflow-definitions/{workflow_id}";
+    const WORKFLOW_RUNS: &str = "/sessions/{session_id}/workflow-runs";
+    const WORKFLOW: &str = "/bamboo/workflows/{name}";
+    const PROVIDERS: &str = "/bamboo/config/sections/providers";
+    const MCP: &str = "/bamboo/config/sections/mcp";
+    const SECTION: &str = "/bamboo/config/sections/{section}";
+    const CREDENTIAL: &str = "/bamboo/config/credentials/{credential_ref}";
+    const NOTIFICATIONS: &str = "/bamboo/config/notifications";
+    const CONNECT: &str = "/bamboo/config/connect";
+    const MASKING: &str = "/bamboo/keyword-masking";
+    const ASK_RULES: &str = "/bamboo/permission/ask-rules";
+    const RULES: &str = "/bamboo/permission/rules";
+    const RULE: &str = "/bamboo/permission/rules/{rule_id}";
+    const INSTANCES: &str = "/bamboo/settings/provider-instances";
+    const INSTANCE: &str = "/bamboo/settings/provider-instances/{instance_id}";
+    const NODE: &str = "/bamboo/settings/nodes/{id}";
+    const CLUSTER: &str = "/bamboo/settings/clusters/{name}";
+
     web::scope("")
         .service(settings::config_share_routes())
         .service(settings::masking_preview_route())
@@ -48,14 +66,8 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             "/bamboo/workflow-definitions",
             post().to(settings::create_workflow_definition),
         )
-        .route(
-            "/bamboo/workflow-definitions/{workflow_id}",
-            get().to(settings::get_workflow_definition),
-        )
-        .route(
-            "/bamboo/workflow-definitions/{workflow_id}",
-            put().to(settings::update_workflow_definition),
-        )
+        .route(WORKFLOW_DEF, get().to(settings::get_workflow_definition))
+        .route(WORKFLOW_DEF, put().to(settings::update_workflow_definition))
         .route(
             "/bamboo/workflow-catalog",
             get().to(settings::list_workflow_catalog),
@@ -76,14 +88,8 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             "/sessions/{session_id}/workflow-proposals/{run_id}",
             get().to(settings::get_workflow_proposal),
         )
-        .route(
-            "/sessions/{session_id}/workflow-runs",
-            post().to(workflow_runs::start),
-        )
-        .route(
-            "/sessions/{session_id}/workflow-runs",
-            get().to(workflow_runs::list),
-        )
+        .route(WORKFLOW_RUNS, post().to(workflow_runs::start))
+        .route(WORKFLOW_RUNS, get().to(workflow_runs::list))
         .route(
             "/sessions/{session_id}/workflow-runs/{run_id}",
             get().to(workflow_runs::get),
@@ -105,12 +111,9 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             post().to(workflow_runs::continue_completed_prefix),
         )
         .route("/bamboo/workflows", get().to(settings::list_workflows))
-        .route("/bamboo/workflows/{name}", get().to(settings::get_workflow))
+        .route(WORKFLOW, get().to(settings::get_workflow))
         .route("/bamboo/workflows", post().to(settings::save_workflow))
-        .route(
-            "/bamboo/workflows/{name}",
-            delete().to(settings::delete_workflow),
-        )
+        .route(WORKFLOW, delete().to(settings::delete_workflow))
         .route("/bamboo/setup/status", get().to(settings::get_setup_status))
         .route(
             "/bamboo/setup/complete",
@@ -210,34 +213,13 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             "/bamboo/settings/magpie/disconnect",
             post().to(settings::disconnect_magpie_provider),
         )
-        .route(
-            "/bamboo/config/sections/providers",
-            get().to(settings::get_provider_section),
-        )
-        .route(
-            "/bamboo/config/sections/providers",
-            put().to(settings::put_provider_section),
-        )
-        .route(
-            "/bamboo/config/sections/mcp",
-            get().to(settings::get_mcp_section),
-        )
-        .route(
-            "/bamboo/config/sections/mcp",
-            put().to(settings::put_mcp_section),
-        )
-        .route(
-            "/bamboo/config/sections/{section}",
-            get().to(settings::get_typed_section),
-        )
-        .route(
-            "/bamboo/config/sections/{section}",
-            put().to(settings::put_typed_section),
-        )
-        .route(
-            "/bamboo/config/sections/{section}",
-            patch().to(settings::patch_typed_section),
-        )
+        .route(PROVIDERS, get().to(settings::get_provider_section))
+        .route(PROVIDERS, put().to(settings::put_provider_section))
+        .route(MCP, get().to(settings::get_mcp_section))
+        .route(MCP, put().to(settings::put_mcp_section))
+        .route(SECTION, get().to(settings::get_typed_section))
+        .route(SECTION, put().to(settings::put_typed_section))
+        .route(SECTION, patch().to(settings::patch_typed_section))
         .route(
             "/bamboo/config/sections/{section}/reset",
             post().to(settings::reset_typed_section),
@@ -246,59 +228,29 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             "/bamboo/config/credentials",
             get().to(settings::list_credentials),
         )
-        .route(
-            "/bamboo/config/credentials/{credential_ref}",
-            get().to(settings::get_credential_status),
-        )
-        .route(
-            "/bamboo/config/credentials/{credential_ref}",
-            put().to(settings::replace_credential),
-        )
+        .route(CREDENTIAL, get().to(settings::get_credential_status))
+        .route(CREDENTIAL, put().to(settings::replace_credential))
         .route(
             "/bamboo/config/credentials/{credential_ref}/clear",
             post().to(settings::clear_credential),
         )
-        .route(
-            "/bamboo/config/notifications",
-            get().to(settings::get_notification_config),
-        )
-        .route(
-            "/bamboo/config/notifications",
-            put().to(settings::put_notification_config),
-        )
-        .route(
-            "/bamboo/config/connect",
-            get().to(settings::get_connect_config),
-        )
-        .route(
-            "/bamboo/config/connect",
-            put().to(settings::put_connect_config),
-        )
+        .route(NOTIFICATIONS, get().to(settings::get_notification_config))
+        .route(NOTIFICATIONS, put().to(settings::put_notification_config))
+        .route(CONNECT, get().to(settings::get_connect_config))
+        .route(CONNECT, put().to(settings::put_connect_config))
         .route("/bamboo/proxy-auth", post().to(settings::set_proxy_auth))
         .route(
             "/bamboo/proxy-auth/status",
             get().to(settings::get_proxy_auth_status),
         )
-        .route(
-            "/bamboo/keyword-masking",
-            get().to(settings::get_keyword_masking_config),
-        )
-        .route(
-            "/bamboo/keyword-masking",
-            post().to(settings::update_keyword_masking_config),
-        )
+        .route(MASKING, get().to(settings::get_keyword_masking_config))
+        .route(MASKING, post().to(settings::update_keyword_masking_config))
         .route(
             "/bamboo/keyword-masking/validate",
             post().to(settings::validate_keyword_entries),
         )
-        .route(
-            "/bamboo/permission/ask-rules",
-            get().to(settings::get_permission_ask_rules),
-        )
-        .route(
-            "/bamboo/permission/ask-rules",
-            put().to(settings::update_permission_ask_rules),
-        )
+        .route(ASK_RULES, get().to(settings::get_permission_ask_rules))
+        .route(ASK_RULES, put().to(settings::update_permission_ask_rules))
         .route(
             "/bamboo/permission/default-session-mode",
             get().to(settings::get_default_session_permission_mode),
@@ -315,22 +267,10 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             "/bamboo/permission/policy",
             get().to(settings::get_permission_policy),
         )
-        .route(
-            "/bamboo/permission/rules",
-            get().to(settings::get_permission_policy),
-        )
-        .route(
-            "/bamboo/permission/rules",
-            post().to(settings::create_permission_rule),
-        )
-        .route(
-            "/bamboo/permission/rules/{rule_id}",
-            put().to(settings::update_permission_rule),
-        )
-        .route(
-            "/bamboo/permission/rules/{rule_id}",
-            delete().to(settings::delete_permission_rule),
-        )
+        .route(RULES, get().to(settings::get_permission_policy))
+        .route(RULES, post().to(settings::create_permission_rule))
+        .route(RULE, put().to(settings::update_permission_rule))
+        .route(RULE, delete().to(settings::delete_permission_rule))
         .route(
             "/bamboo/permission/diagnose",
             post().to(settings::diagnose_permission),
@@ -416,26 +356,17 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             post().to(settings::fetch_catalog_models),
         )
         // ── Provider Instance CRUD ────────────────────────────────────
+        .route(INSTANCES, get().to(settings::list_provider_instances))
         .route(
-            "/bamboo/settings/provider-instances",
-            get().to(settings::list_provider_instances),
-        )
-        .route(
-            "/bamboo/settings/provider-instances",
+            INSTANCES,
             post().to(settings::create_provider_instance_route),
         )
         .route(
             "/bamboo/settings/provider-instances/operations/{operation_id}",
             get().to(settings::get_provider_create_operation),
         )
-        .route(
-            "/bamboo/settings/provider-instances/{instance_id}",
-            put().to(settings::update_provider_instance),
-        )
-        .route(
-            "/bamboo/settings/provider-instances/{instance_id}",
-            delete().to(settings::delete_provider_instance),
-        )
+        .route(INSTANCE, put().to(settings::update_provider_instance))
+        .route(INSTANCE, delete().to(settings::delete_provider_instance))
         .route(
             "/bamboo/settings/provider-instances/{instance_id}/probe",
             post().to(settings::probe_provider_model),
@@ -451,15 +382,9 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
         )
         .route("/bamboo/settings/nodes", get().to(settings::list_nodes))
         .route("/bamboo/settings/nodes", post().to(settings::create_node))
-        .route("/bamboo/settings/nodes/{id}", get().to(settings::get_node))
-        .route(
-            "/bamboo/settings/nodes/{id}",
-            put().to(settings::update_node),
-        )
-        .route(
-            "/bamboo/settings/nodes/{id}",
-            delete().to(settings::delete_node),
-        )
+        .route(NODE, get().to(settings::get_node))
+        .route(NODE, put().to(settings::update_node))
+        .route(NODE, delete().to(settings::delete_node))
         .route(
             "/bamboo/settings/nodes/{id}/test",
             post().to(settings::node_test),
@@ -484,14 +409,8 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             "/bamboo/settings/clusters",
             post().to(settings::create_cluster),
         )
-        .route(
-            "/bamboo/settings/clusters/{name}",
-            put().to(settings::update_cluster),
-        )
-        .route(
-            "/bamboo/settings/clusters/{name}",
-            delete().to(settings::delete_cluster),
-        )
+        .route(CLUSTER, put().to(settings::update_cluster))
+        .route(CLUSTER, delete().to(settings::delete_cluster))
 }
 
 /// Configure the legacy `/v1/*` alias for Bamboo's internal routes.
