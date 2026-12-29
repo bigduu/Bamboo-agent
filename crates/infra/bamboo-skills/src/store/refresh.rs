@@ -4,7 +4,30 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{CandidateKey, CapturedSkill, LoadedSkillRecord, SkillDefinition, SkillId};
+use super::{
+    CandidateKey, CapturedSkill, LoadedSkillRecord, SkillDefinition, SkillId, SkillResult,
+    SkillStore,
+};
+
+impl SkillStore {
+    /// Read every source for an import, even if the last listing is still
+    /// cached. Unlike a regular reload, this never migrates legacy workflows.
+    pub async fn refresh_listing_without_migration(&self) -> SkillResult<()> {
+        let _admission = self.retained_budget.scoped_admission.read().await;
+        let _reload = self.reload_lock.lock().await;
+        self.load_locked(Some(self)).await.map(|_| ())
+    }
+
+    /// A legacy YAML definition without a bundle can acquire one on the
+    /// next reload. Reserve its declared ID even if its filename differs.
+    pub async fn has_legacy_yaml_workflow(&self, id: &str) -> bool {
+        let home = self.skills_dir().parent().unwrap_or_else(|| Path::new(""));
+        crate::legacy::diagnose_legacy_yaml_workflows(&home.join("workflows"))
+            .await
+            .iter()
+            .any(|entry| entry.workflow_id.as_deref() == Some(id))
+    }
+}
 
 pub(super) type Winners = HashMap<CandidateKey, (SkillId, Arc<CapturedSkill>)>;
 pub(super) type Reusable = HashMap<CandidateKey, (LoadedSkillRecord, Arc<CapturedSkill>)>;
