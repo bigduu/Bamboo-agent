@@ -699,7 +699,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and the 22 additive cases retain their existing owners.
 // #5275 covers scheduled parent cluster constraints and durable member
 // removal under default config tests. Four contexts and 22 additive cases remain.
-const FEATURE_SOURCE_SHA256 = "a56a337cf20a9921da4b6ac858913b6dccbd5b9383b6b5889c1d2073eb5bf46a";
+const FEATURE_SOURCE_SHA256 = "259ad9a76d2057cf9cde0b6619c2d0ea43dbefab1042a1bc44fde91853af4760";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

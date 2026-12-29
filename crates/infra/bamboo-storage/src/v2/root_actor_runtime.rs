@@ -1294,23 +1294,24 @@ impl SessionStoreV2 {
         Arc::get_mut(&mut guards)
             .expect("new Root final writer has no borrowers")
             .root_outcome_finalized = true;
-        let mut reconciled = match inherited {
-            Some(inherited) => {
-                self.reconcile_inherited_runtime_snapshot(session, inherited, false)
-                    .await?
-            }
-            None => session.clone(),
-        };
-        // Another Store may complete a tagged Child after the outer merge's
-        // read. Reconcile again while this physical Root lock is retained.
+        // Another Store may finish the Child after the outer read. Reconcile
+        // once under the physical Root lock, while the original wait is still
+        // available to finalize both the suspension and last_run_status.
         let latest = self
             .load_session_unlocked(&session.id)
             .await?
             .filter(|latest| latest.created_at == session.created_at)
             .ok_or_else(|| conflict("Root finalization source changed"))?;
+        let confirmed = match inherited {
+            Some(wait) => {
+                crate::session_merge::matches_persisted_child_wait(session, &latest, wait)?
+            }
+            None => false,
+        };
+        let mut reconciled = session.clone();
         crate::session_merge::adopt_durable_background_exec_wait(&mut reconciled, &latest);
         if let Some(registered_at) =
-            crate::session_merge::adopt_finalized_child_wait(&mut reconciled, &latest, false)
+            crate::session_merge::adopt_finalized_child_wait(&mut reconciled, &latest, confirmed)
         {
             crate::session_merge::preserve_finalized_hidden_child_resumes(
                 &mut reconciled,
