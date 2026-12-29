@@ -8,8 +8,8 @@ const minute = 60_000;
 const lifetime = 24 * 60 * minute;
 const syncReason = "review a fresh dev sync before submitting again";
 const key = pr => pr.number + ":" + pr.head;
-const generated = pr => pr.batch?.requests && pr.author?.__typename === "Bot" &&
-  /^bamboo-dev-queue-bigduu(?:\[bot\])?$/.test(pr.author.login);
+const queueBot = login => /^bamboo-dev-queue-bigduu(?:\[bot\])?$/.test(login);
+const generated = pr => pr.batch?.requests && pr.author?.__typename === "Bot" && queueBot(pr.author.login);
 
 function trusted(env, file, events) {
   assert.ok(env.BAMBOO_QUEUE_CLIENT_ID && env.GITHUB_ACTIONS === "true" &&
@@ -66,6 +66,12 @@ function history(read, workflow, since) {
   throw new Error("Too many queue events for one day");
 }
 
+function reachedDev(read, head, dev) {
+  if (head === dev) return true;
+  const diff = read("compare/" + head + "..." + dev + "?per_page=1");
+  return diff.status === "ahead" && diff.base_commit.sha === head && diff.merge_base_commit.sha === head;
+}
+
 function requestsFor(read, dev, prs, now) {
   const live = new Map(prs.filter(p => p.batch === undefined).map(p => [key(p), Date.parse(p.createdAt)]));
   const writers = new Map();
@@ -80,10 +86,7 @@ function requestsFor(read, dev, prs, now) {
         !Number.isSafeInteger(run.id) || run.id <= 0 || !run.actor.login) continue;
     if (!writers.has(run.actor.login)) writers.set(run.actor.login, writer(read, run.actor.login));
     if (!writers.get(run.actor.login)) continue;
-    if (run.head_sha !== dev) {
-      const diff = read("compare/" + run.head_sha + "..." + dev + "?per_page=1");
-      if (diff.status !== "ahead" || diff.base_commit.sha !== run.head_sha || diff.merge_base_commit.sha !== run.head_sha) continue;
-    }
+    if (!reachedDev(read, run.head_sha, dev)) continue;
     if (!requests.has(pin)) requests.set(pin, []);
     requests.get(pin).push({ at, id: run.id });
   }
@@ -236,9 +239,69 @@ function order(dev, rows, { now, requests, failed, pending, incompatible }) {
   return ordered;
 }
 
-function schedule(raw, env, select, finish) {
+function trustedScheduler(env) {
   trusted(env, "dev-schedule.yml", ["workflow_run", "schedule", "workflow_dispatch"]);
   assert.ok(env.BAMBOO_QUEUE_TOKEN, "Missing queue application token");
+}
+
+function isQueueIntegration(pr) {
+  return Number.isSafeInteger(pr.number) && pr.number > 0 && pr.state === "open" && pr.draft === false &&
+    pr.user?.type === "Bot" && queueBot(pr.user.login) && pr.base?.repo?.full_name === repo &&
+    pr.base.ref === "dev" && pr.head?.repo?.full_name === repo && /^[0-9a-f]{40}$/.test(pr.head.sha) &&
+    pr.head.ref?.startsWith(batches.prefix);
+}
+
+function deliveredMembers(read, { head }, dev) {
+  const source = read("commits/" + head.sha + "?per_page=1");
+  if (source.sha !== head.sha || source.author?.type !== "Bot" || !queueBot(source.author.login) ||
+      source.commit?.verification?.verified !== true) return;
+  const batch = batches.parse(head.ref, source.commit.message);
+  if (!batch?.requests || batch.dev === dev) return;
+  const parents = [batch.dev, ...batch.members.map(m => m.head)];
+  if (source.parents?.length !== parents.length || !parents.every((sha, i) => source.parents[i].sha === sha)) return;
+  if (batch.members.every(m => reachedDev(read, m.head, dev))) return batch.members;
+}
+
+function cleanup(api, env) {
+  trustedScheduler(env);
+  // The admission snapshot refuses partial results. Page separately and finish listing before closing anything.
+  const seen = new Set(), candidates = [];
+  for (let page = 1; ; page++) {
+    const rows = api.get("pulls?state=open&base=dev&sort=created&direction=asc&per_page=100&page=" + page);
+    assert.ok(Array.isArray(rows) && rows.length <= 100, "Invalid cleanup page");
+    for (const row of rows) {
+      assert.ok(!seen.has(row.number), "Overlapping cleanup pages");
+      seen.add(row.number);
+      if (isQueueIntegration(row)) candidates.push(row);
+    }
+    if (rows.length < 100) break;
+  }
+  const results = [];
+  for (const pr of candidates) {
+    const { number } = pr;
+    try {
+      const members = deliveredMembers(api.get, pr, env.GITHUB_SHA);
+      if (!members) continue;
+      // A PR's base.sha can still name the commit at creation. Read the live branch instead.
+      const tip = api.get("git/ref/heads/dev");
+      if (tip.ref !== "refs/heads/dev" || tip.object?.type !== "commit" || tip.object.sha !== env.GITHUB_SHA) break;
+      const fresh = api.get("pulls/" + number);
+      if (!isQueueIntegration(fresh) || fresh.merged !== false || fresh.number !== number ||
+          fresh.head.ref !== pr.head.ref || fresh.head.sha !== pr.head.sha) continue;
+      const closed = api.close(number);
+      assert.ok(closed.number === number && closed.state === "closed" && closed.merged === false &&
+        closed.head.sha === pr.head.sha, "Unexpected close receipt");
+      results.push("Closed #" + number + " on " + env.GITHUB_SHA + " for " +
+        members.map(m => "https://github.com/" + repo + "/pull/" + m.number).join(", "));
+    } catch {
+      results.push("::warning::Cleanup unconfirmed for #" + number + ". Recheck on the next schedule.");
+    }
+  }
+  return results.join("\n") || "No delivered batches to close.";
+}
+
+function schedule(raw, env, select, finish) {
+  trustedScheduler(env);
   const api = authorized(raw, env);
   for (let round = 0; round < 2; round++) {
     const state = api.read();
@@ -274,4 +337,4 @@ function schedule(raw, env, select, finish) {
   }
 }
 
-module.exports = { register, submit, schedule, generated, authorized, order, syncReason };
+module.exports = { register, submit, schedule, cleanup, generated, authorized, order, syncReason };

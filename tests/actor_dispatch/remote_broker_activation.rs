@@ -1771,7 +1771,7 @@ async fn fixture(scenario: Scenario) {
         config["subagents"]["schedulable_placements"] = json!([{
             "role":ROLE,"pool":"worker","registry_url":url,
             "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,
-            "broker_parent":{"parent_mailbox":"remote-parent","parent_role":"host"},
+            "broker_parent":{"parent_mailbox":"remote-parent","parent_role":"host","cluster":"pair"},
             "placement_requirements":pinned["placement_requirements"]
         }]);
         config["cluster_fabric"] = json!({
@@ -1899,26 +1899,61 @@ async fn fixture(scenario: Scenario) {
         let placement: Value = serde_json::from_str(&refused.metadata["placement"]).unwrap();
         assert_eq!(placement["kind"], "unassigned");
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
-        let decision = client
-            .get(format!("{base}/bamboo/settings/placement-decision"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap();
-        assert_eq!(decision["last_decision"]["dispatched"], false);
-        assert_eq!(decision["last_decision"]["blockers"], json!(["paused"]));
+        let placement_decision = || async {
+            client
+                .get(format!("{base}/bamboo/settings/placement-decision"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["last_decision"]
+                .clone()
+        };
+        let decision = placement_decision().await;
+        assert_eq!(decision["dispatched"], false);
+        assert_eq!(decision["blockers"], json!(["paused"]));
         let now = read().await;
         set_enabled(&node, true, now["revision"].as_u64().unwrap())
             .await
             .unwrap()
             .error_for_status()
             .unwrap();
+        // The same Worker is still connected and authorized. Only membership
+        // changes, without replacing either the Host or the broker session.
+        let set_members = |ids: Vec<&str>, rev: u64| {
+            client
+                .put(format!("{base}/bamboo/settings/clusters/pair"))
+                .json(&json!({"expected_revision":rev,"name":"pair","node_ids":ids}))
+                .send()
+        };
+        set_members(vec![], read().await["revision"].as_u64().unwrap())
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(status().await["ownership"], "external");
         turn(&client, &base, &p, 0, 0).await;
-        let resumed = wait_child(&data, &child_id(2), "completed").await;
+        wait_child(&data, &child_id(2), "error").await;
+        let excluded = placement_decision().await;
+        assert_eq!(excluded["cluster_members"], 0);
+        assert_eq!(excluded["blockers"], json!(["cluster_membership"]));
+        assert_eq!(excluded["dispatched"], false);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+
+        set_members(
+            vec!["worker-node"],
+            read().await["revision"].as_u64().unwrap(),
+        )
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        turn(&client, &base, &p, 0, 0).await;
+        let resumed = wait_child(&data, &child_id(3), "completed").await;
+        assert_eq!(placement_decision().await["cluster_members"], 1);
         let placement: Value = serde_json::from_str(&resumed.metadata["placement"]).unwrap();
         assert_eq!(placement["kind"], "remote");
         assert_eq!(p.calls.load(Ordering::SeqCst), 2);

@@ -78,6 +78,143 @@ pub(super) mod read_adoption {
         parent
     }
 
+    fn prepend_read(child: &mut Session, number: usize) {
+        let i = child.messages.len() - 3;
+        let id = format!("earlier-{number}");
+        let mut request = Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: id.clone(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "Read".into(),
+                    arguments: json!({"file_path":format!("private-{number}")}).to_string(),
+                },
+            }]),
+        );
+        let mut receipt = Message::tool_result(&id, "private-data");
+        request.created_at = child.messages[i].created_at;
+        receipt.created_at = request.created_at;
+        receipt.metadata =
+            Some(json!({"tool_name":"Read","success":true,"direct_read_activation":"current-run"}));
+        child.messages.splice(i..i, [request, receipt]);
+    }
+
+    #[test]
+    fn consecutive_reads_keep_the_reply_untrusted_and_scoped_on_both_routes() {
+        for kind in ["worker", "explorer"] {
+            let mut parent = Session::new("parent", "model");
+            parent.add_message(Message::user("compare independent findings"));
+            let mut child = read_child(&parent, kind);
+            for n in 1..4 {
+                prepend_read(&mut child, n);
+            }
+            ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
+            let completion = typed_test_completion(&child);
+            let answer = completion.source.as_ref().unwrap().result(&child, &parent);
+            let projection = sealed_child_report(&completion, &child, &parent);
+            assert_eq!(projection.is_some(), kind == "explorer");
+            let present = |remaining| {
+                completed_child_notice(
+                    &parent,
+                    Some(&child),
+                    &completion,
+                    remaining,
+                    answer.as_deref(),
+                    projection.as_ref(),
+                )
+            };
+            let pending = present(1);
+            assert!(!pending.content.contains("consecutive_reads"));
+            assert!(!pending.content.contains("Merge only"));
+            let mut msg = present(0);
+            assert!(msg.content.contains(r#""consecutive_reads":4"#));
+            assert!(msg
+                .content
+                .contains("Merge only supported fields from this unverified reply"));
+            assert!(msg
+                .content
+                .contains("gaps, conflicts, changes or required checks"));
+            assert!(!msg.content.contains("report_validated"));
+            assert!(!msg.content.contains("private-"));
+            assert_eq!(msg.content.matches("Total is 451").count(), 1);
+            assert!(fits_child_result_budget(&msg));
+            if let Some(mut value) = projection {
+                let mut envelope =
+                    child_completion_envelope(&completion, child.created_at, answer, &msg);
+                assert!(bound_typed_child_delivery(
+                    &mut envelope,
+                    &mut msg,
+                    &mut value,
+                    &completion,
+                    0
+                ));
+                parent.add_message(envelope.to_provider_message().unwrap());
+                parent.session_inbox_admission_mut().record(envelope.id, 1);
+                let projected = compact_read_notice(&parent, &parent.messages[1]).unwrap();
+                assert!(projected.contains(r#""consecutive_reads":4"#));
+                assert_eq!(projected.matches("Total is 451").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_reads_never_count_ambiguous_or_stale_receipts() {
+        let parent = Session::new("parent", "model");
+        let mut child = read_child(&parent, "worker");
+        prepend_read(&mut child, 1);
+        let at = child.messages.len() - 5;
+        let completion = typed_test_completion(&child);
+        let count = |child: &Session| {
+            crate::session_app::child_session::result_projection::read_observation(
+                &parent,
+                child,
+                completion.source.as_ref().unwrap(),
+                0,
+            )
+            .unwrap()["consecutive_reads"]
+                .as_u64()
+        };
+        assert_eq!(count(&child), Some(2));
+        for case in [
+            "run",
+            "failed",
+            "partial",
+            "duplicate",
+            "id",
+            "clipped",
+            "order",
+            "range",
+            "steer",
+        ] {
+            let mut changed = child.clone();
+            let rows = &mut changed.messages;
+            match case {
+                "run" => {
+                    rows[at + 1].metadata.as_mut().unwrap()["direct_read_activation"] =
+                        json!("prior")
+                }
+                "failed" => rows[at + 1].tool_success = Some(false),
+                "partial" => rows[at + 1].content = "[TRUNCATED]".into(),
+                "duplicate" => prepend_read(&mut changed, 1),
+                "id" => rows[at + 1].tool_call_id = Some("other".into()),
+                "clipped" => rows[at].compressed = true,
+                "order" => rows[at + 1].created_at = parent.created_at,
+                "range" => {
+                    rows[at].tool_calls.as_mut().unwrap()[0].function.arguments =
+                        json!({"file_path":"private-1","limit":1}).to_string()
+                }
+                "steer" => rows.insert(at + 2, Message::user("new assignment")),
+                _ => unreachable!(),
+            }
+            assert_eq!(count(&changed), None, "{case}");
+        }
+        for n in 2..=8 {
+            prepend_read(&mut child, n);
+        }
+        assert_eq!(count(&child), None);
+    }
+
     #[tokio::test]
     async fn committed_worker_and_explorer_read_receipts_guide_parent_without_repeating_data() {
         let (_temp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;

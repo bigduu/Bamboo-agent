@@ -1051,6 +1051,22 @@ pub struct OperatorPlacementRequirements {
 pub struct SchedulableBrokerParent {
     pub parent_mailbox: String,
     pub parent_role: String,
+    /// Restrict this parent to current members of a named Cluster Fabric
+    /// group. Only omission selects the original broker-only inventory.
+    #[serde(
+        default,
+        deserialize_with = "cluster_binding",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cluster: Option<String>,
+}
+
+fn cluster_binding<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let name = String::deserialize(de)?;
+    if name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom("expected an exact cluster name"));
+    }
+    Ok(Some(name))
 }
 
 /// Route a role to a capacity-managed WorkerHost pool through a scoped WSS
@@ -6964,6 +6980,27 @@ mod tests {
         assert_eq!(cfg, reparsed, "round-trip is stable");
         assert!(!back.contains("\"token_env\":null"));
         assert!(!back.contains("\"ca_cert_file\":null"));
+    }
+
+    #[test]
+    fn schedulable_parent_preserves_cluster_and_rejects_invalid_constraints() {
+        let mut parent = serde_json::json!({"parent_mailbox":"lane-a","parent_role":"host"});
+        let parse = |value| serde_json::from_value::<SchedulableBrokerParent>(value);
+        let legacy = parse(parent.clone()).unwrap();
+        assert!(legacy.cluster.is_none());
+        assert_eq!(serde_json::to_value(legacy).unwrap(), parent);
+        parent["cluster"] = serde_json::json!("内网 Mac");
+        assert_eq!(
+            parse(parent.clone()).unwrap().cluster.as_deref(),
+            Some("内网 Mac")
+        );
+        for invalid in serde_json::json!([null, "", " ", " office", "mac\nmini", 0, {}])
+            .as_array()
+            .unwrap()
+        {
+            parent["cluster"] = invalid.clone();
+            assert!(parse(parent.clone()).is_err());
+        }
     }
 
     #[test]

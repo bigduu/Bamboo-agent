@@ -411,6 +411,7 @@ impl HostPlacementRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PlacementBlocker {
     Paused,
+    ClusterMembership,
     NoMatchingRole,
     RouteUnavailable,
     AtCapacity,

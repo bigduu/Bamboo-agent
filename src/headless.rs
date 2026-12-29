@@ -496,6 +496,18 @@ fn separate_session_index(state: &AppState) -> bool {
     !std::ptr::addr_eq(state.storage.as_ref(), state.session_store.as_ref())
 }
 
+async fn save_prompt_session(state: &AppState, session: &Session) -> Result<(), String> {
+    state
+        .storage
+        .save_session(session)
+        .await
+        .map_err(|e| format!("save session: {e}"))?;
+    if separate_session_index(state) {
+        let _ = state.session_store.save_session(session).await;
+    }
+    Ok(())
+}
+
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
@@ -549,13 +561,6 @@ async fn run_session(
         .as_deref()
         .map(parse_permission_mode)
         .transpose()?;
-    if let Some(mode) = requested_permission_mode {
-        state.permission_checker.set_permission_mode(mode);
-        eprintln!(
-            "• permission mode: {}",
-            args.permission_mode.as_deref().unwrap_or_default()
-        );
-    }
 
     // ---- session: continue or create ----
     let mut fresh_team = None;
@@ -709,6 +714,41 @@ async fn run_session(
     };
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.bind_session(&session_id);
+    }
+    // An Inbox delivery can outlive this CLI process. Reject invalid turn
+    // options before changing permissions, pinning a model or queuing input.
+    let reasoning_effort = match args.reasoning_effort.as_deref() {
+        Some(raw) => Some(
+            bamboo_domain::reasoning::ReasoningEffort::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid --reasoning-effort '{raw}' (expected: none | low | medium | high | xhigh | max)"
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    // Validate the optional skill mode at the CLI boundary rather than letting the
+    // skill store silently drop a malformed value downstream.
+    if let Some(mode) = args.skill_mode.as_deref() {
+        let ok = !mode.is_empty() && mode.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !ok {
+            return Err(format!(
+                "invalid --skill-mode '{mode}' (expected non-empty [A-Za-z0-9-], e.g. `code` or `ask`)"
+            ));
+        }
+    }
+
+    if let Some(mode) = requested_permission_mode {
+        state.permission_checker.set_permission_mode(mode);
+        eprintln!(
+            "• permission mode: {}",
+            args.permission_mode.as_deref().unwrap_or_default()
+        );
+    }
+
     // A protected prompt spends its run budget on inventory and capture too.
     // Reuse this clock for inbox delivery, execution and every resume.
     let bind_clock = || {
@@ -786,15 +826,54 @@ async fn run_session(
         if let Some(snapshot) = &originals {
             eprintln!("Workspace originals: {}", snapshot.receipt());
         }
-        // A live Actor owns the transcript after the first ACP turn. Admit
-        // subsequent user messages through the same Root inbox as the server.
-        let via_inbox = matches!(output, OutputMode::Protocol) && args.session.is_some();
+        // ACP always queues follow-ups. Other CLI modes follow the server's
+        // authority check, retaining direct saves for cold and legacy sessions.
+        let protocol_resume = args.session.is_some() && matches!(output, OutputMode::Protocol);
+        let via_inbox = protocol_resume
+            || (args.session.is_some()
+                && state
+                    .session_store
+                    .root_actor_input_required(&session)
+                    .await
+                    .map_err(|error| format!("classify headless prompt: {error}"))?);
+        let mut settings_changed = false;
+        if !protocol_resume {
+            if let Some(mode) = requested_permission_mode {
+                let session_mode = match mode {
+                    PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
+                    PermissionMode::BypassPermissions => {
+                        bamboo_domain::SessionPermissionMode::Bypass
+                    }
+                    _ => bamboo_domain::SessionPermissionMode::Default,
+                };
+                let runtime = session
+                    .agent_runtime_state
+                    .get_or_insert_with(bamboo_domain::AgentRuntimeState::default);
+                settings_changed = runtime.effective_permission_mode() != session_mode;
+                runtime.set_permission_mode(session_mode);
+            }
+            // Both execute cascades rank the session's routing above a request-only pin.
+            if let Some(model_ref) = &session_model_ref {
+                settings_changed |= session.model_ref.as_ref() != Some(model_ref)
+                    || session.model != model_ref.model
+                    || session.provider_name().as_deref() != Some(model_ref.provider.as_str());
+                bamboo_engine::session_app::provider_model::persist_model_ref(
+                    &mut session,
+                    model_ref,
+                );
+            }
+        }
         let prompt = if via_inbox {
             let envelope =
                 bamboo_domain::SessionMessageEnvelope::user_input(&session_id, &args.prompt);
             let prompt = envelope
                 .to_provider_message()
-                .map_err(|error| format!("prepare ACP prompt: {error}"))?;
+                .map_err(|error| format!("prepare headless prompt: {error}"))?;
+            // Persist changed settings against the original transcript only.
+            // The Actor must checkpoint the queued prompt with its Inbox cursor.
+            if settings_changed {
+                save_prompt_session(&state, &session).await?;
+            }
             let expected = bamboo_domain::RootChatModePrecondition {
                 birth_token: session.root_mode_birth_token(),
                 epoch: session.root_mode_transition_epoch,
@@ -808,7 +887,7 @@ async fn run_session(
                     &expected,
                 )
                 .await
-                .map_err(|error| format!("admit ACP prompt: {error}"))?;
+                .map_err(|error| format!("admit headless prompt: {error}"))?;
             prompt
         } else {
             Message::user(args.prompt.clone())
@@ -816,42 +895,7 @@ async fn run_session(
         let message_id = prompt.id.clone();
         session.add_message(prompt);
         if !via_inbox {
-            if let Some(mode) = requested_permission_mode {
-                let session_mode = match mode {
-                    PermissionMode::Auto => bamboo_domain::SessionPermissionMode::Auto,
-                    PermissionMode::BypassPermissions => {
-                        bamboo_domain::SessionPermissionMode::Bypass
-                    }
-                    _ => bamboo_domain::SessionPermissionMode::Default,
-                };
-                session
-                    .agent_runtime_state
-                    .get_or_insert_with(bamboo_domain::AgentRuntimeState::default)
-                    .set_permission_mode(session_mode);
-            }
-            // Pin the chosen model onto the SESSION, not just the request. The server
-            // has two model cascades gated on `features.provider_model_ref`; the
-            // legacy one (the default) ranks the request's model BELOW the provider's
-            // configured default model, so a request-only pin is silently outranked
-            // whenever that default is set. `session.model`/`model_ref` is the
-            // highest-priority source in BOTH cascades, so persisting it here is what
-            // actually makes `-m`/`--provider` win — via the engine's own persist
-            // helper (the same call the execute handler makes) so there is no forked
-            // model write.
-            if let Some(model_ref) = &session_model_ref {
-                bamboo_engine::session_app::provider_model::persist_model_ref(
-                    &mut session,
-                    model_ref,
-                );
-            }
-            state
-                .storage
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("save session: {e}"))?;
-            if separate_session_index(&state) {
-                let _ = state.session_store.save_session(&session).await;
-            }
+            save_prompt_session(&state, &session).await?;
         }
         if let Some(artifacts) = terminal.artifacts.as_mut() {
             let permission_mode = state
@@ -874,30 +918,6 @@ async fn run_session(
     // Subscribe to the session's event stream BEFORE starting execution.
     let sender = state.get_session_event_sender(&session_id).await;
     let mut events = sender.subscribe();
-
-    // Parse the optional reasoning-effort override once (applies to the initial
-    // execute and to any resume after a pending question).
-    let reasoning_effort = match args.reasoning_effort.as_deref() {
-        Some(raw) => Some(
-            bamboo_domain::reasoning::ReasoningEffort::parse(raw).ok_or_else(|| {
-                format!(
-                    "invalid --reasoning-effort '{raw}' (expected: none | low | medium | high | xhigh | max)"
-                )
-            })?,
-        ),
-        None => None,
-    };
-
-    // Validate the optional skill mode at the CLI boundary rather than letting the
-    // skill store silently drop a malformed value downstream.
-    if let Some(mode) = args.skill_mode.as_deref() {
-        let ok = !mode.is_empty() && mode.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !ok {
-            return Err(format!(
-                "invalid --skill-mode '{mode}' (expected non-empty [A-Za-z0-9-], e.g. `code` or `ask`)"
-            ));
-        }
-    }
 
     match output {
         OutputMode::StreamJson => println!(

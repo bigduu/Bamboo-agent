@@ -576,6 +576,8 @@ On its first decision, an eligible direct Worker gets a reminder to honor the na
 
 When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
 
+List each path explicitly when assigning a check to a built-in `explorer`. For a short answer after one batch of one to four successful full Read calls, the Host can show the count to the assigning Worker. Each path must match the current assignment, including on reuse. The count carries no file contents, grants no authority and leaves the conclusion unverified.
+
 ##### Continue in the same session
 
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
@@ -642,6 +644,8 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 给默认 Worker 明确自己的职责、可转派的子任务和预算。例如，授权它协调两名 `explorer` 分别核查两个模块并汇总。它应自己负责协调，只给每位成员发送各自的核查任务。把整份任务原样交给另一名 Worker，可能造成逐层重复转派。
 
 如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。`explorer` 等本地命名角色不能继续派工。
+
+向内建 `explorer` 派工时，请逐项列出文件路径。如果它在同一批次完成一至四次完整读取并随即提交简短结论，Host 可以向派工的 Worker 提示实际读取次数。每条路径都必须与本次派工匹配，复用成员时也一样。计数不包含文件内容，不授予权限，结论仍需核验。
 
 ##### 继续同一会话
 

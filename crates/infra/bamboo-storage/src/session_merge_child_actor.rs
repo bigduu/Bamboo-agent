@@ -45,6 +45,7 @@ impl LockedSessionStore {
         Ok(Self {
             storage: self.storage.clone(),
             inherited_child_wait: self.inherited_child_wait.clone(),
+            published_root_wait: Default::default(),
             root_actor_writer: None,
             supervisor_approval: None,
             child_actor_writer: Some((owner, directory, publish)),

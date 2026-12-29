@@ -104,21 +104,58 @@ def activation_replies(messages, reads, restart=None):
     return replies
 
 
-def quoted_result(text):
-    _, _, body = text.partition("\n\n")
+# Match Host result framing, independently of member-provided text.
+_RESULT_GUARD = (" If the END_RESULT line is missing after this JSON, discard the fragment "
+                 "and call SubAgent once with intent=inspect, target=this child's ID, message=result.")
+
+
+def _unique(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate result field")
+    return obj
+
+
+def _payload(text, *, typed):
+    header, sep, body = text.partition("\n\n")
+    if not sep:
+        return {}
+    if typed:
+        label = "Child typed result:\n"
+        if not body.startswith(label):
+            return {}
+        body = body[len(label):]
     try:
-        payload, _ = json.JSONDecoder().raw_decode(body)
-    except ValueError:
-        return None
-    return payload.get("untrusted_text") if isinstance(payload, dict) else None
+        payload, end = json.JSONDecoder(object_pairs_hook=_unique).raw_decode(body)
+    except (ValueError, RecursionError):
+        return {}
+    tail = body[end:]
+    if header.endswith(_RESULT_GUARD):
+        if not tail.startswith("\n\nEND_RESULT\n\n"):
+            return {}
+    elif tail:
+        # Historical unframed fixtures carry only the projection.
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def quoted_result(text):
+    return _payload(text, typed=False).get("untrusted_text")
 
 
 def typed_source(meta, text, reply):
     """Reproduce ChildCompletionSource's Rust field order for committed typed results."""
-    observation = meta.get("child_result_observation")
+    if not isinstance(text, str):
+        return {}
+    payload = _payload(text, typed=True)
+    # Compact projections move this observation to metadata. Full projections
+    # carry it on the wire. Do not pick between contradictory sources.
+    observation = meta.get("child_result_observation", payload.get("host_observation"))
+    if "host_observation" in payload and observation != payload["host_observation"]:
+        return {}
     if (not isinstance(observation, dict) or observation.get("kind") != "committed_terminal_source"
             or observation.get("source_contents_match") is not True
-            or "child_completion_source" in meta or not isinstance(text, str)):
+            or "child_completion_source" in meta):
         return {}
     source = observation.get("terminal_source")
     fields = ("activation_run_id", "child_session_id", "child_created_at", "parent_session_id",
@@ -137,13 +174,6 @@ def typed_source(meta, text, reply):
     ordered["last_assistant"] = {k: last[k] for k in ("message_id", "message_sha256")}
     serialized = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
     if digest(serialized).hex() != meta.get("child_completion_source_sha256"):
-        return {}
-    _, prefix, body = text.partition("\n\nChild typed result:\n")
-    if not prefix:
-        return {}
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(body)
-    except ValueError:
         return {}
     content = reply.get("content")
     if (not isinstance(content, str) or not isinstance(payload, dict)
@@ -221,6 +251,52 @@ def handoff(parent, child, reply, messages, wire):
         before_first_answer=index < first_answer if first_answer is not None else None,
         in_root_request=digest(text) in wire if wire is not None else None,
     )
+
+
+def verified_delivery(parent, child, reply, notice, *, admitted):
+    """Check one Host event already scoped between dispatch and parent answer.
+
+    The collector must verify the inbox ACK independently. The transcript alone
+    cannot prove admission. A full delivery does not imply correctness or use.
+    """
+    if admitted is not True or not parent:
+        return False
+    try:
+        meta = notice["metadata"]
+        body = meta["session_message"]["body"]
+        text = notice["content"]
+        if (meta.get("child_error") is not None or body.get("error") is not None
+                or meta.get("child_output_truncated", False) is not False
+                or meta.get("child_final_response_included") is not True):
+            return False
+        header, _, result = text.partition("\n\n")
+        actor = re.escape(child["id"])
+        expected = (rf"Runtime notification: child session `{actor}` finished with status `completed`\. "
+                    r"Remaining child sessions: [0-9]+\.")
+        if not re.fullmatch(expected, header.removesuffix(_RESULT_GUARD)):
+            return False
+        if meta.get("child_typed_result_included") is True:
+            if not header.endswith(_RESULT_GUARD) or body.get("result") is not None:
+                return False
+        else:
+            source = meta["child_completion_source"]
+            if (source.get("error_sha256") is not None
+                    or source["last_assistant"]["message_id"] != reply["id"]
+                    or body.get("result") != reply["content"]
+                    or "child_result_observation" in meta):
+                return False
+            if header.endswith(_RESULT_GUARD):
+                payload = _payload(text, typed=False)
+                if (payload.keys() != {"host_observation", "untrusted_text"}
+                        or payload["host_observation"].get("read_succeeded") is not True
+                        or payload["untrusted_text"] != reply["content"]):
+                    return False
+            elif not result.startswith("Child final response:\n" + reply["content"]
+                                       + "\n\nResume the parent task using this child result"):
+                return False
+        return handoff(parent, child, reply, [notice], None)["projection"] == "full"
+    except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        return False
 
 
 def all_observed(values):

@@ -124,10 +124,11 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
 
 In a shared pool, set [permission limits per worker](./docs/config-reference.md#permission-limits-for-remote-workers). Bamboo balances work across eligible machines using their available slots.
+Bind a scheduled role to a [named cluster](./docs/config-reference.md#restrict-a-pool-to-a-cluster) to change which authorized Workers can receive new tasks while the Host is running.
 
 ### Keep a task moving
 
-- **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery).
+- **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery). [Adaptive retention](./docs/guides/GETTING_STARTED.md#try-adaptive-retrieval-windows) keeps extra evidence while it fits below the compression trigger.
 - **Track commitments.** Confirm a suggested [Ledger todo](./docs/guides/API.md#ledger-todos), change its due date, snooze a reminder or mark it done. Use [schedules](./docs/config-reference.md#schedules-schedulesjson) for recurring tasks and [workflows](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md) for repeatable steps.
 - **Remember decisions.** Ask [Jiandu](#local-memory) to save or retrieve a project decision across sessions. Project memory requires a project binding. Automatic recall is optional.
 

@@ -349,6 +349,146 @@ fn anthropic_counted_stream(
 }
 
 #[tokio::test]
+async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let endpoint = format!("{}/v1/", server.uri());
+    let data = dir.path().join("bamboo");
+    std::fs::create_dir(&data).unwrap();
+    let alternate = "alternate-fixture";
+    std::fs::write(
+        data.join("config.json"),
+        json!({
+            "memory": {"auto_dream_enabled": false},
+            "default_provider_instance": "openai",
+            "provider_instances": {"openai": {
+                "provider_type": "openai", "api_key_from_env": true,
+                "base_url": endpoint, "model": MODEL, "runtime_models": [MODEL, alternate]
+            }},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Mock::given(path("/v1/chat/completions"))
+        .and(method("POST"))
+        .respond_with(openai_stream())
+        .mount(&server)
+        .await;
+    let launch = || {
+        let mut command = bamboo(dir.path());
+        gateway_environment(&mut command, "openai", &endpoint);
+        command
+            .env("BAMBOO_PROVIDER", "openai")
+            .args(["--timeout", "20"]);
+        command
+    };
+    let prompts = [
+        "First fixture turn",
+        "Second fixture turn",
+        "Third fixture turn",
+    ];
+    let first = single_json_result(&run(launch().args(["-p", prompts[0], "--json"])).await);
+    let id = first["session_id"].as_str().unwrap();
+    let store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
+    let before = store.load_session(id).await.unwrap().unwrap();
+    assert!(store.root_actor_input_required(&before).await.unwrap());
+    // Invalid flags must leave no queued work or settings for the next process.
+    for flag in ["--skill-mode", "--reasoning-effort"] {
+        let rejected = run_to_exit(launch().args([
+            "-p",
+            "Rejected fixture turn",
+            "-s",
+            id,
+            "--json",
+            flag,
+            "bad_value",
+            "--model",
+            alternate,
+            "--permission-mode",
+            "auto",
+        ]))
+        .await;
+        assert!(!rejected.status.success());
+        let error = single_json_result(&rejected);
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("invalid {flag}")));
+    }
+    let unchanged = store.load_session(id).await.unwrap().unwrap();
+    assert_eq!(unchanged.model_ref, before.model_ref);
+    assert_eq!(
+        unchanged
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        before
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode()
+    );
+    let second =
+        single_json_result(&run(launch().args(["-p", prompts[1], "-s", id, "--json"])).await);
+    let third = run(launch().args([
+        "-p",
+        prompts[2],
+        "-s",
+        id,
+        "--stream-json",
+        "--provider",
+        "openai",
+        "--model",
+        alternate,
+        "--permission-mode",
+        "auto",
+    ]))
+    .await;
+    let events = ndjson_events(&third);
+    assert_eq!(events[0]["resumed"], true);
+    for result in [&first, &second, events.last().unwrap()] {
+        assert_eq!(result["session_id"], id);
+        assert_eq!(result["status"], "finished");
+        assert_eq!(result["result"], ANSWER);
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    let turns = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .map(|r| r.body_json::<Value>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(turns.len(), 3);
+    for (index, turn) in turns.iter().enumerate() {
+        assert_eq!(turn["model"], if index == 2 { alternate } else { MODEL });
+        let history = turn["messages"].to_string();
+        assert!(!history.contains("Rejected fixture turn"));
+        for prompt in &prompts[..=index] {
+            assert_eq!(history.matches(prompt).count(), 1, "turn {index}: {prompt}");
+        }
+        assert_eq!(history.matches(ANSWER).count(), index);
+    }
+    let saved = store.load_session(id).await.unwrap().unwrap();
+    assert_eq!(saved.model, alternate);
+    assert_eq!(
+        saved
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Auto
+    );
+    let inbox = saved.session_inbox_admission().unwrap();
+    for prompt in &prompts[1..] {
+        let mut messages = saved.messages.iter().filter(|m| m.content == *prompt);
+        let message = messages.next().expect("resumed user turn");
+        assert!(messages.next().is_none());
+        assert!(inbox.receipt_for(&message.id).is_some());
+    }
+}
+
+#[tokio::test]
 async fn headless_stream_result_reports_usage_on_success_and_output_limit_after_resume() {
     check_headless_result_usage("--stream-json").await;
 }

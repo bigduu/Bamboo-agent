@@ -1112,6 +1112,51 @@ and delivery separately from exact answer quality. Compare versions within
 each mode, including interrupted turns in the success denominator and
 failed attempts in the measured cost.
 
+### Verifying a team delivery
+
+Run `python3 -B -m unittest discover -s scripts/tests -p test_team_typed_handoff.py`.
+For each assignment, select its current child lifetime and final reply.
+Consider only notifications after the accepted dispatch and before the
+parent's final answer. Check the inbox admission for that event separately
+and pass the Boolean as `admitted` to
+`team_evidence.verified_delivery(parent_id, child, reply, notice, admitted=...)`.
+Require a unique matching receipt. Supply the report as `Evidence.notice`
+only when verified. Keep missing or ambiguous evidence uncredited.
+
+This supports full and compact typed projections, framed Read results and
+plain replies. Count acknowledged events separately from verified deliveries.
+Check answer accuracy, disjoint coverage and actual participation using
+`team_engineering.score`. Export only labels or counts from synthetic runs.
+
+### Six-turn acceptance
+
+Run `python3 -B scripts/team_investigation_gate.py < paired.json` offline.
+Supply JSON with the preassigned list of distinct integer `seeds` and a
+`rows` array. Include exactly one observation for each seed, turn 1–6 and
+arm (`base` and `candidate`). A seed identifies one matched session pair.
+Each session runs all six turns in order. Keep the inputs, model, permissions
+and budgets paired. Run only the autonomous `open` workload here.
+
+```json
+{"arm":"base","seed":17,"turn":1,"kind":"open","status":"ok","useful":true,"calls":8,"billed_calls":8,"usd_micro":3192}
+```
+
+Populate rows from trusted evaluation results, never from a model's
+self-assessment. Use `ok` only for a correct answer on a normal turn with
+intact tool evidence, `failed` for errors and wrong answers, and `missing`
+for an unstarted tail after interruption. Credit `useful` only on successful
+turns with verified, disjoint contributions per `team_engineering.score`.
+Count requests at all depths. Include charges for failures. Record the count
+of uniquely matched billing records and their sum in integer microdollars.
+
+Exit 0 requires at least as many correct turns **and** fully correct
+sessions, more useful turns, lower total spending and lower spending per
+success. Missing turns count as failures. A missing turn, a zero-request
+failure, incomplete billing or an undefined baseline cost per success
+prevents acceptance. Exit 1 reports unmet criteria. Exit 2 rejects malformed
+or unpaired data. Inspect the paired gains and losses separately. A pass is
+a sample result and does not establish statistical non-inferiority.
+
 ## Paired Agent Team runs
 
 Run the offline checks on Python 3.9+ with

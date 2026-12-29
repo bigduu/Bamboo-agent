@@ -416,6 +416,16 @@ fn read_array(
     Ok(rows)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("session history changed repeatedly during the read")]
+struct HistoryReplaced;
+
+pub(super) fn history_was_replaced(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<HistoryReplaced>())
+}
+
 // A current read can straddle a durable replacement: Main was read before
 // rename, but the old generation was retired before we could open it.
 // Snapshot, index and writer reads must stay tied to their original bytes.
@@ -427,6 +437,8 @@ pub(super) fn hydrate_current(
     const MAX_REPLACEMENTS: usize = 3;
     let mut replacements = 0;
     loop {
+        #[cfg(test)]
+        tests::publish_next_revision(main)?;
         let mut failed_open = None;
         let result = hydrate_inner(
             main,
@@ -439,8 +451,7 @@ pub(super) fn hydrate_current(
         let (Err(error), Some(log)) = (&result, failed_open) else {
             return result;
         };
-        if replacements == MAX_REPLACEMENTS
-            || error.kind() != io::ErrorKind::InvalidData
+        if error.kind() != io::ErrorKind::InvalidData
             || !matches!(fs::symlink_metadata(&log), Err(e) if e.kind() == io::ErrorKind::NotFound)
         {
             return result;
@@ -453,6 +464,11 @@ pub(super) fn hydrate_current(
             if reference(raw)?.is_some_and(|prefix| kind.path(main, prefix.generation) == log) {
                 return result;
             }
+        }
+        // Only signal contention after proving the current Main no longer
+        // references the missing generation, even on the last attempt.
+        if replacements == MAX_REPLACEMENTS {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, HistoryReplaced));
         }
         replacements += 1;
     }

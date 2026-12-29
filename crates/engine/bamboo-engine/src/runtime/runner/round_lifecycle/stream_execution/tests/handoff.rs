@@ -1,0 +1,253 @@
+use super::*;
+use bamboo_domain::{RootActorRuntimeWrite, SessionMessageEnvelope};
+use serde_json::json;
+
+struct Checkpoint(RootActorRuntimeWrite);
+
+#[async_trait]
+impl bamboo_domain::RuntimeSessionPersistence for Checkpoint {
+    fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
+        Some(self.0.clone())
+    }
+    async fn save_runtime_session(&self, _: &mut Session) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fixture(
+    reported: bool,
+) -> (
+    Session,
+    crate::runtime::config::AgentLoopConfig,
+    Vec<ToolSchema>,
+) {
+    let mut root = team_timing::fixture();
+    root.set_root_orchestration_prompt_enabled(true);
+    if !reported {
+        root.messages.pop();
+        *root.session_inbox_admission_mut() = Default::default();
+        let input = SessionMessageEnvelope::user_input(&root.id, "Trace both branches");
+        root.messages[0] = input.to_provider_message().unwrap();
+        root.session_inbox_admission_mut().record(input.id, 1);
+    }
+    let mut config = test_config("system");
+    config.persistence = Some(Arc::new(Checkpoint(RootActorRuntimeWrite {
+        fence: bamboo_domain::ActorActivationFence {
+            schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
+            actor_id: root.id.clone(),
+            activation_id: "activation".into(),
+            attempt: 1,
+            run_id: "run".into(),
+            lease_owner: "host".into(),
+            lease_epoch: 1,
+        },
+        created_at: root.created_at,
+        conversation_generation: root.conversation_generation_observation(),
+    })));
+    let tools = vec![provider_visible_schema(
+        "Read",
+        "read",
+        json!({"properties":{"file_path":{"type":"string"}}}),
+    )];
+    (root, config, tools)
+}
+
+#[tokio::test]
+async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
+    let _lock = isolate_prompt_safe_env_cache().await;
+    for (reported, prior, marker) in [
+        (false, false, "[Input ownership]"),
+        (true, false, "[Member findings]"),
+        (false, true, "[Input ownership]"),
+        (true, true, "[Member findings]"),
+    ] {
+        let (mut root, config, tools) = fixture(reported);
+        if prior {
+            let actor = serde_json::from_str::<serde_json::Value>(&root.messages[2].content)
+                .unwrap()["actor_id"]
+                .clone();
+            root.messages[1].tool_calls.as_mut().unwrap()[0]
+                .function
+                .arguments = json!({
+                "intent":"chat", "target":"prior/0123456789abcdef", "message":"private-assignment"
+            })
+            .to_string();
+            root.messages[2].content = json!({
+                "actor_id":actor, "observed_status":"queued", "delivery_message_id":"private-id"
+            })
+            .to_string();
+        }
+        let prepared = browser_history_prepared(&root);
+        let llm = mock_llm(vec![LLMChunk::Done]);
+        let provider: Arc<dyn LLMProvider> = llm.clone();
+        let (event_tx, _rx) = mpsc::channel(16);
+        execute_llm_stream(
+            &mut root,
+            &config,
+            &provider,
+            &prepared,
+            &tools,
+            &LlmStreamFrame {
+                event_tx: &event_tx,
+                cancel_token: &CancellationToken::new(),
+                session_id: "parent",
+                model: "test-model",
+                provider_name: None,
+                provider_type: None,
+                reasoning_effort: None,
+                output_limit_recovery: None,
+                budget: &TokenBudget::new(400_000, 128, Default::default()),
+                observation_progress_hint: None,
+                prompt_memory_exposure: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(root.messages, prepared.messages);
+        let body = llm.requested_responses_body.lock().unwrap().take().unwrap();
+        assert_eq!(
+            body["input"].to_string().matches(marker).count(),
+            1,
+            "{marker}"
+        );
+        let wire = llm.requested_messages.lock().unwrap();
+        let note = wire
+            .iter()
+            .find(|row| row.content.contains(marker))
+            .unwrap();
+        assert!(!note.content.contains("private-"));
+        assert!(!note.content.contains("prior/"));
+        assert!(note.content.contains("required checks"));
+    }
+}
+
+#[test]
+fn simultaneous_local_read_then_wait_resume_preserves_only_current_ownership() {
+    let (mut root, config, tools) = fixture(true);
+    let report = root.messages.pop().unwrap();
+    let input = root.messages[0].metadata.as_ref().unwrap()["session_message"]["id"].clone();
+    *root.session_inbox_admission_mut() = Default::default();
+    root.session_inbox_admission_mut()
+        .record(serde_json::from_value(input).unwrap(), 1);
+    let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: args.to_string(),
+        },
+    };
+    let receipt = |id: &str, name: &str| {
+        let mut row = Message::tool_result(id, "{}");
+        row.metadata = Some(json!({"tool_name":name,"success":true}));
+        row
+    };
+    let hint = |root: &Session| {
+        super::super::handoff::advice(root, &config, &browser_history_prepared(root), &tools)
+    };
+    root.messages[1].tool_calls.as_mut().unwrap().push(call(
+        "local",
+        "Read",
+        json!({"file_path":"local"}),
+    ));
+    assert!(hint(&root).is_none());
+    root.add_message(receipt("local", "Read"));
+    assert!(hint(&root).unwrap().starts_with("[Input ownership]"));
+    root.add_message(Message::assistant(
+        "",
+        Some(vec![call("wait", "SubAgent", json!({"intent":"wait"}))]),
+    ));
+    root.add_message(receipt("wait", "SubAgent"));
+    assert!(hint(&root).is_none());
+    let id = report.metadata.as_ref().unwrap()["session_message"]["id"].clone();
+    root.session_inbox_admission_mut()
+        .record(serde_json::from_value(id).unwrap(), 2);
+    root.add_message(report);
+    assert!(hint(&root).unwrap().starts_with("[Member findings]"));
+}
+
+#[test]
+fn queued_reuse_requires_matching_target_and_delivery() {
+    let (mut root, config, tools) = fixture(false);
+    let hint = |root: &Session| {
+        super::super::handoff::advice(root, &config, &browser_history_prepared(root), &tools)
+    };
+    root.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments =
+        json!({"intent":"chat","target":"worker","message":"new assignment"}).to_string();
+    for (actor, delivery, ok) in [
+        ("other", "id", false),
+        ("worker", "", false),
+        ("worker", "id", true),
+    ] {
+        root.messages[2].content =
+            json!({"actor_id":actor,"observed_status":"queued","delivery_message_id":delivery})
+                .to_string();
+        assert_eq!(hint(&root).is_some(), ok);
+    }
+}
+
+#[test]
+fn skip_incomplete_stale_or_unrelated_receipts() {
+    for case in [
+        "disabled",
+        "worker",
+        "plan",
+        "stale",
+        "compressed",
+        "no_writer",
+        "failed",
+        "unpaired",
+        "truncated",
+        "missing",
+        "foreign",
+        "pending",
+        "later",
+        "mismatch",
+        "clipped",
+        "duplicate",
+    ] {
+        let (mut root, mut config, tools) = fixture(true);
+        let mut prepared = None;
+        match case {
+            "disabled" => root.set_root_orchestration_prompt_enabled(false),
+            "worker" => config.capability_observations.project_worker = true,
+            "plan" => config.permission_mode = Some(bamboo_domain::PermissionMode::Plan),
+            "stale" => {
+                let input = SessionMessageEnvelope::user_input(&root.id, "new");
+                root.messages
+                    .insert(3, input.to_provider_message().unwrap());
+                root.session_inbox_admission_mut().record(input.id, 3);
+            }
+            "compressed" => root.messages[2].compressed = true,
+            "no_writer" => config.persistence = None,
+            "failed" => root.messages[2].tool_success = Some(false),
+            "unpaired" => root.messages[2].tool_call_id = None,
+            "truncated" => {
+                root.messages[3].metadata.as_mut().unwrap()["child_output_truncated"] = true.into()
+            }
+            "missing" => *root.session_inbox_admission_mut() = Default::default(),
+            "foreign" => {
+                root.messages[2].content =
+                    json!({"actor_id":"other","observed_status":"running_in_background"})
+                        .to_string()
+            }
+            "pending" => root.session_inbox_admission_mut().observe(3),
+            "later" => root.add_message(Message::assistant("done", None)),
+            "mismatch" => root.messages[3].content.push('!'),
+            "clipped" => {
+                let mut p = browser_history_prepared(&root);
+                p.messages.pop();
+                prepared = Some(p);
+            }
+            "duplicate" => root.add_message(root.messages[3].clone()),
+            _ => unreachable!(),
+        }
+        let prepared = prepared.unwrap_or_else(|| browser_history_prepared(&root));
+        assert!(
+            super::super::handoff::advice(&root, &config, &prepared, &tools).is_none(),
+            "{case}"
+        );
+    }
+}

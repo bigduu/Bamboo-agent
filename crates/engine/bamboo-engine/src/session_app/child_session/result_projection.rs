@@ -150,11 +150,38 @@ pub(super) fn read_path(
     receipt: &Message,
     run: &str,
 ) -> Option<String> {
-    use super::super::child_completion_coordinator::READ_ACTIVATION;
-    use bamboo_domain::Role;
     let Some([call]) = request.tool_calls.as_deref() else {
         return None;
     };
+    (bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
+        && !parent.is_project_manager_session())
+    .then_some(())?;
+    current_read(parent, child, request, run)?;
+    successful_read(call, receipt, run)
+}
+
+fn current_read(parent: &Session, child: &Session, request: &Message, run: &str) -> Option<()> {
+    (!run.is_empty()
+        && request.role == bamboo_domain::Role::Assistant
+        && intact(request)
+        && child.host_run_id() == Some(run)
+        && child.host_run_matches_launch()
+        && !child.has_runtime_wait()
+        && child.last_run_error().is_none()
+        && !child.is_child_launch_cancelled(child.child_launch_generation())
+        && observable_member(parent, child))
+    .then_some(())
+}
+
+fn intact(message: &Message) -> bool {
+    !message.compressed
+        && message.compressed_by_event_id.is_none()
+        && message.compression_level == 0
+}
+
+fn successful_read(call: &bamboo_domain::ToolCall, receipt: &Message, run: &str) -> Option<String> {
+    use super::super::child_completion_coordinator::READ_ACTIVATION;
+    use bamboo_domain::Role;
     let meta = receipt.metadata.as_ref()?;
     if call.function.name != "Read" || call.function.arguments.len() > 16 * 1024 {
         return None;
@@ -163,9 +190,7 @@ pub(super) fn read_path(
     let Value::String(path) = args.get_mut("file_path")?.take() else {
         return None;
     };
-    (!run.is_empty()
-        && request.role == Role::Assistant
-        && !call.id.is_empty()
+    (!call.id.is_empty()
         && !path.trim().is_empty()
         && args["limit"].is_null()
         && (args["offset"].is_null() || args["offset"] == 0)
@@ -183,18 +208,137 @@ pub(super) fn read_path(
         && meta["tool_name"] == "Read"
         && meta["success"] == true
         && meta[READ_ACTIVATION] == run
-        && child.host_run_id() == Some(run)
-        && child.host_run_matches_launch()
-        && !child.has_runtime_wait()
-        && child.last_run_error().is_none()
-        && !child.is_child_launch_cancelled(child.child_launch_generation())
-        && [request, receipt].iter().all(|m| {
-            !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
-        })
-        && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
-        && !parent.is_project_manager_session()
-        && observable_member(parent, child))
+        && intact(receipt))
     .then_some(path)
+}
+
+/// The caller supplies the current, parent-matched source from sealed_child_report.
+/// Count only an immediately preceding, fully matched batch in the explorer's
+/// current assignment. No pathname, file data or validation grant is returned.
+pub(in crate::session_app) fn coordinator_read_count(
+    parent: &Session,
+    child: &Session,
+    source: &crate::execution::ChildCompletionSource,
+) -> Option<usize> {
+    use bamboo_domain::{Role, SessionKind};
+    if parent.kind != SessionKind::Child
+        || parent.subagent_type().as_deref() != Some("worker")
+        || super::named_profile::has_named_profile(parent)
+        || child.subagent_type().as_deref() != Some("explorer")
+        || parent.root_session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+        || [parent, child].into_iter().any(|s| {
+            !s.authority_identity.is_ordinary()
+                || s.is_project_manager_session()
+                || s.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+                || s.metadata.contains_key("lifecycle")
+                || s.metadata
+                    .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+                || s.metadata
+                    .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+        })
+    {
+        return None;
+    }
+    let (answer, history) = child.messages.split_last()?;
+    if source.status != "completed"
+        || source.error_sha256.is_some()
+        || source.result_message_id.as_ref() != Some(&answer.id)
+        || answer.role != Role::Assistant
+        || answer.content.len() > SHORT_ANSWER_BYTES
+        || !plain_child_report_message(answer)
+    {
+        return None;
+    }
+    let n = history
+        .iter()
+        .rev()
+        .take(5)
+        .take_while(|m| m.role == Role::Tool)
+        .count();
+    if !(1..=4).contains(&n) {
+        return None;
+    }
+    let (prefix, receipts) = history.split_at(history.len() - n);
+    let (request, before) = prefix.split_last()?;
+    current_read(parent, child, request, &source.activation_run_id)?;
+    let calls = request.tool_calls.as_deref()?;
+    if calls.len() != n {
+        return None;
+    }
+    let initial = super::named_profile::default_read_context(parent, child)?;
+    let assignment = super::terminal_wait::batch_assignment(parent, child, before, &initial)?;
+    let mut paths = Vec::with_capacity(n);
+    for (i, call) in calls.iter().enumerate() {
+        if calls[..i].iter().any(|c| c.id == call.id) {
+            return None;
+        }
+        let receipt = receipts
+            .iter()
+            .find(|m| m.tool_call_id.as_ref() == Some(&call.id))?;
+        let path = successful_read(call, receipt, &source.activation_run_id)?;
+        if request.created_at > receipt.created_at
+            || receipt.created_at > answer.created_at
+            || paths.contains(&path)
+            || !assignment
+                .message
+                .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
+                .any(|token| token == path)
+        {
+            return None;
+        }
+        paths.push(path);
+    }
+    Some(n)
+}
+
+pub(in crate::session_app) const MAX_CONSECUTIVE_READS: usize = 8;
+
+/// The last Read was already checked by read_before_answer. A consecutive
+/// series attests only to calls in this run, never coverage or correctness.
+/// Keep the single-Read receipt if any adjacent pair is ambiguous.
+fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usize> {
+    let [history @ .., request, receipt, answer] = child.messages.as_slice() else {
+        return None;
+    };
+    if !history
+        .last()
+        .is_some_and(|m| m.role == bamboo_domain::Role::Tool)
+    {
+        return None;
+    }
+    if request.created_at > receipt.created_at || receipt.created_at > answer.created_at {
+        return None;
+    }
+    let mut ids = vec![receipt.tool_call_id.as_deref()?];
+    let mut paths = vec![last_path.to_owned()];
+    let mut next = request.created_at;
+    let mut before = history;
+    while let [rest @ .., call, result] = before {
+        if result.role != bamboo_domain::Role::Tool {
+            break;
+        }
+        let [tool] = call.tool_calls.as_deref()? else {
+            return None;
+        };
+        if ids.len() >= MAX_CONSECUTIVE_READS
+            || call.role != bamboo_domain::Role::Assistant
+            || !intact(call)
+            || call.created_at > result.created_at
+            || result.created_at > next
+            || ids.contains(&tool.id.as_str())
+        {
+            return None;
+        }
+        let path = successful_read(tool, result, run)?;
+        if paths.contains(&path) {
+            return None;
+        }
+        paths.push(path);
+        ids.push(&tool.id);
+        next = call.created_at;
+        before = rest;
+    }
+    (ids.len() > 1).then_some(ids.len())
 }
 
 /// Only Host facts are emitted here. The ordinal counts every sibling call
@@ -203,9 +347,20 @@ pub(crate) fn read_observation(
     parent: &Session,
     child: &Session,
     source: &crate::execution::ChildCompletionSource,
+    remaining: usize,
 ) -> Option<Value> {
     let path = read_before_answer(parent, child, source)?;
     let mut evidence = json!({"read_succeeded":true});
+    if remaining == 0
+        && matches!(
+            child.subagent_type().as_deref(),
+            Some("worker" | "explorer")
+        )
+    {
+        if let Some(n) = consecutive_reads(child, &source.activation_run_id, &path) {
+            evidence["consecutive_reads"] = json!(n);
+        }
+    }
     if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
         if super::delivery::Report::validated_reply(parent, child, &assignment.message, &path) {
             evidence["report_validated"] = json!(true);

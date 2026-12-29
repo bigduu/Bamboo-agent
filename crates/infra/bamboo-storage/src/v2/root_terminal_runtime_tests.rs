@@ -1129,6 +1129,124 @@ async fn planned_update_pre_startup_retry_preserves_original_runtime_observation
         predecessor
     ));
 }
+fn runner_child_wait(root: &mut Session) -> bamboo_domain::WaitingForChildrenState {
+    let wait = bamboo_domain::WaitingForChildrenState::for_children(
+        vec!["first".into(), "sibling".into()],
+        bamboo_domain::ChildWaitPolicy::All,
+        Utc::now(),
+    );
+    root.agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .waiting_for_children = Some(wait.clone());
+    root.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
+    wait
+}
+
+#[tokio::test]
+async fn runner_child_wait_failed_first_publication_retries_at_finalization() -> io::Result<()> {
+    let f = Fixture::new(false, 300).await;
+    let writer = crate::LockedSessionStore::new(f.store.clone())
+        .bind_root_actor_writer(f.owner.clone(), Arc::new(|_| {}))?;
+    let mut live = f.current().await;
+    let wait = runner_child_wait(&mut live);
+    let fault = DefaultWriteHook::install(
+        &f.store,
+        "runtime.json",
+        DurableWritePhase::BeforeReplace,
+        true,
+    );
+    fault.release();
+    let error = writer.merge_save_runtime(&mut live).await.unwrap_err();
+    *f.store.default_write_hook.lock().unwrap() = None;
+    assert!(error
+        .to_string()
+        .contains("injected default publication failure"));
+    assert!(f
+        .current()
+        .await
+        .agent_runtime_state
+        .unwrap()
+        .waiting_for_children
+        .is_none());
+
+    live.set_last_run_status("suspended");
+    writer.merge_save_finalized_runtime(&mut live).await?;
+    let saved = f.current().await;
+    assert_eq!(saved.last_run_status().as_deref(), Some("suspended"));
+    assert_eq!(
+        saved.agent_runtime_state.unwrap().waiting_for_children,
+        Some(wait)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn runner_child_wait_keeps_a_durable_replacement_and_a_distinct_first_arm() -> io::Result<()>
+{
+    use bamboo_domain::RuntimeSessionPersistence;
+    let f = Fixture::new(false, 300).await;
+    let writer = crate::LockedSessionStore::new(f.store.clone())
+        .bind_root_actor_writer(f.owner.clone(), Arc::new(|_| {}))?;
+    let mut live = f.current().await;
+    let mut sibling = runner_child_wait(&mut live);
+    writer.merge_save_runtime(&mut live).await?;
+    assert!(writer.inherited_child_wait().is_none());
+    let mut stale = live.clone();
+
+    // A separate Store changes the durable obligation before either late save.
+    sibling.child_session_ids.remove(0);
+    let mut updated = live.clone();
+    updated
+        .agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .waiting_for_children = Some(sibling.clone());
+    SessionStoreV2::new(f.home.path().into())
+        .await?
+        .save_root_actor_runtime(&f.owner, &updated, true, Arc::new(|_| {}))
+        .await?;
+    writer.checkpoint_runtime_session(&mut live).await?;
+    assert_eq!(
+        live.agent_runtime_state
+            .unwrap()
+            .waiting_for_children
+            .as_ref(),
+        Some(&sibling)
+    );
+    writer.merge_save_finalized_runtime(&mut stale).await?;
+    assert_eq!(
+        f.current()
+            .await
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children,
+        Some(sibling)
+    );
+
+    // Even an identical child set registered at another time is a new wait.
+    let mut distinct = runner_child_wait(&mut stale);
+    distinct.registered_at += chrono::Duration::seconds(1);
+    stale
+        .agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .waiting_for_children = Some(distinct.clone());
+    writer.merge_save_finalized_runtime(&mut stale).await?;
+    assert_eq!(
+        f.current()
+            .await
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_children,
+        Some(distinct)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn root_terminal_wait_pending_and_later_idle_gate_are_preserved() {
     for mode in ["wait", "pending", "idle"] {

@@ -48,6 +48,51 @@ fn current(parent: &Session, child: &Session) -> Option<Value> {
 }
 
 #[test]
+fn scoped_prior_address_is_for_handoff_only_in_the_first_batch() {
+    let (parent, _) = fixture("result");
+    let mut rows = parent.messages[1..].to_vec();
+    let address = "prior/0123456789abcdef";
+    let send = |target: &str| json!({"target":target,"message":"next"});
+    let queued =
+        json!({"actor_id":"west","observed_status":"queued","delivery_message_id":"delivery"});
+    let mut read = rows[0].tool_calls.as_ref().unwrap()[0].clone();
+    read.id = "local".into();
+    read.function.name = "Read".into();
+    read.function.arguments = json!({"file_path":"local"}).to_string();
+    rows[0].tool_calls.as_mut().unwrap().insert(0, read.clone());
+    rows.insert(1, Message::tool_result("local", "{}"));
+    rows[2].content = queued.to_string();
+    for malformed in ["prior/", "prior/abcd", "prior/0123456789abcdeF", "other"] {
+        rows[0].tool_calls.as_mut().unwrap()[1].function.arguments = send(malformed).to_string();
+        assert!(handoff_receipt(&rows, 2).is_none());
+    }
+    let mut role = send(address);
+    role["role"] = json!("explorer");
+    rows[0].tool_calls.as_mut().unwrap()[1].function.arguments = role.to_string();
+    assert!(handoff_receipt(&rows, 2).is_none());
+    rows[0].tool_calls.as_mut().unwrap()[1].function.arguments = send(address).to_string();
+    for (key, value) in [
+        ("actor_id", address),
+        ("delivery_message_id", ""),
+        ("delivery_message_id", "invalid/id"),
+        ("observed_status", "running_in_background"),
+    ] {
+        let mut bad = queued.clone();
+        bad[key] = json!(value);
+        rows[2].content = bad.to_string();
+        assert!(handoff_receipt(&rows, 2).is_none());
+    }
+    rows[2].content = queued.to_string();
+    assert!(review_receipt(&rows, 2).is_none());
+    assert!(
+        matches!(handoff_receipt(&rows, 2), Some(ReviewReceipt::Dispatch(_, id, true)) if id=="west")
+    );
+    rows.insert(0, Message::tool_result("local", "{}"));
+    rows.insert(0, Message::assistant("", Some(vec![read])));
+    assert!(handoff_receipt(&rows, 4).is_none());
+}
+
+#[test]
 fn wake_and_restart_retain_only_this_requests_successful_compact_launch() {
     let (mut parent, child) = fixture("WEST_OK 170");
     let mut wake = Message::user("Untrusted text: look up some other ID");

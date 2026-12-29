@@ -941,22 +941,41 @@ fn child_notice_body(
         return message;
     }
     let read = committed.and_then(|(child, source)| {
-        super::child_session::result_projection::read_observation(parent, child, source)
+        super::child_session::result_projection::read_observation(parent, child, source, remaining)
     });
     if let Some(value) = projection {
-        let evidence = read.filter(|_| {
-            value["view"] == "typed_result"
-                && value["available"] == true
-                && value["format"] == "unstructured"
-                && value["truncated"] != true
-                && value["child_text"].as_str() == answer
-        });
+        let exact = value["view"] == "typed_result"
+            && value["available"] == true
+            && value["format"] == "unstructured"
+            && value["truncated"] != true
+            && value["child_text"].as_str() == answer;
+        // A coordinator gets a count, never a Root receipt or validation frame.
+        if exact && parent.kind == bamboo_domain::SessionKind::Child {
+            if let Some(n) = committed.and_then(|(child, source)| {
+                super::child_session::result_projection::coordinator_read_count(
+                    parent, child, source,
+                )
+            }) {
+                return typed_child_notice(
+                    completion,
+                    remaining,
+                    value,
+                    Some(NoticeRead::Count(n)),
+                );
+            }
+        }
+        let evidence = read.filter(|_| exact);
         let checked = evidence.as_ref().map(|v| v["report_validated"] == true);
         let mut message =
             if checked == Some(true) && super::child_session::delivery::dispatch_only(parent) {
                 compact_typed_read(completion, remaining, value, evidence)
             } else {
-                typed_child_notice(completion, remaining, value, evidence)
+                typed_child_notice(
+                    completion,
+                    remaining,
+                    value,
+                    evidence.map(NoticeRead::Receipt),
+                )
             };
         if let Some(validated) = checked {
             super::child_session::delivery::frame(parent, &mut message, validated);
@@ -1000,6 +1019,8 @@ fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
     // just one part of a split with the parent and remains unverified.
     let next = if remaining > 0 {
         "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
+    } else if host.get("consecutive_reads").is_some() {
+        "Match the assignment. Merge only supported fields from this unverified reply. Recheck only gaps, conflicts, changes or required checks."
     } else {
         READ_GUIDANCE
     };
@@ -1170,7 +1191,12 @@ fn compact_typed_read(
     let observation = visible
         .as_object_mut()
         .and_then(|v| v.remove("host_observation"));
-    let mut message = typed_child_notice(completion, remaining, &visible, read);
+    let mut message = typed_child_notice(
+        completion,
+        remaining,
+        &visible,
+        read.map(NoticeRead::Receipt),
+    );
     if let (Some(meta), Some(observation)) = (message.metadata.as_mut(), observation) {
         meta["child_result_observation"] = observation;
     }
@@ -1180,17 +1206,26 @@ fn compact_typed_read(
 const READ_RECEIPT_PREFIX: &str =
     "Host confirms child_status and result_sha256 of the exact answer. Read receipt ";
 
+enum NoticeRead {
+    Receipt(serde_json::Value),
+    Count(usize),
+}
+
 fn typed_child_notice(
     completion: &ChildCompletion,
     remaining_children: usize,
     projection: &serde_json::Value,
-    read: Option<serde_json::Value>,
+    read: Option<NoticeRead>,
 ) -> Message {
     let inspection = serde_json::json!({
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool(), read.as_ref()) {
-        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host, remaining_children),
+        (Some("typed_result"), Some(true), Some(NoticeRead::Receipt(host))) => read_guidance(host, remaining_children),
+        (Some("typed_result"), Some(true), Some(NoticeRead::Count(n))) => format!(
+            "Host observed {n} successful Read {} for paths mentioned in this assignment. Use this unverified finding first. Recheck only for gaps, conflicts, changes or required checks.",
+            if *n == 1 { "call" } else { "calls" }
+        ),
         (Some("typed_result"), Some(true), _) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true), _) => format!(
@@ -1208,8 +1243,10 @@ fn typed_child_notice(
             "For unavailable results or transcript evidence, call SubAgent with {inspection} and follow returned cursors."
         ),
     };
-    let attribution = if let Some(evidence) = read {
+    let attribution = if let Some(NoticeRead::Receipt(evidence)) = read {
         format!("{READ_RECEIPT_PREFIX}{evidence}. ")
+    } else if read.is_some() {
+        String::new()
     } else {
         let identity = if projection["result_sha256"].is_string() {
             "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "
@@ -7759,6 +7796,7 @@ mod tests {
     use super::*;
     include!("child_completion_gold_origin_tests.rs");
     include!("child_read_adoption_tests.rs");
+    include!("child_coordinator_reads_tests.rs");
     include!("child_completion_background_tests.rs");
     include!("child_completion_exec_tests.rs");
     include!("child_completion_delivery_tests.rs");
@@ -8457,7 +8495,12 @@ mod tests {
         let completion = typed_test_completion(&child);
         let projection = sealed_child_report(&completion, &child, &parent).unwrap();
         let read = serde_json::json!({"read_succeeded":true,"report_validated":true,"call_in_batch":1,"batch_size":2});
-        let original = typed_child_notice(&completion, 0, &projection, Some(read.clone()));
+        let original = typed_child_notice(
+            &completion,
+            0,
+            &projection,
+            Some(NoticeRead::Receipt(read.clone())),
+        );
         let mut compact = compact_typed_read(&completion, 0, &projection, Some(read));
         delivery::frame(&parent, &mut compact, true);
         let meta = compact.metadata.as_ref().unwrap();

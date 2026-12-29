@@ -1,4 +1,4 @@
-//! Controlled coordinator evidence for inherited Child-wait resurrection.
+//! Controlled coordinator evidence for inherited and newly armed Child waits.
 //! No provider execution, timing sleeps, or ParentQuestion fixture is needed.
 
 use crate::runtime::execution::{ChildCompletion, ChildCompletionHandler, ChildCompletionSource};
@@ -167,7 +167,28 @@ fn wait(session: &Session) -> Option<&WaitingForChildrenState> {
         .and_then(|s| s.waiting_for_children.as_ref())
 }
 
-async fn prove_callback_transition(checkpoint: Checkpoint) {
+async fn finish_root(mut owner: bamboo_domain::RootActorExecutionBinding) {
+    owner
+        .directory
+        .finish_activation(
+            &owner.owner.fence,
+            chrono::Utc::now(),
+            bamboo_domain::ActorActivationFinish::Succeeded,
+        )
+        .await
+        .unwrap();
+    owner.disarm_abandonment();
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CallbackRace {
+    Inherited,
+    RejectedAfterArm,
+}
+
+async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
+    use bamboo_domain::RuntimeSessionPersistence;
+    let first_arm = matches!(race, CallbackRace::RejectedAfterArm);
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
     let storage: Arc<dyn Storage> = store.clone();
@@ -232,40 +253,68 @@ async fn prove_callback_transition(checkpoint: Checkpoint) {
     );
     coordinator.set_root_tools(tools).await;
 
-    let mut parent = Session::new("inherited-callback-parent", "model");
-    let inherited = WaitingForChildrenState::for_children(
+    let mut parent = Session::new(uuid::Uuid::new_v4().to_string(), "model");
+    let make_wait = match race {
+        CallbackRace::Inherited => WaitingForChildrenState::for_children,
+        CallbackRace::RejectedAfterArm => crate::session_app::child_wait_policy::runner_wait,
+    };
+    let inherited = make_wait(
         vec!["completed-child".into()],
         ChildWaitPolicy::All,
         chrono::Utc::now(),
     );
     assert!(inherited.registered_by_tool_call_id.is_none());
     let mut runtime = AgentRuntimeState::new("original-run");
-    runtime.status = AgentStatusState::Suspended;
-    runtime.waiting_for_children = Some(inherited.clone());
+    if !first_arm {
+        runtime.status = AgentStatusState::Suspended;
+        runtime.waiting_for_children = Some(inherited.clone());
+        parent.metadata.insert(
+            "runtime.suspend_reason".into(),
+            "waiting_for_children".into(),
+        );
+    }
     parent.agent_runtime_state = Some(runtime);
-    parent.metadata.insert(
-        "runtime.suspend_reason".into(),
-        "waiting_for_children".into(),
-    );
     parent.add_message(bamboo_domain::Message::user("original task"));
     store.save_session(&parent).await.unwrap();
     // Bind through the same domain port and repository used by execution.
     // The completion coordinator keeps its independent, unbound Host view.
     let run_repository =
-        crate::SessionRepository::new(cache.clone(), store.clone(), persistence.clone());
-    let run_persistence = bamboo_domain::RuntimeSessionPersistence::bind_inherited_child_wait(
-        &run_repository,
-        bamboo_domain::InheritedChildWait::capture(&parent).unwrap(),
-    )
-    .unwrap();
+        crate::SessionRepository::new(cache.clone(), store.clone(), persistence.clone())
+            .with_root_actor_directory(store.clone());
+    let binding = if first_arm {
+        Some(
+            run_repository
+                .bind_root_actor_execution(&parent, "reply-run")
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let run_persistence = if let Some(owner) = &binding {
+        owner.persistence.clone()
+    } else {
+        run_repository
+            .bind_inherited_child_wait(bamboo_domain::InheritedChildWait::capture(&parent).unwrap())
+            .unwrap()
+    };
 
-    // The reply run carries the original wait even though its generic
-    // suspension was interrupted. Capture this exact stale run snapshot.
+    // Either arm this execution's safety net or interrupt the original wait
+    // for a reply. Both leave a runner snapshot that can become stale.
     let mut reply = parent.clone();
     let state = reply.agent_runtime_state.as_mut().unwrap();
     state.run_id = "reply-run".into();
     state.status = AgentStatusState::Running;
-    reply.metadata.remove("runtime.suspend_reason");
+    if first_arm {
+        state.waiting_for_children = Some(inherited.clone());
+        reply.metadata.insert(
+            "runtime.suspend_reason".into(),
+            "waiting_for_children".into(),
+        );
+    } else {
+        reply.metadata.remove("runtime.suspend_reason");
+    }
     run_persistence
         .save_runtime_session(&mut reply)
         .await
@@ -275,20 +324,41 @@ async fn prove_callback_transition(checkpoint: Checkpoint) {
         Arc::new(SessionSnapshot::new(reply.clone())),
     );
     let registration = router.register_run(&reply.id, "reply-run").await.unwrap();
+    if first_arm {
+        // The runner has just read its successfully published safety-net wait.
+        // Deliver the rejection after that read, before either late save.
+        assert_eq!(
+            wait(&store.load_session(&reply.id).await.unwrap().unwrap()),
+            Some(&inherited)
+        );
+        let state = reply.agent_runtime_state.as_mut().unwrap();
+        state.status = AgentStatusState::Suspended;
+        state.suspension = Some(bamboo_domain::session::runtime_state::SuspensionState {
+            reason: "waiting_for_children".into(),
+            suspended_at: chrono::Utc::now(),
+            resumable: true,
+            hook_point: Some("AfterToolExecution".into()),
+        });
+    }
 
     let mut child = Session::new_child("completed-child", &parent.id, "model", "Child");
-    child.add_message(bamboo_domain::Message::assistant(
-        "sealed child result",
-        None,
-    ));
-    child.set_last_run_status("completed");
+    if first_arm {
+        child.set_last_run_status("error");
+        child.set_last_run_error("cluster_membership");
+    } else {
+        child.add_message(bamboo_domain::Message::assistant(
+            "sealed child result",
+            None,
+        ));
+        child.set_last_run_status("completed");
+    }
     ChildCompletionSource::prepare(&mut child, "child-run", &Default::default());
     store.save_session(&child).await.unwrap();
     let completion = ChildCompletion {
         parent_session_id: parent.id.clone(),
         child_session_id: child.id.clone(),
-        status: "completed".into(),
-        error: None,
+        status: child.last_run_status().unwrap(),
+        error: child.last_run_error(),
         completed_at: child.updated_at,
         source: ChildCompletionSource::from_committed_session(
             &store.load_session(&child.id).await.unwrap().unwrap(),
@@ -311,7 +381,12 @@ async fn prove_callback_transition(checkpoint: Checkpoint) {
     let SessionMessageBody::ChildOutcome(child_outcome) = &outcome.body else {
         panic!("expected one ChildOutcome")
     };
-    assert_eq!(child_outcome.result.as_deref(), Some("sealed child result"));
+    if first_arm {
+        assert_eq!(child_outcome.status, "error");
+        assert_eq!(child_outcome.error.as_deref(), Some("cluster_membership"));
+    } else {
+        assert_eq!(child_outcome.result.as_deref(), Some("sealed child result"));
+    }
     assert_eq!(
         outcome.correlation_id.as_deref(),
         Some("child_completion_after_run:reply-run")
@@ -346,11 +421,43 @@ async fn prove_callback_transition(checkpoint: Checkpoint) {
         wait(&cache.get(&parent.id).unwrap().read()).is_some(),
         wait(&store.load_session(&parent.id).await.unwrap().unwrap()).is_some(),
     ];
-    reply.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Completed;
-    run_persistence
-        .save_finalized_runtime_with_inherited_child_wait(&mut reply, &inherited)
-        .await
-        .unwrap();
+    if let Some(owner) = binding {
+        reply.set_last_run_status(if wait(&reply).is_some() {
+            "suspended"
+        } else {
+            "completed"
+        });
+        run_persistence
+            .save_finalized_runtime_session(&mut reply)
+            .await
+            .unwrap();
+        let saved = store.load_session(&reply.id).await.unwrap().unwrap();
+        for snapshot in [
+            &reply,
+            &saved,
+            &crate::read_cached_session(&cache, &reply.id).unwrap(),
+        ] {
+            assert!(
+                wait(snapshot).is_none(),
+                "{checkpoint:?}: late save rearmed rejected Child"
+            );
+            assert!(!snapshot.metadata.contains_key("runtime.suspend_reason"));
+            assert!(snapshot
+                .agent_runtime_state
+                .as_ref()
+                .unwrap()
+                .suspension
+                .is_none());
+            assert_eq!(snapshot.last_run_status().as_deref(), Some("completed"));
+        }
+        finish_root(owner).await;
+    } else {
+        reply.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Completed;
+        run_persistence
+            .save_finalized_runtime_with_inherited_child_wait(&mut reply, &inherited)
+            .await
+            .unwrap();
+    }
     let final_wait = wait(&store.load_session(&parent.id).await.unwrap().unwrap()).is_some();
     let activation = coordinator.reserve_activation(&parent.id, 1).await.unwrap();
     let blocked = matches!(activation, SessionActivationReserveOutcome::NoWork);
@@ -373,22 +480,41 @@ async fn prove_callback_transition(checkpoint: Checkpoint) {
     drop(activation); // Keep this a storage/admission test; never launch a provider.
 
     let mut successor = store.load_session(&parent.id).await.unwrap().unwrap();
-    successor.agent_runtime_state.as_mut().unwrap().run_id = "successor-run".into();
-    assert_eq!(
-        agent
-            .admit_session_inbox_at_safe_boundary_checked(&mut successor)
+    if first_arm {
+        let owner = run_repository
+            .bind_root_actor_execution(&successor, "successor-run")
             .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        agent
-            .admit_session_inbox_at_safe_boundary_checked(&mut successor)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(inbox.acks.load(Ordering::SeqCst), 1);
+            .unwrap()
+            .unwrap();
+        successor.agent_runtime_state.as_mut().unwrap().run_id = "successor-run".into();
+        for expected in [1, 0] {
+            let admitted = owner
+                .persistence
+                .admit_root_inbox(&mut successor, inbox.inner.clone(), Some("successor-run"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                admitted.admission_error.is_none(),
+                "{:?}",
+                admitted.admission_error
+            );
+            assert_eq!(admitted.merged, expected);
+        }
+        finish_root(owner).await;
+    } else {
+        successor.agent_runtime_state.as_mut().unwrap().run_id = "successor-run".into();
+        for expected in [1, 0] {
+            assert_eq!(
+                agent
+                    .admit_session_inbox_at_safe_boundary_checked(&mut successor)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(inbox.acks.load(Ordering::SeqCst), 1);
+    }
     assert!(inbox.was_admitted(&parent.id, &outcome.id).await.unwrap());
     assert_eq!(inbox.inspect(&parent.id).await.unwrap().pending, 0);
     assert_eq!(inbox.inspect(&parent.id).await.unwrap().claimed, 0);
@@ -404,20 +530,31 @@ async fn prove_callback_transition(checkpoint: Checkpoint) {
     coordinator.on_child_completed(completion).await;
     assert_eq!(inbox.delivered.lock().unwrap().len(), 1);
     registration.finish(1).await.unwrap();
-    eprintln!("{checkpoint:?}: successor committed exactly one outcome, permanent receipt present, ACKs={}, backlog=0", inbox.acks.load(Ordering::SeqCst));
+    eprintln!("{checkpoint:?}: successor committed exactly one outcome, permanent receipt present, backlog=0");
 }
 
 #[tokio::test]
 async fn actual_callback_clear_survives_stale_ordinary_checkpoint() {
-    prove_callback_transition(Checkpoint::Ordinary).await;
+    prove_callback_transition(Checkpoint::Ordinary, CallbackRace::Inherited).await;
 }
 #[tokio::test]
 async fn actual_callback_clear_survives_stale_append_safe_checkpoint() {
-    prove_callback_transition(Checkpoint::AppendSafe).await;
+    prove_callback_transition(Checkpoint::AppendSafe, CallbackRace::Inherited).await;
 }
 #[tokio::test]
 async fn actual_callback_without_intermediate_checkpoint_consumes_and_acks_once() {
-    prove_callback_transition(Checkpoint::None).await;
+    prove_callback_transition(Checkpoint::None, CallbackRace::Inherited).await;
+}
+
+#[tokio::test]
+async fn rejected_child_after_first_arm_cannot_be_rearmed_by_checkpoint() {
+    prove_callback_transition(Checkpoint::AppendSafe, CallbackRace::RejectedAfterArm).await;
+    prove_callback_transition(Checkpoint::Ordinary, CallbackRace::RejectedAfterArm).await;
+}
+
+#[tokio::test]
+async fn rejected_child_after_first_arm_cannot_be_rearmed_by_final_save() {
+    prove_callback_transition(Checkpoint::None, CallbackRace::RejectedAfterArm).await;
 }
 
 #[tokio::test]

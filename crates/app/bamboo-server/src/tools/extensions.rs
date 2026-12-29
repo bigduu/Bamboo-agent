@@ -14,7 +14,7 @@ use crate::app_state::McpEditor;
 use crate::error::AppError;
 use crate::handlers::agent::mcp::MainstreamServerRequest;
 
-mod skills;
+pub(crate) mod skills;
 #[cfg(test)]
 mod tests;
 

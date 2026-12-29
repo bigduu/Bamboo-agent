@@ -11736,7 +11736,15 @@ impl Storage for SessionStoreV2 {
 
     async fn load_session(&self, session_id: &str) -> io::Result<Option<Session>> {
         let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
-        self.load_session_unlocked(session_id).await
+        match self.load_session_unlocked(session_id).await {
+            Err(error) if history_log::history_was_replaced(&error) => {
+                // Take a stable window only after repeated generation changes.
+                // Keep the normal lock order and retry the full read just once.
+                let _session = self.acquire_session_maintenance_lock(session_id).await?;
+                self.load_session_unlocked(session_id).await
+            }
+            result => result,
+        }
     }
 
     async fn load_session_status(&self, session_id: &str) -> io::Result<Option<Session>> {
