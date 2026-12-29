@@ -1112,6 +1112,22 @@ and delivery separately from exact answer quality. Compare versions within
 each mode, including interrupted turns in the success denominator and
 failed attempts in the measured cost.
 
+### Verifying a team delivery
+
+Run `python3 -B -m unittest discover -s scripts/tests -p test_team_typed_handoff.py`.
+For each assignment, select its current child lifetime and final reply.
+Consider only notifications after the accepted dispatch and before the
+parent's final answer. Check the inbox admission for that event separately
+and pass the Boolean as `admitted` to
+`team_evidence.verified_delivery(parent_id, child, reply, notice, admitted=...)`.
+Require a unique matching receipt. Supply the report as `Evidence.notice`
+only when verified. Keep missing or ambiguous evidence uncredited.
+
+This supports full and compact typed projections, framed Read results and
+plain replies. Count acknowledged events separately from verified deliveries.
+Check answer accuracy, disjoint coverage and actual participation using
+`team_engineering.score`. Export only labels or counts from synthetic runs.
+
 ### Six-turn acceptance
 
 Run `python3 -B scripts/team_investigation_gate.py < paired.json` offline.

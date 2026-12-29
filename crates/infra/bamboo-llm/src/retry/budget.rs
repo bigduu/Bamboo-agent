@@ -222,6 +222,7 @@ impl InitialRequestBudget {
         RetryAttempt {
             result: Err(LLMError::RequestFailed(String::new())),
             retry: stop.is_none(),
+            headers_timeout: None,
             status: observation
                 .diagnostic
                 .status
