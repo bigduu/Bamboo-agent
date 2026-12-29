@@ -1930,21 +1930,8 @@ impl SkillStore {
     pub async fn initialize(&self) -> SkillResult<()> {
         info!("Initializing skill store...");
         ensure_skills_dir(&self.config.skills_dir).await?;
-        let workflows_dir = self
-            .config
-            .skills_dir
-            .parent()
-            .map(|parent| parent.join("workflows"))
-            .unwrap_or_else(|| PathBuf::from("workflows"));
         self.create_builtin_skills().await?;
-        for diagnostic in
-            crate::legacy::migrate_legacy_yaml_workflows(&workflows_dir, &self.config.skills_dir)
-                .await
-        {
-            if !diagnostic.can_map_to_bundle {
-                tracing::warn!("Legacy YAML migration: {}", diagnostic.message);
-            }
-        }
+        self.migrate_before_reload().await;
         self.load().await?;
 
         info!("Skill store initialized");
@@ -4894,11 +4881,17 @@ impl SkillStore {
                 };
             }
         }
+        let result = self.refresh_listing_without_migration().await;
+        *last = Some((tokio::time::Instant::now(), result.is_ok()));
+        result
+    }
+
+    /// Rescan every source without copying legacy definitions into Skill bundles.
+    /// Import checks need a fresh listing even when a watcher event is pending.
+    pub async fn refresh_listing_without_migration(&self) -> SkillResult<()> {
         let _admission = self.retained_budget.scoped_admission.read().await;
         let _reload = self.reload_lock.lock().await;
-        let result = self.load_observed(Some(self), false, false).await;
-        *last = Some((tokio::time::Instant::now(), result.is_ok()));
-        result.map(|_| ())
+        self.load_locked(Some(self)).await.map(|_| ())
     }
 
     /// Refresh before a read, reusing the catalog only when all observed inputs
@@ -4917,13 +4910,25 @@ impl SkillStore {
         self.load_observed(Some(self), conditional, true).await
     }
 
-    async fn migrate_before_reload(&self) {
-        let workflows_dir = self
-            .config
+    fn legacy_workflows_dir(&self) -> PathBuf {
+        self.config
             .skills_dir
             .parent()
             .map(|parent| parent.join("workflows"))
-            .unwrap_or_else(|| PathBuf::from("workflows"));
+            .unwrap_or_else(|| PathBuf::from("workflows"))
+    }
+
+    /// A legacy YAML definition without a bundle can acquire one on the
+    /// next reload. Reserve its declared ID even if its filename differs.
+    pub async fn has_legacy_yaml_workflow(&self, id: &str) -> bool {
+        crate::legacy::diagnose_legacy_yaml_workflows(&self.legacy_workflows_dir())
+            .await
+            .iter()
+            .any(|entry| entry.workflow_id.as_deref() == Some(id))
+    }
+
+    async fn migrate_before_reload(&self) {
+        let workflows_dir = self.legacy_workflows_dir();
         for diagnostic in
             crate::legacy::migrate_legacy_yaml_workflows(&workflows_dir, &self.config.skills_dir)
                 .await

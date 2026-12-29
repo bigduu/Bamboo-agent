@@ -86,6 +86,60 @@ async fn preview_is_read_only_and_import_defaults_to_persistently_disabled() {
 }
 
 #[actix_web::test]
+async fn imports_leave_legacy_workflows_untouched_and_respect_their_declared_ids() {
+    use bamboo_skills::{SkillManager, SkillStoreConfig};
+    use std::{fs, sync::Arc};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut state = AppState::new(home.path().join("host")).await.unwrap();
+    // Keep the profile outside the host watcher's roots. Only the import
+    // endpoints should be able to trigger a scan of these legacy definitions.
+    let skills = home.path().join("profile/skills");
+    let workflows = home.path().join("profile/workflows");
+    let existing = skills.join("other");
+    fs::create_dir_all(&existing).unwrap();
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(existing.join("SKILL.md"), MARKDOWN).unwrap();
+    state.skill_manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+        skills_dir: skills.clone(),
+        ..Default::default()
+    }));
+    let state = web::Data::new(state);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let before = policy(&state);
+    for (file, id) in [("a.yaml", "other"), ("b.yml", "reserved")] {
+        fs::write(
+            workflows.join(file),
+            format!("id: {id}\nname: Legacy\ndescription: Existing workflow\nversion: '1'\ncomposition:\n  type: call\n  tool: read_file\n  args: {{}}\n"),
+        )
+        .unwrap();
+    }
+    let body = json!({"id":"local-review","markdown":MARKDOWN});
+    let preview = test::call_service(&app, post(PREVIEW, body.clone()).to_request()).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert!(!existing.join("workflow.yaml").exists());
+    for uri in [PREVIEW, INSTALL] {
+        let req = post(uri, json!({"id":"reserved","markdown":MARKDOWN}));
+        let rejected = test::call_service(&app, req.to_request()).await;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT, "{uri}");
+        assert!(!skills.join("reserved").exists());
+        assert_eq!(policy(&state).revision, before.revision);
+    }
+    let installed = test::call_service(&app, post(INSTALL, body).to_request()).await;
+    assert_eq!(installed.status(), StatusCode::OK);
+    assert!(!existing.join("workflow.yaml").exists());
+    assert_eq!(
+        fs::read_to_string(skills.join("local-review/SKILL.md")).unwrap(),
+        MARKDOWN
+    );
+}
+
+#[actix_web::test]
 async fn explicit_enable_removes_only_the_imported_id_and_duplicates_cannot_change_it() {
     let home = tempfile::tempdir().unwrap();
     let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());

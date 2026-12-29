@@ -72,13 +72,17 @@ async fn validate(
         return Err(Failure::Invalid);
     }
     let skill = parse_instruction_import(id, markdown).map_err(|_| Failure::Invalid)?;
-    store.reload().await.map_err(|_| Failure::Unavailable)?;
+    store
+        .refresh_listing_without_migration()
+        .await
+        .map_err(|_| Failure::Unavailable)?;
     let (skills, workflows) = store.command_catalog_snapshots().await;
     if skills
         .entries
         .iter()
         .chain(&workflows.entries)
         .any(|entry| entry.id == id)
+        || store.has_legacy_yaml_workflow(id).await
     {
         return Err(Failure::Occupied);
     }
@@ -203,7 +207,10 @@ async fn install_transaction(
                 SKILL_TRANSACTION_PREFIX.trim_start_matches('.'),
                 "Skill catalog verification failed",
             );
-            store.reload().await.map_err(|_| Failure::Unavailable)?;
+            store
+                .refresh_listing_without_migration()
+                .await
+                .map_err(|_| Failure::Unavailable)?;
             if store.get_skill_root(&id).await.ok().as_ref() == Some(&destination) {
                 return Err(Failure::Unavailable);
             }
@@ -225,7 +232,10 @@ async fn verify_install(
     expected: &SkillDefinition,
 ) -> Result<SkillDefinition, Failure> {
     let id = &expected.id;
-    store.reload().await.map_err(|_| Failure::Unavailable)?;
+    store
+        .refresh_listing_without_migration()
+        .await
+        .map_err(|_| Failure::Unavailable)?;
     let valid = store
         .skill_catalog_snapshot()
         .await
