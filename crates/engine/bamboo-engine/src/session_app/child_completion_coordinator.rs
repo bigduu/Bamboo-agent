@@ -1017,6 +1017,11 @@ fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
     // A pending sibling makes a final-answer suggestion premature. Zero also
     // covers background delivery without a tracked wait. A reply may cover
     // just one part of a split with the parent and remains unverified.
+    if remaining == 0 && host["first_path_mentioned"] == true {
+        // The receipt already states that the Read succeeded. Use those bytes
+        // for the entry observation without increasing the delivery budget.
+        return format!("{order}Merge only supported fields from this unverified reply. Reread only for gaps, conflicts, changes or required checks.");
+    }
     let next = if remaining > 0 {
         "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
     } else if host.get("consecutive_reads").is_some() {

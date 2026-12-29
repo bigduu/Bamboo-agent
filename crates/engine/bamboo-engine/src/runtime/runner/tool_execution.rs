@@ -111,6 +111,8 @@ mod read_snapshot_feedback;
 #[cfg(test)]
 mod supervisor_dispatch_tests;
 mod task;
+#[cfg(test)]
+pub(super) use task::maybe_handle_taskwrite;
 pub(crate) mod tool_error_collector;
 
 use loop_state::RoundExecutionState;

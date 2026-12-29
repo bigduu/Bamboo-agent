@@ -1193,6 +1193,65 @@ async fn cancelled_slot_reuse(context: RemoteProofContext<'_>) {
     wait_runs_settled(data).await;
 }
 
+// Provider entry on the Worker can precede the Host's durable Inbox ACK.
+// Killing in that window tests automatic redelivery: cold wake can finish the
+// turn and protect its reply before control/retry tries to reset the Child.
+async fn confirm_held_delivery(p: &Probe, child: &str, turn: usize) {
+    let root = cold(&p.data, "remote-root").await;
+    let call = format!("remote-op-{turn}");
+    let result = root
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.as_deref() == Some(&call))
+        .expect("held follow-up receipt");
+    let receipt: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(receipt["actor_id"], child);
+    let id = bamboo_domain::SessionMessageId::parse(
+        receipt["delivery_message_id"]
+            .as_str()
+            .expect("held follow-up message ID"),
+    )
+    .unwrap();
+    let store = Arc::new(SessionStoreV2::new(p.data.clone()).await.unwrap());
+    let inbox = FileSessionInbox::new(store, SessionInboxLimits::default());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !inbox.was_admitted(child, &id).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Host must acknowledge the held input before explicit retry takeover");
+}
+
+async fn assert_no_cold_wake(p: &Probe, child: &str, phase: &str) {
+    let store = Arc::new(SessionStoreV2::new(p.data.clone()).await.unwrap());
+    let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
+    let queue = inbox.inspect(child).await.unwrap();
+    let entry = store.inspect_actor(child).await.unwrap();
+    let generation = store
+        .load_session(child)
+        .await
+        .unwrap()
+        .unwrap()
+        .child_launch_generation();
+    let calls = p.calls.load(Ordering::SeqCst);
+    eprintln!(
+        "explicit retry {phase}: pending={} claimed={} activation_pending={} generation={generation} actor={:?} activation={:?} calls={calls}",
+        queue.pending, queue.claimed, queue.activation_pending(), entry.actor.state, entry.activation.map(|a| a.status),
+    );
+    assert_eq!(
+        (
+            queue.pending,
+            queue.claimed,
+            queue.activation_pending(),
+            calls
+        ),
+        (0, 0, false, 5),
+        "{phase}: a cold Inbox wake would race explicit retry"
+    );
+}
+
 async fn assert_remote_root_budget(
     data: &Path,
     parent: &Session,
@@ -2226,8 +2285,10 @@ async fn fixture(scenario: Scenario) {
     wait_calls(&p, 4).await;
     wait_child(&data, &child_id, "completed").await;
     p.hold.store(true, Ordering::SeqCst);
-    turn(&client, &base, &p, 4, 0).await;
+    let held = turn(&client, &base, &p, 4, 0).await;
     wait_calls(&p, 5).await;
+    confirm_held_delivery(&p, &child_id, held).await;
+    assert_no_cold_wake(&p, &child_id, "before kill").await;
     h.stop();
     // Disconnection is not worker Run anti-replay. Settle the actual old Run
     // before explicit quiescent replacement; stale parent frames remain queued.
@@ -2258,6 +2319,7 @@ async fn fixture(scenario: Scenario) {
     tokio::time::sleep(remaining + Duration::from_millis(200)).await;
     resident = worker(&data, &replacement_spec, &url, &cert, "cold");
     let (mut h, base) = host(&data, &config, "cold").await;
+    assert_no_cold_wake(&p, &child_id, "after restart").await;
     turn(&client, &base, &p, 1, 0).await;
     wait_calls(&p, 6).await;
     let final_child = wait_child(&data, &child_id, "completed").await;
