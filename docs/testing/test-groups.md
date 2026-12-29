@@ -1085,6 +1085,33 @@ session pairs, overlap by level, model calls, tokens and cost per success.
 Analyze the three modes separately. Changing the fixture measures workload
 sensitivity and cannot by itself establish runtime savings.
 
+## Multi-stage release investigations
+
+Run `python3 -B -m unittest discover -s scripts/tests -p test_team_investigation.py`
+offline. The tests execute only generator-owned Python strings in memory.
+Each billing module has one failing test. All three candidate patches repair
+that test, but only one preserves the other three. The checks execute every
+candidate against every row and compare the unique solution with the key.
+
+Use `python3 -B scripts/team_investigation.py ./billing --seed 17 --turn 1 --mode open`
+in a disposable directory. Send only the printed JSON prompt to the model.
+Add turns 2 through 6 consecutively in the same workspace and session, after
+each preceding answer. Keep the harness, seed and keys private. Restrict
+access to Read on the eight current files. Never run model-provided code.
+
+Each turn has two independent four-file chains. In `open` only the test entry
+paths are given. Each import reveals the next path, through the service,
+candidate formulas and configuration. Run `flat` in a fresh session with
+the same seed and files to expose all eight paths up front. Neither prompt
+specifies delegation. Evaluate forced assignments separately.
+
+The Python API `investigation(seed, turn, folder, mode)` returns the same
+`Review` type as above. Use its module file order to check discovery against
+the trusted per-turn tool trace. Record full-chain coverage, assignment
+and delivery separately from exact answer quality. Compare versions within
+each mode, including interrupted turns in the success denominator and
+failed attempts in the measured cost.
+
 ## Paired Agent Team runs
 
 Run the offline checks on Python 3.9+ with
