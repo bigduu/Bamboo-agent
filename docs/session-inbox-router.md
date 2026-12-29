@@ -241,6 +241,19 @@ check. If a Root's Project history cannot be verified, Bamboo keeps pending
 messages in place and prevents a successor from starting. An existing owner
 can still receive a wake. A changed file triggers another check.
 
+Startup and periodic recovery also check earlier supervised Root inputs
+against the saved transcript, even if the latest failed run never recorded
+an outcome. A mismatch pauses automatic activation and leaves the pending
+receipt in the Inbox. The Host log identifies the earlier delivery generation
+and the failed check where available. For example, `message.metadata`
+indicates a difference outside the canonical `session_message` marker.
+The diagnostic omits message text and metadata values.
+
+After the saved files change, the next scan checks them again. Large inline
+transcripts without a cacheable version are checked on every scan. A valid
+transcript lets the existing receipt proceed under the usual lease rules.
+Recovery never invents a Supervisor origin for an older receipt.
+
 For a **Session recovery paused** notice, find the Session ID and reason
 in the Host log. Keep the original files together, including the Inbox and
 Actor record. An expired lease cannot prove missing Project revisions.

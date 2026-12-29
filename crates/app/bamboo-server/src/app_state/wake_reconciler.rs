@@ -33,7 +33,9 @@ const STARTUP_INLINE_BUDGET: usize = MAX_INSPECTIONS_PER_TICK;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SettledRecovery {
-    version: Box<TerminalRecoveryVersion>,
+    // Large legacy Main files may be unversioned. Keep the current decision
+    // available to this wake only and repeat the strict read on the next pass.
+    version: Option<Box<TerminalRecoveryVersion>>,
     blocked: bool,
     blocks_reservation: bool,
 }
@@ -64,7 +66,7 @@ impl TerminalRecovery {
         if version
             .as_ref()
             .zip(self.settled.get(target))
-            .is_some_and(|(version, saved)| *version == saved.version)
+            .is_some_and(|(version, saved)| Some(version) == saved.version.as_ref())
         {
             return candidates.inbox;
         }
@@ -74,6 +76,7 @@ impl TerminalRecovery {
             "Loading Session for strict terminal recovery"
         );
         let mut root_gap = false;
+        let mut input_block = None;
         let result = async {
             let Some(expected) = self.store.load_session(target).await? else {
                 return Ok(false);
@@ -83,6 +86,14 @@ impl TerminalRecovery {
                 .is_some_and(|v| v.blocks_root_reservation(&expected));
             let same_lifetime =
                 expected.created_at == entry.created_at && expected.kind == entry.kind;
+            // A failed attempt may have no outcome of its own. The next
+            // checkpoint still checks every earlier supervised receipt.
+            if same_lifetime && expected.id == target {
+                input_block = bamboo_storage::v2::supervised_input_recovery_block(&expected);
+                if input_block.is_some() {
+                    return Ok(false);
+                }
+            }
             let cache = self.cache.clone();
             let selected = expected.clone();
             let reconciled = self
@@ -121,26 +132,34 @@ impl TerminalRecovery {
             Ok::<_, std::io::Error>(same_lifetime)
         }
         .await;
-        let blocked_detail = result
-            .as_ref()
-            .err()
-            .and_then(terminal_recovery_blocked_detail);
-        if let Some(version) = version.filter(|version| {
-            blocked_detail.is_some() || (matches!(&result, Ok(true)) && version.is_quiescent())
-        }) {
+        let blocked_detail = input_block.as_deref().or_else(|| {
+            result
+                .as_ref()
+                .err()
+                .and_then(terminal_recovery_blocked_detail)
+        });
+        let park = input_block.is_some()
+            || version.as_ref().is_some_and(|version| {
+                blocked_detail.is_some() || (matches!(&result, Ok(true)) && version.is_quiescent())
+            });
+        if park {
             if let Some(current) = self.store.get_index_entry(target).await {
-                // Never park work based on a mix of pre- and post-write
-                // versions, or when a different process published a successor.
-                if matches!(self.store.recovery_candidates(&current).await.terminal,
-                    TerminalRecoveryCandidate::Inspect(Some(after)) if after == version)
+                // Only a matching physical version may short-circuit future
+                // inspections. An unversioned input block lasts one pass.
+                if current.created_at == entry.created_at
+                    && current.kind == entry.kind
+                    && current.rel_path == entry.rel_path
+                    && matches!(self.store.recovery_candidates(&current).await.terminal,
+                        TerminalRecoveryCandidate::Inspect(after) if after == version)
                 {
-                    let blocks_reservation = blocked_detail.is_some() && root_gap;
+                    let blocks_reservation =
+                        input_block.is_some() || (blocked_detail.is_some() && root_gap);
                     if let Some(detail) = blocked_detail {
                         diagnostics::report_block(
                             self.notifications.as_ref(),
                             self.store.bamboo_home_dir(),
                             target,
-                            &version,
+                            version.as_deref(),
                             detail,
                             blocks_reservation,
                         )
@@ -165,7 +184,9 @@ impl TerminalRecovery {
         if let Err(error) = result {
             tracing::warn!(session_id = %target, %error, "Session terminal reconciliation unconfirmed; retained for paced retry");
         }
-        true
+        // If the evidence changed during a failed check, re-read it on
+        // the next scan before allowing another reservation.
+        input_block.is_none()
     }
 
     fn terminal_blocks(&self) -> usize {
@@ -223,6 +244,17 @@ enum WakeError {
     BlockedProjection,
 }
 
+impl From<bamboo_domain::SessionActivationError> for WakeError {
+    fn from(error: bamboo_domain::SessionActivationError) -> Self {
+        match error {
+            bamboo_domain::SessionActivationError::Internal(_) => Self::Retry(error.to_string()),
+            bamboo_domain::SessionActivationError::TargetNotFound(_) => {
+                Self::Blocked(error.to_string())
+            }
+        }
+    }
+}
+
 async fn wake_once(
     target: &str,
     activation: &SessionActivationRouter,
@@ -231,14 +263,7 @@ async fn wake_once(
     activation
         .reconcile_wake(target, now)
         .await
-        .map_err(|error| match error {
-            bamboo_domain::SessionActivationError::Internal(_) => {
-                WakeError::Retry(error.to_string())
-            }
-            bamboo_domain::SessionActivationError::TargetNotFound(_) => {
-                WakeError::Blocked(error.to_string())
-            }
-        })
+        .map_err(WakeError::from)
 }
 
 async fn reconcile_candidate(
@@ -252,16 +277,21 @@ async fn reconcile_candidate(
             next_due_at: None,
         });
     }
-    // A new Inbox envelope cannot repair an Active Actor's Project history.
-    // Keep notifying an existing owner, but do not reserve a successor until
-    // a physical change invalidates the strictly verified block.
+    // No new lease repairs an invalid Project history or tracked input.
+    // Use a notification-only path even if the owner exits during inspection.
     if terminal
         .settled
         .get(target)
         .is_some_and(|saved| saved.blocks_reservation)
-        && !activation.has_activation_owner_or_reservation(target).await
     {
-        return Err(WakeError::BlockedProjection);
+        return match activation.notify_recovery_owner(target, Utc::now()).await {
+            Ok(true) => Ok(SessionWakeReconcileResult {
+                disposition: Some(bamboo_domain::SessionActivationDisposition::ActiveNotified),
+                next_due_at: None,
+            }),
+            Ok(false) => Err(WakeError::BlockedProjection),
+            Err(error) => Err(error.into()),
+        };
     }
     wake_once(target, activation, Utc::now()).await
 }
@@ -974,19 +1004,14 @@ mod tests {
     const CRASH_FIXTURE_DIR: &str = "BAMBOO_TERMINAL_CANDIDATE_CRASH_DIR";
     const CRASH_ROOT_ID: &str = "interrupted-root-finalization";
 
-    async fn write_root_main_before_actor_settlement(
-        directory: &std::path::Path,
-    ) -> (Arc<SessionStoreV2>, bamboo_domain::ActorDirectoryEntry) {
+    async fn deliver_supervised_peer(
+        store: &SessionStoreV2,
+        inbox: &FileSessionInbox,
+        operation: &str,
+    ) -> (SessionMessageEnvelope, bamboo_domain::SessionInboxReceipt) {
         use bamboo_domain::{
-            ActorActivationClaim, ActorActivationStatus, ActorDirectoryPort, AgentRuntimeState,
-            RootActorRuntimeWrite, Session, SessionCallerReference, SessionMessageKind,
-            SessionMessageSource, SupervisorReference,
+            SessionCallerReference, SessionMessageKind, SessionMessageSource, SupervisorReference,
         };
-        let store = Arc::new(SessionStoreV2::new(directory.into()).await.unwrap());
-        let mut root = Session::new(CRASH_ROOT_ID, "model");
-        root.agent_runtime_state = Some(AgentRuntimeState::new(&root.id));
-        root.set_last_run_status("running");
-        store.save_session(&root).await.unwrap();
         let supervisor: SupervisorReference = (&store
             .get_or_create_default_supervisor("model")
             .await
@@ -998,11 +1023,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let target = store
-            .inspect_supervisor_current_user_target(&supervisor, &root.id)
+            .inspect_supervisor_current_user_target(&supervisor, CRASH_ROOT_ID)
             .await
             .unwrap();
-        let operation = "terminal-candidate-crash";
-        let mut envelope = SessionMessageEnvelope::user_input(&root.id, "finish once");
+        let mut envelope = SessionMessageEnvelope::user_input(CRASH_ROOT_ID, "finish once");
         envelope.id =
             bamboo_domain::supervisor_current_user_message_id(&supervisor, &target, operation);
         envelope.kind = SessionMessageKind::PeerMessage;
@@ -1010,10 +1034,6 @@ mod tests {
             session_id: supervisor.session_id.clone(),
         };
         envelope.correlation_id = Some(operation.into());
-        let inbox = Arc::new(FileSessionInbox::new(
-            store.clone(),
-            SessionInboxLimits::default(),
-        ));
         let receipt = inbox
             .deliver_supervisor_current_user_followup(
                 &SessionCallerReference::from(&source),
@@ -1023,6 +1043,27 @@ mod tests {
             )
             .await
             .unwrap();
+        (envelope, receipt)
+    }
+
+    async fn write_root_main_before_actor_settlement(
+        directory: &std::path::Path,
+    ) -> (Arc<SessionStoreV2>, bamboo_domain::ActorDirectoryEntry) {
+        use bamboo_domain::{
+            ActorActivationClaim, ActorActivationStatus, ActorDirectoryPort, AgentRuntimeState,
+            RootActorRuntimeWrite, Session,
+        };
+        let store = Arc::new(SessionStoreV2::new(directory.into()).await.unwrap());
+        let mut root = Session::new(CRASH_ROOT_ID, "model");
+        root.agent_runtime_state = Some(AgentRuntimeState::new(&root.id));
+        root.set_last_run_status("running");
+        store.save_session(&root).await.unwrap();
+        let inbox = Arc::new(FileSessionInbox::new(
+            store.clone(),
+            SessionInboxLimits::default(),
+        ));
+        let (envelope, receipt) =
+            deliver_supervised_peer(&store, &inbox, "terminal-candidate-crash").await;
         let now = Utc::now();
         let live = store
             .claim_root_activation_observed(
@@ -1303,6 +1344,158 @@ mod tests {
             ActorActivationStatus::Succeeded
         );
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn failed_root_with_an_older_input_conflict_waits_for_transcript_repair() {
+        use bamboo_domain::{
+            ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, RootActorRuntimeWrite,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let (store, before) = write_root_main_before_actor_settlement(home.path()).await;
+        store
+            .finish_activation(
+                &before.activation.unwrap().fence(),
+                Utc::now(),
+                ActorActivationFinish::Succeeded,
+            )
+            .await
+            .unwrap();
+        let directory = home.path().join("sessions").join(CRASH_ROOT_ID);
+        let path = directory.join("session.json");
+        let original =
+            String::from_utf8(bamboo_storage::v2::read_session_main_snapshot(&path).unwrap())
+                .unwrap();
+        // The typed peer marker and its body remain intact. An unrelated
+        // sibling field alone makes the historical provider message differ.
+        let damaged = original.replacen(
+            r#""session_message":"#,
+            r#""unexpected":true,"session_message":"#,
+            1,
+        );
+        assert_ne!(original, damaged);
+        let inbox = Arc::new(FileSessionInbox::new(
+            store.clone(),
+            SessionInboxLimits::default(),
+        ));
+        let (next, receipt) = deliver_supervised_peer(&store, &inbox, "second-operation").await;
+        let mut candidate = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let now = Utc::now();
+        let run = store
+            .claim_root_activation_observed(
+                &ActorActivationClaim {
+                    actor_id: CRASH_ROOT_ID.into(),
+                    run_id: "second-run".into(),
+                    lease_owner: "second-owner".into(),
+                    lease_expires_at: now + chrono::Duration::minutes(1),
+                    inbox_generation: receipt.generation,
+                    placement_ref: None,
+                    now,
+                },
+                &candidate,
+            )
+            .await
+            .unwrap();
+        store.start_activation(&run.fence(), now).await.unwrap();
+        let owner = RootActorRuntimeWrite {
+            fence: run.fence(),
+            created_at: candidate.created_at,
+            conversation_generation: candidate.conversation_generation_observation(),
+        };
+        let owned = store.bind_root_actor_inbox(&owner, inbox.clone()).unwrap();
+        let claim = owned
+            .claim_owned_receipt(
+                CRASH_ROOT_ID,
+                &receipt,
+                Some(&run.run_id),
+                &SessionInboxLeaseRequest {
+                    consumer: SessionInboxConsumerId::new(),
+                    now: Utc::now(),
+                    duration: chrono::Duration::seconds(10),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        candidate.add_message(next.to_provider_message().unwrap());
+        candidate
+            .session_inbox_admission_mut()
+            .record(next.id.clone(), receipt.generation);
+        tokio::fs::write(&path, &damaged).await.unwrap();
+        let error = store
+            .save_root_actor_input(&owner, &candidate, owned.clone(), &claim, Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tracked Root input marker differs (generation 1, message.metadata"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("unexpected"));
+        assert!(!error.to_string().contains("finish once"));
+        owned.release_owned(CRASH_ROOT_ID, &claim).await.unwrap();
+        store
+            .finish_activation(&run.fence(), Utc::now(), ActorActivationFinish::Failed)
+            .await
+            .unwrap();
+
+        let pending = inbox
+            .inspect_wake_readiness(CRASH_ROOT_ID, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(pending.ready.as_ref().unwrap().id, next.id);
+        let (activation, spawner) = router(inbox.clone(), false).await;
+        let mut recovery = TerminalRecovery {
+            store: store.clone(),
+            cutoff: Utc::now(),
+            cache: None,
+            child_completion: None,
+            notifications: None,
+            settled: HashMap::new(),
+        };
+        for _ in 0..3 {
+            let outcome = reconcile_candidate(&mut recovery, &activation, CRASH_ROOT_ID).await;
+            assert_eq!(
+                spawner.reservations.load(Ordering::SeqCst),
+                0,
+                "a new lease cannot repair an older input"
+            );
+            assert!(matches!(outcome, Err(WakeError::BlockedProjection)));
+        }
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), damaged);
+        assert!(!inbox.was_admitted(CRASH_ROOT_ID, &next.id).await.unwrap());
+        assert_eq!(
+            inbox
+                .inspect_wake_readiness(CRASH_ROOT_ID, Utc::now())
+                .await
+                .unwrap(),
+            pending
+        );
+        assert!(recovery.settled[CRASH_ROOT_ID].version.is_some());
+        // Large inline transcripts have no cacheable physical version.
+        // Recheck on every pass, and still leave the receipt alone.
+        let large = damaged + &" ".repeat(2 * 1024 * 1024);
+        tokio::fs::write(&path, large).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                reconcile_candidate(&mut recovery, &activation, CRASH_ROOT_ID).await,
+                Err(WakeError::BlockedProjection)
+            ));
+            assert!(recovery.settled[CRASH_ROOT_ID].version.is_none());
+            assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0);
+        }
+        let replacement = path.with_extension("repaired.json");
+        tokio::fs::write(&replacement, &original).await.unwrap();
+        tokio::fs::rename(replacement, &path).await.unwrap();
+        assert!(
+            reconcile_candidate(&mut recovery, &activation, CRASH_ROOT_ID)
+                .await
+                .is_ok()
+        );
+        assert_eq!(*spawner.generations.lock().unwrap(), [receipt.generation]);
+        assert_eq!(spawner.launches.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -1250,16 +1250,41 @@ pub(super) fn validate_session_message_match(
         wanted.remove("session_message");
         Some(actual == wanted)
     };
-    let canonical_marker_matches = || {
-        Some(
-            message.metadata.as_ref()?.get("session_message")?
-                == expected.metadata.as_ref()?.get("session_message")?,
-        )
-    };
     if provider_metadata_matches() != Some(true) {
         return Err("message.metadata differs from the input envelope");
     }
-    if canonical_marker_matches() != Some(true) {
+    fn marker(m: &Message) -> Option<&serde_json::Value> {
+        m.metadata.as_ref()?.get("session_message")
+    }
+    let actual = marker(message);
+    let wanted = marker(&expected);
+    if actual != wanted {
+        // Report only known schema fields. Unknown keys can be arbitrary caller text.
+        if let (Some(actual), Some(wanted)) = (actual, wanted) {
+            for (key, reason) in [
+                ("id", "session_message.id differs"),
+                (
+                    "idempotency_semantics",
+                    "session_message.idempotency_semantics differs",
+                ),
+                ("source", "session_message.source differs"),
+                (
+                    "target_session_id",
+                    "session_message.target_session_id differs",
+                ),
+                ("kind", "session_message.kind differs"),
+                ("body", "session_message.body differs"),
+                ("created_at", "session_message.created_at differs"),
+                ("thread_id", "session_message.thread_id differs"),
+                ("in_reply_to", "session_message.in_reply_to differs"),
+                ("attempt", "session_message.attempt differs"),
+                ("correlation_id", "session_message.correlation_id differs"),
+            ] {
+                if actual.get(key) != wanted.get(key) {
+                    return Err(reason);
+                }
+            }
+        }
         return Err("message.metadata.session_message differs from the input envelope");
     }
     Ok(())
