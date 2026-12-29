@@ -1,8 +1,8 @@
 //! Dedicated, non-retrying PATCH routes. Each edit still checks its own
 //! receipt: list defaults can hide fields whose presence a mutation must prove.
 use super::{
-    schedule_edit_body, schedule_response_code, schedule_time_receipt, types::*,
-    validate_schedule_id, BambooClient,
+    has_schedule_state, schedule_edit_body, schedule_response_code, schedule_time_receipt,
+    send_schedule_patch, types::*, validate_schedule_id, BambooClient,
 };
 use anyhow::{Context, Result};
 use reqwest::{Client, Response, StatusCode};
@@ -66,24 +66,14 @@ impl Edit {
             Self::Once => "Once time".to_owned(),
             Self::Prompt => "the task prompt".to_owned(),
         };
-        let unavailable = || anyhow::anyhow!("Could not contact the Host to update {subject}");
-        let response = Client::builder()
+        let operation = format!("update {subject}");
+        let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
-            .map_err(|_| unavailable())?
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(body)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update {subject}")
-                } else {
-                    unavailable()
-                }
-            })?;
+            .map_err(|_| anyhow::anyhow!("Could not contact the Host to {operation}"))?;
+        let response =
+            send_schedule_patch(&http, url, body, Duration::from_secs(30), &operation).await?;
         let status = response.status();
         let code = match status {
             StatusCode::OK => return Ok(response),
@@ -229,10 +219,7 @@ impl BambooClient {
                 && shape
                     .get("enabled")
                     .is_some_and(serde_json::Value::is_boolean)
-                && shape.get("state").is_some_and(serde_json::Value::is_object)
-                && shape
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
+                && has_schedule_state(&shape),
             "Invalid Cron expression response"
         );
         // Decode the original bytes with a typed trigger so conflicting

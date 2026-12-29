@@ -396,6 +396,31 @@ fn validate_schedule_id(schedule_id: &str) -> Result<()> {
     Ok(())
 }
 
+// The caller selects the client: rename suppresses redirects, dedicated
+// editors also disable retries, and toggling uses the existing Host client.
+async fn send_schedule_patch(
+    client: &Client,
+    url: reqwest::Url,
+    body: &impl serde::Serialize,
+    timeout: Duration,
+    operation: &str,
+) -> Result<reqwest::Response> {
+    let request = client.patch(url).timeout(timeout).json(body);
+    request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            anyhow::anyhow!("Timed out contacting the Host to {operation}")
+        } else {
+            anyhow::anyhow!("Could not contact the Host to {operation}")
+        }
+    })
+}
+
+fn has_schedule_state(receipt: &serde_json::Value) -> bool {
+    ["state", "run_config"]
+        .iter()
+        .all(|key| receipt.get(*key).is_some_and(serde_json::Value::is_object))
+}
+
 async fn schedule_edit_body(
     response: reqwest::Response,
     label: &str,
@@ -422,12 +447,7 @@ async fn schedule_time_receipt(response: reqwest::Response, label: &str) -> Resu
     // Save acknowledgements carry the state and run configuration. Keep
     // their presence check separate from compatibility decoding of lists.
     anyhow::ensure!(
-        receipt
-            .get("state")
-            .is_some_and(serde_json::Value::is_object)
-            && receipt
-                .get("run_config")
-                .is_some_and(serde_json::Value::is_object),
+        has_schedule_state(&receipt),
         "Invalid {label} time response"
     );
     serde_json::from_value(receipt).map_err(|_| anyhow::anyhow!("Invalid {label} time response"))
@@ -469,8 +489,20 @@ async fn schedule_project_conflict(response: reqwest::Response) -> Option<&'stat
     }
 }
 
-fn schedule_action_unconfirmed(status: reqwest::StatusCode) -> bool {
-    status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
+async fn send_schedule_action(
+    request: reqwest::RequestBuilder,
+    unconfirmed: &'static str,
+) -> Result<reqwest::Response> {
+    let response = request
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!(unconfirmed))?;
+    let status = response.status();
+    anyhow::ensure!(
+        !status.is_server_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT,
+        unconfirmed
+    );
+    Ok(response)
 }
 
 // Some older endpoints surface the server's full diagnostic, including whitespace.
@@ -1174,17 +1206,9 @@ impl BambooClient {
     // ── Schedules ──
 
     pub async fn list_schedules(&self) -> Result<Vec<Schedule>> {
-        let resp = self
-            .client
-            .get(self.url("/api/v1/schedules"))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_LIST_UNAVAILABLE))?;
+        let request = self.client.get(self.url("/api/v1/schedules"));
+        let resp = send_schedule_action(request, SCHEDULE_LIST_UNAVAILABLE).await?;
         let status = resp.status();
-        anyhow::ensure!(
-            !schedule_action_unconfirmed(status),
-            SCHEDULE_LIST_UNAVAILABLE
-        );
         anyhow::ensure!(
             status.is_success(),
             "The Host refused to load schedules. Reopen Schedules to try again."
@@ -1244,20 +1268,14 @@ impl BambooClient {
 
         validate_schedule_id(schedule_id)?;
         let url = self.schedule_url(schedule_id, &[])?;
-        let response = self
-            .client
-            .patch(url)
-            .timeout(timeout)
-            .json(&serde_json::json!({ "enabled": enabled }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the schedule")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the schedule")
-                }
-            })?;
+        let response = send_schedule_patch(
+            &self.client,
+            url,
+            &serde_json::json!({ "enabled": enabled }),
+            timeout,
+            "update the schedule",
+        )
+        .await?;
         let status = response.status();
         if status == StatusCode::OK {
             let mut reply: ToggleReply = response.json().await.map_err(|error| {
@@ -1304,19 +1322,14 @@ impl BambooClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| anyhow::anyhow!("Could not connect to the Host to rename the schedule"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "name": name }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to rename the schedule")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to rename the schedule")
-                }
-            })?;
+        let response = send_schedule_patch(
+            &client,
+            url,
+            &serde_json::json!({ "name": name }),
+            Duration::from_secs(30),
+            "rename the schedule",
+        )
+        .await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
             if schedule_response_has_code(response, "schedule_not_found").await {
@@ -1497,18 +1510,11 @@ impl BambooClient {
     pub async fn create_schedule(&self, req: CreateScheduleRequest) -> Result<()> {
         use reqwest::StatusCode;
 
-        let resp = self
-            .client
-            .post(self.url("/api/v1/schedules"))
-            .json(&req)
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_CREATE_UNCONFIRMED))?;
-        let status = resp.status();
+        let request = self.client.post(self.url("/api/v1/schedules")).json(&req);
+        let resp = send_schedule_action(request, SCHEDULE_CREATE_UNCONFIRMED).await?;
         let refused = "The Host refused to create the schedule.";
-        let message = match status {
+        let message = match resp.status() {
             status if status.is_success() => return Ok(()),
-            status if schedule_action_unconfirmed(status) => SCHEDULE_CREATE_UNCONFIRMED,
             StatusCode::BAD_REQUEST => {
                 "Could not create the schedule. Check its details and Host settings."
             }
@@ -1519,17 +1525,11 @@ impl BambooClient {
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
-        let resp = self
+        let request = self
             .client
-            .delete(self.url(&format!("/api/v1/schedules/{}", id)))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_DELETE_UNCONFIRMED))?;
+            .delete(self.url(&format!("/api/v1/schedules/{id}")));
+        let resp = send_schedule_action(request, SCHEDULE_DELETE_UNCONFIRMED).await?;
         let status = resp.status();
-        anyhow::ensure!(
-            !schedule_action_unconfirmed(status),
-            SCHEDULE_DELETE_UNCONFIRMED
-        );
         anyhow::ensure!(
             status != reqwest::StatusCode::NOT_FOUND,
             SCHEDULE_UNAVAILABLE_OR_CHANGED
@@ -1544,17 +1544,13 @@ impl BambooClient {
     pub async fn run_schedule_now(&self, id: &str) -> Result<()> {
         use reqwest::StatusCode;
 
-        let resp = self
+        let request = self
             .client
-            .post(self.url(&format!("/api/v1/schedules/{}/run", id)))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_RUN_UNCONFIRMED))?;
-        let status = resp.status();
+            .post(self.url(&format!("/api/v1/schedules/{id}/run")));
+        let resp = send_schedule_action(request, SCHEDULE_RUN_UNCONFIRMED).await?;
         let refused = "The Host refused Run Now. Check the saved schedule and Host settings.";
-        let message = match status {
+        let message = match resp.status() {
             status if status.is_success() => return Ok(()),
-            status if schedule_action_unconfirmed(status) => SCHEDULE_RUN_UNCONFIRMED,
             StatusCode::NOT_FOUND => SCHEDULE_UNAVAILABLE_OR_CHANGED,
             StatusCode::CONFLICT => schedule_project_conflict(resp).await.unwrap_or(refused),
             _ => refused,
