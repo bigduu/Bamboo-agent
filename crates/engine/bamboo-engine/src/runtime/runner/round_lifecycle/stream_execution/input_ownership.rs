@@ -6,9 +6,15 @@ use super::{
 };
 use crate::runtime::runner::session_setup::capabilities;
 
-// Separate entry points may still fit into the same local Read batches.
-// Only the model can compare the branches before looking at their contents.
-const READ_ALLOCATION: &str = "Follow user limits and assignments. Otherwise batch parallel Reads locally. Use authorized SubAgent chat within budget if an independent branch needs expertise or saves more time or context than handoff costs. Reuse suitable members.";
+// Only the model can tell whether the inputs are independent or how
+// many serial lookups they need. A list of entry points grants no scope.
+const READ_ALLOCATION: &str = concat!(
+    "Follow user limits and assignments. Keep one-batch Reads local. ",
+    "For independent chains needing successive lookups, use authorized SubAgent chat ",
+    "within budget to assign one whole chain while you trace another. ",
+    "Reuse a suitable member. Give its entry and exact reply fields. ",
+    "Keep dependent or cheaper local work together.",
+);
 
 pub(super) fn advisory(
     session: &Session,

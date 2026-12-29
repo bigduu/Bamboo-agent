@@ -6,7 +6,7 @@ use crate::runtime::managers::lifecycle::{
 use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessageEnvelope};
 
 const MARKER: &str = "let each owner read their inputs first";
-const BRANCH: &str = "batch parallel Reads locally";
+const BRANCH: &str = "For independent chains needing successive lookups";
 const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
 struct Checkpoint(RootActorRuntimeWrite);
@@ -221,14 +221,16 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             assert!(note.content.contains("discovery and verification"));
         } else {
             for condition in [
-                "Follow user limits and assignments. Otherwise batch",
+                "Follow user limits and assignments. Keep one-batch Reads local.",
                 "authorized SubAgent chat within budget",
-                "independent branch needs expertise",
-                "saves more time or context than handoff costs",
-                "Reuse suitable members",
+                "assign one whole chain while you trace another",
+                "Reuse a suitable member",
+                "Give its entry and exact reply fields",
+                "Keep dependent or cheaper local work together",
             ] {
                 assert!(note.content.contains(condition), "{condition}");
             }
+            assert!(!note.content.contains("batch parallel Reads locally"));
             assert!(!note.content.contains("start one SubAgent chat"));
             assert!(!note.content.contains("/vault/"));
             assert!(!wire.iter().any(|row| row.content.contains(MARKER)));
@@ -299,6 +301,24 @@ async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input
         assert!(!request("initial", 4096, 2, text, BRANCH).await, "{text}");
         assert!(!request("initial", 4096, 2, text, MARKER).await, "{text}");
     }
+}
+
+#[tokio::test]
+async fn allocation_follows_current_entry_shape_without_inferring_intent_from_words() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    // Prior turns in this fixture each had separate entries. New inputs
+    // with known files in one batch must not inherit the chain advice.
+    let flat = "Trace the imports.\n/vault/a.rs /vault/b.rs\n/vault/c.rs /vault/d.rs";
+    for generation in [1, 6] {
+        assert!(!request("initial", 4096, generation, flat, BRANCH).await);
+        assert_eq!(
+            request("initial", 4096, generation, flat, MARKER).await,
+            generation == 1
+        );
+    }
+    let separate = "分别检查两个包\n甲 /vault/a.rs\n乙 /vault/b.rs";
+    assert!(request("initial", 4096, 6, separate, BRANCH).await);
+    assert!(!request("no_chat", 4096, 6, separate, BRANCH).await);
 }
 
 #[tokio::test]
