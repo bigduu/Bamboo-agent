@@ -266,7 +266,8 @@ pub(in crate::session_app) fn coordinator_read_count(
         return None;
     }
     let initial = super::named_profile::default_read_context(parent, child)?;
-    let assignment = super::terminal_wait::batch_assignment(parent, child, before, &initial)?;
+    let assignment =
+        super::terminal_wait::batch_assignment(parent, child, before, || Some(initial))?;
     let mut paths = Vec::with_capacity(n);
     for (i, call) in calls.iter().enumerate() {
         if calls[..i].iter().any(|c| c.id == call.id) {
@@ -279,10 +280,7 @@ pub(in crate::session_app) fn coordinator_read_count(
         if request.created_at > receipt.created_at
             || receipt.created_at > answer.created_at
             || paths.contains(&path)
-            || !assignment
-                .message
-                .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
-                .any(|token| token == path)
+            || !mentions_path(&assignment.message, &path)
         {
             return None;
         }
@@ -293,10 +291,53 @@ pub(in crate::session_app) fn coordinator_read_count(
 
 pub(in crate::session_app) const MAX_CONSECUTIVE_READS: usize = 8;
 
+fn mentions_path(assignment: &str, path: &str) -> bool {
+    assignment
+        .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
+        .any(|token| token == path)
+}
+
+struct ReadSeries<'a> {
+    before: &'a [Message],
+    first_path: String,
+    count: usize,
+}
+
+impl ReadSeries<'_> {
+    /// Only attest to a literal mention of the first path. Match the launch
+    /// or admitted follow-up immediately before the series, never the answer.
+    /// This does not validate links between files or the member's conclusion.
+    fn starts_at_mentioned_path(&self, parent: &Session, child: &Session) -> Option<()> {
+        let first = child.messages.get(self.before.len())?;
+        let input = self.before.last()?;
+        if input.created_at > first.created_at
+            || input.content_parts.as_ref().is_some_and(|p| !p.is_empty())
+        {
+            return None;
+        }
+        let assignment =
+            super::terminal_wait::batch_assignment(parent, child, self.before, || {
+                if super::named_profile::has_named_profile(child) {
+                    return super::named_profile::default_read_context(parent, child);
+                }
+                if ChildContextBinding::from_session(child).ok()?.is_some() {
+                    return None;
+                }
+                Some(super::helpers::format_child_assignment(
+                    &child.title,
+                    child.metadata.get("responsibility")?,
+                    &child.subagent_type()?,
+                    child.metadata.get("assignment_prompt")?,
+                ))
+            })?;
+        mentions_path(&assignment.message, &self.first_path).then_some(())
+    }
+}
+
 /// The last Read was already checked by read_before_answer. A consecutive
 /// series attests only to calls in this run, never coverage or correctness.
 /// Keep the single-Read receipt if any adjacent pair is ambiguous.
-fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usize> {
+fn consecutive_reads<'a>(child: &'a Session, run: &str, last_path: &str) -> Option<ReadSeries<'a>> {
     let [history @ .., request, receipt, answer] = child.messages.as_slice() else {
         return None;
     };
@@ -338,7 +379,11 @@ fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usiz
         next = call.created_at;
         before = rest;
     }
-    (ids.len() > 1).then_some(ids.len())
+    (ids.len() > 1).then_some(ReadSeries {
+        before,
+        first_path: paths.pop()?,
+        count: ids.len(),
+    })
 }
 
 /// Only Host facts are emitted here. The ordinal counts every sibling call
@@ -357,8 +402,11 @@ pub(crate) fn read_observation(
             Some("worker" | "explorer")
         )
     {
-        if let Some(n) = consecutive_reads(child, &source.activation_run_id, &path) {
-            evidence["consecutive_reads"] = json!(n);
+        if let Some(series) = consecutive_reads(child, &source.activation_run_id, &path) {
+            evidence["consecutive_reads"] = json!(series.count);
+            if series.starts_at_mentioned_path(parent, child).is_some() {
+                evidence["first_path_mentioned"] = json!(true);
+            }
         }
     }
     if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
