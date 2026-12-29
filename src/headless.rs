@@ -561,13 +561,6 @@ async fn run_session(
         .as_deref()
         .map(parse_permission_mode)
         .transpose()?;
-    if let Some(mode) = requested_permission_mode {
-        state.permission_checker.set_permission_mode(mode);
-        eprintln!(
-            "• permission mode: {}",
-            args.permission_mode.as_deref().unwrap_or_default()
-        );
-    }
 
     // ---- session: continue or create ----
     let mut fresh_team = None;
@@ -721,6 +714,41 @@ async fn run_session(
     };
     terminal.session_id = Some(session_id.clone());
     terminal.enter(RunStage::PromptAdmission);
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.bind_session(&session_id);
+    }
+    // An Inbox delivery can outlive this CLI process. Reject invalid turn
+    // options before changing permissions, pinning a model or queuing input.
+    let reasoning_effort = match args.reasoning_effort.as_deref() {
+        Some(raw) => Some(
+            bamboo_domain::reasoning::ReasoningEffort::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid --reasoning-effort '{raw}' (expected: none | low | medium | high | xhigh | max)"
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    // Validate the optional skill mode at the CLI boundary rather than letting the
+    // skill store silently drop a malformed value downstream.
+    if let Some(mode) = args.skill_mode.as_deref() {
+        let ok = !mode.is_empty() && mode.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !ok {
+            return Err(format!(
+                "invalid --skill-mode '{mode}' (expected non-empty [A-Za-z0-9-], e.g. `code` or `ask`)"
+            ));
+        }
+    }
+
+    if let Some(mode) = requested_permission_mode {
+        state.permission_checker.set_permission_mode(mode);
+        eprintln!(
+            "• permission mode: {}",
+            args.permission_mode.as_deref().unwrap_or_default()
+        );
+    }
+
     // A protected prompt spends its run budget on inventory and capture too.
     // Reuse this clock for inbox delivery, execution and every resume.
     let bind_clock = || {
@@ -890,30 +918,6 @@ async fn run_session(
     // Subscribe to the session's event stream BEFORE starting execution.
     let sender = state.get_session_event_sender(&session_id).await;
     let mut events = sender.subscribe();
-
-    // Parse the optional reasoning-effort override once (applies to the initial
-    // execute and to any resume after a pending question).
-    let reasoning_effort = match args.reasoning_effort.as_deref() {
-        Some(raw) => Some(
-            bamboo_domain::reasoning::ReasoningEffort::parse(raw).ok_or_else(|| {
-                format!(
-                    "invalid --reasoning-effort '{raw}' (expected: none | low | medium | high | xhigh | max)"
-                )
-            })?,
-        ),
-        None => None,
-    };
-
-    // Validate the optional skill mode at the CLI boundary rather than letting the
-    // skill store silently drop a malformed value downstream.
-    if let Some(mode) = args.skill_mode.as_deref() {
-        let ok = !mode.is_empty() && mode.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !ok {
-            return Err(format!(
-                "invalid --skill-mode '{mode}' (expected non-empty [A-Za-z0-9-], e.g. `code` or `ask`)"
-            ));
-        }
-    }
 
     match output {
         OutputMode::StreamJson => println!(

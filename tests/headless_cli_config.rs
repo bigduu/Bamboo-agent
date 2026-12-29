@@ -389,6 +389,46 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
     ];
     let first = single_json_result(&run(launch().args(["-p", prompts[0], "--json"])).await);
     let id = first["session_id"].as_str().unwrap();
+    let store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
+    let before = store.load_session(id).await.unwrap().unwrap();
+    assert!(store.root_actor_input_required(&before).await.unwrap());
+    // Invalid flags must leave no queued work or settings for the next process.
+    for flag in ["--skill-mode", "--reasoning-effort"] {
+        let rejected = run_to_exit(launch().args([
+            "-p",
+            "Rejected fixture turn",
+            "-s",
+            id,
+            "--json",
+            flag,
+            "bad_value",
+            "--model",
+            alternate,
+            "--permission-mode",
+            "auto",
+        ]))
+        .await;
+        assert!(!rejected.status.success());
+        let error = single_json_result(&rejected);
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("invalid {flag}")));
+    }
+    let unchanged = store.load_session(id).await.unwrap().unwrap();
+    assert_eq!(unchanged.model_ref, before.model_ref);
+    assert_eq!(
+        unchanged
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        before
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode()
+    );
     let second =
         single_json_result(&run(launch().args(["-p", prompts[1], "-s", id, "--json"])).await);
     let third = run(launch().args([
@@ -423,12 +463,12 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
     for (index, turn) in turns.iter().enumerate() {
         assert_eq!(turn["model"], if index == 2 { alternate } else { MODEL });
         let history = turn["messages"].to_string();
+        assert!(!history.contains("Rejected fixture turn"));
         for prompt in &prompts[..=index] {
             assert_eq!(history.matches(prompt).count(), 1, "turn {index}: {prompt}");
         }
         assert_eq!(history.matches(ANSWER).count(), index);
     }
-    let store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
     let saved = store.load_session(id).await.unwrap().unwrap();
     assert_eq!(saved.model, alternate);
     assert_eq!(
