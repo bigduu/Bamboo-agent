@@ -273,6 +273,8 @@ struct StreamResult {
     recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
     reply: Option<String>,
+    last_response: Option<(&'static str, usize)>,
+    tools: Option<PromptTools>,
     usage: Option<TokenUsage>,
     artifacts: Option<RunArtifacts>,
     artifact_session: Option<Session>,
@@ -285,6 +287,8 @@ impl Default for StreamResult {
         Self {
             session_id: None,
             reply: None,
+            last_response: None,
+            tools: None,
             usage: Some(TokenUsage::default()),
             artifacts: None,
             artifact_session: None,
@@ -295,6 +299,41 @@ impl Default for StreamResult {
     }
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PromptTools {
+    calls: usize,
+    pending: usize,
+}
+
+/// Match calls to results after the exact prompt, even if the session was
+/// resumed. Prose about a future action is not evidence of a tool call.
+fn prompt_tools(session: &Session, prompt_id: &str) -> Option<PromptTools> {
+    let mut messages = session.messages.iter();
+    messages.find(|m| m.role == Role::User && m.id == prompt_id)?;
+    let mut calls = 0;
+    let mut pending = std::collections::HashSet::new();
+    for message in messages {
+        match message.role {
+            Role::Assistant => {
+                for call in message.tool_calls.iter().flatten() {
+                    calls += 1;
+                    pending.insert(call.id.as_str());
+                }
+            }
+            Role::Tool => {
+                if let Some(id) = message.tool_call_id.as_deref() {
+                    pending.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(PromptTools {
+        calls,
+        pending: pending.len(),
+    })
+}
+
 impl StreamResult {
     fn enter(&mut self, stage: RunStage) {
         if let Some(artifacts) = self.artifacts.as_mut() {
@@ -303,6 +342,10 @@ impl StreamResult {
     }
 
     fn print(self, error: Option<&str>) {
+        let reason = self
+            .last_response
+            .map(|(reason, _)| reason)
+            .filter(|reason| *reason != "unavailable");
         let usage = self.usage.map(|usage| {
             serde_json::json!({
                 "input_tokens": usage.prompt_tokens,
@@ -317,6 +360,11 @@ impl StreamResult {
                 "session_id": self.session_id,
                 "status": if error.is_some() { "error" } else { "finished" },
                 "result": self.reply,
+                "finish_reason": reason,
+                "truncated": reason.map(bamboo_llm::provider::is_output_token_limit),
+                "final_round_tool_call_count": self.last_response.map(|(_, count)| count),
+                "tool_call_count": self.tools.as_ref().map(|tools| tools.calls),
+                "pending_tool_calls": self.tools.as_ref().map(|tools| tools.pending),
                 "error": error,
                 "usage": usage,
             })
@@ -796,6 +844,7 @@ async fn run_session(
     // message before handle_execute returns. Keep the scratch guard through
     // the entire invocation, including resumed interactions.
     let originals;
+    let prompt_id;
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -893,6 +942,7 @@ async fn run_session(
             Message::user(args.prompt.clone())
         };
         let message_id = prompt.id.clone();
+        prompt_id = message_id.clone();
         session.add_message(prompt);
         if !via_inbox {
             save_prompt_session(&state, &session).await?;
@@ -1281,6 +1331,12 @@ async fn run_session(
         invocation.cancel();
     }
     let final_session = data.storage.load_session(&session_id).await.ok().flatten();
+    if matches!(output, OutputMode::Json | OutputMode::StreamJson) {
+        terminal.last_response = invocation.last_model_response();
+        terminal.tools = final_session
+            .as_ref()
+            .and_then(|s| prompt_tools(s, &prompt_id));
+    }
     let saved = final_session.as_ref().and_then(saved_interruption);
     cancelled |= matches!(saved, Some(RunStatus::Cancelled));
     let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
@@ -1693,6 +1749,45 @@ fn print_server_event(
 mod tests {
     use super::*;
     use bamboo_agent_core::PendingQuestion;
+
+    #[test]
+    fn prompt_tools_matches_results_only_to_this_prompts_calls() {
+        use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: "{}".into(),
+            },
+        };
+        let mut session = Session::new("fixture", "model");
+        session.add_message(Message::assistant("", Some(vec![call("old")])));
+        let prompt = Message::user("read the files");
+        let id = prompt.id.clone();
+        session.add_message(prompt);
+        session.add_message(Message::assistant("", Some(vec![call("a"), call("b")])));
+        session.add_message(Message::tool_result("old", "unrelated"));
+        session.add_message(Message::tool_result_with_status("b", "failed", false));
+        session.add_message(Message::assistant("I will read it now", None));
+        assert_eq!(
+            prompt_tools(&session, &id),
+            Some(PromptTools {
+                calls: 2,
+                pending: 1
+            })
+        );
+        session.add_message(Message::tool_result("a", "done"));
+        assert_eq!(
+            prompt_tools(&session, &id),
+            Some(PromptTools {
+                calls: 2,
+                pending: 0
+            })
+        );
+        assert_eq!(prompt_tools(&session, "missing"), None);
+    }
 
     #[test]
     fn auto_permission_mode_is_accepted_explicitly() {
