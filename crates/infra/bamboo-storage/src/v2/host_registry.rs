@@ -3,7 +3,7 @@
 //! The broker supplies connection identity; this file is control-plane state,
 //! not a broker mailbox. All readers and writers take one physical file lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,62 @@ impl RegistryState {
             return Err(HostRegistryError::Corrupt);
         }
         Ok(())
+    }
+
+    fn observe(
+        &mut self,
+        request: WorkerHostRegistration,
+    ) -> Result<RegisteredWorkerHost, HostRegistryError> {
+        let existing = self.hosts.get(&request.host_ref);
+        if existing.map(|host| host.connection_generation.as_str())
+            != request.expected_connection_generation.as_deref()
+        {
+            return Err(HostRegistryError::StaleGeneration);
+        }
+        if existing.is_none() && self.hosts.len() >= MAX_REGISTERED_HOSTS {
+            return Err(HostRegistryError::Busy);
+        }
+        let mut slots = BTreeMap::new();
+        let mut next_slot_epoch = 0;
+        if let Some(old) = existing {
+            next_slot_epoch = old.next_slot_epoch;
+            if old.connection_generation == request.connection_generation {
+                if request.observed_at < old.observed_at
+                    || old.mailbox != request.mailbox
+                    || old.role != request.role
+                {
+                    return Err(HostRegistryError::StaleGeneration);
+                }
+                slots = old.slots.clone();
+                slots.retain(|_, lease| lease.expires_at > request.observed_at);
+                if !slots.is_empty()
+                    && (old.capabilities != request.capabilities
+                        || slots.keys().any(|slot| *slot >= request.max_slots)
+                        || slots
+                            .values()
+                            .any(|lease| lease.expires_at > request.lease_expires_at))
+                {
+                    return Err(HostRegistryError::Busy);
+                }
+            }
+            // A different authenticated connection fences every slot of
+            // the predecessor. Its epoch counter remains monotonic.
+        }
+        let host = RegisteredWorkerHost {
+            host_ref: request.host_ref.clone(),
+            mailbox: request.mailbox,
+            role: request.role,
+            connection_generation: request.connection_generation,
+            credential_expires_at: request.credential_expires_at,
+            observed_at: request.observed_at,
+            lease_expires_at: request.lease_expires_at,
+            max_slots: request.max_slots,
+            capabilities: request.capabilities,
+            next_slot_epoch,
+            slots,
+        };
+        self.hosts.insert(host.host_ref.clone(), host.clone());
+        Ok(host)
     }
 }
 
@@ -162,57 +218,87 @@ impl FileHostRegistry {
         request: WorkerHostRegistration,
     ) -> Result<RegisteredWorkerHost, HostRegistryError> {
         request.validate()?;
+        self.transact(move |state| Ok((state.observe(request)?, true)))
+            .await
+    }
+
+    /// Capture the CAS preconditions before any pool capacity queries. No
+    /// registry entry by itself authorizes a destination.
+    pub async fn observed_generations(
+        &self,
+    ) -> Result<BTreeMap<String, String>, HostRegistryError> {
+        self.transact(|state| {
+            let generations = state
+                .hosts
+                .iter()
+                .map(|(id, host)| (id.clone(), host.connection_generation.clone()))
+                .collect();
+            Ok((generations, false))
+        })
+        .await
+    }
+
+    /// Commit one discovery round under one lock. Return only the live,
+    /// authenticated destinations that survived the per-host generation CAS.
+    pub async fn observe_pool_hosts(
+        &self,
+        observations: Vec<WorkerHostRegistration>,
+    ) -> Result<Vec<RegisteredWorkerHost>, HostRegistryError> {
+        if observations.len() > MAX_REGISTERED_HOSTS {
+            return Err(HostRegistryError::Invalid);
+        }
+        let mut hosts = BTreeSet::new();
+        let mut mailboxes = BTreeSet::new();
+        for request in &observations {
+            request.validate()?;
+            if !hosts.insert(&request.host_ref) || !mailboxes.insert(&request.mailbox) {
+                return Err(HostRegistryError::Invalid);
+            }
+        }
         self.transact(move |state| {
-            let existing = state.hosts.get(&request.host_ref);
-            if existing.map(|host| host.connection_generation.as_str())
-                != request.expected_connection_generation.as_deref()
-            {
-                return Err(HostRegistryError::StaleGeneration);
-            }
-            if existing.is_none() && state.hosts.len() >= MAX_REGISTERED_HOSTS {
-                return Err(HostRegistryError::Busy);
-            }
-            let mut slots = BTreeMap::new();
-            let mut next_slot_epoch = 0;
-            if let Some(old) = existing {
-                next_slot_epoch = old.next_slot_epoch;
-                if old.connection_generation == request.connection_generation {
-                    if request.observed_at < old.observed_at
-                        || old.mailbox != request.mailbox
-                        || old.role != request.role
-                    {
-                        return Err(HostRegistryError::StaleGeneration);
-                    }
-                    slots = old.slots.clone();
-                    slots.retain(|_, lease| lease.expires_at > request.observed_at);
-                    if !slots.is_empty()
-                        && (old.capabilities != request.capabilities
-                            || slots.keys().any(|slot| *slot >= request.max_slots)
-                            || slots
-                                .values()
-                                .any(|lease| lease.expires_at > request.lease_expires_at))
-                    {
-                        return Err(HostRegistryError::Busy);
+            let now = Utc::now();
+            let mut changed = false;
+            let mut admitted = Vec::with_capacity(observations.len());
+            for request in observations {
+                if request.lease_expires_at <= now {
+                    continue;
+                }
+                if let Some(current) = state.hosts.get(&request.host_ref) {
+                    if current.connection_generation == request.connection_generation {
+                        // A connection's authenticated identity and operator
+                        // policy are immutable. Never inherit another grant.
+                        if current.mailbox != request.mailbox
+                            || current.role != request.role
+                            || current.credential_expires_at != request.credential_expires_at
+                            || current.max_slots != request.max_slots
+                            || current.capabilities != request.capabilities
+                        {
+                            continue;
+                        }
+                        // Another parent installed this same connection first,
+                        // or its newer query committed ahead of ours. Reuse
+                        // its live slots without republishing an older view.
+                        if request.expected_connection_generation.as_ref()
+                            != Some(&current.connection_generation)
+                            || request.observed_at <= current.observed_at
+                        {
+                            if current.is_live(now) {
+                                admitted.push(current.clone());
+                            }
+                            continue;
+                        }
                     }
                 }
-                // A different authenticated connection fences every slot of
-                // the predecessor. Its epoch counter remains monotonic.
+                match state.observe(request) {
+                    Ok(host) => {
+                        changed = true;
+                        admitted.push(host);
+                    }
+                    Err(HostRegistryError::StaleGeneration | HostRegistryError::Busy) => continue,
+                    Err(error) => return Err(error),
+                }
             }
-            let host = RegisteredWorkerHost {
-                host_ref: request.host_ref.clone(),
-                mailbox: request.mailbox,
-                role: request.role,
-                connection_generation: request.connection_generation,
-                credential_expires_at: request.credential_expires_at,
-                observed_at: request.observed_at,
-                lease_expires_at: request.lease_expires_at,
-                max_slots: request.max_slots,
-                capabilities: request.capabilities,
-                next_slot_epoch,
-                slots,
-            };
-            state.hosts.insert(host.host_ref.clone(), host.clone());
-            Ok((host, true))
+            Ok((admitted, changed))
         })
         .await
     }

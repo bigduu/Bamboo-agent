@@ -16,7 +16,11 @@ pub fn config(cfg: &mut web::ServiceConfig) {
             "/skills/reuse-drafts/candidates/{id}",
             web::get().to(get_reuse_draft_candidate_preview),
         )
-        .route("/skills/{id}", web::get().to(get_skill))
+        .route(
+            "/skills/import/preview",
+            web::post().to(super::import::preview),
+        )
+        .route("/skills/import", web::post().to(super::import::install))
         .route(
             "/skills/available-tools",
             web::get().to(get_available_tools),
@@ -25,5 +29,6 @@ pub fn config(cfg: &mut web::ServiceConfig) {
         .route(
             "/skills/available-workflows",
             web::get().to(get_available_workflows),
-        );
+        )
+        .route("/skills/{id}", web::get().to(get_skill));
 }

@@ -278,7 +278,7 @@ struct BundleIdentity {
 }
 
 #[derive(Debug)]
-struct BundleSnapshot {
+pub(crate) struct BundleSnapshot {
     path: PathBuf,
     identity: BundleIdentity,
     // The open handle pins the directory identity across sibling renames.
@@ -435,13 +435,26 @@ fn bundle_directory_identity(path: &Path) -> std::io::Result<BundleIdentity> {
     capture_bundle_directory(path).map(|(_handle, identity)| identity)
 }
 
-fn capture_optional_bundle_snapshot(path: &Path) -> std::io::Result<Option<BundleSnapshot>> {
-    match capture_bundle_directory(path) {
-        Ok((handle, identity)) => Ok(Some(BundleSnapshot {
+impl BundleSnapshot {
+    pub(crate) fn capture(path: &Path) -> std::io::Result<Self> {
+        let (handle, identity) = capture_bundle_directory(path)?;
+        Ok(Self {
             path: path.to_path_buf(),
             identity,
             _handle: handle,
-        })),
+        })
+    }
+
+    pub(crate) fn retain_if_current(self, path: &Path, prefix: &str, context: &str) {
+        if bundle_directory_identity(path).ok() == Some(self.identity) {
+            retain_identity_bound_directory(path, self.identity, prefix, context);
+        }
+    }
+}
+
+fn capture_optional_bundle_snapshot(path: &Path) -> std::io::Result<Option<BundleSnapshot>> {
+    match BundleSnapshot::capture(path) {
+        Ok(snapshot) => Ok(Some(snapshot)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
