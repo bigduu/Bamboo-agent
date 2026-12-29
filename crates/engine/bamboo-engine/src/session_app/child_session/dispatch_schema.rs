@@ -24,7 +24,7 @@ pub fn parameters() -> Value {
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat task, files and evidence or correction. Control cancel/retry. Inspect target for overview, diagnostics, messages, message, result or error. Without target inspect models, tree (Root or Host-routed Child subtree) or forced_permission_audit (Root only). Verify inference separately from stored model_ref and reasoning_effort. For truncation reuse inspect unchanged once for full_result (32 KiB). Page via {view,cursor} with same view and unchanged next_cursor. Never decode. Tree changes invalidate cursors. Only view=message accepts message_id (required first, optional matching ID on later pages)."},
+            "message": {"type":"string", "description":"Chat task/correction: files, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
             "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
         }
     })
@@ -269,6 +269,22 @@ mod tests {
             field.as_object_mut().unwrap().remove("description");
         }
         params
+    }
+
+    #[test]
+    fn branch_reply_format_is_guidance_only_on_full_chat() {
+        let mut agent = original();
+        let marker = "exact reply fields for that part only. Preserve order and delimiters.";
+        let message = &agent.function.parameters["properties"]["message"];
+        assert_eq!(message["type"], "string");
+        assert!(message["description"].as_str().unwrap().contains(marker));
+        assert!(message.get("enum").is_none());
+        assert!(message.get("maxLength").is_none());
+
+        // The Host handles the special read-only report format. Do not ask
+        // the dispatcher to invent a conflicting format on that route.
+        assert!(compact_read(&mut agent));
+        assert!(!agent.function.parameters.to_string().contains(marker));
     }
 
     #[test]

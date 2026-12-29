@@ -77,6 +77,11 @@ fn child_contract_append_is_canonical_idempotent_and_preserves_custom_base() {
         "keep your own parallel work",
         "Use intent=chat with the scoped assignment in message and omit target",
         "Use intent=wait with a direct Child's exact ActorId",
+        "Pass reply fields, evidence and stop criteria",
+        "Verify child claims before combining fields. Start with delivered evidence.",
+        "After verification use the requested success format alone.",
+        "keep each finding concise with key evidence, changes and uncertainty",
+        "Always surface blockers.",
     ] {
         assert!(once.contains(instruction), "missing {instruction}");
     }
