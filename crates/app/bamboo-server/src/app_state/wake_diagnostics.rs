@@ -17,8 +17,8 @@ pub(super) async fn report_block(
     notifications: Option<&NotificationRelayDeps>,
     home: &Path,
     target: &str,
-    version: &TerminalRecoveryVersion,
-    detail: &'static str,
+    version: Option<&TerminalRecoveryVersion>,
+    detail: &str,
     blocks_reservation: bool,
 ) {
     let mut fingerprint = DefaultHasher::new();

@@ -42,6 +42,36 @@ pub struct SupervisedRootOutcomeInput {
     pub supervisor_origin: Option<SupervisedRootOutcomeInputOrigin>,
 }
 
+impl SupervisedRootOutcomeInput {
+    /// Check one historical ordinary Root input against its complete Main message.
+    /// Its optional origin lives with the receipt, never in the message marker.
+    /// These checks cannot authorize delivery or reconstruct a missing origin.
+    pub fn checked_envelope(
+        &self,
+        root_id: &str,
+        message: &Message,
+    ) -> Result<SessionMessageEnvelope, &'static str> {
+        if message.id != self.receipt_id.as_str() {
+            return Err("message.id differs from the input receipt");
+        }
+        let marker = message
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("session_message"))
+            .ok_or("tracked Root input marker is missing")?;
+        let envelope: SessionMessageEnvelope =
+            serde_json::from_value(marker.clone()).map_err(|_| "invalid tracked Root input")?;
+        if envelope.target_session_id != root_id {
+            return Err("envelope.target_session_id differs from the Root");
+        }
+        super::inbox::validate_session_message_match(message, &envelope)?;
+        if let Some(origin) = &self.supervisor_origin {
+            origin.validate_input_envelope(&envelope)?;
+        }
+        Ok(envelope)
+    }
+}
+
 /// Pinned at first admission so a reconciled notice keeps its original body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -298,20 +328,47 @@ impl SupervisedRootOutcomeInputOrigin {
     /// Check that an envelope is consistent with this historical observation.
     /// This does not prove who wrote it or authorize its target.
     pub fn matches_input_envelope(&self, envelope: &SessionMessageEnvelope) -> bool {
-        let (supervisor, operation) = self.reference_and_operation();
+        self.validate_input_envelope(envelope).is_ok()
+    }
+
+    /// Keep the receipt and operation checks identical for recovery and admission.
+    fn validate_input_envelope(
+        &self,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<(), &'static str> {
         let target_birth = match self {
             Self::CurrentUser { target, .. } => target.created_at,
             Self::LegacyOrCreatedRoot {
                 target_created_at, ..
             } => *target_created_at,
         };
-        self.matches_receipt(&envelope.target_session_id, target_birth, &envelope.id)
-            && envelope.source
-                == (crate::SessionMessageSource::Session {
-                    session_id: supervisor.session_id.clone(),
-                })
-            && envelope.kind == SessionMessageKind::PeerMessage
-            && envelope.correlation_id.as_deref() == Some(operation.as_str())
+        if !self.matches_receipt(&envelope.target_session_id, target_birth, &envelope.id) {
+            return Err("Supervisor origin does not match the input receipt");
+        }
+        self.validate_operation_fields(envelope)
+    }
+
+    fn validate_operation_fields(
+        &self,
+        envelope: &SessionMessageEnvelope,
+    ) -> Result<(), &'static str> {
+        let (supervisor, operation) = self.reference_and_operation();
+        if envelope.source
+            != (crate::SessionMessageSource::Session {
+                session_id: supervisor.session_id.clone(),
+            })
+        {
+            return Err("Root Main input envelope.source differs from the Supervisor origin");
+        }
+        if envelope.kind != SessionMessageKind::PeerMessage {
+            return Err("Root Main input envelope.kind differs from the Supervisor origin");
+        }
+        if envelope.correlation_id.as_deref() != Some(operation.as_str()) {
+            return Err(
+                "Root Main input envelope.correlation_id differs from the Supervisor operation",
+            );
+        }
+        Ok(())
     }
 
     /// Exact operation identity for an Inbox retry. Current-user target
@@ -1825,22 +1882,7 @@ impl SupervisedRootOutcomes {
                 super::inbox::validate_session_message_match(message, &envelope)?;
             }
             if let Some(origin) = &input.supervisor_origin {
-                let (supervisor, operation) = origin.reference_and_operation();
-                if envelope.source
-                    != (crate::SessionMessageSource::Session {
-                        session_id: supervisor.session_id.clone(),
-                    })
-                {
-                    return Err(
-                        "Root Main input envelope.source differs from the Supervisor origin",
-                    );
-                }
-                if envelope.kind != SessionMessageKind::PeerMessage {
-                    return Err("Root Main input envelope.kind differs from the Supervisor origin");
-                }
-                if envelope.correlation_id.as_deref() != Some(operation.as_str()) {
-                    return Err("Root Main input envelope.correlation_id differs from the Supervisor operation");
-                }
+                origin.validate_operation_fields(&envelope)?;
             }
         }
         Ok(Some(result))
@@ -2932,6 +2974,49 @@ mod tests {
             unknown, before,
             "a successor must not upgrade an old receipt either"
         );
+    }
+
+    #[test]
+    fn historical_peer_checks_legacy_markers_and_only_recorded_origins() {
+        let mut peer = SessionMessageEnvelope::user_input("test-root", "private peer text");
+        let supervisor = SupervisorReference {
+            session_id: crate::DEFAULT_SUPERVISOR_SESSION_ID.into(),
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        let operation_id = SessionMessageId::parse("private-operation").unwrap();
+        peer.kind = SessionMessageKind::PeerMessage;
+        peer.source = SessionMessageSource::Session {
+            session_id: supervisor.session_id.clone(),
+        };
+        peer.correlation_id = Some(operation_id.to_string());
+        peer.id =
+            crate::supervisor_followup_message_id(&supervisor, "test-root", operation_id.as_str());
+        let mut input = input(peer.id.as_str(), 7);
+        let message = peer.to_provider_message().unwrap();
+        assert_eq!(input.checked_envelope("test-root", &message).unwrap(), peer);
+        input.supervisor_origin = Some(SupervisedRootOutcomeInputOrigin::LegacyOrCreatedRoot {
+            supervisor,
+            supervisor_created_at: Utc::now(),
+            caller: None,
+            requires_host_scope: None,
+            notification_target: None,
+            structured_handoff: false,
+            handoff_format: None,
+            target_created_at: Utc::now(),
+            operation_id,
+        });
+        assert_eq!(input.checked_envelope("test-root", &message).unwrap(), peer);
+        let mut altered = message.clone();
+        altered.metadata.as_mut().unwrap()["session_message"]["idempotency_semantics"] =
+            serde_json::Value::Null;
+        assert_eq!(
+            input.checked_envelope("test-root", &altered).unwrap_err(),
+            "session_message.idempotency_semantics differs"
+        );
+        peer.correlation_id = Some("private-other-operation".into());
+        let different = peer.to_provider_message().unwrap();
+        let error = input.checked_envelope("test-root", &different).unwrap_err();
+        assert!(error.contains("correlation_id") && !error.contains("private"));
     }
 
     #[test]

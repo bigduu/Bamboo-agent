@@ -1517,14 +1517,11 @@ impl SessionActivationRouter {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbox);
     }
 
-    /// Reconcile one target against a storage-locked proof of claimable work.
-    /// A later claim still CAS-checks the lease and activation policy. The
-    /// router keeps only a bounded retry guard, never queue truth.
-    pub async fn reconcile_wake(
+    async fn inspect_wake(
         &self,
         target_session_id: &str,
         now: DateTime<Utc>,
-    ) -> Result<SessionWakeReconcileResult, SessionActivationError> {
+    ) -> Result<bamboo_domain::SessionInboxWakeReadiness, SessionActivationError> {
         let inbox = self
             .inbox
             .read()
@@ -1533,10 +1530,39 @@ impl SessionActivationRouter {
             .ok_or_else(|| {
                 SessionActivationError::Internal("session inbox is not configured".into())
             })?;
-        let readiness = inbox
+        inbox
             .inspect_wake_readiness(target_session_id, now)
             .await
-            .map_err(inbox_activation_error)?;
+            .map_err(inbox_activation_error)
+    }
+
+    /// A blocked recovery may notify an existing owner, even if it is racing
+    /// finalization. Never reserve a successor or advance the launch watermark.
+    pub async fn notify_recovery_owner(
+        &self,
+        target: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, SessionActivationError> {
+        if self.admissions_held() || self.current_run_id(target).await.is_none() {
+            return Ok(false);
+        }
+        let Some(candidate) = self.inspect_wake(target, now).await?.ready else {
+            return Ok(false);
+        };
+        Ok(self
+            .notify_active_delivery(target, candidate.generation)
+            .await)
+    }
+
+    /// Reconcile one target against a storage-locked proof of claimable work.
+    /// A later claim still CAS-checks the lease and activation policy. The
+    /// router keeps only a bounded retry guard, never queue truth.
+    pub async fn reconcile_wake(
+        &self,
+        target_session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SessionWakeReconcileResult, SessionActivationError> {
+        let readiness = self.inspect_wake(target_session_id, now).await?;
         let Some(candidate) = readiness.ready else {
             return Ok(SessionWakeReconcileResult {
                 disposition: None,

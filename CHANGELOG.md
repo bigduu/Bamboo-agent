@@ -50,6 +50,10 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Pause automatic retries when a saved supervised Root input fails validation.
+  Keep the pending message and report which check failed so the session can
+  resume after its history is repaired (#5312).
+
 - Release optional retrieval evidence when it would keep the window at the
   compression trigger after archival (#5205).
 

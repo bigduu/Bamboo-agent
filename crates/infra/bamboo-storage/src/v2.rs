@@ -887,6 +887,79 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
     }
 }
 
+/// Inspect the exact Main-owned evidence that the next Root checkpoint will
+/// have to rebase. No incoming snapshot, lease or admission cursor can fix it.
+pub fn supervised_input_recovery_block(main: &Session) -> Option<String> {
+    if main.kind != SessionKind::Root || !main.authority_identity.is_ordinary() {
+        return None;
+    }
+    let outcomes = main
+        .runtime_metadata
+        .as_ref()?
+        .supervised_root_outcomes
+        .as_ref()?;
+    index_supervised_inputs(main, outcomes, &[]).err()
+}
+
+/// The recovery probe supplies no incoming messages. Only a writer checks
+/// proposed replacements and needs their positions for ordered reinsertion.
+fn index_supervised_inputs<'a>(
+    durable: &Session,
+    outcomes: &bamboo_domain::SupervisedRootOutcomes,
+    incoming: &'a [Message],
+) -> Result<HashMap<&'a str, usize>, String> {
+    let inputs = || outcomes.facts.iter().flat_map(|fact| &fact.inputs);
+    let mut tracked: HashMap<_, _> = inputs()
+        .map(|input| (input.receipt_id.as_str(), None))
+        .collect();
+    for message in &durable.messages {
+        if let Some(slot) = tracked.get_mut(message.id.as_str()) {
+            if slot.replace(message).is_some() {
+                return Err("tracked Root input is ambiguous".into());
+            }
+        }
+    }
+    let mut existing = HashMap::new();
+    for (index, message) in incoming.iter().enumerate() {
+        match existing.entry(message.id.as_str()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            std::collections::hash_map::Entry::Occupied(_)
+                if tracked.contains_key(message.id.as_str()) =>
+            {
+                return Err("tracked Root input changed".into());
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    }
+    // Keep the first diagnosis stable across restarts. Never include a message
+    // id, operation id, body or arbitrary metadata in the error.
+    for input in inputs() {
+        let id = input.receipt_id.as_str();
+        let message = tracked[id].ok_or_else(|| {
+            format!(
+                "tracked Root input is missing (generation {})",
+                input.generation
+            )
+        })?;
+        let envelope = input
+            .checked_envelope(&durable.id, message)
+            .map_err(|detail| {
+                format!(
+                    "tracked Root input marker differs (generation {}, {detail})",
+                    input.generation
+                )
+            })?;
+        if let Some(index) = existing.get(id) {
+            if !is_matching_session_message(&incoming[*index], &envelope) {
+                return Err("tracked Root input changed".into());
+            }
+        }
+    }
+    Ok(existing)
+}
+
 /// A same-owner full save may race another Store's Main+Inbox checkpoint.
 /// Retain each already tracked typed input and its admission cursor under the
 /// physical Root lock; a conflicting same-ID message must never be rebased.
@@ -902,70 +975,8 @@ fn rebase_supervised_input_transcript(
         )
     };
     let insertions = {
-        let mut tracked: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
-        for input in outcomes.facts.iter().flat_map(|fact| &fact.inputs) {
-            tracked
-                .entry(input.receipt_id.as_str())
-                .or_default()
-                .push(input);
-        }
-        let mut durable_tracked = std::collections::HashMap::new();
-        for message in &durable.messages {
-            if tracked.contains_key(message.id.as_str())
-                && durable_tracked
-                    .insert(message.id.as_str(), message)
-                    .is_some()
-            {
-                return Err(conflict("tracked Root input is ambiguous"));
-            }
-        }
-        let mut existing = std::collections::HashMap::new();
-        for (index, message) in incoming.messages.iter().enumerate() {
-            match existing.entry(message.id.as_str()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
-                }
-                std::collections::hash_map::Entry::Occupied(_)
-                    if tracked.contains_key(message.id.as_str()) =>
-                {
-                    return Err(conflict("tracked Root input changed"));
-                }
-                std::collections::hash_map::Entry::Occupied(_) => {}
-            }
-        }
-        for (id, inputs) in &tracked {
-            let message = durable_tracked
-                .get(id)
-                .ok_or_else(|| conflict("tracked Root input is missing"))?;
-            let envelope: SessionMessageEnvelope = serde_json::from_value(
-                message
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("session_message"))
-                    .cloned()
-                    .ok_or_else(|| conflict("tracked Root input marker is missing"))?,
-            )
-            .map_err(|_| conflict("invalid tracked Root input"))?;
-            if envelope.target_session_id != durable.id
-                || !bamboo_domain::is_matching_session_message(message, &envelope)
-                || inputs.iter().any(|input| {
-                    input
-                        .supervisor_origin
-                        .as_ref()
-                        .is_some_and(|origin| !origin.matches_input_envelope(&envelope))
-                })
-            {
-                return Err(conflict("tracked Root input marker differs"));
-            }
-            if let Some(index) = existing.get(id) {
-                if !bamboo_domain::is_matching_session_message(
-                    &incoming.messages[*index],
-                    &envelope,
-                ) {
-                    return Err(conflict("tracked Root input changed"));
-                }
-            }
-        }
+        let existing = index_supervised_inputs(durable, outcomes, &incoming.messages)
+            .map_err(|reason| conflict(&reason))?;
 
         // Reproduce the ordinary admitted-input rebase without its repeated
         // transcript scans. Existing neighbours anchor missing messages in
