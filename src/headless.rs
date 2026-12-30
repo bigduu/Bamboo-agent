@@ -106,7 +106,7 @@ fn resolve_headless_permission(
             message: format!(
                 "cannot auto-resolve this permission gate in headless mode \
                  (no deny option among {:?} and custom answers are disabled): \"{}\". \
-                 Pass --permission-mode bypass|accept-edits|dont-ask to run non-interactively.",
+                 See bamboo --help for --permission-mode options.",
                 pending.options,
                 pending.question.trim()
             ),
@@ -116,7 +116,7 @@ fn resolve_headless_permission(
         response: deny,
         message: format!(
             "no interactive approver (stdin is not a TTY): auto-denying \"{}\". \
-             Pass --permission-mode bypass|accept-edits|dont-ask to run non-interactively.",
+             See bamboo --help for --permission-mode options.",
             pending.question.trim()
         ),
     }
@@ -204,10 +204,8 @@ pub struct HeadlessArgs {
     /// Existing sessions retain their persisted membership.
     pub project_id: Option<String>,
     pub data_dir: PathBuf,
-    /// Override the permission mode for this headless run (no interactive
-    /// approver exists). One of: `default`, `plan`, `accept-edits`, `dont-ask`,
-    /// `bypass`. `None` keeps the configured/default posture (ask-on-high-risk),
-    /// which strands tool-gated runs at the first gated tool.
+    /// Override the tool policy for this run. `None` keeps the configured policy.
+    /// See `bamboo --help` for modes and how each output format handles approvals.
     pub permission_mode: Option<String>,
     /// NDJSON streaming: one JSON object per line on stdout —
     /// `session_started`, every AgentEvent verbatim, then a final `result`
@@ -599,11 +597,7 @@ async fn run_session(
         }
     }
 
-    // Headless has no interactive approver, so the default ask-on-high-risk
-    // posture strands a tool-using run at the first gated tool. An explicit
-    // `--permission-mode` lets `bamboo -p` proceed (e.g. `bypass`). The mode rides
-    // on the shared PermissionConfig and is read per check, so it applies to the
-    // whole run (and any child actors built from the same checker).
+    // Validate the override before creating or modifying a session.
     let requested_permission_mode = args
         .permission_mode
         .as_deref()
@@ -716,6 +710,21 @@ async fn run_session(
                 workspace_display.as_deref(),
             )
             .map_err(|error| format!("validate headless workspace: {error}"))?;
+            // A fresh CLI root without a target relies on the execute handler's
+            // default route. Check availability without pinning a model or
+            // exposing registry details. A resumed root can have its own route.
+            if output != OutputMode::Protocol
+                && session_model_ref.is_none()
+                && bamboo_engine::model_config_helper::resolve_provider_routing_key(
+                    &config_snapshot,
+                    config_snapshot.effective_default_provider(),
+                    &state.provider_registry,
+                )
+                .is_err()
+            {
+                terminal.enter(RunStage::ModelResolution);
+                return Err("No default provider is available. Run `bamboo init` to configure one or select a configured provider with --provider.".into());
+            }
             let mut title: String = args.prompt.chars().take(48).collect();
             if title.len() < args.prompt.len() {
                 title.push('…');
@@ -1057,10 +1066,8 @@ async fn run_session(
             skill_mode: args.skill_mode.clone(),
             reasoning_effort,
             client_sync: None,
-            // #74: a headless `-p` run has no interactive approver. The handler
-            // re-derives + persists this onto the root session each execute, so
-            // its sub-agents (which inherit it) route gated actions to the
-            // off-loop model-reviewer instead of escalating to an absent human.
+            // #74: route sub-agent escalations to the off-loop reviewer.
+            // Root approvals can still reach the CLI's text prompt.
             no_human_approver: true,
             // No `--budget-*` CLI flags yet (issue #221 follow-up); a headless
             // run gets the config-level `run_budget` default like every other
@@ -1822,8 +1829,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_permission_mode_is_accepted_explicitly() {
-        assert_eq!(parse_permission_mode("auto"), Ok(PermissionMode::Auto));
+    fn canonical_permission_modes_are_accepted() {
+        for (name, mode) in [
+            ("default", PermissionMode::Default),
+            ("plan", PermissionMode::Plan),
+            ("accept-edits", PermissionMode::AcceptEdits),
+            ("dont-ask", PermissionMode::DontAsk),
+            ("bypass", PermissionMode::BypassPermissions),
+            ("auto", PermissionMode::Auto),
+        ] {
+            assert_eq!(parse_permission_mode(name), Ok(mode));
+        }
     }
 
     #[test]

@@ -1241,3 +1241,6 @@ async fn init_keeps_all_accounts_in_a_legacy_hybrid_config() {
 
 #[path = "headless_cli_config/acp.rs"]
 mod acp;
+
+#[path = "headless_cli_config/startup.rs"]
+mod startup;
