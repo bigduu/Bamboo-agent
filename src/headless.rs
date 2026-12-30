@@ -1125,6 +1125,7 @@ async fn run_session(
     let mut exit: Result<(), String> = Ok(());
     let mut streamed_tokens = false;
     let mut reasoning_progress = ReasoningProgress::default();
+    let mut tool_approvals = ToolApprovals::default();
 
     let mut checked_stranded_review = false;
     'run: loop {
@@ -1169,7 +1170,7 @@ async fn run_session(
                             if let Ok(value) = serde_json::to_value(&event) {
                                 match output {
                                     OutputMode::StreamJson => println!("{value}"),
-                                    OutputMode::Text => print_server_event(&value, &mut streamed_tokens, &mut reasoning_progress),
+                                    OutputMode::Text => print_server_event(&event, &mut streamed_tokens, &mut reasoning_progress, &mut tool_approvals),
                                     OutputMode::Json | OutputMode::Protocol => {}
                                 }
                                 match value["type"].as_str().unwrap_or("") {
@@ -1694,53 +1695,91 @@ impl ReasoningProgress {
     }
 }
 
-/// Pretty-print one server event (typed `AgentEvent`, serialized form).
-/// Child (sub-agent) streams are shown indented under a `│` gutter.
+/// Permission questions use a successful ToolComplete envelope before execution.
+/// Trust the executor notification and result metadata, never tool output text.
+#[derive(Default)]
+struct ToolApprovals(std::collections::HashSet<String>);
+
+impl ToolApprovals {
+    fn observe(&mut self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::ToolApprovalRequested { tool_call_id, .. } => {
+                // Display redaction may strip the result's display preference.
+                self.0.insert(tool_call_id.clone());
+            }
+            AgentEvent::ToolStart { tool_call_id, .. }
+            | AgentEvent::ToolError { tool_call_id, .. } => {
+                self.0.remove(tool_call_id);
+            }
+            AgentEvent::ToolComplete {
+                tool_call_id,
+                result,
+            } => {
+                let requested = self.0.remove(tool_call_id);
+                return result.success
+                    && (requested
+                        || result.display_preference.as_deref() == Some("request_permissions"));
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Pretty-print one server event. Child streams use a separate gutter.
 fn print_server_event(
-    value: &serde_json::Value,
+    event: &AgentEvent,
     streamed_tokens: &mut bool,
     reasoning_progress: &mut ReasoningProgress,
+    tools: &mut ToolApprovals,
 ) {
     use std::io::Write;
-    match value["type"].as_str().unwrap_or("") {
-        "token" => {
+
+    let completion = |success: bool, pending: bool| match (success, pending) {
+        (false, _) => "✘ tool error",
+        (true, true) => "⏸ waiting for approval",
+        (true, false) => "✔ tool done",
+    };
+    let pending = tools.observe(event);
+    match event {
+        AgentEvent::Token { content } => {
             *streamed_tokens = true;
-            print!("{}", value["content"].as_str().unwrap_or(""));
+            print!("{content}");
             let _ = std::io::stdout().flush();
         }
-        "reasoning_token" => reasoning_progress.observe(value["content"].as_str().unwrap_or("")),
-        "tool_start" => eprintln!("\n⚙ {}", value["tool_name"].as_str().unwrap_or("tool")),
-        "tool_complete" => eprintln!("✔ tool done"),
-        "tool_error" => eprintln!("✘ tool error: {}", value["error"].as_str().unwrap_or("")),
-        "sub_agent_started" => {
-            eprintln!(
-                "\n┌ actor {} started",
-                value["child_session_id"].as_str().unwrap_or("?")
-            );
+        AgentEvent::ReasoningToken { content } => reasoning_progress.observe(content),
+        AgentEvent::ToolStart { tool_name, .. } => eprintln!("\n⚙ {tool_name}"),
+        AgentEvent::ToolComplete { result, .. } => {
+            eprintln!("{}", completion(result.success, pending))
         }
-        "sub_agent_completed" => {
-            eprintln!(
-                "└ actor {} {}",
-                value["child_session_id"].as_str().unwrap_or("?"),
-                value["status"].as_str().unwrap_or("done")
-            );
-        }
-        "sub_agent_event" => {
-            // Nested child event: surface its tokens/tools with a gutter.
-            let inner = &value["event"];
-            match inner["type"].as_str().unwrap_or("") {
-                "token" => {
-                    print!("{}", inner["content"].as_str().unwrap_or(""));
+        AgentEvent::ToolError { error, .. } => eprintln!("✘ tool error: {error}"),
+        AgentEvent::SubAgentStarted {
+            child_session_id, ..
+        } => eprintln!("\n┌ actor {child_session_id} started"),
+        AgentEvent::SubAgentCompleted {
+            child_session_id,
+            status,
+            ..
+        } => eprintln!("└ actor {child_session_id} {status}"),
+        AgentEvent::SubAgentEvent { event, .. } => {
+            // Legacy child events do not share the root call-ID namespace.
+            match event.as_ref() {
+                AgentEvent::Token { content } => {
+                    print!("{content}");
                     let _ = std::io::stdout().flush();
                 }
-                "tool_start" => {
-                    eprintln!("\n│ ⚙ {}", inner["tool_name"].as_str().unwrap_or("tool"))
-                }
-                "tool_complete" => eprintln!("│ ✔ tool done"),
+                AgentEvent::ToolStart { tool_name, .. } => eprintln!("\n│ ⚙ {tool_name}"),
+                AgentEvent::ToolComplete { result, .. } => eprintln!(
+                    "│ {}",
+                    completion(
+                        result.success,
+                        result.display_preference.as_deref() == Some("request_permissions")
+                    )
+                ),
                 _ => {}
             }
         }
-        "error" => eprintln!("\n✘ {}", value["message"].as_str().unwrap_or("")),
+        AgentEvent::Error { message, .. } => eprintln!("\n✘ {message}"),
         _ => {}
     }
 }
@@ -1785,6 +1824,31 @@ mod tests {
     #[test]
     fn auto_permission_mode_is_accepted_explicitly() {
         assert_eq!(parse_permission_mode("auto"), Ok(PermissionMode::Auto));
+    }
+
+    #[test]
+    fn approval_progress_is_scoped_to_one_call_and_survives_display_redaction() {
+        let mut tools = ToolApprovals::default();
+        let finish = |id: &str, result| AgentEvent::ToolComplete {
+            tool_call_id: id.into(),
+            result,
+        };
+        let hidden = || bamboo_domain::ToolResult::text(true, "Tool result hidden");
+        tools.observe(&AgentEvent::ToolApprovalRequested {
+            tool_call_id: "gate".into(),
+            tool_name: "Write".into(),
+            parameters: serde_json::json!({}),
+        });
+        assert!(!tools.observe(&finish("other", hidden())));
+        assert!(tools.observe(&finish("gate", hidden())));
+        assert!(!tools.observe(&finish("gate", hidden())));
+        // A missing notification can still be identified by executor metadata.
+        let tagged = |success| {
+            bamboo_domain::ToolResult::text(success, "fixture")
+                .with_display_preference("request_permissions")
+        };
+        assert!(tools.observe(&finish("gate", tagged(true))));
+        assert!(!tools.observe(&finish("gate", tagged(false))));
     }
 
     fn permission_gate() -> PendingQuestion {
