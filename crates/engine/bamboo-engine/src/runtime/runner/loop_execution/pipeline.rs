@@ -5730,8 +5730,9 @@ async fn run_pipeline_inner(
                             if let Some(message) = buffered_message.as_ref() {
                                 publish_buffered_message(event_tx, message).await;
                             }
-                            record_completed(session);
                         }
+                        // The model round is complete even when the parent defers its reply.
+                        record_completed(session);
                         turn_outcome = Some(suspend);
                         break;
                     }
@@ -15489,6 +15490,7 @@ mod tests {
 
     include!("child_index_observation_tests.rs");
     include!("child_inspection_wait_tests.rs");
+    include!("child_wait_metrics_tests.rs");
 
     #[tokio::test]
     async fn safety_net_suspends_on_orphaned_active_children() {
