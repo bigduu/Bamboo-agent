@@ -81,6 +81,9 @@ impl Hints {
                 continue;
             }
             let goal = &entry.goal;
+            if !goal.proposed_plan.is_empty() && !goal.expired(now) {
+                continue;
+            }
             let timed = goal.expired(now) || goal.next_check_at.is_some_and(|at| at <= now);
             // Dirty does not imply material. Check for a real change before
             // reserving a model call, coalescing bursts and honoring backoff.

@@ -144,6 +144,9 @@ impl Job {
         let admit = self.admission(app, before.marker.clone(), route.clone());
         let decision = model::decide(app, &route, &self.entry, &before, admit).await?;
         let fresh = self.refresh(app, &before.marker, &route).await?;
+        if decision.action == model::Action::Plan && !self.entry.goal.planned_tickets.is_empty() {
+            return Ok(Some(Outcome::Held(Reason::Permission)));
+        }
         if let Err(reason) = decision.permitted(self.entry.goal.mode, &fresh) {
             return Ok(Some(Outcome::Held(reason)));
         }
@@ -156,7 +159,7 @@ impl Job {
                 }));
             }
         }
-        Ok(Some(Outcome::Updated(Update {
+        Ok(Some(Outcome::updated(Update {
             decision,
             marker: fresh.marker,
             attention: fresh.attention,

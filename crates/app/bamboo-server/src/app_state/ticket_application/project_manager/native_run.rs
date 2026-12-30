@@ -88,21 +88,7 @@ impl Initiator<'_> {
         if !matches!(self, Self::Goal(..)) && self.owner_coding_operation().is_none() {
             return Ok(None);
         }
-        let lease = app
-            .project_work_host()?
-            .creator
-            .projects
-            .retain_for_manager_admission(&project.id)
-            .map_err(|_| Error::RevisionConflict)?;
-        let current = &lease.manifest;
-        if current.revision != project.revision
-            || current.status != bamboo_domain::ProjectStatus::Active
-            || current.project_manager != project.project_manager
-            || current.project_path != project.project_path
-            || current.created_at != project.created_at
-        {
-            return Err(Error::RevisionConflict);
-        }
+        let lease = retain_project(app, project)?;
         self.validate_commit(app)?;
         Ok(Some(lease))
     }
@@ -192,6 +178,28 @@ impl Target {
         }
         Ok(())
     }
+}
+
+pub(in crate::app_state::ticket_application) fn retain_project(
+    app: &TicketApplication,
+    project: &ProjectManifest,
+) -> Result<bamboo_projects::ProjectManagerAdmissionLease> {
+    let lease = app
+        .project_work_host()?
+        .creator
+        .projects
+        .retain_for_manager_admission(&project.id)
+        .map_err(|_| Error::RevisionConflict)?;
+    let current = &lease.manifest;
+    if current.revision != project.revision
+        || current.status != bamboo_domain::ProjectStatus::Active
+        || current.project_manager != project.project_manager
+        || current.project_path != project.project_path
+        || current.created_at != project.created_at
+    {
+        return Err(Error::RevisionConflict);
+    }
+    Ok(lease)
 }
 
 // All callers already passed the live feature gates. Use the same card policy
