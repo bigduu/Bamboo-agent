@@ -14,7 +14,7 @@ use super::{
     LlmStreamFrame, INTERRUPTED_ASSISTANT_OUTPUT_KIND,
 };
 use bamboo_agent_core::agent::types::{ConversationSummary, TaskItem, TaskItemStatus, TaskList};
-use bamboo_agent_core::tools::{ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
 use bamboo_agent_core::{
     AgentError, AgentEvent, Message, ProviderPromptUsage, Role, Session, TokenBudgetUsage,
 };
