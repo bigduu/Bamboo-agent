@@ -1354,7 +1354,8 @@ async fn check_replan_method_write(method_field: &str) {
     let mut session = Session::new("replan", "test");
     let mut plan=TaskTool::task_list_from_args(&json!({"tasks":[
         {"id":"deliver","content":"Export all rows","completionCriteria":["Owner confirms"],"status":"pending"},
-        {"id":"second","content":"Check counts","status":"pending"}
+        {"id":"second","content":"Check counts","status":"pending"},
+        {"id":"live","content":"private outcome","status":"in_progress"}
     ]}), &session.id).unwrap();
     plan.items[0].push_evidence(TaskEvidence {
         summary: "earlier sample".into(),
@@ -1390,6 +1391,42 @@ async fn check_replan_method_write(method_field: &str) {
         {"id":"deliver",(method_field):"Stream smaller batches","priority":"high","dependsOn":["preflight"]},
         {"id":"preflight","content":"Check available space","parentId":"second"}
     ]}});
+    // A rejected batch must not consume the revision needed by its valid subset.
+    let mut mixed = edit.clone();
+    mixed["replan"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"live",(method_field):"private method"}));
+    call.function.arguments = mixed.to_string();
+    let before = json!(session.task_list);
+    let rejected = maybe_handle_taskwrite(
+        &call,
+        &result,
+        &mut session,
+        "replan",
+        &tx,
+        &config,
+        &mut tracker,
+    )
+    .await
+    .unwrap();
+    assert!(!rejected.success);
+    for fragment in [
+        "replan.changes[2]",
+        "step 'live'",
+        "in_progress",
+        "omit this change",
+    ] {
+        assert!(rejected.result.contains(fragment), "{}", rejected.result);
+    }
+    assert!(!rejected.result.contains("private"));
+    assert!(rx.try_recv().is_err());
+    let unchanged = store.expect_session("replan").await;
+    for current in [&session, &unchanged] {
+        assert_eq!(current.task_list_version_meta().as_deref(), Some("5"));
+        assert_eq!(json!(current.task_list), before);
+        assert_eq!(targets::pending(current), lease);
+    }
     for (i,args) in [edit.clone(),edit,json!({"tasks":[{"content":"rewrite","status":"completed"}]}),
         json!({"replan":{"expected_version":6,"reason":"weaken","changes":[{"id":"deliver","completionCriteria":[]}]}})].into_iter().enumerate() {
         call.function.arguments=args.to_string();
@@ -1416,5 +1453,10 @@ async fn check_replan_method_write(method_field: &str) {
     assert_eq!(item.active_form.as_deref(), Some("Stream smaller batches"));
     assert_eq!(item.completion_criteria, ["Owner confirms"]);
     assert_eq!(item.evidence[0].summary, "earlier sample");
-    assert_eq!(list.items[2].parent_id.as_deref(), Some("second"));
+    let added = list
+        .items
+        .iter()
+        .find(|item| item.id == "preflight")
+        .unwrap();
+    assert_eq!(added.parent_id.as_deref(), Some("second"));
 }
