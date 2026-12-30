@@ -520,6 +520,19 @@ async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
         serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
         json!({"file_path":path})
     );
+    let mut compact = member.clone();
+    super::super::opening::Opening::Worker.record(&mut compact);
+    compact.title = super::super::chat_title(task);
+    compact.metadata.insert(
+        "responsibility".into(),
+        super::super::CHAT_RESPONSIBILITY.into(),
+    );
+    compact.messages[0].content =
+        format!("Delegated child assignment\n\n<task-brief>\n{task}\n</task-brief>");
+    let read = first_read(&root, &compact).await.expect("same scoped read");
+    assert_eq!(read.function.arguments, call.function.arguments);
+    compact.messages[0].content.push_str(" Edit.");
+    assert!(first_read(&root, &compact).await.is_none());
     let mut changed = root.clone();
     changed.messages[0]
         .content

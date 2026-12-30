@@ -1067,6 +1067,19 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+For a new `SubAgent` chat, omit `role` to start a default Worker. Use
+`"role":"reviewer"` for independent review. Bamboo looks up the exact name
+in the Project, Global and built-in catalogs, in that order. A project or
+global profile can override the built-in reviewer. An invalid or duplicate
+profile blocks creation. The name `independent-reviewer` is only a label
+unless you install a matching profile.
+
+An unmatched name can still serve as a routing or display label. For an
+unmatched non-default role, the compact creation receipt includes
+`"named_profile_applied":false`. The Child retains its runtime permissions
+and may be able to delegate. If the task requires a restricted reviewer,
+check the receipt and the Child's actual capabilities before relying on it.
+
 In an ordinary Standard session, handle quick checks locally unless the user
 requests delegation. Reuse a suitable member for related work. Named local
 profiles such as `explorer`, `reviewer` and `implementer` are leaf roles. Use
@@ -1080,6 +1093,29 @@ an existing conversation alone does not allow a new assignment.
 Explicitly authorize the scope and budget for further delegation in `message`.
 The Worker still needs permission and access to `SubAgent`. With the Root at
 depth 0, `subagents.max_spawn_depth` must be at least 2 for a grandchild.
+
+### Opening a local member chat
+
+Send the complete task in `message`. Include the facts the member needs,
+its scope, the evidence to return and any limits. For example,
+
+```json
+{"intent":"chat","role":"explorer","message":"Check the HTTP timeout in client.rs. Confirm the server limit with the API owner in the backend Project. Return both limits and their sources."}
+```
+
+For a new local Worker or built-in explorer, reviewer or implementer,
+the Host stores a derived display title and presents the
+task once. Its system instructions use the global base, any selected role
+and a brief collaboration contract. The member starts without the parent's
+private prompt or transcript. A named member retains its verifiable task
+packet. Workflows, explicit context packets, custom profiles and previously
+stored assignments keep their existing formats.
+
+Use `target` with a direct Child's ActorId to continue that conversation.
+When available, [session_message](guides/SESSION_MESSAGING.md) lets even a
+leaf ask an existing peer directly. Confirm the recipient before sharing
+information. Contacting a peer neither creates another Child nor transfers
+tool access, approval or ownership of the original task.
 
 Set per-Root budgets on every Host sharing the store and restart them together.
 For example, set `max_admitted_per_root` to 2, `max_child_births_per_root` to 8

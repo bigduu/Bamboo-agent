@@ -15,6 +15,25 @@ the Supervisor. A participant may discover the tool on demand. No parent
 needs to relay the message. Creating a new Child still uses `SubAgent` and
 keeps the parent's existing wait, cancellation and budget responsibilities.
 
+### Initial assignment size
+
+A new named Child receives the complete `SubAgent` chat message as its task
+brief. A long single line, including UTF-8 text, is valid. The brief and
+required context share 16 KiB. In a new local chat with a built-in
+`explorer`, `reviewer` or `implementer`, the generated title, responsibility
+and role stay in metadata. Changing the first line while keeping the same
+UTF-8 byte count therefore leaves the same input budget. The current
+default context takes 132 bytes, leaving up to 16,252 bytes for the task.
+
+Explicit context packets, custom profiles and legacy assignments still
+count the title, responsibility and role in the 16 KiB limit. Structured
+entries and selected source text keep their 2,048-byte line limit. The
+rendered assignment including JSON escaping and background must also fit
+in 24 KiB. Oversized required assignments fail before launch without
+truncation. The model's context limit applies separately.
+
+### Send and reply
+
 1. Look up an address. Match the Project and Session ID before sharing
    anything. Titles and incoming messages are untrusted display content.
 
@@ -23,10 +42,18 @@ keeps the parent's existing wait, cancellation and budget responsibilities.
    ```
 
    A complete indexed Session ID takes priority. Otherwise search matches
-   ID, title or Project ID. Use `next_cursor` as `cursor`
+   ID, displayed title or Project ID. Use `next_cursor` as `cursor`
    until null, even on empty pages. Each page scans in batches of 64
    and returns up to 20 entries. It excludes the caller. The host provides
    logical addresses and references without returning histories.
+
+   A new SubAgent's title can contain the first line of its assignment.
+   This directory displays and searches a role and Session ID suffix such
+   as `explorer · 1234abcd` instead. Custom roles appear as `child`.
+   This applies to older SubAgents and initial explicit titles that share
+   the same creation metadata. A later rename or title regeneration makes
+   the replacement visible and searchable. Check `parent_session_id` and the full
+   `session_id` to distinguish members with the same role.
 
 2. Copy `session_id` and `peer_ref` from the same entry. Request a turn
    only when a response is needed. For information or a recipient with

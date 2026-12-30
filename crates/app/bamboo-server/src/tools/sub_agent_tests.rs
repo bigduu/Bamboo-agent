@@ -8418,6 +8418,64 @@ fn child_report_fixture() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn compact_role_receipt_distinguishes_a_label_from_the_same_installed_profile() {
+    let label = "independent-reviewer";
+    for (role, install, bound) in [
+        ("reviewer", false, true),
+        (label, false, false),
+        (label, true, true),
+    ] {
+        let h = build_test_harness_with_storage(None, None, true).await;
+        configure_test_runtime_models(&h, &["gpt-5"]).await;
+        let mut parent = h.storage.expect_session(&h.parent_session_id).await;
+        parent.workspace = None;
+        parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
+        parent.metadata_version += 1;
+        h.storage.save_session(&parent).await.unwrap();
+        if install {
+            let agents = h.adapter.session_store.bamboo_home_dir().join("agents");
+            tokio::fs::create_dir_all(&agents).await.unwrap();
+            tokio::fs::write(
+                agents.join(format!("{label}.md")),
+                format!("---\nschema_version: 1\nname: {label}\ndescription: Focused review\nmodel_hint: relay:gpt-5\ntools:\n  allow: [Read, Glob]\n---\nPRIVATE_REVIEW_INSTRUCTIONS\n"),
+            )
+            .await
+            .unwrap();
+        }
+        let port = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+        port.expect_wait_on_enqueue.store(false, Ordering::SeqCst);
+        port.skip_successful_enqueue.store(true, Ordering::SeqCst);
+        let tool = SubAgentTool::new(port, h.adapter.clone());
+        let result = invoke_completed(
+            &tool,
+            json!({"intent":"chat", "role":role, "message":"Review the proposed change."}),
+            subagent_test_ctx(&h.parent_session_id, "compact-bound-or-label"),
+        )
+        .await
+        .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        let child = h
+            .storage
+            .expect_session(receipt["actor_id"].as_str().unwrap())
+            .await;
+        assert_eq!(child.subagent_type().as_deref(), Some(role));
+        assert_eq!(
+            child_session::named_profile::named_profile_tool_names(&child)
+                .unwrap()
+                .is_some(),
+            bound
+        );
+        assert_eq!(
+            receipt.get("named_profile_applied"),
+            (!bound).then_some(&serde_json::Value::Bool(false))
+        );
+        assert!(!result.result.contains("PRIVATE_REVIEW_INSTRUCTIONS"));
+        assert!(receipt.get("subagent_type").is_none());
+        assert!(receipt.get("role").is_none());
+    }
+}
+
+#[tokio::test]
 async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
     let h = build_test_harness_with_storage(None, None, true).await;
     configure_test_runtime_models(&h, &["gpt-5", "private/custom-child"]).await;
@@ -8467,6 +8525,7 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
         .await
         .unwrap_or_else(|error| panic!("compact create variant {index} failed: {error}"));
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert!(payload.get("named_profile_applied").is_none());
         let child_id = payload["actor_id"].as_str().unwrap();
         assert_eq!(payload["observed_status"], "running_in_background");
         assert_eq!(
@@ -8624,41 +8683,50 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
     let port = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
     port.expect_wait_on_enqueue.store(false, Ordering::SeqCst);
     port.skip_successful_enqueue.store(true, Ordering::SeqCst);
-    let tool = SubAgentTool::new(port, h.adapter.clone());
+    let tool = SubAgentTool::new(port.clone(), h.adapter.clone());
 
-    // Match the incident's UTF-8 byte length while remaining below the
-    // per-line bound. A duplicate required brief exceeds the 16 KiB budget.
-    let message = format!(
-        "{}{}",
-        format!("{}\n", "界".repeat(333)).repeat(8),
-        "x".repeat(412)
-    );
-    assert_eq!(message.len(), 8412);
-    let result = invoke_completed(
-        &tool,
-        json!({"role":"implementer", "message":message}),
-        subagent_test_ctx(&h.parent_session_id, "compact-large-named-child"),
-    )
-    .await
-    .expect("the complete named-child assignment must fit once");
-    let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-    let child = h
-        .storage
-        .expect_session(payload["actor_id"].as_str().unwrap())
-        .await;
-    assert_eq!(child.metadata["assignment_prompt"], message);
-    let binding = bamboo_domain::ChildContextBinding::from_session(&child)
-        .expect("the protected assignment remains valid")
-        .expect("named child has a protected assignment");
-    let encoded = serde_json::to_string(&message).unwrap();
-    assert_eq!(
-        binding
-            .payload
-            .required_assignment
-            .matches(&encoded)
-            .count(),
-        1
-    );
+    // Keep the original single-line incident. At 16,050 bytes the old
+    // accounting admitted an 80-byte title but rejected a 240-byte title.
+    // The default objective and acceptance leave exactly 16,252 task bytes.
+    for (role, bytes, mut message) in [
+        ("implementer", 8_412, "界".repeat(2804)),
+        ("explorer", 16_050, String::new()),
+        ("explorer", 16_050, "界".repeat(80)),
+        ("reviewer", 16_252, String::new()),
+        ("reviewer", 16_252, "界".repeat(80)),
+    ] {
+        message.push_str(&"x".repeat(bytes - message.len()));
+        assert_eq!(message.len(), bytes);
+        let call = format!("compact-large-{bytes}-{}", message.is_ascii());
+        let result = invoke_completed(
+            &tool,
+            json!({"role":role, "message":message}),
+            subagent_test_ctx(&h.parent_session_id, &call),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{call} failed: {error}"));
+        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        let id = payload["actor_id"].as_str().unwrap();
+        assert_eq!(
+            port.last_admit_child_id.read().unwrap().as_deref(),
+            Some(id)
+        );
+        let child = h.storage.expect_session(id).await;
+        assert_eq!(child.title.len(), if message.is_ascii() { 80 } else { 240 });
+        assert_eq!(child.metadata["assignment_prompt"], message);
+        let binding = bamboo_domain::ChildContextBinding::from_session(&child)
+            .expect("the protected assignment remains valid")
+            .expect("named child has a protected assignment");
+        let encoded = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            binding
+                .payload
+                .required_assignment
+                .matches(&encoded)
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
@@ -8670,20 +8738,30 @@ async fn compact_named_child_reports_a_real_budget_overflow_without_creating_a_c
     parent.metadata_version += 1;
     h.storage.save_session(&parent).await.unwrap();
     let before = h.adapter.session_store.list_index_entries().await.len();
-    let message = format!("{}\n", "x".repeat(1000)).repeat(20);
-    let error = invoke_completed(
-        &h.tool,
-        json!({"role":"implementer", "message":message}),
-        subagent_test_ctx(&h.parent_session_id, "compact-over-budget-child"),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(error, ToolError::InvalidArguments(message)
-        if message == bamboo_domain::ChildContextPacketError::Budget.to_string()));
-    assert_eq!(
-        h.adapter.session_store.list_index_entries().await.len(),
-        before
+    let escaped = format!("a{}b", "\t".repeat(12 * 1024));
+    assert!(escaped.len() < 16_252);
+    assert!(
+        serde_json::to_string(&escaped).unwrap().len() > bamboo_domain::MAX_CHILD_ASSIGNMENT_BYTES
     );
+    for (role, message) in [
+        ("implementer", format!("{}\n", "x".repeat(1000)).repeat(20)),
+        ("reviewer", "x".repeat(16_253)),
+        ("explorer", escaped),
+    ] {
+        let error = invoke_completed(
+            &h.tool,
+            json!({"role":role, "message":message}),
+            subagent_test_ctx(&h.parent_session_id, &format!("compact-over-budget-{role}")),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArguments(message)
+            if message == bamboo_domain::ChildContextPacketError::Budget.to_string()));
+        assert_eq!(
+            h.adapter.session_store.list_index_entries().await.len(),
+            before
+        );
+    }
 }
 
 #[tokio::test]
