@@ -13,9 +13,8 @@ use crate::execution::child_completion::{
 };
 
 use super::helpers::{
-    append_subagent_delegation_contract, compute_status_guidance,
-    format_child_assignment_with_background, metadata_text, normalize_non_empty_optional,
-    normalize_required_text, render_forked_parent_context, replace_or_append_last_user_message,
+    compute_status_guidance, format_child_assignment_with_background, metadata_text,
+    normalize_non_empty_optional, normalize_required_text, replace_or_append_last_user_message,
     truncate_after_index, truncate_after_last_user,
 };
 use super::{
@@ -208,13 +207,15 @@ async fn create_child_action_inner(
         && input
             .runtime_metadata
             .contains_key(super::named_profile::PROFILE_EXPLICIT_MODEL_KEY);
+    let local = input
+        .runtime_metadata
+        .get("external.agent_id")
+        .map(String::as_str)
+        == Some(crate::external_agents::config::LOCAL_ACTOR_AGENT_ID);
+    let mut opening =
+        super::opening::Opening::select(&input, shared_workspace && local, profile.as_ref());
     if explicit_model || requested_total {
         use bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL;
-        let local = input
-            .runtime_metadata
-            .get("external.agent_id")
-            .map(String::as_str)
-            == Some(crate::external_agents::config::LOCAL_ACTOR_AGENT_ID);
         if explicit_model && (profile.is_some() || !local) {
             return Err(ChildSessionError::ModelNotAdmitted(
                 "compact model selection requires an unprofiled built-in Bamboo route".into(),
@@ -241,6 +242,15 @@ async fn create_child_action_inner(
                 }
             })?;
         }
+    } else if opening == super::opening::Opening::Worker
+        && port
+            .validate_required_child_context_route(&input.runtime_metadata, &input.subagent_type)
+            .await
+            .is_err()
+    {
+        // A local-actor label can also route to a paired or remote Worker.
+        // An optional presentation change must never reject an existing route.
+        opening = super::opening::Opening::Framed;
     }
     if let Some(profile) = &profile {
         if input.lifecycle.as_deref() == Some("resident")
@@ -307,7 +317,11 @@ async fn create_child_action_inner(
 
     // Resolve only from the durable parent, before constructing or persisting a
     // child. The observation is content identity, not task/permission CAS.
-    let required_context = if let Some(raw) = input
+    enum Assignment {
+        Required(Box<bamboo_domain::ChildContextBinding>),
+        Plain(String),
+    }
+    let assignment = if let Some(raw) = input
         .runtime_metadata
         .get(bamboo_domain::CHILD_PACKET_INPUT_KEY)
     {
@@ -356,21 +370,15 @@ async fn create_child_action_inner(
                 bamboo_domain::ChildContextPacketError::Budget.to_string(),
             ));
         }
-        let assignment = format_child_assignment_with_background(
-            &input.title,
-            &input.responsibility,
-            &input.subagent_type,
-            &resolved.required_brief,
-            None,
-        );
+        let assignment = opening.render(&input, &resolved.required_brief);
         let binding =
             bamboo_domain::ChildContextBinding::new(&parent, &input.child_id, assignment, resolved)
                 .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
         port.validate_required_child_context_route(&input.runtime_metadata, &input.subagent_type)
             .await?;
-        Some(binding)
+        Assignment::Required(Box::new(binding))
     } else {
-        None
+        Assignment::Plain(opening.render(&input, &input.assignment_prompt))
     };
 
     let inherited_project_id =
@@ -604,6 +612,7 @@ async fn create_child_action_inner(
 
     // Profile selection and runtime metadata now contain the final model
     // authority. Reject it before publishing workspace or persisting a child.
+    opening.record(&mut child);
     port.validate_child_model(&child)
         .await
         .map_err(|error| match error {
@@ -643,10 +652,11 @@ async fn create_child_action_inner(
             global
         }
     };
-    let base_prompt = profile.as_ref().map_or(base_prompt.clone(), |profile| {
-        profile.append_prompt(&base_prompt)
-    });
-    let system_prompt = append_subagent_delegation_contract(&base_prompt);
+    let base_prompt = match profile.as_ref() {
+        Some(profile) => profile.append_prompt(&base_prompt),
+        None => base_prompt,
+    };
+    let system_prompt = opening.system(&base_prompt);
 
     child
         .metadata
@@ -670,34 +680,20 @@ async fn create_child_action_inner(
     }
 
     refresh_prompt_snapshot(&mut child);
-    // Phase 3: optionally fork a slice of the parent's recent context into the
-    // assignment's separately labeled background section (model-controllable
-    // via the SubAgent tool's `fork_last_messages`). `None`/0 keeps the child
-    // on a clean fresh context. Policy and stop/report sections remain after
-    // the fork, so transcript recency never closes the assignment frame.
-    let background = input
-        .context_fork
-        .and_then(|n| render_forked_parent_context(&input.parent_session, n));
-    let assignment = format_child_assignment_with_background(
-        &input.title,
-        &input.responsibility,
-        &input.subagent_type,
-        &input.assignment_prompt,
-        background.as_deref(),
-    );
-    if let Some(mut binding) = required_context {
-        binding
-            .bind_host_budget(&child)
-            .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
-        binding
-            .install(&mut child)
-            .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
-        child.add_message(binding.assignment_message());
-        for message in binding.background_messages() {
-            child.add_message(message);
+    match assignment {
+        Assignment::Required(mut binding) => {
+            binding
+                .bind_host_budget(&child)
+                .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
+            binding
+                .install(&mut child)
+                .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
+            child.add_message(binding.assignment_message());
+            for message in binding.background_messages() {
+                child.add_message(message);
+            }
         }
-    } else {
-        child.add_message(Message::user(assignment));
+        Assignment::Plain(text) => child.add_message(Message::user(text)),
     }
 
     if let Some(ticket_context) = ticket_context.as_ref() {
@@ -1232,6 +1228,7 @@ pub fn apply_child_session_update(
             &effective_prompt,
             update.assignment_background.as_deref(),
         );
+        super::opening::Opening::Framed.record(child);
         let user_index = replace_or_append_last_user_message(child, assignment);
         debug_assert!(child.messages[user_index]
             .metadata_value("session_message")

@@ -203,6 +203,14 @@ impl ResolvedChildProfile {
         )
     }
 
+    pub(super) fn builtin_chat_member(&self) -> bool {
+        self.identity.source == NamedAgentProfileSource::Builtin
+            && matches!(
+                self.identity.name.as_str(),
+                "implementer" | "explorer" | "reviewer" | "independent-reviewer"
+            )
+    }
+
     pub(super) fn bind(
         self,
         child: &mut Session,
@@ -399,12 +407,7 @@ pub(super) fn default_read_context(parent: &Session, child: &Session) -> Option<
     let resolved = default_context()
         .resolve(parent, child.metadata.get("assignment_prompt")?)
         .ok()?;
-    let assignment = super::helpers::format_child_assignment(
-        &child.title,
-        child.metadata.get("responsibility")?,
-        &role,
-        &resolved.required_brief,
-    );
+    let assignment = super::opening::reconstruct(child, &resolved.required_brief)?;
     let mut expected =
         bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, resolved).ok()?;
     expected.bind_host_budget(child).ok()?;
@@ -596,6 +599,38 @@ mod tests {
 
     pub(crate) fn test_explorer(parent: &Session, task: &str) -> Session {
         install_context(parent, builtin(parent, "explorer", task), default_context())
+    }
+
+    #[test]
+    fn compact_chat_reconstructs_only_the_bound_default_task() {
+        use super::super::opening::{chat_title, Opening, CHAT_RESPONSIBILITY};
+        let parent = Session::new("parent", "model");
+        let task = "Read ledger.log";
+        let mut child = builtin(&parent, "explorer", task);
+        child.title = chat_title(task);
+        child
+            .metadata
+            .insert("responsibility".into(), CHAT_RESPONSIBILITY.into());
+        Opening::Member.record(&mut child);
+        let data = default_context().resolve(&parent, task).unwrap();
+        let text = format!(
+            "Delegated child assignment\n\n<task-brief>\n{}\n</task-brief>",
+            data.required_brief
+        );
+        let mut binding =
+            bamboo_domain::ChildContextBinding::new(&parent, &child.id, text.clone(), data)
+                .unwrap();
+        binding.bind_host_budget(&child).unwrap();
+        binding.install(&mut child).unwrap();
+        child.add_message(binding.assignment_message());
+        assert_eq!(default_read_context(&parent, &child).unwrap(), text);
+        let mut changed = child.clone();
+        changed
+            .metadata
+            .insert("responsibility".into(), "unrelated".into());
+        assert!(default_read_context(&parent, &changed).is_none());
+        child.messages.last_mut().unwrap().content.push('!');
+        assert!(default_read_context(&parent, &child).is_none());
     }
 
     #[test]
