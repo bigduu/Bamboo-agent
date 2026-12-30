@@ -2997,15 +2997,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let child_batch_wait = frame
         .output_limit_recovery
         .is_some_and(|p| p.child_batch_wait);
-    let mut consider_team = !standalone_discovery
+    let mut consider_advice = !standalone_discovery
         && !tools_disabled
         && task_split.is_none()
         && !resuming
         && !buffer_acceptance
-        && observation_progress_hint.is_none()
-        && (config.team_recheck.is_some()
-            || child_batch_wait
-            || session.root_orchestration_prompt_enabled());
+        && observation_progress_hint.is_none();
+    let consider_team = config.team_recheck.is_some()
+        || child_batch_wait
+        || session.root_orchestration_prompt_enabled();
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -3094,7 +3094,24 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let request_context = evidence
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
-        let team_hint = if consider_team && recovery.is_none() {
+        let peer_hint = if consider_advice
+            && recovery.is_none()
+            && matches!(selection, RequestToolSelection::Automatic)
+        {
+            crate::runtime::runner::session_setup::capabilities::peer_reply_advisory(
+                session,
+                config,
+                request_context.messages.last(),
+                tool_schemas,
+                wire_schemas,
+                loading_mode,
+            )
+        } else {
+            None
+        };
+        let team_hint = if peer_hint.is_some() {
+            peer_hint
+        } else if consider_advice && consider_team && recovery.is_none() {
             use crate::runtime::runner::session_setup::capabilities;
             capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
                 .or_else(|| {
@@ -3187,7 +3204,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 && (final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
                     || final_usage.input_tokens > budget.max_request_input_tokens())
             {
-                consider_team = false;
+                consider_advice = false;
                 continue;
             }
             if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
@@ -3265,7 +3282,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             || retry_exceeds_run_budget
         {
             if team_hint.is_some() {
-                consider_team = false;
+                consider_advice = false;
                 continue;
             }
             // Roll back the speculative envelope and try the intact baseline
