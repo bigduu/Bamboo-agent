@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::ToolCtx;
-use bamboo_domain::{SessionMessageDeliveryIntent, SessionMessageId, Storage};
+use bamboo_domain::{
+    SessionCallerReference, SessionMessageDeliveryIntent, SessionMessageId, SessionPeerPage,
+    Storage, SupervisorReference,
+};
+use bamboo_engine::session_messaging::CurrentUserPeer;
 use bamboo_engine::{SessionMessenger, SessionMessengerError, SessionPeerDeliveryReceipt};
 
 #[derive(Debug, Clone)]
@@ -63,6 +67,12 @@ impl From<SessionMessengerError> for ScopedSessionSendError {
 /// Unsupported/denied adapters must not fall back to another sender identity.
 #[async_trait]
 pub trait ScopedSessionSendPort: Send + Sync {
+    /// Other Hosts keep their existing finite namespace. Installing a custom
+    /// sender never implicitly installs the application's local directory.
+    fn current_user_messaging(&self) -> Option<&CanonicalSessionSendAdapter> {
+        None
+    }
+
     async fn send(
         &self,
         original_ctx: &ToolCtx,
@@ -78,23 +88,22 @@ pub struct CanonicalSessionSendAdapter {
     messenger: Arc<SessionMessenger>,
 }
 
+enum PeerRoute {
+    Legacy,
+    CurrentUser,
+}
+
 impl CanonicalSessionSendAdapter {
     pub fn new(storage: Arc<dyn Storage>, messenger: Arc<SessionMessenger>) -> Self {
         Self { storage, messenger }
     }
-}
 
-#[async_trait]
-impl ScopedSessionSendPort for CanonicalSessionSendAdapter {
-    async fn send(
+    async fn original_caller<'a>(
         &self,
-        ctx: &ToolCtx,
-        request: ScopedSessionSendRequest,
-    ) -> Result<SessionPeerDeliveryReceipt, ScopedSessionSendError> {
-        request.validate()?;
-        if ctx.plan_read_only {
-            return Err(ScopedSessionSendError::PlanReadOnly);
-        }
+        ctx: &'a ToolCtx,
+        route: PeerRoute,
+    ) -> Result<(&'a SessionCallerReference, Option<SupervisorReference>), ScopedSessionSendError>
+    {
         let id = ctx
             .session_id()
             .ok_or(ScopedSessionSendError::AuthorityUnavailable)?;
@@ -113,7 +122,11 @@ impl ScopedSessionSendPort for CanonicalSessionSendAdapter {
         if !original.matches_session(&canonical) {
             return Err(ScopedSessionSendError::OriginalCallerChanged);
         }
-        let is_supervisor = canonical.supervisor_incarnation_id().is_some();
+        if matches!(route, PeerRoute::Legacy)
+            && bamboo_engine::session_app::peer_messages_only(&canonical)
+        {
+            return Err(ScopedSessionSendError::AuthorityUnavailable);
+        }
         if let Some(incarnation) = canonical.supervisor_incarnation_id() {
             let supervisor = ctx
                 .executing_supervisor_for(id)
@@ -122,6 +135,82 @@ impl ScopedSessionSendPort for CanonicalSessionSendAdapter {
             if supervisor.incarnation_id != incarnation {
                 return Err(ScopedSessionSendError::OriginalCallerChanged);
             }
+            return Ok((original, Some(supervisor)));
+        }
+        if ctx.executing_supervisor.is_some() {
+            return Err(ScopedSessionSendError::AuthorityUnavailable);
+        }
+        Ok((original, None))
+    }
+
+    async fn local_caller<'a>(
+        &self,
+        ctx: &'a ToolCtx,
+    ) -> Result<&'a SessionCallerReference, ScopedSessionSendError> {
+        let (original, _) = self.original_caller(ctx, PeerRoute::CurrentUser).await?;
+        if self
+            .storage
+            .find_host_session_scope(original)
+            .await
+            .map_err(|_| ScopedSessionSendError::AuthorityUnavailable)?
+            .is_some()
+        {
+            return Err(ScopedSessionSendError::AuthorityUnavailable);
+        }
+        Ok(original)
+    }
+
+    pub(crate) async fn list_current_user_peers(
+        &self,
+        ctx: &ToolCtx,
+        query: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<SessionPeerPage, ScopedSessionSendError> {
+        let caller = self.local_caller(ctx).await?;
+        self.storage
+            .list_current_user_peers(caller, query, cursor, limit)
+            .await
+            .map_err(|_| ScopedSessionSendError::AuthorityUnavailable)
+    }
+
+    pub(crate) async fn send_current_user_peer(
+        &self,
+        ctx: &ToolCtx,
+        recipient: CurrentUserPeer<'_>,
+        operation_id: &str,
+        message: &str,
+        intent: SessionMessageDeliveryIntent,
+    ) -> Result<SessionPeerDeliveryReceipt, ScopedSessionSendError> {
+        if ctx.plan_read_only {
+            return Err(ScopedSessionSendError::PlanReadOnly);
+        }
+        let caller = self.local_caller(ctx).await?;
+        self.messenger
+            .send_current_user_peer(caller, recipient, operation_id, message, intent)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+#[async_trait]
+impl ScopedSessionSendPort for CanonicalSessionSendAdapter {
+    fn current_user_messaging(&self) -> Option<&CanonicalSessionSendAdapter> {
+        Some(self)
+    }
+
+    async fn send(
+        &self,
+        ctx: &ToolCtx,
+        request: ScopedSessionSendRequest,
+    ) -> Result<SessionPeerDeliveryReceipt, ScopedSessionSendError> {
+        request.validate()?;
+        if ctx.plan_read_only {
+            return Err(ScopedSessionSendError::PlanReadOnly);
+        }
+        let (original, supervisor) = self.original_caller(ctx, PeerRoute::Legacy).await?;
+        let is_supervisor = supervisor.is_some();
+        if let Some(supervisor) = supervisor {
             if let Some(target) = request.target_ref.as_ref() {
                 if request.delivery_intent != Some(SessionMessageDeliveryIntent::TriggerTurn) {
                     return Err(ScopedSessionSendError::UnsupportedDeliveryIntent);
@@ -144,13 +233,8 @@ impl ScopedSessionSendPort for CanonicalSessionSendAdapter {
                     .map(Into::into)
                     .map_err(Into::into);
             }
-        } else {
-            if ctx.executing_supervisor.is_some() {
-                return Err(ScopedSessionSendError::AuthorityUnavailable);
-            }
-            if request.target_ref.is_some() {
-                return Err(ScopedSessionSendError::InvalidRequest);
-            }
+        } else if request.target_ref.is_some() {
+            return Err(ScopedSessionSendError::InvalidRequest);
         }
         // An explicit Host request retains its finite namespace for every
         // role, including QueueOnly. It cannot borrow default management rights.

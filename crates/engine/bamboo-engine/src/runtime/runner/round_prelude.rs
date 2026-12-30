@@ -216,6 +216,13 @@ async fn refresh_round_boundary_inner(
         _ => None,
     };
     let authority_checked = observed.as_ref().is_some_and(|turn| turn.authority_checked);
+    // Keep the Work Inbox out of MCP, startup, Loop controls and all
+    // generic consumers. Only the provider boundary selects its peer view.
+    let turn_inbox = if crate::ticket_runtime::is_managed_work_root(session) {
+        config.work_peer_inbox.as_ref()
+    } else {
+        config.session_inbox.as_ref()
+    };
     let (turn_refresh, observation) = if let Some(observed) = observed {
         (observed.refresh, observed.observation)
     } else if let Some((execution_id, continuing_run)) = observation_target {
@@ -223,7 +230,7 @@ async fn refresh_round_boundary_inner(
             session,
             config.storage.as_ref(),
             config.persistence.as_ref(),
-            config.session_inbox.as_ref(),
+            turn_inbox,
             config.guidance_active_run_id.as_deref(),
             execution_id,
             if continuing_run {
@@ -239,7 +246,7 @@ async fn refresh_round_boundary_inner(
                 session,
                 config.storage.as_ref(),
                 config.persistence.as_ref(),
-                config.session_inbox.as_ref(),
+                turn_inbox,
                 config.guidance_active_run_id.as_deref(),
             )
             .await,

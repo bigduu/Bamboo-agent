@@ -448,8 +448,22 @@ impl RemoteFileExecutor {
             state: Mutex::new(FileCallState::default()),
         })
     }
+    // Messaging is a separate capability of the live local Child, never part
+    // of the Ticket file ceiling and never forwarded over the remote bridge.
+    fn permits(&self, name: &str) -> bool {
+        self.tools.contains(name)
+            || (name == "session_message"
+                && matches!(self.endpoint, FileEndpoint::Local { .. })
+                && self
+                    .inner
+                    .framework_session_tool_for_exact(name)
+                    .is_some_and(|proof| {
+                        proof.kind() == bamboo_agent_core::tools::FrameworkSessionToolKind::Message
+                            && proof.is_current()
+                    }))
+    }
     fn permitted(&self, call: &ToolCall) -> std::result::Result<(), ToolError> {
-        if self.tools.contains(&call.function.name) {
+        if self.permits(&call.function.name) {
             Ok(())
         } else {
             Err(ToolError::NotFound(call.function.name.clone()))
@@ -473,7 +487,7 @@ impl ToolExecutor for RemoteFileExecutor {
             return Err(ToolError::Execution("Ticket file context changed".into()));
         }
         self.endpoint.local_resources()?;
-        if call.function.name == "Task" {
+        if matches!(call.function.name.as_str(), "Task" | "session_message") {
             return self.inner.execute_with_context_outcome(call, ctx).await;
         }
         let args: Value = serde_json::from_str(&call.function.arguments)
@@ -554,7 +568,7 @@ impl ToolExecutor for RemoteFileExecutor {
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
         let mut schemas = self.inner.list_tools();
-        schemas.retain(|s| self.tools.contains(&s.function.name));
+        schemas.retain(|s| self.permits(&s.function.name));
         for schema in &mut schemas {
             match schema.function.name.as_str() {
                 "Read" => {
@@ -658,7 +672,7 @@ impl ToolExecutor for LocalFileExecutor {
         self.executor.list_tools()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
-        self.executor.tools.contains(name) && self.executor.inner.owns_exact_tool(name)
+        self.executor.permits(name) && self.executor.inner.owns_exact_tool(name)
     }
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         if !self.owns_exact_tool(name) {
@@ -1406,6 +1420,55 @@ mod tests {
         finish_tx.send(()).unwrap();
         drain.await.unwrap().unwrap();
         assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn only_local_ticket_workers_retain_the_proven_child_message_port() {
+        use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+        let (_dir, service, child, _workspace) = local_file_fixture();
+        let tools = ["Task".into(), "Read".into(), "Write".into()];
+        let inner = FixtureTools::new(&["session_message", "session_history", "spawn_session"]);
+        let local =
+            LocalFileExecutor::new(inner.clone(), service, child.clone(), "run".into(), &tools)
+                .unwrap();
+        let (bridge, _requests) = HostBridge::channel();
+        let remote =
+            RemoteFileExecutor::new(inner.clone(), bridge, child.id.clone(), &tools).unwrap();
+        assert_eq!(local.list_tools().len(), 1);
+        assert_eq!(local.list_tools()[0].function.name, "session_message");
+        assert!(local
+            .framework_session_tool_for_exact("session_message")
+            .is_some());
+        assert!(!local.owns_exact_tool("session_history"));
+        assert!(!local.owns_exact_tool("spawn_session"));
+        assert!(remote.list_tools().is_empty());
+
+        let resources = bamboo_tools::LocalTaskResources::new(&child.id, "run", child.created_at);
+        let call = file_call("peers", "session_message", json!({"action":"list_targets"}));
+        let mut ctx = ToolExecutionContext::none(&call.id);
+        ctx.session_id = Some(&child.id);
+        assert!(remote
+            .execute_with_context_outcome(&call, ctx)
+            .await
+            .is_err());
+        assert!(local
+            .execute_with_context_outcome(&call, ctx)
+            .await
+            .is_err());
+        resources
+            .scope(local.execute_with_context_outcome(&call, ctx))
+            .await
+            .unwrap();
+        inner
+            .proofs_enabled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(local.list_tools().is_empty());
+        assert!(resources
+            .scope(local.execute_with_context_outcome(&call, ctx))
+            .await
+            .is_err());
+        assert_eq!(inner.invocations(), ["session_message"]);
+        resources.close_and_drain().await.unwrap();
     }
 
     #[test]

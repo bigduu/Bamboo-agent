@@ -326,24 +326,37 @@ async fn raw_host_port_rejects_forged_source_thread_reply_kind_and_operation() {
 
 #[test]
 fn scoped_publication_and_all_physical_guards_survive_started_job_shutdown() {
-    for scoped in [false, true] {
-        physical_retention(scoped);
+    for route in [Route::SameTree, Route::Host, Route::CurrentUser] {
+        physical_retention(route);
     }
 }
 
-fn physical_retention(scoped: bool) {
+#[derive(Clone, Copy)]
+enum Route {
+    SameTree,
+    Host,
+    CurrentUser,
+}
+
+fn physical_retention(route: Route) {
+    let scoped = matches!(route, Route::Host);
     let f = Fixture::new();
     let (caller, target, token) = f.runtime.block_on(async {
         let mut target = f.store.load_session("target").await.unwrap().unwrap();
         target.set_project_id_meta("target-project");
         target.metadata_version = target.metadata_version.checked_add(1).unwrap();
         f.store.save_session(&target).await.unwrap();
-        let mut caller = if scoped {
-            Session::new("host-caller", "model")
-        } else {
-            Session::new_child_of("legacy-caller", &target, "model", "short work")
+        let mut caller = match route {
+            Route::Host | Route::CurrentUser => Session::new("host-caller", "model"),
+            Route::SameTree => {
+                Session::new_child_of("legacy-caller", &target, "model", "short work")
+            }
         };
-        caller.set_project_id_meta("target-project");
+        caller.set_project_id_meta(if matches!(route, Route::CurrentUser) {
+            "other-project"
+        } else {
+            "target-project"
+        });
         f.store.save_session(&caller).await.unwrap();
         let token = if scoped {
             Some(install(&f.store, &caller, vec![], &target, vec![]).await)
@@ -360,6 +373,7 @@ fn physical_retention(scoped: bool) {
         .join("new")
         .join(format!("{:020}-{}.json", 1, wrapper.id.0));
     let job_token = token.clone();
+    let receiver = target.clone();
     let source_actor = bamboo_domain::ActorSession::from_session(&caller).unwrap();
     let target_actor = bamboo_domain::ActorSession::from_session(&target).unwrap();
     let mut parked = Parked::start(
@@ -373,6 +387,16 @@ fn physical_retention(scoped: bool) {
                         &token,
                         &original,
                         &envelope,
+                        SessionMessageDeliveryIntent::QueueOnly,
+                    )
+                    .await
+                    .map(|_| ()),
+                None if matches!(route, Route::CurrentUser) => inbox
+                    .deliver_current_user_peer_message(
+                        &envelope,
+                        &original,
+                        &receiver,
+                        None,
                         SessionMessageDeliveryIntent::QueueOnly,
                     )
                     .await
@@ -430,7 +454,11 @@ fn physical_retention(scoped: bool) {
             install(
                 &store,
                 &install_caller,
-                vec![ancestor(&install_target)],
+                if matches!(route, Route::SameTree) {
+                    vec![ancestor(&install_target)]
+                } else {
+                    vec![]
+                },
                 &install_target,
                 vec![],
             )

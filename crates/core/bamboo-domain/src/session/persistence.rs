@@ -1297,6 +1297,18 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
             .await
     }
 
+    async fn admit_managed_work_input(
+        &self,
+        session: &mut Session,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        run_id: &str,
+        expected: &crate::SessionMessageId,
+    ) -> io::Result<RootInboxAdmission> {
+        (**self)
+            .admit_managed_work_input(session, inbox, run_id, expected)
+            .await
+    }
+
     async fn checkpoint_retrieval_window(
         &self,
         expected_base: &Session,

@@ -306,6 +306,7 @@ impl<'a> RequestRoutes<'a> {
     fn route(&self, name: &str, action: Option<&str>) -> Availability {
         let exposure = self.exposure(name, action);
         match (name, action) {
+            ("session_message", Some("send")) => self.policy.writable(exposure),
             ("work_update" | "work_dispatch", _) => self.policy.ticket_action(exposure, false),
             ("project_manager_work", Some(action)) => self.policy.manager_action(exposure, action),
             ("SubAgent", Some("chat")) => self.policy.create_child(exposure),
@@ -489,6 +490,8 @@ impl<'a> RequestRoutes<'a> {
             if spawn != Unavailable {
                 facts["spawn_session"] = json!(spawn);
             }
+        }
+        if role != SessionRole::Supervisor {
             let send = self.route("session_message", Some("send"));
             if send != Unavailable {
                 facts["session_message.send"] = json!(send);
@@ -648,6 +651,7 @@ pub(crate) fn guidance(
         ["team_board", "personal_ledger", "personal_followup"]
             .iter()
             .any(|name| facts[*name] == "discoverable")
+            || facts["main_execution"]["session_message.send"] == "discoverable"
     } else {
         facts
             .as_object()

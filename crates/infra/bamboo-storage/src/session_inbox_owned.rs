@@ -16,21 +16,52 @@ const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
 const ACTOR_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum InputFilter {
     Ordinary,
     ScopedControl,
     Interjection,
+    WorkDispatch(SessionMessageId),
+    WorkPeer(String),
 }
 
 impl InputFilter {
-    fn accepts(self, envelope: &SessionMessageEnvelope) -> bool {
+    fn accepts(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        body: &serde_json::Value,
+        intent: Option<&SessionInboxActivationIntent>,
+    ) -> bool {
         match self {
             Self::Ordinary => !bamboo_domain::is_scoped_loop_control(envelope),
             Self::ScopedControl => bamboo_domain::is_scoped_loop_control(envelope),
             Self::Interjection => envelope.is_round_guidance(),
+            Self::WorkDispatch(expected) => {
+                &envelope.id == expected
+                    && intent
+                        .and_then(SessionInboxActivationIntent::supervised_root_origin)
+                        .is_some_and(|origin| origin.matches_input_envelope(envelope))
+            }
+            Self::WorkPeer(binding) => {
+                envelope.kind == bamboo_domain::SessionMessageKind::PeerMessage
+                    && envelope.thread_id.is_some()
+                    && intent.is_some_and(|intent| {
+                        intent.is_queue_only() && intent.expected_run_id().is_none()
+                    })
+                    && body
+                        .get(WORK_PEER_BINDING)
+                        .and_then(serde_json::Value::as_str)
+                        == Some(binding.as_str())
+            }
         }
     }
+}
+
+pub(crate) struct LockedInput {
+    pub(crate) envelope: SessionMessageEnvelope,
+    pub(crate) intent: Option<SessionInboxActivationIntent>,
+    pub(crate) message_policy: Option<SessionActivationPolicy>,
+    pub(crate) work_peer_binding: Option<String>,
 }
 
 pub(super) enum LeaseTiming<'a> {
@@ -1242,7 +1273,7 @@ impl FileSessionInbox {
                 continue;
             }
             let envelope = Self::wake_envelope(&wrapper, &session.id)?;
-            if !InputFilter::Ordinary.accepts(&envelope)
+            if !InputFilter::Ordinary.accepts(&envelope, &wrapper.body, intent.as_ref())
                 || envelope.waits_for_successor_of_run(run)
                 || Self::admitted_receipt(&dir, &envelope).await?.is_some()
             {
@@ -1737,7 +1768,7 @@ impl FileSessionInbox {
             {
                 continue;
             }
-            if !filter.accepts(&envelope) {
+            if !filter.accepts(&envelope, &wrapper.body, intent.as_ref()) {
                 continue;
             }
             // Receipt publication is terminal even if a process stopped before
@@ -1944,7 +1975,7 @@ impl FileSessionInbox {
     ) -> Result<(SessionMessageEnvelope, Option<SessionInboxActivationIntent>), SessionInboxError>
     {
         self.locked_owned_claim_with_message_policy(dir, target, claim, now, allow_terminal)
-            .map(|(envelope, intent, _)| (envelope, intent))
+            .map(|input| (input.envelope, input.intent))
     }
 
     pub(crate) fn locked_owned_claim_with_message_policy(
@@ -1954,14 +1985,7 @@ impl FileSessionInbox {
         claim: &SessionInboxOwnedClaim,
         now: DateTime<Utc>,
         allow_terminal: bool,
-    ) -> Result<
-        (
-            SessionMessageEnvelope,
-            Option<SessionInboxActivationIntent>,
-            Option<SessionActivationPolicy>,
-        ),
-        SessionInboxError,
-    > {
+    ) -> Result<LockedInput, SessionInboxError> {
         use std::io::Read;
         let storage = |error: std::io::Error| SessionInboxError::Storage(error.to_string());
         let read = |path: &Path| -> Result<Vec<u8>, SessionInboxError> {
@@ -2015,6 +2039,16 @@ impl FileSessionInbox {
         if stored.token.expires_at <= now {
             return Err(SessionInboxError::OwnedLeaseExpired);
         }
+        let work_peer_binding = wrapper
+            .body
+            .get(WORK_PEER_BINDING)
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("invalid Work peer binding"))
+            })
+            .transpose()?;
         let actual = Self::owned_claim(
             wrapper,
             claim.claim.generation,
@@ -2031,7 +2065,12 @@ impl FileSessionInbox {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
         }
-        Ok((actual.claim.envelope, intent, message_policy))
+        Ok(LockedInput {
+            envelope: actual.claim.envelope,
+            intent,
+            message_policy,
+            work_peer_binding,
+        })
     }
 
     async fn current_owned(
