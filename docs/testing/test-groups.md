@@ -223,6 +223,26 @@ Busy or full caches fall back to complete validation. Snapshot publication
 still decodes the full transcript. The switch leaves the Child Token cache
 and ordinary control reader unchanged.
 
+### Child Token publication under a Supervisor
+
+```sh
+cargo test --locked --release -p bamboo-storage --lib supervisor_child_token_cost -- --ignored --nocapture
+```
+
+The temporary store has a Supervisor with 12 MiB of messages, 330 KiB of
+metadata and one active local Child. After warmup the test reports ten
+publication times in microseconds. Each publication checks the live tree
+before and after locking and once per sink. This measures storage work,
+excluding model and UI latency.
+
+On macOS, Linux and Windows a Child can reuse an unchanged, validated
+Supervisor generation while Main and every referenced history log remain
+under watch. The Supervisor projection must fit in 1 MiB of the existing
+4 MiB shared cache. Unwatchable files, pending questions and oversized
+projections use full reads. Set `BAMBOO_DISABLE_CHILD_TOKEN_CACHE=1` for a
+full-read comparison. Durable Child checks use the separate writer proof
+and always compare fresh content.
+
 ### Running Root checkpoint transaction
 
 An ordinary Root can lose at most its latest recoverable tool round on
