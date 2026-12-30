@@ -15,6 +15,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Let owners opt a project goal into time-limited, read-only monitoring
+  after a standalone server restarts. A paired device can check the latest
+  result or revoke consent. Dispatch still requires manual resume (#5373).
 - Let owners opt a coding Ticket into one correction for an existing GitHub
   pull request. Project Managers report the checked commit, CI, review and
   next action. Approval and merge decisions stay with the owner (#5372).
@@ -23,8 +26,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
   across the pool. Clearing the last member now persists across Host restarts
   (#5275).
 - Give each Project Manager a goal, acceptance criteria and optional Ready Work
-  dispatch. Receive progress and blockers in Personal Bot. Quitting the Host
-  stops automatic checks until the owner resumes each project (#5194).
+  dispatch. Receive progress and blockers in Personal Bot. By default the owner
+  resumes each project after a Host restart (#5194).
 - Use the default Supervisor conversation as Personal Bot to check a personal
   agenda, track replies you are waiting for and manage one-off to-dos and
   reminders. Existing conversations keep their history and title (#5129).

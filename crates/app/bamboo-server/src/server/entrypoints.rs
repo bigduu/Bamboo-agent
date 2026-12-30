@@ -315,11 +315,15 @@ pub async fn run_with_bind_and_static_tls(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
 ) -> Result<(), String> {
-    let mode = ServeMode::Standalone {
-        startup_password: None,
-        on_listening: None,
-    };
-    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
+    serve(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeMode::Embedded,
+    )
+    .await
 }
 
 /// Start the standalone CLI listener with its access-password input policy.
@@ -380,6 +384,7 @@ pub async fn run_with_managed_shutdown(
 }
 
 enum ServeMode {
+    Embedded,
     Standalone {
         startup_password: Option<StartupPassword>,
         on_listening: Option<ServeReadyNotifier>,
@@ -432,6 +437,7 @@ async fn serve(
             startup_password, ..
         } => (false, startup_password.take()),
         ServeMode::Native => (true, None),
+        ServeMode::Embedded => (false, None),
         ServeMode::Managed { native_scope, .. } => (*native_scope, None),
     };
     if let Some(startup) = startup_password {
@@ -539,18 +545,24 @@ async fn serve(
                 .run(server, &app_state_for_shutdown, &mut committed_update)
                 .await
         }
-        ServeMode::Standalone {
-            on_listening: Some(notify),
-            ..
-        } => {
+        ServeMode::Standalone { on_listening, .. } => {
             let mut server = server;
             // The first poll starts the Actix workers and accept loop. An
             // immediate startup error wins over the readiness notification.
             tokio::select! {
                 biased;
                 result = &mut server => result,
-                ready = async { notify(scheme, &addresses) } => match ready {
-                    Ok(()) => server.await,
+                ready = async { on_listening.map_or(Ok(()), |notify| notify(scheme, &addresses)) } => match ready {
+                    Ok(()) => {
+                        // Keep the HTTP server responsive during inspection. A
+                        // failed bind, failed notification, short-lived CLI or
+                        // desktop replacement must never trigger this recovery.
+                        tokio::select! {
+                            biased;
+                            result = &mut server => result,
+                            _ = app_state_for_shutdown.resume_standalone_monitoring() => server.await,
+                        }
+                    },
                     Err(error) => Err(error),
                 },
             }

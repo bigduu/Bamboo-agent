@@ -35,13 +35,18 @@ impl Job {
         if scope(&project) != self.fence.identity.scope {
             return Err(Reason::Permission);
         }
-        let facts = evidence::observe(app, &project, &self.entry.goal.target.ticket_ids)
-            .await
-            .map_err(|err| match err {
-                TicketError::RevisionConflict => Reason::Stale,
-                TicketError::ScopeDenied(_) => Reason::Permission,
-                _ => Reason::Source,
-            })?;
+        let facts = evidence::observe_for_check(
+            app,
+            &project,
+            &self.entry.goal.target.ticket_ids,
+            self.entry.monitor_only,
+        )
+        .await
+        .map_err(|err| match err {
+            TicketError::RevisionConflict => Reason::Stale,
+            TicketError::ScopeDenied(_) => Reason::Permission,
+            _ => Reason::Source,
+        })?;
         Ok((project, facts))
     }
 
@@ -51,7 +56,12 @@ impl Job {
         project: &ProjectManifest,
     ) -> Result<ResolvedPrimaryModel, Reason> {
         let manager = app
-            .goal_manager(project, &self.fence.identity, self.entry.goal.mode)
+            .goal_manager(
+                project,
+                &self.fence.identity,
+                self.entry.goal.mode,
+                self.entry.monitor_only,
+            )
             .await?;
         let host = app.project_work_host().map_err(|_| Reason::Source)?;
         let config = app.config.read().await;
@@ -147,7 +157,7 @@ impl Job {
         if decision.action == model::Action::Plan && !self.entry.goal.planned_tickets.is_empty() {
             return Ok(Some(Outcome::Held(Reason::Permission)));
         }
-        if let Err(reason) = decision.permitted(self.entry.goal.mode, &fresh) {
+        if let Err(reason) = decision.permitted(self.entry.check_mode(), &fresh) {
             return Ok(Some(Outcome::Held(reason)));
         }
         if let (Some(id), Some(rev)) = (&decision.work_id, decision.record_revision) {
