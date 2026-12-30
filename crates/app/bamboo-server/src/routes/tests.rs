@@ -65,11 +65,15 @@ async fn keyword_masking_activity_counts_only_current_host_handles_once() {
     );
 }
 
+// These four route tests share the process-wide pool of three preview slots.
+static PREVIEW_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[actix_web::test]
 async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads() {
     let dir = tempdir().unwrap();
     let state = AppState::test_data(dir.path()).await;
     let app = crate::test_http::app(state.clone(), configure_routes).await;
+    let _preview = PREVIEW_TEST.lock().await;
     let request = |body: serde_json::Value| {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/keyword-masking/preview")
@@ -358,6 +362,7 @@ async fn keyword_masking_preview_verifies_device_at_publication() {
     access.devices.push(device);
     state.config.write().await.access_control = Some(access);
     let app = crate::test_http::app(state.clone(), configure_routes).await;
+    let _preview = PREVIEW_TEST.lock().await;
     let request = || {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/keyword-masking/preview")
@@ -396,6 +401,7 @@ async fn keyword_masking_preview_rejects_nonowners_and_never_echoes_errors() {
     let dir = tempdir().unwrap();
     let state = AppState::test_data(dir.path()).await;
     let app = crate::test_http::app(state, configure_routes).await;
+    let _preview = PREVIEW_TEST.lock().await;
     let path = "/api/v1/bamboo/keyword-masking/preview";
     let marker = "preview-only-synthetic-value";
     for (peer, token) in [
@@ -471,6 +477,7 @@ async fn keyword_masking_preview_uses_rust_rules_without_saving_the_draft() {
     let dir = tempdir().unwrap();
     let state = AppState::test_data(dir.path()).await;
     let app = crate::test_http::app(state.clone(), configure_routes).await;
+    let _preview = PREVIEW_TEST.lock().await;
     for prefix in ["/api/v1", "/v1"] {
         let path = format!("{prefix}/bamboo/keyword-masking/preview");
         for draft in [true, false] {
