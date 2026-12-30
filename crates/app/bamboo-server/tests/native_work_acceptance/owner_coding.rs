@@ -234,6 +234,34 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
     })
     .await
     .unwrap();
+    // The first run is settled, so the workspace and capacity are available.
+    // A different, otherwise eligible card cannot inherit the consumed grant.
+    let next = super::super::project_scan::create_work(
+        &service,
+        &owner,
+        &project.id,
+        "Another card",
+        true,
+        Some("fixture.txt"),
+        &[],
+    );
+    let mut redirected = target.clone();
+    redirected["work_id"] = json!(next);
+    redirected["record_revision"] =
+        json!(service.published().unwrap().1.tickets[&next].record_revision);
+    let next_options = owner_post!(app, uri, &json!({"target":redirected}), StatusCode::OK);
+    assert_eq!(next_options["coding_available"], true);
+    let mut redirected_run = next_options["worktrees"][0].clone();
+    redirected_run["operation_id"] = run["operation_id"].clone();
+    redirected_run["project_revision"] = next_options["project_revision"].clone();
+    redirected_run["coding"] = run["coding"].clone();
+    owner_post!(
+        app,
+        uri,
+        &json!({"target":redirected,"start":redirected_run}),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(service.published().unwrap().1.assignments.len(), 1);
     assert!(worker.try_recv().is_err());
     state.shutdown().await;
 }

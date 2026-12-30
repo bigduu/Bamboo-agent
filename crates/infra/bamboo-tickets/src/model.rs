@@ -97,6 +97,19 @@ pub struct Ticket {
     pub import_source: Option<ImportSource>,
 }
 
+impl Ticket {
+    /// One eligibility rule for owner inspection and the ledger transaction.
+    /// This is not a grant. The Host must select the exact Run separately.
+    pub fn supports_owner_coding(&self) -> bool {
+        self.kind == TicketKind::Work
+            && self.contract.user_acceptance_required
+            && self.contract.allowed_tools.contains("Read")
+            && !self.contract.allowed_tools.contains("Write")
+            && self.required_new_files.is_empty()
+            && self.expected_artifact_sha256.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockReason {
     pub reason: String,

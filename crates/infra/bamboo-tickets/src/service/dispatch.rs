@@ -35,7 +35,7 @@ impl Batch<'_> {
                 self.authority,
                 select_root,
                 &spec,
-                work.required_new_files.is_empty(),
+                work,
             )?);
         }
         record_dispatch(snapshot, spec)
@@ -225,27 +225,34 @@ fn select_managed_root(
     authority: &Authority,
     select_root: &ManagedRootSelection<'_>,
     spec: &DispatchSpec,
-    no_required_files: bool,
+    work: &Ticket,
 ) -> Result<ManagedWorkRoot> {
-    if spec.contract.allowed_tools.contains("Write") && no_required_files {
+    if spec.contract.allowed_tools.contains("Write") && work.required_new_files.is_empty() {
         return Err(Error::ScopeDenied(
             "Managed Write requires explicit required_new_files on this Ticket".into(),
         ));
     }
     let target = select_root(spec)?;
     if let Some(owner_operation) = target.owner_coding_operation {
-        let work = ticket(snapshot, &spec.work_id)?;
         if owner_operation.is_nil()
             || target.existing.is_some()
             || spec.workspace.is_none()
             || spec.project_context_hash.is_none()
             || snapshot.project.links.get(&spec.work_id) != Some(&target.project_id)
-            || !spec.contract.user_acceptance_required
-            || spec.contract.allowed_tools.contains("Write")
-            || !no_required_files
-            || work.expected_artifact_sha256.is_some()
+            || !work.supports_owner_coding()
         {
             return Err(Error::ScopeDenied("Coding requires a dedicated Project Work Run and owner review without a bounded file contract".into()));
+        }
+        // Exact replays return their original receipt before selection. Never
+        // redirect a consumed owner operation to a new checkout or Ticket.
+        if snapshot.intents.values().any(|intent| {
+            intent
+                .immutable_spec
+                .managed_root
+                .as_ref()
+                .is_some_and(|root| root.owner_coding_operation == Some(owner_operation))
+        }) {
+            return Err(Error::IdempotencyConflict);
         }
     }
     let source = target

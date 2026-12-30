@@ -78,14 +78,14 @@ impl Initiator<'_> {
         Ok(())
     }
 
-    /// Only automatic starts retain the existing Project admission fence.
+    /// Automatic starts and owner coding grants pin the Project until commit.
     /// Use it for the synchronous Ticket transaction, never across enqueue.
     pub(in crate::app_state::ticket_application) fn retain_for_start(
         &self,
         app: &TicketApplication,
         project: &ProjectManifest,
     ) -> Result<Option<bamboo_projects::ProjectManagerAdmissionLease>> {
-        if !matches!(self, Self::Goal(..)) {
+        if !matches!(self, Self::Goal(..)) && self.owner_coding_operation().is_none() {
             return Ok(None);
         }
         let lease = app
@@ -154,7 +154,7 @@ impl Initiator<'_> {
         match self {
             Self::Owner(target, selection) => {
                 target.validate(board, ticket, replay)?;
-                if !replay && selection.coding.is_some() && !can_offer_coding(ticket) {
+                if !replay && selection.coding.is_some() && !ticket.supports_owner_coding() {
                     return Err(Error::ScopeDenied("Coding requires a reviewable Ticket with Read and without bounded output requirements".into()));
                 }
                 Ok(())
@@ -175,14 +175,6 @@ impl Initiator<'_> {
             Self::Manager(..) => Ok(()),
         }
     }
-}
-
-fn can_offer_coding(ticket: &Ticket) -> bool {
-    ticket.contract.user_acceptance_required
-        && ticket.contract.allowed_tools.contains("Read")
-        && !ticket.contract.allowed_tools.contains("Write")
-        && ticket.required_new_files.is_empty()
-        && ticket.expected_artifact_sha256.is_none()
 }
 
 impl Target {
@@ -270,7 +262,7 @@ pub(crate) async fn run(
         .get(&target.work_id)
         .ok_or(Error::RevisionConflict)?;
     target.validate(&board, ticket, false)?;
-    let coding_available = can_offer_coding(ticket);
+    let coding_available = ticket.supports_owner_coding();
     let projects = state.project_store.clone();
     let options = tokio::task::spawn_blocking(move || {
         let choices = dispatch_worktrees(&projects, &project, None)
