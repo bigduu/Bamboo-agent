@@ -2,6 +2,9 @@ use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout};
 
+#[path = "tool_status.rs"]
+mod tool_status;
+
 struct Client {
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -16,6 +19,16 @@ impl Client {
     }
 
     async fn response(&mut self, id: Value) -> (Value, Vec<Value>) {
+        let (frame, updates) = self.response_frame(id).await;
+        assert!(
+            frame.get("error").is_none(),
+            "ACP error {:?}",
+            frame["error"]["code"]
+        );
+        (frame["result"].clone(), updates)
+    }
+
+    async fn response_frame(&mut self, id: Value) -> (Value, Vec<Value>) {
         let mut updates = Vec::new();
         loop {
             let line = self.output.next_line().await.unwrap().expect("ACP reply");
@@ -26,12 +39,7 @@ impl Client {
                 continue;
             }
             assert_eq!(frame["id"], id);
-            assert!(
-                frame.get("error").is_none(),
-                "ACP error {:?}",
-                frame["error"]["code"]
-            );
-            return (frame["result"].clone(), updates);
+            return (frame, updates);
         }
     }
 

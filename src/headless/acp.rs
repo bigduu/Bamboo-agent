@@ -1,6 +1,6 @@
 //! ACP v1 stdio entrypoint for the same runtime as the headless CLI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     PromptResponse, RequestId, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
+    ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
     on_receive_notification, on_receive_request, Agent, ByteStreams, Error,
@@ -527,11 +527,17 @@ impl Endpoint {
         );
         tokio::pin!(execute);
         let mut sent_text = false;
+        let mut approvals = super::ToolApprovals::default();
+        let mut announced = HashSet::new();
         let mut forward = |event| {
-            if let Some(update) = session_update(prompt.turn_id, event) {
+            let pending = approvals.observe(&event);
+            if let Some(update) = session_update(prompt.turn_id, event, pending) {
                 sent_text |= matches!(update, SessionUpdate::AgentMessageChunk(_));
-                if notify(update).is_err() {
-                    control.cancellation.cancel();
+                for frame in correlate(&mut announced, update) {
+                    if notify(frame).is_err() {
+                        control.cancellation.cancel();
+                        break;
+                    }
                 }
             }
         };
@@ -596,7 +602,62 @@ fn invalid(message: &str) -> Error {
     Error::invalid_params().data(json!({"detail": message}))
 }
 
-fn session_update(turn: Uuid, event: AgentEvent) -> Option<SessionUpdate> {
+/// Keep introductions for the whole turn. A later checkpoint rejection can
+/// correct a previously completed call with another update for the same ID.
+fn correlate(
+    announced: &mut HashSet<ToolCallId>,
+    update: SessionUpdate,
+) -> impl Iterator<Item = SessionUpdate> {
+    let introduction = match &update {
+        SessionUpdate::ToolCall(call) => {
+            announced.insert(call.tool_call_id.clone());
+            None
+        }
+        SessionUpdate::ToolCallUpdate(change) if announced.insert(change.tool_call_id.clone()) => {
+            // No ToolStart for a pre-dispatch rejection. Keep the name and
+            // arguments redacted and never imply the request was executed.
+            Some(SessionUpdate::ToolCall(
+                ToolCall::new(change.tool_call_id.clone(), "Tool request")
+                    .status(ToolCallStatus::Pending),
+            ))
+        }
+        _ => None,
+    };
+    introduction.into_iter().chain([update])
+}
+
+#[test]
+fn checkpoint_corrections_keep_the_original_or_synthetic_tool_call() {
+    let turn = Uuid::new_v4();
+    let complete = |success| AgentEvent::ToolComplete {
+        tool_call_id: "archive".into(),
+        result: bamboo_domain::ToolResult::text(success, "fixture"),
+    };
+    let start = AgentEvent::ToolStart {
+        tool_call_id: "archive".into(),
+        tool_name: "archive_context".into(),
+        arguments: json!({}),
+    };
+    for first in [Some(start), None] {
+        let mut announced = HashSet::new();
+        let mut frames = Vec::new();
+        for event in first.into_iter().chain([complete(true), complete(false)]) {
+            let update = session_update(turn, event, false).unwrap();
+            frames.extend(correlate(&mut announced, update));
+        }
+        let [SessionUpdate::ToolCall(call), SessionUpdate::ToolCallUpdate(done), SessionUpdate::ToolCallUpdate(correction)] =
+            frames.as_slice()
+        else {
+            panic!("expected one announcement, completion and correction");
+        };
+        assert_eq!(call.tool_call_id, done.tool_call_id);
+        assert_eq!(call.tool_call_id, correction.tool_call_id);
+        assert_eq!(done.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(correction.fields.status, Some(ToolCallStatus::Failed));
+    }
+}
+
+fn session_update(turn: Uuid, event: AgentEvent, awaiting_approval: bool) -> Option<SessionUpdate> {
     let call_id = |id: String| format!("{turn}:{id}");
     let tool_output = |id, status, text: String| {
         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
@@ -621,6 +682,11 @@ fn session_update(turn: Uuid, event: AgentEvent) -> Option<SessionUpdate> {
             ToolCall::new(call_id(tool_call_id), tool_name)
                 .status(ToolCallStatus::InProgress)
                 .raw_input(arguments),
+        ),
+        AgentEvent::ToolComplete { tool_call_id, .. } if awaiting_approval => tool_output(
+            tool_call_id,
+            ToolCallStatus::Pending,
+            "Waiting for approval".into(),
         ),
         AgentEvent::ToolComplete {
             tool_call_id,
