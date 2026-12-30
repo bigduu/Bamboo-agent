@@ -4,6 +4,15 @@ use bamboo_tools::permission::PermissionType;
 
 #[actix_web::test]
 async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review() {
+    Box::pin(exercise_coding(true)).await;
+}
+
+#[actix_web::test]
+async fn failed_checks_keep_the_unpublished_revision_in_the_owner_handoff() {
+    Box::pin(exercise_coding(false)).await;
+}
+
+async fn exercise_coding(publish: bool) {
     let directory = managed_work_home();
     let root = directory.path().canonicalize().unwrap();
     let workspace = execution_workspace(&root);
@@ -59,7 +68,12 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
                     depends_on: BTreeSet::new(),
                     contract: Contract {
                         title: "Change the fixture".into(),
-                        objective: "Edit fixture.txt, test, commit, open a fixture PR".into(),
+                        objective: if publish {
+                            "Edit fixture.txt, test, commit, open a fixture PR"
+                        } else {
+                            "Edit fixture.txt and test only. Report failures without publishing."
+                        }
+                        .into(),
                         constraints: vec!["Use only the local fixture".into()],
                         acceptance: vec!["The checked change is committed".into()],
                         allowed_tools: BTreeSet::from(["Task".into(), "Read".into()]),
@@ -132,7 +146,11 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
         PermissionType::WriteFile,
         file.to_str().unwrap(),
     );
-    let check="grep -qx updated fixture.txt && git -c core.hooksPath=/dev/null -c user.name=Fixture -c user.email=test@example.invalid -c commit.gpgsign=false commit -m verified -- fixture.txt && git rev-parse HEAD";
+    let check = if publish {
+        "grep -qx updated fixture.txt && git -c core.hooksPath=/dev/null -c user.name=Fixture -c user.email=test@example.invalid -c commit.gpgsign=false commit -m verified -- fixture.txt && git rev-parse HEAD"
+    } else {
+        "grep -qx missing fixture.txt || { echo CHECK_FAILED; exit 1; }"
+    };
     permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, check);
     // Only the forge response is simulated. Git must publish the tested commit
     // to a real disposable bare repository over the local file transport.
@@ -143,7 +161,9 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
         &["remote", "add", "fixture", remote.to_str().unwrap()],
     );
     let forge = "git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.file.allow=always push --quiet fixture HEAD:refs/heads/review && echo https://forge.invalid/fixture/pull/1";
-    permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, forge);
+    if publish {
+        permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, forge);
+    }
     model_tool(
         request,
         "outside",
@@ -174,6 +194,25 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
         "{:?}",
         request.messages.last()
     );
+    let mut request = request;
+    if !publish {
+        for (name, args) in [
+            (
+                "wrong-directory",
+                json!({"cmd":check,"workdir":workspace.repo}),
+            ),
+            ("detached-service", json!({"cmd":check,"service":true})),
+        ] {
+            model_tool(request, name, "exec_command", args);
+            request = receive!();
+            assert!(request
+                .messages
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some(name)
+                    && m.tool_success == Some(false)
+                    && m.content.contains("assigned working directory")));
+        }
+    }
     model_tool(
         request,
         "test",
@@ -182,33 +221,53 @@ async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review
     );
     let request = receive!();
     let head = native_work::git(checkout, &["rev-parse", "HEAD"]);
-    assert_ne!(head, workspace.base_commit, "{:?}", request.messages.last());
-    assert!(request
-        .messages
-        .iter()
-        .any(|m| m.tool_call_id.as_deref() == Some("test") && m.content.contains(&head)));
     assert_eq!(
         native_work::git(Path::new(&workspace.repo), &["rev-parse", "HEAD"]),
         workspace.base_commit
     );
-    model_tool(
-        request,
-        "forge",
-        "exec_command",
-        json!({"cmd":forge,"yield_time_ms":10000}),
-    );
-    let request = receive!();
-    assert!(request
-        .messages
-        .iter()
-        .any(|m| m.content.contains("https://forge.invalid/fixture/pull/1")));
     assert_eq!(
-        native_work::git(&remote, &["rev-parse", "refs/heads/review"]),
-        head
+        std::fs::read_to_string(Path::new(&workspace.repo).join("fixture.txt")).unwrap(),
+        "disposable native acceptance\n"
     );
-    let handoff = format!(
-        "Verified fixture.txt using grep. Commit {head}. https://forge.invalid/fixture/pull/1"
-    );
+    let (request, handoff) = if publish {
+        assert_ne!(head, workspace.base_commit, "{:?}", request.messages.last());
+        assert!(request
+            .messages
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("test") && m.content.contains(&head)));
+        model_tool(
+            request,
+            "forge",
+            "exec_command",
+            json!({"cmd":forge,"yield_time_ms":10000}),
+        );
+        let request = receive!();
+        assert!(request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("https://forge.invalid/fixture/pull/1")));
+        assert_eq!(
+            native_work::git(&remote, &["rev-parse", "refs/heads/review"]),
+            head
+        );
+        let handoff = format!(
+            "Verified fixture.txt using grep. Commit {head}. https://forge.invalid/fixture/pull/1"
+        );
+        (request, handoff)
+    } else {
+        assert_eq!(head, workspace.base_commit);
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some("test")
+                    && m.content.contains("CHECK_FAILED")),
+            "{:?}",
+            request.messages.last()
+        );
+        assert!(native_work::git(&remote, &["for-each-ref", "refs/heads"]).is_empty());
+        (request, format!("grep failed on {head} with uncommitted edits to fixture.txt. No publication authorized."))
+    };
     request
         .reply
         .send(LLMChunk::Token(handoff.clone()))
