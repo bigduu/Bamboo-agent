@@ -48,13 +48,32 @@ pub fn first_instruction(
 ) -> Result<String> {
     let runtime = Authority::from_verified_host(spec.binding.clone(), Principal::Runtime);
     let packet = service.child_context_packet(&runtime, &spec.assignment_id, max_bytes)?;
-    format_instruction(&packet, max_bytes)
+    format_run_instruction(
+        &packet,
+        spec.managed_root
+            .as_ref()
+            .is_some_and(|r| r.owner_coding_operation.is_some()),
+        max_bytes,
+    )
 }
 
 pub fn format_instruction(
     packet: &bamboo_tickets::WorkContextPacket,
     max_bytes: usize,
 ) -> Result<String> {
+    format_run_instruction(packet, false, max_bytes)
+}
+
+pub fn format_run_instruction(
+    packet: &bamboo_tickets::WorkContextPacket,
+    coding: bool,
+    max_bytes: usize,
+) -> Result<String> {
+    let coding_guidance = if coding {
+        "For this Run only, the owner also permits Edit and native commands under normal Host permission checks. Work only in the assigned checkout. Use absolute paths for Edit. Run relevant tests. Commit or open a pull request only when requested. Never merge. Report changed paths, actual commands and results, tested revision, uncommitted changes and any PR URL. "
+    } else {
+        ""
+    };
     let read_guidance = if packet.contract.allowed_tools.contains("Read") {
         READ_GUIDANCE
     } else {
@@ -65,7 +84,9 @@ pub fn format_instruction(
     } else {
         ""
     };
-    let guidance = format!("{PLAN_GUIDANCE}{read_guidance}{write_guidance}{HANDOFF_GUIDANCE}\n\n");
+    let guidance = format!(
+        "{PLAN_GUIDANCE}{read_guidance}{write_guidance}{coding_guidance}{HANDOFF_GUIDANCE}\n\n"
+    );
     let mut context = serde_json::to_string(packet)?;
     if guidance.len() + context.len() > max_bytes && packet.rework_hint.is_some() {
         let mut required = packet.clone();

@@ -1,4 +1,4 @@
-//! Two points at which Root can avoid retracing a delegated branch. Use the
+//! Decisions where Root can avoid retracing a delegated branch. Use the
 //! current transcript only. A chat receipt is not proof of ongoing work, and
 //! a report from a reused actor need not answer its latest assignment.
 use super::{
@@ -8,9 +8,16 @@ use super::{
 use crate::runtime::managers::lifecycle::ordinary_root_writer;
 use crate::session_app::{
     child_completion_coordinator::admitted_child_report,
-    child_session::team_review::{accepted_chat, completion_key},
+    child_session::{
+        result_projection::{mentions_path, unique_json},
+        team_review::{accepted_chat, completion_key},
+    },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+const COMPARE: &str = "[Delta review] Match the unverified reply to its assignment. Combine supported fields with your Read. Only reopen gaps, conflicts, changes or required checks. Never guess paths.";
+const REVISITED: &str = "[Delta review] Your Read used a path mentioned in the assignment. Match the unverified reply to this assignment before tracing further. Recheck only gaps, conflicts, changes or required checks. Never guess paths.";
+const WINDOW: usize = 96;
 
 const ASSIGNED: &str = "[Input ownership] Leave the last batch's accepted chat assignments to their owners, including linked inputs. Advance separate work. Revisit assigned inputs for gaps, conflicts, changes or required checks.";
 const DELIVERED: &str = "[Member findings] Match the unverified report to this turn's assignment. Combine supported findings with your own work now if sufficient. Reopen only specific gaps, conflicts, changed inputs or required checks.";
@@ -20,7 +27,7 @@ const AFTER_LOCAL_READ: &str = "[Member findings] Match this unverified report t
 // Bind the exact sequence of inbox rows starting at the latest human input,
 // including any intervening outcomes. Never reach into another request.
 fn current_turn<'a>(session: &'a Session, context: &PreparedContext) -> Option<&'a [Message]> {
-    let rows = &session.messages[session.messages.len().saturating_sub(96)..];
+    let rows = &session.messages[session.messages.len().saturating_sub(WINDOW)..];
     let start = rows.iter().rposition(bamboo_domain::is_new_user_request)?;
     let turn = &rows[start..];
     let input = &turn[0];
@@ -48,6 +55,45 @@ fn current_turn<'a>(session: &'a Session, context: &PreparedContext) -> Option<&
     Some(&turn[1..])
 }
 
+// After a report, review the first local batch and the first literal path
+// overlap. Never infer which files the member read. The paired tool replies
+// have already been checked by advice. Replay only an unbroken Read suffix.
+fn delta_review(rows: &[Message], assignment: &str) -> Option<String> {
+    let mut batches = 0;
+    let mut overlap = false;
+    for row in &rows[rows.iter().rposition(team_outcome)? + 1..] {
+        match row.role {
+            Role::Assistant => {
+                let calls = row.tool_calls.as_deref()?;
+                if calls.is_empty() || overlap {
+                    return None;
+                }
+                batches += 1;
+                for call in calls {
+                    if call.function.name != "Read" || call.tool_type != "function" {
+                        return None;
+                    }
+                    let args = unique_json(&call.function.arguments).ok()?;
+                    let path = args["file_path"]
+                        .as_str()
+                        .filter(|p| !p.trim().is_empty())?;
+                    overlap |= mentions_path(assignment, path);
+                }
+            }
+            Role::Tool
+                if row.tool_success == Some(true)
+                    && row.metadata.as_ref()?["success"] == true
+                    && !row.content.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    if overlap {
+        Some(REVISITED.into())
+    } else {
+        (batches == 1).then(|| COMPARE.into())
+    }
+}
+
 pub(super) fn advice(
     session: &Session,
     config: &AgentLoopConfig,
@@ -55,7 +101,7 @@ pub(super) fn advice(
     wire: &[ToolSchema],
 ) -> Option<String> {
     let last = session.messages.last()?;
-    // Ordinary Read-only batches need no cursor, policy or transcript work.
+    // Skip cursor and policy work on ordinary local reads.
     let dispatched = last.role == Role::Tool
         && session
             .messages
@@ -68,7 +114,20 @@ pub(super) fn advice(
                     .as_ref()
                     .is_some_and(|m| m["tool_name"] == "SubAgent")
             });
-    if !(team_outcome(last) || dispatched)
+    let review = !dispatched
+        && last.role == Role::Tool
+        && last
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["tool_name"] == "Read")
+        && session
+            .messages
+            .iter()
+            .rev()
+            .take(WINDOW)
+            .find(|row| row.role == Role::User)
+            .is_some_and(team_outcome);
+    if !(team_outcome(last) || dispatched || review)
         || !session.root_orchestration_prompt_enabled()
         || session.task_list.is_some()
         || session.has_runtime_wait()
@@ -86,7 +145,8 @@ pub(super) fn advice(
     }
     ordinary_root_writer(config, session)?;
     let rows = current_turn(session, context)?;
-    let mut owners = HashSet::new();
+    let mut owners = HashMap::new();
+    let mut call_ids = HashSet::new();
     let mut reports = HashSet::new();
     let mut pending: &[bamboo_domain::ToolCall] = &[];
     let mut batch = false;
@@ -104,6 +164,7 @@ pub(super) fn advice(
                 pending = remaining;
                 let meta = row.metadata.as_ref()?;
                 if call.id.is_empty()
+                    || (review && !call_ids.insert(&call.id))
                     || row.tool_call_id.as_deref() != Some(&call.id)
                     || meta["tool_name"] != call.function.name
                 {
@@ -111,8 +172,8 @@ pub(super) fn advice(
                 }
                 let success = row.tool_success == Some(true) && meta["success"] == true;
                 if success && call.function.name == "SubAgent" {
-                    if let Some(actor) = accepted_chat(rows, i) {
-                        if !owners.insert(actor) {
+                    if let Some((actor, assignment)) = accepted_chat(rows, i) {
+                        if owners.insert(actor, assignment).is_some() {
                             return None;
                         }
                         chat = true;
@@ -128,7 +189,7 @@ pub(super) fn advice(
                 let meta = row.metadata.as_ref()?;
                 if !complete
                     || meta["child_output_truncated"] == true
-                    || !owners.contains(&actor)
+                    || !owners.contains_key(&actor)
                     || !reports.insert(actor.clone())
                 {
                     return None;
@@ -147,6 +208,8 @@ pub(super) fn advice(
             DELIVERED
         };
         Some(advice.into())
+    } else if review && pending.is_empty() && owners.len() == 1 && reports.len() == 1 {
+        delta_review(rows, owners.values().next()?)
     } else {
         (pending.is_empty() && batch && chat).then(|| ASSIGNED.into())
     }

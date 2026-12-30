@@ -334,6 +334,8 @@ impl TicketApplication {
         }
         self.require_managed_work_enabled().await?;
         self.validate_project_operations(&service, command)?;
+        let owner_coding_operation =
+            placement.and_then(|(_, _, initiator)| initiator.owner_coding_operation());
         let select_root = |spec: &DispatchSpec| {
             managed_work::validate_start(spec)?;
             let project_id = spec
@@ -343,6 +345,7 @@ impl TicketApplication {
                 .cloned()
                 .ok_or_else(|| Error::ScopeDenied("Worktree Project changed".into()))?;
             Ok(ManagedWorkRoot {
+                owner_coding_operation,
                 operation_id: uuid::Uuid::new_v4(),
                 caller: caller.clone(),
                 scope_revision: scope.legacy_state_revision,
@@ -359,8 +362,9 @@ impl TicketApplication {
             if let Some((_, _, initiator)) = placement {
                 initiator.validate_commit(self)?;
             }
-            managed_work::format_instruction(
+            managed_work::format_run_instruction(
                 packet,
+                owner_coding_operation.is_some(),
                 bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES,
             )
             .map(|_| ())
