@@ -22,8 +22,13 @@ expired regular `.log` files, using their modification times. It preserves
 symlinks, fresh files and unrelated entries. It does not run when tee is unused,
 so removal occurs on a later tee write rather than exactly at the expiry instant.
 
-After cleanup, `Read` reports the ordinary missing-file result. Tee is temporary
-tool-output recovery, separate from `session_history_current`, native provider
+After cleanup, `Read` returns a failed `read_path_missing` result. Use available
+evidence or confirm an exact, authorized path before a necessary follow-up.
+Bamboo does not try nearby files or mark the missing file as read. The
+`tool_errors.jsonl` entry for this failure omits the argument preview. The
+original tool call remains in Session history.
+
+Tee is temporary tool-output recovery, separate from `session_history_current`, native provider
 transcripts and Jiandu durable memory. Existing files receive expiry cleanup;
 this change does not retrospectively sanitize them or securely erase filesystem
 snapshots and backups.
