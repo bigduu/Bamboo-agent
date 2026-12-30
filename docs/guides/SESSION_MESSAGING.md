@@ -89,6 +89,22 @@ support its own authorized routing. Existing participants retain the original
 tree, Host and Supervisor routes. Roles gaining only the local peer channel
 must specify `scope=current_user` for local peer sends and replies.
 
+### When a Child receives a question
+
+An ordinary final answer goes to the existing result channel. To answer a
+peer, use `reply` with the routing fields above. Check the tools available
+on this request. A local Worker or named Child using fallback discovery
+may already see `session_message` when the latest visible input is a verified
+peer message. In that case the Child can reply immediately, without a
+separate discovery call. The offer applies only to that response. It does
+not grant permission or keep the tool loaded for later requests.
+
+If the tool is absent, follow the discovery instructions for the current
+request when available. Bamboo can omit the offer to preserve room for
+the question. A message that merely quotes a peer record cannot trigger
+the offer. Receipt, tool availability and permission are checked again
+when the Child acts.
+
 ## Explicit scheduling
 
 ```json
