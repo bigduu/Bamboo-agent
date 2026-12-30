@@ -160,6 +160,7 @@ impl LifecycleManager for DefaultLifecycleManager {
 
         crate::runtime::runner::session_finalize::finalize_session(
             task_context,
+            None,
             session,
             event_tx,
             session_id,

@@ -12229,6 +12229,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrelated_turns_do_not_repeat_an_unchanged_task_completion() {
+        use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+        use bamboo_storage::{LockedSessionStore, SessionStoreV2};
+
+        for status in [TaskItemStatus::Blocked, TaskItemStatus::Completed] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = "unchanged-task";
+            let mut session = Session::new(root, "model");
+            session.set_task_list(TaskList::at(
+                root.into(),
+                "Verify".into(),
+                vec![TaskItem::new(
+                    "red".into(),
+                    "Check red".into(),
+                    status.clone(),
+                )],
+                chrono::Utc::now() - chrono::Duration::days(4),
+            ));
+            session.set_task_list_version_meta("8");
+            let expected = serde_json::to_value(&session.task_list).unwrap();
+            SessionStoreV2::for_test(directory.path())
+                .await
+                .save_session(&session)
+                .await
+                .unwrap();
+
+            let mut completions = Vec::new();
+            for question in ["What is 2 + 2?", "Name a fruit.", "What is 6 + 1?"] {
+                let store = SessionStoreV2::shared_for_test(directory.path()).await;
+                let mut session = store.expect_session(root).await;
+                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                super::super::run_agent_loop_with_config(
+                    &mut session,
+                    question.into(),
+                    tx,
+                    Arc::new(CanonicalUsageProvider {
+                        prompt_tokens: 11,
+                        completion_tokens: 7,
+                        content: Some("Short answer."),
+                    }),
+                    Arc::new(AlwaysOkExecutor),
+                    tokio_util::sync::CancellationToken::new(),
+                    AgentLoopConfig {
+                        persistence: Some(Arc::new(LockedSessionStore::new(store))),
+                        ..canonical_usage_pipeline_config()
+                    },
+                )
+                .await
+                .unwrap();
+
+                let mut terminal = 0;
+                let mut summaries = 0;
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        AgentEvent::Complete { .. } => terminal += 1,
+                        AgentEvent::TaskListCompleted { .. } => summaries += 1,
+                        AgentEvent::TaskListUpdated { .. } => panic!("unexpected Task write"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(terminal, 1);
+                completions.push(summaries);
+                let saved = SessionStoreV2::for_test(directory.path())
+                    .await
+                    .expect_session(root)
+                    .await;
+                assert_eq!(saved.task_list_version_meta().as_deref(), Some("8"));
+                assert_eq!(serde_json::to_value(&saved.task_list).unwrap(), expected);
+            }
+            assert_eq!(completions, [0, 0, 0], "{status:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn ordinary_root_publishes_committed_task_events_before_stream_completion() {
         let directory = tempfile::tempdir().unwrap();
         let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;

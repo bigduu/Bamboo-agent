@@ -93,6 +93,159 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_task_replacement_cannot_complete_during_finalization() {
+        struct RejectPlan;
+        #[async_trait::async_trait]
+        impl bamboo_domain::RuntimeSessionPersistence for RejectPlan {
+            async fn save_runtime_session(&self, _: &mut Session) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            async fn save_task_plan(&self, _: &mut Session) -> std::io::Result<()> {
+                Err(std::io::Error::other("Task write failed"))
+            }
+        }
+
+        let root = "failed-task-replacement";
+        let config = AgentLoopConfig {
+            persistence: Some(Arc::new(RejectPlan)),
+            ..Default::default()
+        };
+        for existing in [false, true] {
+            let mut session = Session::new(root, "model");
+            if existing {
+                session.set_task_list(TaskList::at(
+                    root.into(),
+                    "Original".into(),
+                    vec![TaskItem::new(
+                        "red".into(),
+                        "Check red".into(),
+                        TaskItemStatus::InProgress,
+                    )],
+                    Utc::now(),
+                ));
+                session.set_task_list_version_meta("8");
+            }
+            let before = serde_json::to_value(&session.task_list).unwrap();
+            let version = session.task_list_version_meta();
+            let mut context = TaskLoopContext::from_session(&session);
+            let (tx, mut rx) = mpsc::channel(8);
+            let result = write_task(
+                &mut session,
+                &mut context,
+                &tx,
+                &config,
+                serde_json::json!({"tasks":[
+                    {"id":"red","content":"Check red","status":"completed"}
+                ]}),
+            )
+            .await;
+            finalize_session(
+                context,
+                None,
+                &mut session,
+                &tx,
+                root,
+                &config,
+                None,
+                false,
+                &mut AgentRuntimeState::new(root),
+            )
+            .await;
+            assert!(matches!(rx.try_recv(), Ok(AgentEvent::Complete { .. })));
+            assert!(rx.try_recv().is_err());
+            assert!(!result.success);
+            assert!(result.result.contains("could not be saved"));
+            assert_eq!(serde_json::to_value(&session.task_list).unwrap(), before);
+            assert_eq!(session.task_list_version_meta(), version);
+        }
+    }
+
+    #[tokio::test]
+    async fn reopened_task_completes_once_after_the_direct_write_commits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
+        let root = "reopened-task";
+        let mut session = Session::new(root, "model");
+        session.set_task_list(TaskList::at(
+            root.into(),
+            "Check".into(),
+            vec![TaskItem::new(
+                "red".into(),
+                "Check red".into(),
+                TaskItemStatus::Completed,
+            )],
+            Utc::now(),
+        ));
+        session.set_task_list_version_meta("8");
+        store.save_session(&session).await.unwrap();
+        let config = AgentLoopConfig {
+            persistence: Some(Arc::new(LockedSessionStore::new(store))),
+            ..Default::default()
+        };
+        let mut context = TaskLoopContext::from_session(&session);
+        let (tx, mut rx) = mpsc::channel(16);
+        for update in [
+            serde_json::json!({"id":"red","status":"in_progress"}),
+            serde_json::json!({"id":"red","status":"completed","evidence":"Rechecked"}),
+        ] {
+            let result = write_task(
+                &mut session,
+                &mut context,
+                &tx,
+                &config,
+                serde_json::json!({"updates":[update]}),
+            )
+            .await;
+            assert!(result.success, "{}", result.result);
+        }
+        let saved = SessionStoreV2::for_test(directory.path())
+            .await
+            .expect_session(root)
+            .await;
+        assert_eq!(saved.task_list_version_meta().as_deref(), Some("10"));
+        assert_eq!(
+            saved.task_list.unwrap().items[0].status,
+            TaskItemStatus::Completed
+        );
+        finalize_session(
+            context,
+            Some(8),
+            &mut session,
+            &tx,
+            root,
+            &config,
+            None,
+            false,
+            &mut AgentRuntimeState::new(root),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::TaskListUpdated {
+                version: Some(9),
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::TaskListUpdated {
+                version: Some(10),
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::TaskListCompleted {
+                version: Some(10),
+                ..
+            })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Complete { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn resumed_task_tracks_success_after_reloading_repeated_read_failures() {
         use bamboo_domain::TaskGraph;
         use serde_json::json;
@@ -144,6 +297,7 @@ mod tests {
         }
         finalize_session(
             context,
+            None,
             &mut session,
             &tx,
             id,
@@ -408,6 +562,7 @@ mod tests {
         assert!(context.as_ref().unwrap().is_all_completed());
         finalize_session(
             context,
+            None,
             &mut session,
             &tx,
             "root",

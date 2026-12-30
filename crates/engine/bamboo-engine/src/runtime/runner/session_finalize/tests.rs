@@ -68,6 +68,7 @@ async fn finalize_session_emits_complete_when_not_sent_yet() {
 
     finalize_session(
         None,
+        None,
         &mut session,
         &event_tx,
         "finalize-session-1",
@@ -96,6 +97,7 @@ async fn finalize_session_skips_complete_when_already_sent() {
 
     finalize_session(
         None,
+        None,
         &mut session,
         &event_tx,
         "finalize-session-2",
@@ -121,6 +123,7 @@ async fn finalize_session_syncs_task_context_and_emits_task_completed() {
 
     finalize_session(
         Some(task_context),
+        None,
         &mut session,
         &event_tx,
         "finalize-session-3",
@@ -175,6 +178,7 @@ async fn ordinary_root_commits_progress_with_a_save_only_embedding() {
     let (tx, mut rx) = mpsc::channel(8);
     finalize_session(
         Some(context),
+        None,
         &mut session,
         &tx,
         root,
@@ -230,6 +234,7 @@ async fn ordinary_root_normalizes_a_legacy_task_version_before_completion() {
     let (tx, mut rx) = mpsc::channel(8);
     finalize_session(
         Some(context),
+        None,
         &mut session,
         &tx,
         root,
@@ -294,6 +299,7 @@ async fn ordinary_root_does_not_publish_completion_when_task_commit_fails() {
     let (tx, mut rx) = mpsc::channel(8);
     finalize_session(
         Some(context),
+        None,
         &mut session,
         &tx,
         root,
@@ -354,6 +360,7 @@ async fn ordinary_root_does_not_finalize_a_replaced_task_plan() {
     let (tx, mut rx) = mpsc::channel(8);
     finalize_session(
         Some(context),
+        None,
         &mut session,
         &tx,
         root,
@@ -411,6 +418,7 @@ async fn finalize_releases_completed_activation_but_retains_suspended_activation
     let mut completed_session = Session::new("completed-pin", "model");
     finalize_session(
         None,
+        None,
         &mut completed_session,
         &event_tx,
         "completed-pin",
@@ -430,6 +438,7 @@ async fn finalize_releases_completed_activation_but_retains_suspended_activation
     let mut suspended_state = AgentRuntimeState::new("suspended-pin");
     suspended_state.status = AgentStatusState::Suspended;
     finalize_session(
+        None,
         None,
         &mut suspended_session,
         &event_tx,

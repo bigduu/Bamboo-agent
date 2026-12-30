@@ -785,7 +785,19 @@ impl SessionRepository {
 }
 
 fn adopt_task_control_plane(target: &mut Session, durable: &Session) {
-    target.task_list = durable.task_list.clone();
+    replace_task_control_plane(
+        target,
+        durable.task_list.clone(),
+        durable.task_list_version_meta(),
+    );
+}
+
+pub(crate) fn replace_task_control_plane(
+    target: &mut Session,
+    plan: Option<bamboo_domain::TaskList>,
+    version: Option<String>,
+) {
+    target.task_list = plan;
     target
         .metadata
         .remove(bamboo_domain::session::runtime_metadata::keys::TASK_LIST_VERSION);
@@ -799,7 +811,7 @@ fn adopt_task_control_plane(target: &mut Session, durable: &Session) {
     {
         target.runtime_metadata = None;
     }
-    if let Some(version) = durable.task_list_version_meta() {
+    if let Some(version) = version {
         target.set_task_list_version_meta(version);
     }
 }
