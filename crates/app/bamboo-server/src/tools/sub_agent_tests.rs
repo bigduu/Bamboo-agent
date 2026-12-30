@@ -8418,6 +8418,64 @@ fn child_report_fixture() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn compact_role_receipt_distinguishes_a_label_from_the_same_installed_profile() {
+    let label = "independent-reviewer";
+    for (role, install, bound) in [
+        ("reviewer", false, true),
+        (label, false, false),
+        (label, true, true),
+    ] {
+        let h = build_test_harness_with_storage(None, None, true).await;
+        configure_test_runtime_models(&h, &["gpt-5"]).await;
+        let mut parent = h.storage.expect_session(&h.parent_session_id).await;
+        parent.workspace = None;
+        parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
+        parent.metadata_version += 1;
+        h.storage.save_session(&parent).await.unwrap();
+        if install {
+            let agents = h.adapter.session_store.bamboo_home_dir().join("agents");
+            tokio::fs::create_dir_all(&agents).await.unwrap();
+            tokio::fs::write(
+                agents.join(format!("{label}.md")),
+                format!("---\nschema_version: 1\nname: {label}\ndescription: Focused review\nmodel_hint: relay:gpt-5\ntools:\n  allow: [Read, Glob]\n---\nPRIVATE_REVIEW_INSTRUCTIONS\n"),
+            )
+            .await
+            .unwrap();
+        }
+        let port = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+        port.expect_wait_on_enqueue.store(false, Ordering::SeqCst);
+        port.skip_successful_enqueue.store(true, Ordering::SeqCst);
+        let tool = SubAgentTool::new(port, h.adapter.clone());
+        let result = invoke_completed(
+            &tool,
+            json!({"intent":"chat", "role":role, "message":"Review the proposed change."}),
+            subagent_test_ctx(&h.parent_session_id, "compact-bound-or-label"),
+        )
+        .await
+        .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        let child = h
+            .storage
+            .expect_session(receipt["actor_id"].as_str().unwrap())
+            .await;
+        assert_eq!(child.subagent_type().as_deref(), Some(role));
+        assert_eq!(
+            child_session::named_profile::named_profile_tool_names(&child)
+                .unwrap()
+                .is_some(),
+            bound
+        );
+        assert_eq!(
+            receipt.get("named_profile_applied"),
+            (!bound).then_some(&serde_json::Value::Bool(false))
+        );
+        assert!(!result.result.contains("PRIVATE_REVIEW_INSTRUCTIONS"));
+        assert!(receipt.get("subagent_type").is_none());
+        assert!(receipt.get("role").is_none());
+    }
+}
+
+#[tokio::test]
 async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
     let h = build_test_harness_with_storage(None, None, true).await;
     configure_test_runtime_models(&h, &["gpt-5", "private/custom-child"]).await;
@@ -8467,6 +8525,7 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
         .await
         .unwrap_or_else(|error| panic!("compact create variant {index} failed: {error}"));
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert!(payload.get("named_profile_applied").is_none());
         let child_id = payload["actor_id"].as_str().unwrap();
         assert_eq!(payload["observed_status"], "running_in_background");
         assert_eq!(

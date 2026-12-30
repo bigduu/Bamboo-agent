@@ -1067,6 +1067,18 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+For a new `SubAgent` chat, omit `role` to start a default Worker. Use
+`"role":"reviewer"` for independent review. Bamboo looks up the exact name
+in the Project, Global and built-in catalogs, in that order. An invalid or
+duplicate profile blocks creation. The name `independent-reviewer` requires
+a custom profile to apply review restrictions.
+
+An unmatched name can still serve as a routing or display label. For an
+unmatched non-default role, the compact creation receipt includes
+`"named_profile_applied":false`. The Child retains its runtime permissions
+and may be able to delegate. If the task requires a restricted reviewer,
+check the receipt and the Child's actual capabilities before relying on it.
+
 In an ordinary Standard session, handle quick checks locally unless the user
 requests delegation. Reuse a suitable member for related work. Named local
 profiles such as `explorer`, `reviewer` and `implementer` are leaf roles. Use
