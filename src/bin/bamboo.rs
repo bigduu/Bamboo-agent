@@ -118,10 +118,22 @@ struct Cli {
     #[arg(long, value_name = "DIR", requires = "recovery_dir")]
     recovery_root: Vec<PathBuf>,
 
-    /// With -p: permission mode for the headless run, which has no interactive
-    /// approver. One of: default | plan | accept-edits | dont-ask | bypass.
-    /// Use `bypass` to let a tool-using agent run unattended (otherwise the run
-    /// stalls at the first permission-gated tool such as exec_command).
+    /// Choose a tool policy for -p (default | plan | accept-edits | dont-ask | bypass | auto).
+    ///
+    /// The default policy follows configured rules and risk thresholds.
+    /// Use plan for low-risk operations only. The accept-edits policy allows
+    /// file writes and recognized safe edit commands.
+    ///
+    /// For ordinary requests, dont-ask denies actions without an explicit allow
+    /// and bypass skips risk checks. Forced approvals can still prompt in
+    /// dont-ask and bypass modes. The auto policy skips even forced approvals.
+    /// Hard limits and explicit denials still apply.
+    ///
+    /// At an approval gate, text mode prompts on a terminal. With non-TTY stdin
+    /// it attempts denial when available or leaves the question unanswered.
+    /// --json and --stream-json exit nonzero on a saved pause. The final result
+    /// has status "error", a session_id and the error message
+    /// "run paused for input or approval in the saved session".
     #[arg(long = "permission-mode")]
     permission_mode: Option<String>,
 
