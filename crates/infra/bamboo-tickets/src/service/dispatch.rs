@@ -229,6 +229,11 @@ fn select_managed_root(
         ));
     }
     let target = select_root(spec)?;
+    if target.correction.is_some() && target.owner_coding_operation.is_none() {
+        return Err(Error::denied(
+            "PR correction requires an owner coding grant",
+        ));
+    }
     if let Some(owner_operation) = target.owner_coding_operation {
         if owner_operation.is_nil()
             || target.existing.is_some()

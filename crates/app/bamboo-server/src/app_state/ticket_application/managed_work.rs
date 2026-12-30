@@ -343,6 +343,9 @@ impl TicketApplication {
                 .ok_or_else(|| Error::denied("Worktree Project changed"))?;
             Ok(ManagedWorkRoot {
                 owner_coding_operation,
+                correction: placement
+                    .and_then(|(_, _, initiator)| initiator.correction())
+                    .cloned(),
                 operation_id: uuid::Uuid::new_v4(),
                 caller: caller.clone(),
                 scope_revision: scope.legacy_state_revision,

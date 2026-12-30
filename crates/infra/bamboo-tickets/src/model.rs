@@ -395,6 +395,16 @@ impl ExistingWorkRoot {
     }
 }
 
+/// Owner-selected GitHub change for one correction in the admitted coding Run.
+/// The Assignment's checkout supplies the source branch and exact revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequestCorrection {
+    pub repository: String,
+    pub pull_request: u32,
+    pub base: String,
+}
+
 /// Frozen Host selection for one explicit Work dispatch. New Roots are
 /// reserved by the creation store. Existing Roots retain their original birth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +414,8 @@ pub struct ManagedWorkRoot {
     /// starts, so existing dispatch identities retain their original bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_coding_operation: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<PullRequestCorrection>,
     pub operation_id: uuid::Uuid,
     pub caller: bamboo_domain::SessionCallerReference,
     pub scope_revision: u64,

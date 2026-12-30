@@ -4,15 +4,20 @@ use bamboo_tools::permission::PermissionType;
 
 #[actix_web::test]
 async fn owner_coding_run_uses_only_the_approved_checkout_and_submits_for_review() {
-    Box::pin(exercise_coding(true)).await;
+    Box::pin(exercise_coding(true, false)).await;
 }
 
 #[actix_web::test]
 async fn failed_checks_keep_the_unpublished_revision_in_the_owner_handoff() {
-    Box::pin(exercise_coding(false)).await;
+    Box::pin(exercise_coding(false, false)).await;
 }
 
-async fn exercise_coding(publish: bool) {
+#[actix_web::test]
+async fn correction_requires_owner_consent_and_reports_mismatched_origin_to_manager() {
+    Box::pin(exercise_coding(true, true)).await;
+}
+
+async fn exercise_coding(publish: bool, correction: bool) {
     let directory = managed_work_home();
     let root = directory.path().canonicalize().unwrap();
     let workspace = execution_workspace(&root);
@@ -99,6 +104,24 @@ async fn exercise_coding(publish: bool) {
     let mut run = options["worktrees"][0].clone();
     run["operation_id"] = json!(uuid::Uuid::new_v4());
     run["project_revision"] = options["project_revision"].clone();
+    if correction {
+        run["correction"] = json!({"repository":"team/fixture","pull_request":42,"base":"dev"});
+        owner_post!(
+            app,
+            uri,
+            &json!({"target":target,"start":run}),
+            StatusCode::FORBIDDEN
+        );
+        let mut invalid = run.clone();
+        invalid["coding"] = json!("allow_host_commands");
+        invalid["correction"]["repository"] = json!("https://untrusted.invalid/team/fixture");
+        owner_post!(
+            app,
+            uri,
+            &json!({"target":target,"start":invalid}),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
     run["coding"] = json!("allow_host_commands");
     let mut wrong = run.clone();
     wrong["branch"] = json!("other");
@@ -305,6 +328,35 @@ async fn exercise_coding(publish: bool) {
     })
     .await
     .unwrap();
+    if correction {
+        let opened = owner_post!(
+            app,
+            &format!("/api/v1/projects/{}/manager", project.id),
+            &json!({}),
+            StatusCode::OK
+        );
+        let manager = state
+            .storage
+            .expect_session(opened["session_id"].as_str().unwrap())
+            .await;
+        let detail = project_tool(
+            &state,
+            &manager,
+            "project_manager_work",
+            json!({"action":"inspect","work_id":id}),
+            true,
+        )
+        .await;
+        let attempt = &detail["execution"]["history"][0];
+        assert_eq!(attempt["assignment_id"], first["assignment_id"]);
+        assert_eq!(attempt["session_id"], *session);
+        assert_eq!(attempt["accepted"], false);
+        let report = &attempt["correction"];
+        assert_eq!(report["target"], run["correction"], "{attempt}");
+        assert_eq!(report["blocker"], "revision_changed", "{report}");
+        assert_eq!(report["attempts_used"], 0);
+        assert_eq!(report["next_action"], "verify_checkout_and_pr_revision");
+    }
     // The first run is settled, so the workspace and capacity are available.
     // A different, otherwise eligible card cannot inherit the consumed grant.
     let next = super::super::project_scan::create_work(
