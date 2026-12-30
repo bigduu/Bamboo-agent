@@ -37,6 +37,13 @@ pub(super) fn classify(canonical: &str, kind: ToolErrorKind, failure: &str) -> &
         return peer_error(message).unwrap_or(fallback);
     }
     match canonical {
+        "read"
+            if matches!(kind, ToolErrorKind::Hard)
+                && failure.strip_prefix("Execution failed: ")
+                    == Some(bamboo_tools::tools::read::MISSING_PATH_MESSAGE) =>
+        {
+            "read_path_missing"
+        }
         "browser" | "browser_eval" => browser_error(message).unwrap_or(fallback),
         "edit" if message.starts_with("Edit would touch ") => "edit_scope_limit",
         "edit" if message == "old_string not found in target file" => "edit_no_match",
