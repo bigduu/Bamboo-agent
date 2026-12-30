@@ -800,6 +800,7 @@ mod tests {
         .unwrap();
         let parent = Session::new("profile-parent", "parent-model");
         let profile = selected(&home, "implementer", &parent);
+        assert!(!profile.builtin_chat_member());
         assert!(!format!("{profile:?}").contains("PRIVATE_ROLE_BODY"));
         let child = bound(profile, &parent);
         assert!(child.messages[0].content.contains("GLOBAL_CUSTOM_BASE"));

@@ -357,23 +357,9 @@ async fn create_child_action_inner(
                 "invalid_child_context_packet: parent lifetime changed".into(),
             ));
         }
-        let resolved = packet
-            .resolve(&parent, &input.assignment_prompt)
+        let binding = opening
+            .bind_required(&input, &parent, &packet)
             .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
-        if resolved.required_input_bytes
-            + input.title.len()
-            + input.responsibility.len()
-            + input.subagent_type.len()
-            > bamboo_domain::MAX_CHILD_REQUIRED_BYTES
-        {
-            return Err(ChildSessionError::InvalidArguments(
-                bamboo_domain::ChildContextPacketError::Budget.to_string(),
-            ));
-        }
-        let assignment = opening.render(&input, &resolved.required_brief);
-        let binding =
-            bamboo_domain::ChildContextBinding::new(&parent, &input.child_id, assignment, resolved)
-                .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
         port.validate_required_child_context_route(&input.runtime_metadata, &input.subagent_type)
             .await?;
         Assignment::Required(Box::new(binding))
