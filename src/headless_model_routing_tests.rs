@@ -143,6 +143,23 @@ fn read_report(dir: &std::path::Path) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn unavailable_implicit_provider_never_dispatches_or_exposes_the_routing_key() {
+    let (dir, state, main, secondary, _) = fixture(true, "disabled").await;
+    state.config.write().await.default_provider_instance = Some("private-flag".into());
+    let mut request = args(dir.path(), None);
+    request.session = None;
+    request.artifacts_dir = Some(dir.path().join("artifacts"));
+    let error = run_with_state(request, state).await.unwrap_err();
+    assert!(error.contains("bamboo init"), "{error}");
+    assert!(!error.contains("private-flag"));
+    assert!(main.calls.lock().unwrap().is_empty());
+    assert!(secondary.calls.lock().unwrap().is_empty());
+    let report = read_report(dir.path());
+    assert_eq!(report["failure"]["kind"], "model_resolution_error");
+    assert!(report["session_id"].is_null());
+}
+
+#[tokio::test]
 async fn artifact_records_early_and_admitted_failures_without_prompt_or_flags() {
     for early in [true, false] {
         let (dir, state, main, _, _) = fixture(true, "missing-model").await;

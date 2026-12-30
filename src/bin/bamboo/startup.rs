@@ -169,6 +169,13 @@ pub(super) async fn quick(cli: Cli, headless_json_output: bool, telemetry: &mut 
             exit_cli_startup_error(telemetry, headless_json_output, "empty prompt on stdin", 1);
         }
         trimmed
+    } else if prompt.trim().is_empty() {
+        exit_cli_startup_error(
+            telemetry,
+            headless_json_output,
+            "empty prompt: provide text with -p or use -p - to read stdin",
+            1,
+        );
     } else {
         prompt
     };
