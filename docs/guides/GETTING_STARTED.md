@@ -684,6 +684,37 @@ and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 
+#### Read the ACP prompt result
+
+Keep the streamed text when `session/prompt` returns `stopReason: "max_tokens"`.
+The final model response reached its output limit. Let the user decide
+whether to continue. An ordinary final answer returns `"end_turn"`.
+
+Bamboo keeps `result.usage` as the running total for that ACP session.
+Replace the previous total for that session on each result. Summing these
+snapshots counts earlier prompts more than once. The optional Bamboo
+extension `result._meta["bamboo/turnUsage"]` counts just this prompt,
+including model calls around tools. Both objects report `inputTokens`,
+`outputTokens` and `totalTokens`.
+
+```js
+const totals = new Map()
+function record(sessionId, { result, error }) {
+  if (error || !result) return
+  if (result.usage) totals.set(sessionId, result.usage.totalTokens)
+  if (result.stopReason === "cancelled") return
+  return result._meta?.["bamboo/turnUsage"]?.totalTokens
+}
+```
+
+For two prompts in session A and one in B, each with 12 input tokens
+and 1 output token, `record` returns 13 each time, including the first
+prompt. The stored totals are 26 for A and 13 for B. Missing counts
+are unknown. An older agent may omit the extension. Avoid guessing a
+prompt's usage from a previous total or a gap between snapshots. An
+error supplies no result. A cancelled prompt can update the session
+total and omits the per-prompt extension.
+
 #### Compare outcomes across repeated Harbor jobs
 
 The offline [MC-OE baseline](https://arxiv.org/abs/2612.17799) measures how well
