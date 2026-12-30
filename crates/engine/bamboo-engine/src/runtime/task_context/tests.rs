@@ -637,6 +637,43 @@ fn round_trip_preserves_structured_fields() {
 }
 
 #[test]
+fn resumed_task_retires_only_tool_failures_in_both_status_projections() {
+    let failure = TaskBlocker {
+        kind: TaskBlockerKind::ToolFailure,
+        summary: "Read failed".into(),
+        ..Default::default()
+    };
+    let external = TaskBlocker {
+        kind: TaskBlockerKind::External,
+        summary: "Waiting for input".into(),
+        ..Default::default()
+    };
+    for target in [TaskItemStatus::InProgress, TaskItemStatus::Completed] {
+        for initial in [TaskItemStatus::Blocked, target.clone()] {
+            let mut session = create_test_session();
+            let item = &mut session.task_list.as_mut().unwrap().items[0];
+            item.status = initial.clone();
+            item.blockers = vec![external.clone(), failure.clone()];
+            let rewritten = bamboo_tools::TaskTool::task_list_from_args_with_existing(
+                &serde_json::json!({"tasks":[{"id":item.id, "content":item.description, "status":target}]}),
+                &session.id, session.task_list.as_ref(), None,
+            ).unwrap();
+            let mut context = TaskLoopContext::from_session(&session).unwrap();
+            let version = context.version;
+            context.update_item_status("task-1", target.clone());
+            let stored = &mut session.task_list.as_mut().unwrap().items[0];
+            stored.transition_to(target.clone(), None, None);
+            assert_eq!(stored.blockers, [external.clone()]);
+            assert_eq!(rewritten.items[0].blockers, stored.blockers);
+            assert_eq!(context.items[0].blockers, stored.blockers);
+            assert_eq!(stored.transitions.len(), usize::from(initial != target));
+            assert_eq!(context.items[0].transitions.len(), stored.transitions.len());
+            assert!(context.version > version);
+        }
+    }
+}
+
+#[test]
 fn tool_execution_records_evidence_and_blockers() {
     let session = create_test_session();
     let mut context =
