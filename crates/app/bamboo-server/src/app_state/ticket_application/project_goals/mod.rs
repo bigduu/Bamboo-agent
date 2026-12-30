@@ -1,11 +1,12 @@
-//! One durable objective per Project. Only a current owner action grants a
-//! live Host permission to check it. The model never owns a timer or a tool.
+//! One durable objective per Project. Only the owner can authorize checks.
+//! A standalone server can recover observation, never dispatch authority.
 mod access;
 mod bridge;
 mod check;
 mod commands;
 mod evidence;
 mod model;
+mod monitoring;
 mod plan;
 mod policy;
 mod portfolio;
@@ -60,7 +61,7 @@ impl DispatchFence {
     ) -> bamboo_tickets::Result<()> {
         if !self.valid()
             || app
-                .goal_manager(project, &self.identity, Mode::Manage)
+                .goal_manager(project, &self.identity, Mode::Manage, false)
                 .await
                 .is_err()
             || !self.valid()

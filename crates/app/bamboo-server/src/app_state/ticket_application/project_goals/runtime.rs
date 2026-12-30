@@ -113,7 +113,7 @@ impl Hints {
                     timed: !early,
                     fence: DispatchFence {
                         identity: entry.identity.clone()?,
-                        expires: entry.goal.expires_at?,
+                        expires: entry.check_deadline()?,
                         stop: entry.lease.clone()?,
                     },
                 }))

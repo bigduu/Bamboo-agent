@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::planned_update::{StreamInterruption, StreamUpdateControl};
+use crate::runtime::runner::session_setup::capabilities;
 use crate::runtime::runner::session_setup::prompt_envelope::{
     build_active_workflow_context_block, build_agent_hook_context_block, build_child_tool_guidance,
     build_conversation_summary_context_block, build_external_memory_context_block,
@@ -3003,6 +3004,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && !resuming
         && !buffer_acceptance
         && observation_progress_hint.is_none();
+    // Only try the optional contact definition on a fresh, fully visible
+    // request. Losing it to budget must leave normal discovery available.
+    let mut try_peer_schema = evidence.is_none();
     let consider_team = config.team_recheck.is_some()
         || child_batch_wait
         || session.root_orchestration_prompt_enabled();
@@ -3067,7 +3071,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             Cow::Owned(schemas) => Some(schemas),
         };
         let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
-        let projected = if standalone_discovery {
+        let mut projected = if standalone_discovery {
             Some(discovery_correction_schemas(wire_schemas)?.to_vec())
         } else {
             projected
@@ -3094,11 +3098,28 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let request_context = evidence
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
-        let peer_hint = if consider_advice
+        let may_reply = consider_advice
             && recovery.is_none()
-            && matches!(selection, RequestToolSelection::Automatic)
-        {
-            crate::runtime::runner::session_setup::capabilities::peer_reply_advisory(
+            && matches!(selection, RequestToolSelection::Automatic);
+        let peer_reply =
+            if may_reply && try_peer_schema && evidence.is_none() && previous_response_id.is_none()
+            {
+                projected.as_mut().and_then(|wire| {
+                    capabilities::PeerReplyOffer::project(
+                        session,
+                        config,
+                        request_context.messages.last(),
+                        tool_schemas,
+                        wire,
+                        loading_mode,
+                    )
+                })
+            } else {
+                None
+            };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
+        let peer_hint = if may_reply {
+            capabilities::peer_reply_advisory(
                 session,
                 config,
                 request_context.messages.last(),
@@ -3112,7 +3133,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let team_hint = if peer_hint.is_some() {
             peer_hint
         } else if consider_advice && consider_team && recovery.is_none() {
-            use crate::runtime::runner::session_setup::capabilities;
             capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
                 .or_else(|| {
                     if child_batch_wait {
@@ -3188,6 +3208,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             .await
         {
             Ok(footprint) => footprint,
+            Err(_) if peer_reply.is_some() => {
+                try_peer_schema = false;
+                continue;
+            }
             Err(error) => {
                 if evidence.take().is_some() {
                     continue;
@@ -3200,11 +3224,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let mut final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
         if round.fit_at_dispatch {
             // Optional scheduling advice must give way before history refitting.
-            if team_hint.is_some()
+            if (team_hint.is_some() || peer_reply.is_some())
                 && (final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
                     || final_usage.input_tokens > budget.max_request_input_tokens())
             {
-                consider_advice = false;
+                if peer_reply.is_some() {
+                    try_peer_schema = false;
+                } else {
+                    consider_advice = false;
+                }
                 continue;
             }
             if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
@@ -3281,6 +3309,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
         {
+            if peer_reply.is_some() {
+                try_peer_schema = false;
+                continue;
+            }
             if team_hint.is_some() {
                 consider_advice = false;
                 continue;
@@ -3476,6 +3508,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 mode: loading_mode,
                 catalog: effective_schemas.into_owned(),
                 fallback_discovery,
+                peer_reply,
                 selection,
             },
             projected,

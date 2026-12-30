@@ -272,19 +272,8 @@ impl TicketApplication {
             manager.id == id
                 && manager.created_at == binding.created_at
                 && manager.project_id_meta().as_deref() == Some(project.as_str())
-                && !has_unfinished_manager_turn(manager)
-                && bamboo_orchestration::delivery_targets::pending(manager).is_empty()
-                && bamboo_orchestration::managed_session::project_worker::watch::current(manager)
-                    .iter()
-                    .all(|w| w.finished(manager))
-        }) && match self.project_work_host() {
-            Ok(host) => host
-                .inbox
-                .inspect(&id)
-                .await
-                .is_ok_and(|b| b.oldest_generation.is_none()),
-            Err(_) => false,
-        };
+                && self.manager_idle(manager)
+        }) && self.manager_inbox_empty(&id).await;
         let mut state = self.project_admission.state.lock();
         if matches!(state.managers.get(project), Some(ManagerGate::Inspect(old)) if old == &binding)
         {
@@ -300,6 +289,56 @@ impl TicketApplication {
                 state.release_waits(project);
             }
         }
+    }
+
+    fn manager_idle(&self, manager: &Session) -> bool {
+        !has_unfinished_manager_turn(manager)
+            && bamboo_orchestration::delivery_targets::pending(manager).is_empty()
+            && bamboo_orchestration::managed_session::project_worker::watch::current(manager)
+                .iter()
+                .all(|w| w.finished(manager))
+    }
+
+    async fn manager_inbox_empty(&self, id: &str) -> bool {
+        match self.project_work_host() {
+            Ok(host) => host
+                .inbox
+                .inspect(id)
+                .await
+                .is_ok_and(|b| b.oldest_generation.is_none()),
+            Err(_) => false,
+        }
+    }
+
+    /// Observation is allowed only behind the closed startup gate. Never
+    /// release a Manager wait, replay its Inbox, or renew an independent scan.
+    pub(super) async fn can_monitor_cold_project(
+        &self,
+        project: &ProjectId,
+        manager: &Session,
+    ) -> bool {
+        if self.project_admission.stopping()
+            || !self.manager_idle(manager)
+            || !self.manager_inbox_empty(&manager.id).await
+        {
+            return false;
+        }
+        let _guard = self.project_scan_lock.lock().await;
+        let Ok(saved) = Saved::load(&ScanFile::path(&self.root)) else {
+            return false;
+        };
+        let state = self.project_admission.state.lock();
+        state.inventoried
+            && matches!(state.managers.get(project), Some(ManagerGate::Cold))
+            && saved.projects.get(project).is_none_or(|entry| {
+                !entry.activity_paused
+                    && entry.handoff.is_none()
+                    && entry.reports.is_empty()
+                    && entry
+                        .call
+                        .as_ref()
+                        .is_none_or(|call| call.expires_at <= Utc::now())
+            })
     }
 
     pub(crate) async fn project_activity(&self, project: &ProjectId) -> Result<ProjectActivity> {
