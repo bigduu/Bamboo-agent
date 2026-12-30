@@ -29,10 +29,9 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
     request(case, reserve, 1, "Assess the proposal.", MARKER).await
 }
 
-async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: &str) -> bool {
+fn previous_turns(case: &str, generation: u64) -> Session {
     let mut root = Session::new("ownership", "test-model");
     root.set_root_orchestration_prompt_enabled(case != "off");
-    let mut config = test_config("system");
     for i in 1..generation {
         let previous = SessionMessageEnvelope::user_input(&root.id, ENTRIES);
         root.add_message(previous.to_provider_message().unwrap());
@@ -75,6 +74,34 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         }
         root.add_message(Message::assistant("Complete", None));
     }
+    root
+}
+
+// Invalid transcripts can independently reset the provider prefix during
+// reconciliation. Exercise the eligibility decision before that repair.
+#[test]
+fn incomplete_or_ambiguous_history_cannot_select_local_allocation() {
+    for case in [
+        "read_both",
+        "read_partial",
+        "read_failed",
+        "read_compressed",
+        "read_mismatch",
+        "read_duplicate",
+        "read_old",
+    ] {
+        let root = previous_turns(case, 6);
+        assert_eq!(
+            super::super::input_ownership::covered_locally(&root, &root.messages, 2),
+            case == "read_both",
+            "{case}"
+        );
+    }
+}
+
+async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: &str) -> bool {
+    let mut root = previous_turns(case, generation);
+    let mut config = test_config("system");
     let input = SessionMessageEnvelope::user_input(&root.id, text);
     root.add_message(input.to_provider_message().unwrap());
     if case != "unadmitted" {
@@ -374,14 +401,7 @@ async fn consider_recent_local_coverage_without_assuming_the_new_inputs_are_the_
     assert!(!request("read_both", 4096, 2, "Single /vault/c.rs", LOCAL).await);
     let wider = format!("{next}\n/vault/new/e.rs");
     assert!(request("read_both", 4096, 2, &wider, BRANCH).await);
-    for case in [
-        "read_partial",
-        "read_failed",
-        "read_compressed",
-        "read_mismatch",
-        "read_duplicate",
-        "read_old",
-    ] {
+    for case in ["read_partial", "read_failed", "read_old"] {
         assert!(request(case, 4096, 6, next, BRANCH).await, "{case}");
     }
 }

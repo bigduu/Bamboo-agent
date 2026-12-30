@@ -113,7 +113,7 @@ pub(super) fn advisory(
 // recommendation. Reading all of its entries locally (including after
 // dispatch) suggests a split may duplicate work. It says nothing about
 // permissions, content freshness or the cost of today's task.
-fn covered_locally(session: &Session, before: &[super::Message], width: usize) -> bool {
+pub(super) fn covered_locally(session: &Session, before: &[super::Message], width: usize) -> bool {
     let tail = &before[before.len().saturating_sub(96)..];
     let Some(start) = tail.iter().rposition(bamboo_domain::is_new_user_request) else {
         return false;
