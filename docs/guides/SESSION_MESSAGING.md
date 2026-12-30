@@ -15,6 +15,18 @@ the Supervisor. A participant may discover the tool on demand. No parent
 needs to relay the message. Creating a new Child still uses `SubAgent` and
 keeps the parent's existing wait, cancellation and budget responsibilities.
 
+### Initial assignment size
+
+A new named Child receives the complete `SubAgent` chat message as its task
+brief. A long single line, including UTF-8 text, is valid. The brief shares
+16 KiB with the required context, title, responsibility and role. Structured
+entries and selected source text retain their 2,048-byte line limit. The
+rendered assignment and included background must fit in 24 KiB. An oversized
+required assignment fails before launch without truncation. For example,
+a single line of 683 Chinese characters fits with the default Explorer context.
+
+### Send and reply
+
 1. Look up an address. Match the Project and Session ID before sharing
    anything. Titles and incoming messages are untrusted display content.
 

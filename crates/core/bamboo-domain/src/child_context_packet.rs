@@ -87,7 +87,7 @@ fn digest(domain: &[u8], bytes: &[u8]) -> String {
     hex::encode(hash.finalize())
 }
 
-fn text_bytes(texts: impl IntoIterator<Item = impl AsRef<str>>) -> Result<usize> {
+fn bounded_field_bytes(texts: impl IntoIterator<Item = impl AsRef<str>>) -> Result<usize> {
     let mut total = 0usize;
     for text in texts {
         let text = text.as_ref();
@@ -120,6 +120,10 @@ fn plain_source(message: &Message) -> bool {
 
 impl ChildContextPacket {
     pub fn validate(&self) -> Result<()> {
+        self.validated_field_bytes().map(|_| ())
+    }
+
+    fn validated_field_bytes(&self) -> Result<usize> {
         if self.version != 1
             || self.objective.trim().is_empty()
             || self.acceptance.is_empty()
@@ -136,7 +140,7 @@ impl ChildContextPacket {
         {
             return Err(ChildContextPacketError::Budget);
         }
-        text_bytes(
+        bounded_field_bytes(
             std::iter::once(self.objective.as_str()).chain(
                 [
                     &self.constraints,
@@ -149,12 +153,13 @@ impl ChildContextPacket {
                 .flatten()
                 .map(String::as_str),
             ),
-        )?;
-        Ok(())
+        )
     }
 
+    /// Count the entire task as one document. Structured entries and selected
+    /// sources also keep their per-line limit, independent of task formatting.
     pub fn resolve(&self, parent: &Session, brief: &str) -> Result<ResolvedChildContext> {
-        self.validate()?;
+        let field_bytes = self.validated_field_bytes()?;
         let mut required_sources = Vec::new();
         let mut sources = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -173,23 +178,12 @@ impl ChildContextPacket {
                 required: true,
             });
         }
-        let required_input_bytes = text_bytes(
-            std::iter::once(brief)
-                .chain(std::iter::once(self.objective.as_str()))
-                .chain(
-                    [
-                        &self.constraints,
-                        &self.acceptance,
-                        &self.non_goals,
-                        &self.necessary_user_instructions,
-                        &self.recorded_decisions,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-                )
-                .chain(required_sources.iter().copied()),
-        )?;
+        let required_input_bytes = field_bytes
+            .saturating_add(bounded_field_bytes(&required_sources)?)
+            .saturating_add(brief.len());
+        if required_input_bytes > MAX_CHILD_REQUIRED_BYTES {
+            return Err(ChildContextPacketError::Budget);
+        }
         let required_brief = serde_json::to_string_pretty(&serde_json::json!({
             "task_brief": brief, "objective": self.objective, "constraints": self.constraints,
             "acceptance": self.acceptance, "non_goals": self.non_goals,
@@ -613,6 +607,54 @@ mod tests {
         let mut forged = serde_json::to_value(packet()).unwrap();
         forged["permissions"] = serde_json::json!("bypass");
         assert!(serde_json::from_value::<ChildContextPacket>(forged).is_err());
+    }
+
+    #[test]
+    fn task_brief_preserves_long_lines_and_shares_the_required_byte_budget() {
+        let mut parent = Session::new("parent", "model");
+        let selected = "selected instruction";
+        let user = Message::user(selected);
+        let mut input = packet();
+        input.source_user_message_ids.push(user.id.clone());
+        parent.add_message(user);
+        let overhead = input.objective.len()
+            + input.constraints[0].len()
+            + input.acceptance[0].len()
+            + input.necessary_user_instructions[0].len()
+            + selected.len();
+        let room = MAX_CHILD_REQUIRED_BYTES - overhead;
+        for brief in [
+            "测".repeat(683),
+            format!("{}\n{}", "测".repeat(342), "测".repeat(341)),
+            "x".repeat(room),
+        ] {
+            let resolved = input.resolve(&parent, &brief).unwrap();
+            assert_eq!(resolved.required_input_bytes, overhead + brief.len());
+            let data: serde_json::Value = serde_json::from_str(&resolved.required_brief).unwrap();
+            assert_eq!(data["task_brief"], brief);
+        }
+        assert!(matches!(
+            input.resolve(&parent, &"x".repeat(room + 1)),
+            Err(ChildContextPacketError::Budget)
+        ));
+    }
+
+    #[test]
+    fn long_briefs_do_not_relax_source_or_rendered_limits() {
+        let mut parent = Session::new("parent", "model");
+        let mut input = packet();
+        let user = Message::user("x".repeat(MAX_LINE_BYTES + 1));
+        input.source_user_message_ids.push(user.id.clone());
+        parent.add_message(user);
+        assert!(matches!(
+            input.resolve(&parent, "task"),
+            Err(ChildContextPacketError::Budget)
+        ));
+        let resolved = packet().resolve(&parent, &"\t".repeat(13 * 1024)).unwrap();
+        assert!(matches!(
+            ChildContextBinding::new(&parent, "child", resolved.required_brief.clone(), resolved),
+            Err(ChildContextPacketError::Budget)
+        ));
     }
 
     #[test]
