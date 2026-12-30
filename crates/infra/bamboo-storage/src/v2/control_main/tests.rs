@@ -5,6 +5,9 @@ use bamboo_domain::{Message, Session, Storage, SupervisorReference};
 use super::*;
 use crate::v2::SessionStoreV2;
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod supervisor_child;
+
 #[test]
 fn projection_changes_only_payload_values_and_keeps_ambiguous_input_whole() {
     // Preserve field order, escaped keys, duplicate control fields, and bytes
