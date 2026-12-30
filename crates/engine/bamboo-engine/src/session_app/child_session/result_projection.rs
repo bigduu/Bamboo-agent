@@ -325,12 +325,7 @@ impl ReadSeries<'_> {
                 if ChildContextBinding::from_session(child).ok()?.is_some() {
                     return None;
                 }
-                Some(super::helpers::format_child_assignment(
-                    &child.title,
-                    child.metadata.get("responsibility")?,
-                    &child.subagent_type()?,
-                    child.metadata.get("assignment_prompt")?,
-                ))
+                super::opening::reconstruct(child, child.metadata.get("assignment_prompt")?)
             })?;
         mentions_path(&assignment.message, &self.reads.first()?.0).then_some(())
     }

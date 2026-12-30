@@ -1019,6 +1019,15 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
             ).collect::<Vec<_>>());
     };
     assert_eq!(child.metadata["assignment_prompt"], TASK);
+    let opening = child
+        .messages
+        .iter()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert_eq!(opening.content.matches("compact-marker.txt").count(), 1);
+    let system = &child.metadata["base_system_prompt"];
+    assert_eq!(system.matches("subagent-chat.v2").count(), 1);
+    assert_eq!(system.contains("SubAgent.create"), role.is_none());
     if let Some(role) = role {
         let binding: Value =
             serde_json::from_str(&child.metadata["child.named_profile.v1"]).unwrap();
@@ -1072,6 +1081,23 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
             nested_answer().as_bytes()
         );
     }
+    let initial_request = requests
+        .iter()
+        .find(|r| r["model"] == "compact-child")
+        .unwrap();
+    let mentions: usize = initial_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user" || m["role"] == "system")
+        .map(|m| {
+            m["content"]
+                .to_string()
+                .matches("compact-marker.txt")
+                .count()
+        })
+        .sum();
+    assert_eq!(mentions, 1, "one task across the complete first request");
     let matched = requests
         .iter()
         .filter(|r| r["model"] == "compact-child")

@@ -8,9 +8,9 @@ execution run ids are never durable addresses.
 
 ## Model-facing peer messaging
 
-`session_message` exposes the existing Messenger directly to members of the
-same logical task tree. It needs no broker, worker address, or parent relay.
-Discover the Deferred capability and use one of these actions:
+`session_message` connects Sessions directly. For other local Projects or
+task trees, see [current-user peer messaging](guides/SESSION_MESSAGING.md#contact-another-bamboo-session).
+The following examples use the original same-tree route where available.
 
 ```json
 {"action":"list_targets"}
@@ -25,6 +25,16 @@ status. It returns at most 128 targets within a 32 KiB JSON result and reports
 transcript. Reply derives the recipient and thread from an exact,
 canonical peer message already saved in the caller's transcript. A guessed id
 or a provider-supplied metadata object cannot authorize a reply.
+
+An ordinary final answer does not automatically reply to a peer. When an
+admitted threaded message ends the current request's history and the receiver
+can use or discover `reply`, Bamboo may add a short reminder to that request.
+It names the routing fields without copying their values into the reminder.
+Use `reply_to=message_id` from the received envelope. With `scope=current_user`,
+also specify `target_session_id=source.session_id` and `delivery_intent`.
+Send a reply only when it helps the sender and your own permissions allow it.
+Avoid acknowledgment loops. The reminder grants no access and stays out of
+saved history and summaries.
 
 For ordinary same-tree `list_targets`, `send` and `reply`, both Sessions and
 every ancestor on their paths to the same Root must agree on Project identity.
@@ -71,9 +81,8 @@ require `ExecuteCommand` permission because delivery can activate the receiver;
 `list_targets` remains read-only. ASK pauses and DENY rejects before admission
 or activation. Plan rejects sends and replies before ASK can emit an approval
 or pause. Approval displays omit peer text and routing identifiers.
-Restricted named profiles and native tool ceilings retain
-their existing exact tool lists; installing this capability does not expand
-those profiles.
+Eligible local named profiles use the current-user peer channel without
+expanding their native tool grants or enabling nested delegation.
 
 The server installs one shared Messenger-backed tool on Base, Child, Root, and
 scheduled WithTask surfaces, including nested and headless runs using those

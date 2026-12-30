@@ -123,11 +123,15 @@ After verification, use the exact requested success format alone. Keep field ord
 /// beginning of the assembled prompt; repeated assembly returns the same
 /// string without duplicating the generated section.
 pub fn append_subagent_delegation_contract(base_prompt: &str) -> String {
+    append_contract(base_prompt, SUBAGENT_DELEGATION_CONTRACT)
+}
+
+pub(super) fn append_contract(base_prompt: &str, text: &str) -> String {
     let base_prompt = strip_subagent_delegation_contract_blocks(base_prompt);
 
     let contract = format!(
         "{SUBAGENT_DELEGATION_CONTRACT_START_MARKER}\n\
-{SUBAGENT_DELEGATION_CONTRACT}\n\
+{text}\n\
 {SUBAGENT_DELEGATION_CONTRACT_END_MARKER}"
     );
     if base_prompt.is_empty() {
