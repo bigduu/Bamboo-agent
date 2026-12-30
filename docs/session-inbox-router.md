@@ -229,8 +229,11 @@ same applies to failures, missing evidence, mixed work and explicit waits.
 
 The coordinator writes a claimable queue-only grant for that exact staged
 outcome. It never changes the original envelope or a sibling's scheduling.
-Restart and duplicate callbacks preserve the grant. A later explicit wait
-can authorize that result to wake the parent. Original peer queue-only
+Restart and duplicate callbacks preserve the grant, even while the owner
+waits for a different member. An explicit wait for this member can authorize
+that result to wake the parent. At the smaller of one claim batch and the
+Inbox capacity, the new result follows normal activation so a busy exchange
+cannot keep filling an idle parent's Inbox. Original peer queue-only
 messages retain their own delivery intent. Before a downgrade, let the
 parent consume pending deferred results on an independent turn. An older
 Host can read them but may reject explicit promotion of the new grant.

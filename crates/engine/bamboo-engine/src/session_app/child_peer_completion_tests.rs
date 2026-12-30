@@ -52,17 +52,29 @@ mod peer_completion_tests {
         child.add_message(receipt);
     }
 
+    #[derive(Clone, Copy)]
+    enum Rearm {
+        None,
+        Same,
+        Other,
+    }
+
     #[tokio::test]
     async fn peer_completion_survives_replay_and_reopen_without_waking_the_parent() {
-        exercise_delivery(false).await;
+        exercise_delivery(Rearm::None).await;
     }
 
     #[tokio::test]
     async fn peer_completion_can_release_a_later_explicit_wait() {
-        exercise_delivery(true).await;
+        exercise_delivery(Rearm::Same).await;
     }
 
-    async fn exercise_delivery(rearm: bool) {
+    #[tokio::test]
+    async fn duplicate_peer_completion_keeps_a_different_child_wait_quiet() {
+        exercise_delivery(Rearm::Other).await;
+    }
+
+    async fn exercise_delivery(rearm: Rearm) {
         let (home, store, inbox, coordinator, reservations, launches) =
             completion_inbox_fixture().await;
         let mut parent = active_parent(&store, false, false).await;
@@ -170,11 +182,19 @@ mod peer_completion_tests {
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
-        if rearm {
+        if let Rearm::Same | Rearm::Other = rearm {
+            let target = match rearm {
+                Rearm::Other => {
+                    let id = "still-running-child";
+                    save_completion_test_child(&store, &parent.id, id, "running").await;
+                    id.to_owned()
+                }
+                _ => child.id.clone(),
+            };
             let mut state = read_runtime_state(&parent);
             state.status = AgentStatusState::Suspended;
             state.waiting_for_children = Some(WaitingForChildrenState::for_children(
-                vec![child.id.clone()],
+                vec![target],
                 ChildWaitPolicy::All,
                 Utc::now(),
             ));
@@ -187,9 +207,16 @@ mod peer_completion_tests {
                 .unwrap();
             coordinator.on_child_completed(completion).await;
             let saved = store.expect_session(&parent.id).await;
-            assert!(read_runtime_state(&saved).waiting_for_children.is_none());
             let ready = reopened.inspect(&parent.id).await.unwrap();
             assert_eq!(ready.pending, 1);
+            if matches!(rearm, Rearm::Other) {
+                assert_eq!(read_runtime_state(&saved), read_runtime_state(&parent));
+                assert!(!ready.activation_pending());
+                assert_eq!(reservations.load(Ordering::SeqCst), 0);
+                assert_eq!(launches.load(Ordering::SeqCst), 0);
+                return;
+            }
+            assert!(read_runtime_state(&saved).waiting_for_children.is_none());
             assert!(ready.activation_pending());
             assert_eq!(reservations.load(Ordering::SeqCst), 1);
             assert_eq!(launches.load(Ordering::SeqCst), 1);

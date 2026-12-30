@@ -3316,7 +3316,7 @@ impl ChildCompletionCoordinator {
                 // Only an unfenced background success can be deferred. The
                 // existing control, replay, targeted wait and successor paths
                 // all retain their original activation contracts.
-                let background = active_wait.is_none()
+                let background = !tracked_wait
                     && !should_resume
                     && !guardian_control_changed
                     && !recovering_released_wait
@@ -3329,7 +3329,9 @@ impl ChildCompletionCoordinator {
                         .as_deref()
                         .is_some_and(|id| id.starts_with("child_completion:"));
                 let peer_exchange = match loaded_child.as_ref() {
-                    Some(child) if background && previous_delivery.is_none() => {
+                    Some(child)
+                        if background && active_wait.is_none() && previous_delivery.is_none() =>
+                    {
                         self.independent_peer_completion(&parent, child, &completion)
                             .await
                     }
@@ -3391,7 +3393,8 @@ impl ChildCompletionCoordinator {
                             }
                             // Preserve a pending deferral across duplicate
                             // callbacks even once the publishing runner is gone.
-                            // A later explicit wait can promote this exact result.
+                            // A wait for this Child can promote its exact result.
+                            // Waiting for a sibling must not promote a replay.
                             let existing =
                                 background && matches!(previous_delivery, Some((_, false)));
                             let allow_new =

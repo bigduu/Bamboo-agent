@@ -1274,6 +1274,45 @@ fn coordinator_result() -> SessionMessageEnvelope {
 }
 
 #[tokio::test]
+async fn deferred_child_outcome_wakes_normally_at_batch_or_storage_capacity() {
+    for (max_backlog, max_claim_batch) in [(2, 4), (4, 2)] {
+        let (_temp, store, _) = fixture().await;
+        let inbox = FileSessionInbox::new(
+            store,
+            SessionInboxLimits {
+                max_backlog,
+                max_claim_batch,
+                ..Default::default()
+            },
+        );
+        let first = inbox.deliver(&coordinator_result()).await.unwrap();
+        assert!(inbox
+            .defer_child_outcome("parent", &first, true)
+            .await
+            .unwrap());
+        let last = inbox.deliver(&coordinator_result()).await.unwrap();
+        assert!(!inbox
+            .defer_child_outcome("parent", &last, true)
+            .await
+            .unwrap());
+        assert!(inbox
+            .defer_child_outcome("parent", &first, false)
+            .await
+            .unwrap());
+        inbox
+            .mark_message_activation_eligible(
+                "parent",
+                &last,
+                SessionActivationPolicy::InterruptSpecificWait,
+            )
+            .await
+            .unwrap();
+        assert!(inbox.inspect("parent").await.unwrap().activation_pending());
+        assert_eq!(inbox.claim("parent", 4).await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn deferred_child_outcome_survives_restart_and_owned_ack_without_waking_siblings() {
     let (temp, _store, inbox) = fixture().await;
     inbox.deliver(&staged_bash()).await.unwrap();

@@ -1404,8 +1404,9 @@ impl FileSessionInbox {
             Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
         }
         for queue in ["new", "cur"] {
-            for (generation, _, path) in Self::owned_queue_entries(&dir, queue, &filesystem).await?
-            {
+            let entries = Self::owned_queue_entries(&dir, queue, &filesystem).await?;
+            let count = entries.len();
+            for (generation, _, path) in entries {
                 if generation != receipt.generation {
                     continue;
                 }
@@ -1449,7 +1450,19 @@ impl FileSessionInbox {
                         // A later prefix cannot promote an existing queue-only
                         // grant. Conversely a new grant must not hide a wake
                         // already authorized by the prefix.
-                        if !allow_new || generation <= prefix {
+                        if !allow_new || generation <= prefix || queue != "new" {
+                            return Ok(false);
+                        }
+                        // A run should be able to drain the deferred backlog in
+                        // one claim. Preserve older grants but wake normally at
+                        // the next batch or storage boundary, whichever is first.
+                        let limit = self.limits.max_claim_batch.min(self.limits.max_backlog);
+                        if count >= limit
+                            || Self::owned_queue_entries(&dir, "cur", &filesystem)
+                                .await?
+                                .len()
+                                >= limit - count
+                        {
                             return Ok(false);
                         }
                         deferred

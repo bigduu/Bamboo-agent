@@ -713,7 +713,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5426 exercises outcome scheduling and restart in the default Storage
 // (packages-0) and Engine (packages-3) suites. Domain (packages-2) adds a
 // defaulted port. No changes to test-utils or the 22 additive cases.
-const FEATURE_SOURCE_SHA256 = "bc3238160d457e35f6a9c9419adc68e0e6bb3cbe602548e1de93778b320c9503";
+const FEATURE_SOURCE_SHA256 = "1be4f1bc662abc2a43fc7a403bf7f054affbe692404e5e1b0034a106a66397f4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
