@@ -134,17 +134,19 @@ async fn tool_history_masks_values_and_preserves_tool_contracts_on_the_wire() {
 #[tokio::test]
 async fn masking_presets_match_preview_and_block_across_protocols_and_retry() {
     use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
-    let sample = "/Users/demo_user/file.rs 119999200002290015";
+    let sample = "/Users/demo_user/file.rs 119999200002290015 @Demo Space/资料/note.md";
     let mut config = Config::default();
     config.http_proxy = "http://127.0.0.1:9".into();
     config.keyword_masking = serde_json::from_value(json!({"presets_v2":{
         "actions":{"path":"mask","china_resident_id":"mask","credential_mode":"block"},
+        "folder_names":["Demo Space"],
         "strict":true
     }}))
     .unwrap();
     let checked = crate::masking::preview(&config.keyword_masking, sample).unwrap();
     let preview = checked.text.unwrap();
-    assert_eq!(checked.report.replacements, 2);
+    assert_eq!(checked.report.replacements, 3);
+    assert!(preview.contains(" @[PATH_") && preview.ends_with("]/资料/note.md"));
     assert!(preview.starts_with("/Users/[PATH_") && preview.contains("]/file.rs [CN_ID_"));
     let session = bamboo_domain::Session::new("synthetic", "fixture-model");
     for (kind, responses, pointer) in [
@@ -209,7 +211,12 @@ async fn masking_presets_match_preview_and_block_across_protocols_and_retry() {
         let mut first = None;
         for request in calls {
             let body: Value = request.body_json().unwrap();
-            for marker in ["demo_user", "119999200002290015", "example-private"] {
+            for marker in [
+                "demo_user",
+                "119999200002290015",
+                "example-private",
+                "Demo Space",
+            ] {
                 assert!(!body.to_string().contains(marker));
             }
             let data = body.pointer(pointer).unwrap();
@@ -218,6 +225,7 @@ async fn masking_presets_match_preview_and_block_across_protocols_and_retry() {
                 .or_else(|| data.pointer("/0/text").and_then(Value::as_str))
                 .unwrap();
             assert!(text.starts_with("/Users/[PATH_") && text.contains("]/file.rs [CN_ID_"));
+            assert!(text.contains(" @[PATH_") && text.ends_with("]/资料/note.md"));
             assert_ne!(text, preview);
             assert_eq!(text, first.get_or_insert_with(|| text.to_owned()).as_str());
         }
