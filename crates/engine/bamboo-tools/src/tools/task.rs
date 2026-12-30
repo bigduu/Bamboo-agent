@@ -596,7 +596,7 @@ impl Tool for TaskTool {
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Create or replace the whole ordered list. Omitted steps are removed. Keep IDs when renaming steps with history and use fresh IDs for new steps.",
+                    "description": "Replace the list, dropping omitted steps. Reuse IDs for renames and assign fresh IDs to new steps.",
                     "items": {
                         "type": "object",
                         "properties": {
