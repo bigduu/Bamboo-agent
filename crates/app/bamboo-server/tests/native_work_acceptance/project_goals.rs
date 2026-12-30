@@ -19,6 +19,12 @@ type Question = (Value, oneshot::Sender<Value>);
 // Stop at a physical HTTP send so an owner edit really races the model,
 // without hoping a sleep falls inside a provider's processing window.
 fn manager_gate() -> (String, ServerHandle, mpsc::UnboundedReceiver<Question>) {
+    response_gate(|value| stream_body(json!({"content": value.to_string()}), "stop"))
+}
+
+fn response_gate(
+    encode: fn(Value) -> String,
+) -> (String, ServerHandle, mpsc::UnboundedReceiver<Question>) {
     let (send, requests) = mpsc::unbounded_channel::<Question>();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -38,7 +44,7 @@ fn manager_gate() -> (String, ServerHandle, mpsc::UnboundedReceiver<Question>) {
                     };
                     HttpResponse::Ok()
                         .content_type("text/event-stream")
-                        .body(stream_body(json!({"content": value.to_string()}), "stop"))
+                        .body(encode(value))
                 }
             }),
         )
@@ -787,4 +793,206 @@ async fn exercise_plan(manage: bool, reject: bool) {
     drop(app);
     state.shutdown().await;
     server.stop(false).await;
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn approved_goal_allocates_and_codes_on_the_same_ticket_before_owner_acceptance() {
+    use super::managed_root::project_tool;
+    use bamboo_tools::permission::PermissionType;
+    use std::path::Path;
+
+    let home = managed_work_home();
+    let root = home.path().canonicalize().unwrap();
+    let base = execution_workspace(&root);
+    let (endpoint, manager, mut planning) = manager_gate();
+    let (worker_url, worker, mut turns) = response_gate(|delta| {
+        let finish = if delta.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        stream_body(delta, finish)
+    });
+    let state = web::Data::new(Box::pin(host_for_scan(&root, &endpoint, Some(&worker_url))).await);
+    let project = state
+        .project_store
+        .create_with_project_path("Delivery", None, base.repo.clone(), vec![])
+        .unwrap();
+    let dest = root.join("deliveries");
+    std::fs::create_dir(&dest).unwrap();
+    state.config.write().await.worktrees.default_root = Some(dest.to_str().unwrap().into());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let route = format!("/api/v1/projects/{}/goals", project.id);
+    let actions = format!("{route}/actions");
+    let empty = read_goal!(app, route);
+    let start = json!({"action":"start","expected_revision":empty["revision"],"mode":"manage","language":"en",
+        "objective":"Update fixture.txt in a dedicated checkout. Do not publish.","acceptance":"Check the exact new line"});
+    owner_post!(app, &actions, &start, StatusCode::OK);
+    let (_, reply) = tokio::time::timeout(WAIT, planning.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    reply.send(json!({"action":"plan","progress":"Review the change","next_minutes":5,"next_reason":"Review evidence",
+        "proposed_plan":[{"title":"Update fixture","objective":"Write checked in fixture.txt","acceptance":"Check the line","depends_on":[]}]})).unwrap();
+    let pending = tokio::time::timeout(WAIT, async {
+        loop {
+            let v = read_goal!(app, route);
+            if v["goal"]["proposed_plan"].is_array() {
+                break v;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let approved = owner_post!(
+        app,
+        &actions,
+        &json!({"action":"approve_plan","id":pending["goal"]["id"],"expected_revision":pending["revision"]}),
+        StatusCode::OK
+    );
+    let work = approved["goal"]["planned_tickets"][0].as_str().unwrap();
+    let supervisor = state
+        .storage
+        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let original = service.published().unwrap().1;
+    let args = json!({"action":"allocate_worktree","project_id":project.id,"work_id":work,"repo":base.repo,"expected_record_revision":original.tickets[work].record_revision});
+    let request = project_tool(
+        &state,
+        &supervisor,
+        "work_project_manager",
+        args.clone(),
+        true,
+    )
+    .await;
+    let permissions = state.permission_checker.permission_config().unwrap();
+    permissions.grant_scoped_session_permission(
+        &supervisor.id,
+        PermissionType::ExecuteCommand,
+        request["permission_request"]["resource"].as_str().unwrap(),
+    );
+    let allocated = project_tool(&state, &supervisor, "work_project_manager", args, true).await;
+    let board = service.published().unwrap().1;
+    assert_eq!(board.tickets.len(), 1);
+    assert!(board.assignments.is_empty());
+    let target = json!({"project_id":project.id,"scope_id":board.binding.scope_id,"work_id":work,"record_revision":board.tickets[work].record_revision,"authority_epoch":board.authority_epoch});
+    let uri = "/api/v1/tickets/project-run";
+    let options = owner_post!(app, uri, &json!({"target":target}), StatusCode::OK);
+    assert_eq!(options["coding_available"], true);
+    let mut selection = options["worktrees"][0].clone();
+    assert_eq!(
+        selection["worktree"], allocated["workspace"]["worktree"],
+        "{options}"
+    );
+    assert_eq!(selection["head"], base.base_commit);
+    selection["project_revision"] = options["project_revision"].clone();
+    selection["operation_id"] = json!(uuid::Uuid::new_v4());
+    selection["coding"] = json!("allow_host_commands");
+    let started = owner_post!(
+        app,
+        uri,
+        &json!({"target":target,"start":selection}),
+        StatusCode::OK
+    );
+    macro_rules! turn {
+        () => {
+            tokio::time::timeout(WAIT, turns.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+    }
+    let (request, reply) = turn!();
+    let running = service.published().unwrap().1;
+    let assignment = &running.assignments[started["assignment_id"].as_str().unwrap()];
+    let session = &assignment.runtime.as_ref().unwrap().session_id;
+    assert_eq!(assignment.work_id, work);
+    assert!(request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "Edit"));
+    let checkout = Path::new(selection["worktree"].as_str().unwrap());
+    let file = checkout.join("fixture.txt");
+    let check = "grep -qx checked fixture.txt && echo CHECK_PASSED && git rev-parse HEAD";
+    permissions.grant_scoped_session_permission(
+        session,
+        PermissionType::WriteFile,
+        file.to_str().unwrap(),
+    );
+    permissions.grant_scoped_session_permission(session, PermissionType::ExecuteCommand, check);
+    let call = |id: &str, name: &str, args: Value| json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]});
+    reply
+        .send(call("read-source", "Read", json!({"file_path":file})))
+        .unwrap();
+    let (_, reply) = turn!();
+    reply.send(call("edit-source","Edit",json!({"file_path":file,"old_string":"disposable native acceptance","new_string":"checked"}))).unwrap();
+    let (_, reply) = turn!();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "checked\n");
+    reply
+        .send(call(
+            "run-check",
+            "exec_command",
+            json!({"cmd":check,"yield_time_ms":10000}),
+        ))
+        .unwrap();
+    let (result, reply) = turn!();
+    assert!(result["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|t| t.contains("CHECK_PASSED") && t.contains(&base.base_commit))));
+    let report = format!("fixture.txt checked on {} with an uncommitted edit. grep passed. No publication requested.",base.base_commit);
+    reply.send(json!({"content":report})).unwrap();
+    let submitted = settled_submission(&service, work).await;
+    let ticket = &submitted.tickets[work];
+    assert!(ticket.accepted_submission.is_none());
+    let id = ticket.current_submission.as_ref().unwrap();
+    let artifact = &submitted.submissions[id].artifacts[0];
+    assert_eq!(
+        service.read_artifact(&owner, artifact, 4096).unwrap(),
+        report.as_bytes()
+    );
+    let decision = service
+        .prepare_command(
+            &owner,
+            "accept-coding",
+            vec![Operation::Accept {
+                work_id: work.into(),
+                submission_id: id.clone(),
+                evidence: vec!["Owner verified fixture and test result".into()],
+            }],
+        )
+        .unwrap();
+    owner_post!(app, "/api/v1/tickets/update", &decision, StatusCode::OK);
+    let done = service.published().unwrap().1;
+    assert_eq!(done.tickets[work].accepted_submission.as_ref(), Some(id));
+    assert_eq!(done.assignments.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&base.repo).join("fixture.txt")).unwrap(),
+        "disposable native acceptance\n"
+    );
+    assert_eq!(read_goal!(app, route)["goal"]["status"], "active");
+    state.shutdown().await;
+    manager.stop(false).await;
+    worker.stop(false).await;
 }
