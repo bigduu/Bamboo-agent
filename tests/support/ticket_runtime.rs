@@ -326,6 +326,7 @@ pub type ControlledResponse = fn(&Value, &Probe) -> Option<(Value, &'static str)
 
 #[derive(Default)]
 pub struct Probe {
+    legacy_worker: bool,
     /// Optional deterministic scenario. It sees real provider requests only.
     pub controlled_response: std::sync::Mutex<Option<ControlledResponse>>,
     pub scenario: std::sync::Mutex<Value>,
@@ -378,6 +379,23 @@ pub fn question_call(messages: &Value, letter: &str, probe: &Probe) -> Value {
     json!({"index":0,"id":format!("{prefix}{}", previous.len()),"type":"function","function":{"name":"Task","arguments":args.to_string()}})
 }
 
+impl Probe {
+    /// These scenarios never load deferred tools. The local Worker advertises
+    /// discovery for its peer channel. The legacy bridge only has native tools.
+    pub fn worker_tools(&self, body: &Value, native: &[&str]) -> bool {
+        let Some(tools) = body["tools"].as_array() else {
+            return false;
+        };
+        let discovery = (!self.legacy_worker).then_some("discover_capabilities");
+        tools.len() == native.len() + usize::from(discovery.is_some())
+            && native.iter().copied().chain(discovery).all(|name| {
+                tools
+                    .iter()
+                    .any(|tool| tool["type"] == "function" && tool["function"]["name"] == name)
+            })
+    }
+}
+
 async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpResponse {
     let controlled = *probe.controlled_response.lock().unwrap();
     if let Some((delta, finish)) = controlled.and_then(|respond| respond(&body, &probe)) {
@@ -386,18 +404,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             .content_type("text/event-stream")
             .body(format!("data: {event}\n\ndata: [DONE]\n\n"));
     }
-    let task_only = body["tools"]
-        .as_array()
-        .is_some_and(|tools| tools.len() == 1 && tools[0]["function"]["name"] == "Task");
-    let coding = body["tools"].as_array().is_some_and(|tools| {
-        tools.len() == 3
-            && tools.iter().all(|tool| {
-                matches!(
-                    tool["function"]["name"].as_str(),
-                    Some("Task" | "Read" | "Write")
-                )
-            })
-    });
+    let task_only = probe.worker_tools(&body, &["Task"]);
+    let coding = probe.worker_tools(&body, &["Task", "Read", "Write"]);
     let (delta, finish) = if coding {
         probe.calls.fetch_add(1, Ordering::SeqCst);
         let (path, outside) = probe
@@ -521,9 +529,13 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             .into_iter()
             .find(|l| content.contains(&format!("TICKET_QUESTION_E2E:{l}")))
         {
-            assert!(
-                body["tools"][0]["function"]["parameters"]["properties"]["question"].is_object()
-            );
+            let task = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["function"]["name"] == "Task")
+                .unwrap();
+            assert!(task["function"]["parameters"]["properties"]["question"].is_object());
             if !content.contains(&format!("答案 {letter}")) {
                 let delta =
                     json!({"tool_calls":[question_call(&body["messages"], letter, &probe)]});
@@ -782,7 +794,10 @@ impl Fixture {
         let data = temp.canonicalize().unwrap().join("host");
         eprintln!("Ticket fixture data: {}", data.display());
         std::fs::create_dir_all(&data).unwrap();
-        let calls = web::Data::new(Probe::default());
+        let calls = web::Data::new(Probe {
+            legacy_worker,
+            ..Probe::default()
+        });
         calls.ui_fixture.store(
             std::env::var_os("BAMBOO_TICKET_FIXTURE_STATIC_DIR").is_some(),
             Ordering::SeqCst,

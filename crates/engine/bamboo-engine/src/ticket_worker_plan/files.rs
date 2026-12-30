@@ -433,6 +433,12 @@ pub struct RemoteFileExecutor {
     state: Mutex<FileCallState>,
 }
 impl RemoteFileExecutor {
+    // Route Session operations through the same checked port even when the
+    // Assignment has an additional permit for native coding operations.
+    fn is_session_operation(call: &ToolCall) -> bool {
+        matches!(call.function.name.as_str(), "Task" | "session_message")
+    }
+
     pub fn new(
         inner: Arc<dyn ToolExecutor>,
         host: HostBridge,
@@ -487,7 +493,7 @@ impl ToolExecutor for RemoteFileExecutor {
             return Err(ToolError::Execution("Ticket file context changed".into()));
         }
         self.endpoint.local_resources()?;
-        if matches!(call.function.name.as_str(), "Task" | "session_message") {
+        if Self::is_session_operation(call) {
             return self.inner.execute_with_context_outcome(call, ctx).await;
         }
         let args: Value = serde_json::from_str(&call.function.arguments)
@@ -767,7 +773,7 @@ impl ToolExecutor for LocalFileExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolOutcome, ToolError> {
-        if self.coding.is_some() && call.function.name != "Task" {
+        if self.coding.is_some() && !RemoteFileExecutor::is_session_operation(call) {
             return self.execute_coding(call, ctx).await;
         }
         self.executor.execute_with_context_outcome(call, ctx).await

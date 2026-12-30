@@ -30,7 +30,7 @@ fn tool_result(messages: &Value, id: &str) -> Value {
 
 fn controlled(body: &Value, probe: &Probe) -> Option<(Value, &'static str)> {
     let tools = body["tools"].as_array()?;
-    if tools.len() == 1 && tools[0]["function"]["name"] == "Task" {
+    if probe.worker_tools(body, &["Task"]) {
         probe.calls.fetch_add(1, Ordering::SeqCst);
         let messages = &body["messages"];
         assert!(messages.to_string().contains(TITLE));

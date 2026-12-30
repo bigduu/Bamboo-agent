@@ -488,8 +488,15 @@ async fn exercise(case: Case) {
         assert_eq!(turns.len(), 2, "{requests:?}");
         for body in &turns {
             let tools = body["tools"].as_array().expect("Worker tools");
-            assert_eq!(tools.len(), 1);
-            assert_eq!(tools[0]["function"]["name"], "Task");
+            // This HTTP provider defers the peer tool. The Worker only calls
+            // Task, so neither turn should have loaded another native tool.
+            assert_eq!(
+                tools
+                    .iter()
+                    .map(|tool| tool["function"]["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["Task", "discover_capabilities"]
+            );
         }
         assert!(turns[1]["messages"]
             .as_array()
