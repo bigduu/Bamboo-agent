@@ -119,13 +119,35 @@ mod peer_completion_tests {
         );
         let peer = Session::new("other", "model");
         store.save_session(&peer).await.unwrap();
-        child.advance_child_launch_generation().unwrap();
+        // A completed Child has a fenced Host writer. Take the same pending
+        // launch and bind the next run before saving the second result.
+        let mut predecessor = None;
+        let (pending, eligible) = prepare_session_inbox_activation(
+            &coordinator.persistence,
+            &child.id,
+            false,
+            None,
+            true,
+            |latest| {
+                predecessor = peer_completion::predecessor(latest);
+                true
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(eligible);
+        assert_eq!(predecessor.as_ref(), Some(&previous));
+        assert_eq!(pending.last_run_status().as_deref(), Some("pending"));
+        store.begin_host_run(&pending, "second").await.unwrap();
+        child = store.expect_session(&child.id).await;
+        assert_eq!(child.host_run_id(), Some("second"));
         exchange(&mut child, &peer);
         let completion = report(&mut child, "second");
         store.save_session(&child).await.unwrap();
         let mut runner = AgentRunner::new();
         runner.run_id = "second".into();
-        runner.inbox_predecessor = Some(Arc::new(previous));
+        runner.inbox_predecessor = predecessor.map(Arc::new);
         let publisher = runner.retain_child_completion_publication(child.created_at);
         coordinator
             .agent_runners
