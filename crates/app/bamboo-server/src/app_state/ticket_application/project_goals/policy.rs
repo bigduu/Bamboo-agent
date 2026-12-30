@@ -15,10 +15,16 @@ pub(super) struct Update {
 }
 
 pub(super) enum Outcome {
-    Updated(Update),
+    Updated(Box<Update>),
     Deferred(Reason),
     Held(Reason),
     Expired,
+}
+
+impl Outcome {
+    pub(super) fn updated(update: Update) -> Self {
+        Self::Updated(Box::new(update))
+    }
 }
 
 impl Portfolio {
@@ -109,7 +115,7 @@ impl Portfolio {
                     None
                 }
             }
-            Outcome::Updated(update) => entry.publish(update, now),
+            Outcome::Updated(update) => entry.publish(*update, now),
         };
         if entry.goal.status != Status::Active {
             entry.revoke();

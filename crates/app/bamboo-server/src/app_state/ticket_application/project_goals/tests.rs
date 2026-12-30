@@ -42,7 +42,7 @@ fn decision(action: &str) -> Value {
 }
 
 fn update(action: &str, marker: &str) -> Outcome {
-    Outcome::Updated(Update {
+    Outcome::updated(Update {
         decision: Decision::parse(&decision(action).to_string()).unwrap(),
         marker: marker.into(),
         attention: None,
@@ -146,7 +146,7 @@ fn pending_owner_decisions_keep_only_an_event_watch_until_the_submission_changes
         for marker in ["submission", "unrelated-progress"] {
             book.finish(
                 id,
-                Outcome::Updated(Update {
+                Outcome::updated(Update {
                     decision: Decision::parse(&reply.to_string()).unwrap(),
                     marker: marker.into(),
                     attention: Some("await-acceptance".into()),
@@ -178,7 +178,7 @@ fn an_independent_dispatch_reports_the_pending_decision_once() {
         reply["record_revision"] = json!(1);
         book.finish(
             id,
-            Outcome::Updated(Update {
+            Outcome::updated(Update {
                 decision: Decision::parse(&reply.to_string()).unwrap(),
                 marker: work.to_string(),
                 attention: Some("unchanged pending decision".to_string()),

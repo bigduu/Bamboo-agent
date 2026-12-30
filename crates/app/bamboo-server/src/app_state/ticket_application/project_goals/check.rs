@@ -159,7 +159,7 @@ impl Job {
                 }));
             }
         }
-        Ok(Some(Outcome::Updated(Update {
+        Ok(Some(Outcome::updated(Update {
             decision,
             marker: fresh.marker,
             attention: fresh.attention,
