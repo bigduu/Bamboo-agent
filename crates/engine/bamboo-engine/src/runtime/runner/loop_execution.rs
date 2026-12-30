@@ -208,6 +208,13 @@ async fn run_agent_loop_with_config_inner(
             )
         })
         .await?;
+        // A direct Task write can replace the tracker and commit before the
+        // loop ends. Remember the completion we inherited across those writes.
+        let completed_version_at_start = state
+            .task_context
+            .as_ref()
+            .filter(|context| context.is_all_completed())
+            .map(|context| context.version);
 
         bamboo_infrastructure::telemetry::record_execution_identity(
             &state.execution_id,
@@ -307,6 +314,7 @@ async fn run_agent_loop_with_config_inner(
                 if error.is_hook_suspended() {
                     super::session_finalize::finalize_session(
                         state.task_context.take(),
+                        completed_version_at_start,
                         session,
                         &event_tx,
                         &state.session_id,
@@ -377,6 +385,7 @@ async fn run_agent_loop_with_config_inner(
                 );
                 super::session_finalize::finalize_session(
                     state.task_context.take(),
+                    completed_version_at_start,
                     session,
                     &event_tx,
                     &state.session_id,
@@ -419,6 +428,7 @@ async fn run_agent_loop_with_config_inner(
 
         super::session_finalize::finalize_session(
             state.task_context,
+            completed_version_at_start,
             session,
             &event_tx,
             &state.session_id,
