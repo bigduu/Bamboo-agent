@@ -19,6 +19,7 @@ pub mod dispatch_schema;
 mod helpers;
 mod inspection;
 pub mod named_profile;
+mod opening;
 pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
@@ -49,6 +50,7 @@ pub use helpers::{
 pub use inspection::{
     inspect_child_action, inspect_child_message_page, inspect_child_report_action,
 };
+pub use opening::{chat_title, CHAT_RESPONSIBILITY};
 pub use result_projection::{
     unavailable_child_result, MAX_CHILD_RESULT_BYTES, MAX_RECOVERABLE_RESULT_BYTES,
 };

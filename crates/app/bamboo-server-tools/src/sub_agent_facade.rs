@@ -421,16 +421,9 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             let args = if let Some(target) = parsed.target {
                 json!({"action":"send_message", "child_session_id":target, "message":message})
             } else {
-                let title: String = message
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("Delegated task")
-                    .trim()
-                    .chars()
-                    .take(80)
-                    .collect();
+                let title = child_session::chat_title(&message);
                 let mut create = json!({"action":"create", "title":title,
-                    "responsibility":"Carry out the delegated task in the complete message.",
+                    "responsibility":child_session::CHAT_RESPONSIBILITY,
                     "prompt":message, "subagent_type":parsed.role.unwrap_or_else(|| "worker".into())});
                 if let Some(seconds) = parsed.max_total_secs {
                     create["max_total_secs"] = json!(seconds);
