@@ -30,6 +30,8 @@ For ongoing checks, open **Briefs & follow-ups**. You can set morning and evenin
 
 Open **Project goal** from a Project Manager conversation or its board. Set a goal and acceptance criteria. By default the Manager observes progress. You can authorize it to start eligible Ready Tickets within scope. Read updates and blockers in Personal Bot's **Project reports**. After Bamboo exits, resume each [Project Manager](./docs/supervisor-identity.md#project-manager-goals) explicitly.
 
+When starting a [coding Ticket through the API](./crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md#project-work), you can name an existing GitHub PR. The Project Manager checks CI and review at handoff and can ask the original Worker to fix one failure. You decide whether to accept the result or merge the PR.
+
 For project work, you can ask the same conversation to coordinate separate sessions.
 
 > Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.

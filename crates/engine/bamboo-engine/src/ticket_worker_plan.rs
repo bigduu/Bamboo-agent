@@ -20,6 +20,10 @@ pub mod remote;
 #[async_trait::async_trait]
 pub trait WorkerLocalPlan: Send + Sync {
     fn run_id(&self) -> &str;
+    /// True only for an explicit correction on this admitted coding Run.
+    fn correction_enabled(&self) -> bool {
+        false
+    }
     fn bind_session(&self, session: &mut Session) -> Result<()>;
     /// A Host-installed execution capability, never inferred from metadata.
     fn workspace_project_context(
@@ -46,6 +50,7 @@ pub struct TicketWorkerPlan {
     managed_birth: Option<chrono::DateTime<chrono::Utc>>,
     managed_conversation: Option<bamboo_domain::ConversationResetState>,
     task_projection_base: u64,
+    correction_enabled: bool,
     run_id: String,
     session_birth: std::sync::OnceLock<WorkSessionIdentity>,
 }
@@ -121,6 +126,13 @@ impl TicketWorkerPlan {
             managed_conversation: existing
                 .and_then(|target| target.session.conversation_reset.clone()),
             task_projection_base: existing.map_or(0, |target| target.task_projection_base),
+            correction_enabled: intent
+                .immutable_spec
+                .managed_root
+                .as_ref()
+                .is_some_and(|root| {
+                    root.owner_coding_operation.is_some() && root.correction.is_some()
+                }),
             run_id: receipt.run_id.clone(),
             session_birth: std::sync::OnceLock::new(),
         })
@@ -445,6 +457,10 @@ pub(crate) mod tests;
 
 #[async_trait::async_trait]
 impl WorkerLocalPlan for TicketWorkerPlan {
+    fn correction_enabled(&self) -> bool {
+        self.correction_enabled
+    }
+
     fn run_id(&self) -> &str {
         &self.run_id
     }
