@@ -162,6 +162,21 @@ reserved `session_message` proof: Bamboo writes and verifies that marker from
 the canonical typed envelope. Logs and metrics identify ids, generations, and
 failure classes, never body content or secret values.
 
+### Peer evidence in child assignments
+
+An incoming peer observation may appear in a model request with the
+`user` role. For a new context packet, the Host checks the original
+envelope before selecting a user instruction. For example, put a
+teammate's test result in `background_message_ids` and keep the human's
+original request in `source_user_message_ids`. A peer selected as a human
+source fails validation. Saved v1 bindings retain their content checks.
+
+An authorized assignment replacement preserves the latest typed Inbox
+record and adds the new task under its own message ID. A reset removes the
+answer and tool tail after that record. An update that retains history
+keeps the complete tail. Existing activation and authority checks still
+govern whether an update may run.
+
 ## Delivery and activation state machine
 
 1. Validate the envelope and authorization without logging body content.

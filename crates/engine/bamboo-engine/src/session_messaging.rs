@@ -3601,6 +3601,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_api_reply_survives_child_assignment_update_and_restart() {
+        use crate::session_app::child_session::{apply_child_session_update, ChildSessionUpdate};
+        use bamboo_domain::{Message, ModelContextState, Role, ToolCall};
+
+        for reset in [true, false] {
+            let (temp, store, activation, messenger) = fixture().await;
+            seed_peer_tree(store.as_ref()).await;
+            messenger
+                .send_peer("peer-left", "peer-right", "ask", "Ready?")
+                .await
+                .unwrap();
+            let peer =
+                admit_peer_for_test(store.as_ref(), messenger.inbox().as_ref(), "peer-right").await;
+            let mut child = store.expect_session("peer-right").await;
+            let tail = [
+                Message::assistant("", Some(vec![ToolCall::function("read", "Read", "{}")])),
+                Message::tool_result("read", "ready"),
+                Message::assistant("previous answer", None),
+            ];
+            child.messages.extend(tail.clone());
+            child.model_context_state = Some(ModelContextState {
+                prefix_epoch: 2,
+                ..Default::default()
+            });
+            let update = ChildSessionUpdate {
+                title: None,
+                responsibility: Some("verify".into()),
+                prompt: Some("new assignment".into()),
+                subagent_type: Some("worker".into()),
+                reset_after_update: Some(reset),
+                model_ref_override: None,
+                reasoning_effort: None,
+                assignment_background: None,
+                auto_run: false,
+            };
+            let removed = apply_child_session_update(&mut child, update).unwrap();
+            assert_eq!(removed, if reset { tail.len() } else { 0 });
+            assert_eq!(
+                child.model_context_state.as_ref().unwrap().prefix_epoch,
+                if reset { 3 } else { 2 }
+            );
+            assert_eq!(child.messages[0], peer.to_provider_message().unwrap());
+            assert_eq!(
+                &child.messages[1..child.messages.len() - 1],
+                if reset { &[][..] } else { &tail[..] }
+            );
+            let assignment = child.messages.last().unwrap();
+            assert_eq!(assignment.role, Role::User);
+            assert_ne!(assignment.id, peer.id.as_str());
+            assert!(assignment.content.contains("new assignment"));
+            assert!(assignment.metadata_value("session_message").is_none());
+            store.save_session(&child).await.unwrap();
+            drop(messenger);
+            drop(store);
+
+            let store = SessionStoreV2::shared_for_test(temp.path()).await;
+            let inbox = Arc::new(FileSessionInbox::new(
+                store.clone(),
+                SessionInboxLimits::default(),
+            ));
+            let messenger = SessionMessenger::new(store.clone(), inbox.clone(), activation);
+            messenger
+                .reply_peer("peer-right", peer.id.as_str(), "answer", "Ready")
+                .await
+                .unwrap();
+            let response = admit_peer_for_test(store.as_ref(), inbox.as_ref(), "peer-left").await;
+            assert_eq!(response.in_reply_to, Some(peer.id));
+            assert_eq!(response.thread_id, peer.thread_id);
+        }
+    }
+
+    #[tokio::test]
     async fn peer_api_reply_recovers_durable_recipient_and_thread_after_restart() {
         let (temp, store, activation, messenger) = fixture().await;
         seed_peer_tree(store.as_ref()).await;
