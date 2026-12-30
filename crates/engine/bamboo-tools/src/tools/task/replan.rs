@@ -42,7 +42,7 @@ impl Revision {
             return Err(error("provide a short reason and 1 to 32 changes"));
         }
         let mut seen = HashSet::new();
-        for change in self.changes {
+        for (index, change) in self.changes.into_iter().enumerate() {
             let id = change.id;
             if id.trim().is_empty()
                 || id.trim() != id
@@ -63,14 +63,25 @@ impl Revision {
                 ));
             }
             let item = if let Some(item) = plan.items.iter_mut().find(|t| t.id == id) {
-                if change.content.is_some()
-                    || change.criteria.is_some()
-                    || !matches!(
-                        item.status,
-                        TaskItemStatus::Pending | TaskItemStatus::Blocked
-                    )
-                {
-                    return Err(error("retain the outcome and criteria of pending or blocked steps. Use approach to change the method"));
+                if !matches!(
+                    item.status,
+                    TaskItemStatus::Pending | TaskItemStatus::Blocked
+                ) {
+                    return Err(error(&format!(
+                        "replan.changes[{index}] targets step '{id}' ({}). Only pending or blocked steps can be edited. Please omit this change.",
+                        task_status_label(&item.status)
+                    )));
+                }
+                for (field, supplied) in [
+                    ("content", change.content.is_some()),
+                    ("completionCriteria", change.criteria.is_some()),
+                ] {
+                    if !supplied {
+                        continue;
+                    }
+                    return Err(error(&format!(
+                        "replan.changes[{index}].{field} is fixed for existing step '{id}'. Please omit this field."
+                    )));
                 }
                 if change.approach.is_none()
                     && change.priority.is_none()
@@ -188,6 +199,64 @@ impl Revision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replan_names_the_protected_change_or_immutable_field_without_its_value() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"a","content":"private goal","status":"in_progress","completionCriteria":["private criterion"]},
+                {"id":"b","content":"private check","status":"pending","dependsOn":["a"],"completionCriteria":["private criterion"]},
+                {"id":"c","content":"private result","status":"completed"},
+                {"id":"d","content":"private hold","status":"blocked"}
+            ]}),
+            "s",
+        ).unwrap();
+        let valid = json!({"id":"b","approach":"private method"});
+        let active = json!({"id":"a","approach":"private method"});
+        for (changes, path, hint) in [
+            (json!([active, valid]), "replan.changes[0]", "in_progress"),
+            (json!([valid, active]), "replan.changes[1]", "in_progress"),
+            (
+                json!([valid, {"id":"c","content":"private result"}]),
+                "replan.changes[1]",
+                "completed",
+            ),
+            (
+                json!([{"id":"b","completionCriteria":["private criterion"]}]),
+                "replan.changes[0].completionCriteria",
+                "omit this field",
+            ),
+            (
+                json!([valid, {"id":"d","content":"private edit"}]),
+                "replan.changes[1].content",
+                "omit this field",
+            ),
+        ] {
+            let message = TaskTool::task_list_with_feedback(
+                &json!({"replan":{"expected_version":5,"reason":"private reason","changes":changes}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+            .err()
+            .expect("protected edit")
+            .to_string();
+            assert!(
+                message.contains(path) && message.contains(hint),
+                "{message}"
+            );
+            assert!(
+                !message.contains("private") && !message.contains("approach"),
+                "{message}"
+            );
+            if matches!(hint, "in_progress" | "completed") {
+                assert!(
+                    message.contains("pending or blocked") && message.contains("omit this change"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn rejects_implicit_moves_and_preserves_evidence_and_external_holds() {
         use bamboo_domain::{TaskBlocker, TaskBlockerKind};
