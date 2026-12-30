@@ -3696,7 +3696,7 @@ async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
     let mut stale = first.clone();
     stale["expected_record_revision"] = json!(123456);
     grant(stale.clone()).await;
-    invoke(stale, false).await;
+    invoke(stale.clone(), false).await;
     let mut foreign = first.clone();
     foreign["repo"] = json!(workspace.worktree);
     grant(foreign.clone()).await;
@@ -3715,6 +3715,8 @@ async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
     let selected: Value = serde_json::from_str(&won).unwrap();
     let replay = invoke(first.clone(), true).await;
     assert_eq!(selected, replay);
+    // A stale guess is not a retry, even after a binding exists.
+    invoke(stale, false).await;
     let other = allocate("second");
     grant(other.clone()).await;
     let second = invoke(other, true).await;
@@ -3726,6 +3728,10 @@ async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
         selected["workspace"]["branch"],
         second["workspace"]["branch"]
     );
+    let seq = service.published().unwrap().1.seq;
+    let again = invoke(first.clone(), true).await;
+    assert_eq!(again["workspace"], selected["workspace"]);
+    assert_eq!(service.published().unwrap().1.seq, seq);
     let path = Path::new(selected["workspace"]["worktree"].as_str().unwrap());
     assert_eq!(path.parent(), Some(dest.as_path()));
     assert_eq!(
@@ -3743,5 +3749,46 @@ async fn supervisor_allocates_a_dedicated_checkout_once_per_ticket() {
         std::fs::read_to_string(path.join("fixture.txt")).unwrap(),
         "preserve"
     );
+    // Simulate interruption after Git succeeded and before Ticket commit.
+    // Even a clean checkout at the deterministic path is not ours to adopt.
+    let interrupted = allocate("interrupted");
+    let snapshot = service.published().unwrap().1;
+    let work_id = interrupted["work_id"].as_str().unwrap();
+    let identity = serde_json::to_vec(&(
+        &project.id,
+        &snapshot.binding.scope_id,
+        work_id,
+        &workspace.repo,
+    ))
+    .unwrap();
+    let name = format!("ticket-{}", &content_hash(&identity)[..24]);
+    let orphan = dest.join(&name);
+    native_work::git(
+        Path::new(&workspace.repo),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &format!("bamboo/{name}"),
+            orphan.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    grant(interrupted.clone()).await;
+    invoke(interrupted.clone(), false).await;
+    assert_eq!(service.published().unwrap().1.seq, snapshot.seq);
+    assert_eq!(
+        native_work::git(&orphan, &["rev-parse", "HEAD"]),
+        workspace.base_commit
+    );
+    let recovered = invoke(
+        json!({
+            "action":"prepare_worktree", "project_id":project.id, "work_id":work_id,
+            "repo":workspace.repo,"worktree":orphan
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(recovered["workspace"]["worktree"], orphan.to_str().unwrap());
     assert!(received.try_recv().is_err());
 }
