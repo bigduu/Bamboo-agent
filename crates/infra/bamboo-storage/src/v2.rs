@@ -2231,6 +2231,9 @@ pub struct SessionStoreV2 {
     index_path: PathBuf,
     search_index: SessionSearchIndex,
     search_index_queue: SearchIndexQueue,
+    // Publication failures, including startup rebuild failures. These hints
+    // can only trigger a retry from a matching, revalidated canonical birth.
+    pending_pin_indexes: DashMap<String, DateTime<Utc>>,
     session_list_index: SessionListIndex,
     current_user_directory: Mutex<Option<Arc<supervisor_management::DirectorySnapshot>>>,
     projection_changes: ProjectionChanges,
@@ -2638,6 +2641,7 @@ impl SessionStoreV2 {
             index_path,
             search_index,
             search_index_queue,
+            pending_pin_indexes: DashMap::new(),
             session_list_index,
             current_user_directory: Mutex::new(None),
             index,
@@ -4143,6 +4147,7 @@ impl SessionStoreV2 {
             let index = self.index.read().await;
             index.sessions.keys().cloned().collect::<Vec<_>>()
         };
+        let mut publication_error = None;
         for session_id in session_ids {
             // Use the same lock order as foreground saves. Serializing the
             // load+enqueue pair with that session's durable commit prevents a
@@ -4174,13 +4179,25 @@ impl SessionStoreV2 {
                 let abs_dir = session_path
                     .parent()
                     .ok_or_else(|| crate::invalid_data("session path has no parent"))?;
-                let (revision_path, revision) = self.publish_search_revision(abs_dir).await?;
+                let (revision_path, revision) = match self.publish_search_revision(abs_dir).await {
+                    Ok(published) => published,
+                    Err(error) => {
+                        // The list may already reflect a pin committed before
+                        // restart. Remember each failed session independently
+                        // and finish the others before reporting the error.
+                        self.pending_pin_indexes
+                            .insert(session_id, session.created_at);
+                        publication_error.get_or_insert(error);
+                        continue;
+                    }
+                };
                 self.search_index_queue
                     .enqueue_upsert(&session, revision_path, revision);
+                self.pending_pin_indexes.remove(&session_id);
             }
         }
         self.flush_search_index().await;
-        Ok(())
+        publication_error.map_or(Ok(()), Err)
     }
 
     pub fn sessions_root_dir(&self) -> &Path {
@@ -10248,19 +10265,13 @@ impl SessionStoreV2 {
             for (path, bytes) in observations {
                 self.write_default_bytes(&path, bytes, guards).await?;
             }
-            let (revision_path, revision) = self
-                .publish_default_search_revision(&abs_dir, guards)
-                .await?;
-            self.upsert_index_from_session_inner(
+            self.publish_presentation_indexes(
                 session,
                 rel_path,
-                false,
-                None,
-                Some(guards.clone()),
+                guards,
+                mutation == Some(SessionPresentationMutation::Pinned),
             )
             .await?;
-            self.search_index_queue
-                .enqueue_upsert(session, revision_path, revision);
             return Ok(presentation_candidate);
         }
         // Refresh the runtime sidecar BEFORE session.json. If the process
@@ -10859,7 +10870,11 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn validate_title_observations(&self, expected: &Session) -> io::Result<()> {
-        self.validate_unchanged_title(expected).await
+        self.validate_unchanged_presentation(expected, false).await
+    }
+
+    async fn confirm_unchanged_pin(&self, expected: &Session) -> io::Result<()> {
+        self.validate_unchanged_presentation(expected, true).await
     }
 
     fn supports_child_actor_runtime_write(&self) -> bool {

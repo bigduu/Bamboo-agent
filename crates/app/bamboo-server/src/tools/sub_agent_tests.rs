@@ -8626,13 +8626,9 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
     port.skip_successful_enqueue.store(true, Ordering::SeqCst);
     let tool = SubAgentTool::new(port, h.adapter.clone());
 
-    // Match the incident's UTF-8 byte length while remaining below the
-    // per-line bound. A duplicate required brief exceeds the 16 KiB budget.
-    let message = format!(
-        "{}{}",
-        format!("{}\n", "界".repeat(333)).repeat(8),
-        "x".repeat(412)
-    );
+    // Match the incident's UTF-8 byte length in one uninterrupted line.
+    // A duplicate required brief would exceed the 16 KiB aggregate budget.
+    let message = "界".repeat(2804);
     assert_eq!(message.len(), 8412);
     let result = invoke_completed(
         &tool,

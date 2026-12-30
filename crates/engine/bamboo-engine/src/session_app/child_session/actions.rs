@@ -1214,6 +1214,13 @@ pub fn apply_child_session_update(
         })?;
         child.clear_last_run_error();
 
+        // Reset against the previous input before appending a new assignment
+        // after an immutable Inbox receipt. A draft may have no input yet.
+        if update.reset_after_update.unwrap_or(true) {
+            if let Some(index) = super::helpers::last_user_index(child) {
+                messages_removed = truncate_after_index(child, index);
+            }
+        }
         let assignment = format_child_assignment_with_background(
             &child.title,
             &effective_responsibility,
@@ -1223,10 +1230,9 @@ pub fn apply_child_session_update(
         );
         super::opening::Opening::Framed.record(child);
         let user_index = replace_or_append_last_user_message(child, assignment);
-
-        if update.reset_after_update.unwrap_or(true) {
-            messages_removed = truncate_after_index(child, user_index);
-        }
+        debug_assert!(child.messages[user_index]
+            .metadata_value("session_message")
+            .is_none());
     }
 
     if update.auto_run {

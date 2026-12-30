@@ -13,6 +13,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::runtime::config::AgentLoopConfig;
 
+mod peer_reply;
+
 const MODEL: &str = "fixture-model";
 const DENIED_SCHEMA_MARKER: &str = "PRIVATE_TOOL_DEFINITION_TEST_MARKER";
 const CHILD_GUIDANCE_TITLE: &str = "Child Tool Availability";

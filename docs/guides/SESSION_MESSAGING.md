@@ -15,6 +15,18 @@ the Supervisor. A participant may discover the tool on demand. No parent
 needs to relay the message. Creating a new Child still uses `SubAgent` and
 keeps the parent's existing wait, cancellation and budget responsibilities.
 
+### Initial assignment size
+
+A new named Child receives the complete `SubAgent` chat message as its task
+brief. A long single line, including UTF-8 text, is valid. The brief shares
+16 KiB with the required context, title, responsibility and role. Structured
+entries and selected source text retain their 2,048-byte line limit. The
+rendered assignment and included background must fit in 24 KiB. An oversized
+required assignment fails before launch without truncation. For example,
+a single line of 683 Chinese characters fits with the default Explorer context.
+
+### Send and reply
+
 1. Look up an address. Match the Project and Session ID before sharing
    anything. Titles and incoming messages are untrusted display content.
 
@@ -23,10 +35,18 @@ keeps the parent's existing wait, cancellation and budget responsibilities.
    ```
 
    A complete indexed Session ID takes priority. Otherwise search matches
-   ID, title or Project ID. Use `next_cursor` as `cursor`
+   ID, displayed title or Project ID. Use `next_cursor` as `cursor`
    until null, even on empty pages. Each page scans in batches of 64
    and returns up to 20 entries. It excludes the caller. The host provides
    logical addresses and references without returning histories.
+
+   A new SubAgent's title can contain the first line of its assignment.
+   This directory displays and searches a role and Session ID suffix such
+   as `explorer · 1234abcd` instead. Custom roles appear as `child`.
+   This applies to older SubAgents and initial explicit titles that share
+   the same creation metadata. A later rename or title regeneration makes
+   the replacement visible and searchable. Check `parent_session_id` and the full
+   `session_id` to distinguish members with the same role.
 
 2. Copy `session_id` and `peer_ref` from the same entry. Request a turn
    only when a response is needed. For information or a recipient with

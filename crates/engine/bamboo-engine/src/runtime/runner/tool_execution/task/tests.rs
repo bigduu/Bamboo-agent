@@ -234,6 +234,150 @@ fn task_list_value(session: &Session) -> serde_json::Value {
     serde_json::to_value(&session.task_list).expect("serialize task list")
 }
 
+async fn check_task_replacement_history(blocked: bool) {
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_domain::{TaskBlocker, TaskBlockerKind, TaskEvidence, TaskGraph};
+    use bamboo_storage::SessionStoreV2;
+    use bamboo_tools::TaskTool;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStoreV2::shared_for_test(directory.path()).await;
+    let id = "task-replacement";
+    let mut session = Session::new(id, "model");
+    let mut writes = Vec::new();
+    let mut replacement = if blocked {
+        let mut plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[{"id":"a","content":"Read palette","status":"blocked"}]}),
+            id,
+        )
+        .unwrap();
+        plan.items[0].add_blocker(TaskBlocker {
+            kind: TaskBlockerKind::ToolFailure,
+            summary: "Read failed".into(),
+            ..Default::default()
+        });
+        plan.items[0].push_evidence(TaskEvidence {
+            summary: "Missing palette".into(),
+            ..Default::default()
+        });
+        session.set_task_list(plan);
+        session.set_task_list_version_meta("1");
+        json!({"tasks":[{"content":"Sketch blue","status":"pending"}]})
+    } else {
+        writes.push(json!({"tasks":[
+            {"id":"a","content":"Draw a circle","status":"completed"},
+            {"id":"b","content":"Draw a square","status":"pending"}
+        ]}));
+        writes.push(json!({"updates":[{"id":"a","status":"completed","evidence":"Circle drawn"}]}));
+        json!({"tasks":[
+            {"content":"Draw a triangle","status":"in_progress"},
+            {"content":"Draw a circle","status":"completed"}
+        ]})
+    };
+    let ambiguous = writes.len();
+    writes.push(replacement.clone());
+    replacement["tasks"][0]["id"] = json!("fresh");
+    writes.push(replacement);
+    store.save_session(&session).await.unwrap();
+    let repository = Arc::new(crate::SessionRepository::new(
+        Default::default(),
+        store.clone(),
+        Arc::new(bamboo_storage::LockedSessionStore::new(store)),
+    ));
+    let mut session = repository.load(id).await.unwrap();
+    let config = AgentLoopConfig {
+        persistence: Some(repository),
+        ..Default::default()
+    };
+    let mut context = TaskLoopContext::from_session(&session);
+    let (tx, mut rx) = mpsc::channel(4);
+    for (index, args) in writes.into_iter().enumerate() {
+        let before = task_list_value(&session);
+        let version = session.task_list_version_meta();
+        let (mut call, _) = task_call_and_result();
+        call.function.arguments = args.to_string();
+        let ToolOutcome::Completed(validated) = TaskTool::new()
+            .invoke(args, ToolCtx::none(call.id.as_str()))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a validated Task write")
+        };
+        let result = maybe_handle_taskwrite(
+            &call,
+            &validated,
+            &mut session,
+            id,
+            &tx,
+            &config,
+            &mut context,
+        )
+        .await
+        .unwrap_or(validated);
+        let cold = SessionStoreV2::for_test(directory.path()).await;
+        let saved = cold.load_session(id).await.unwrap().unwrap();
+        assert_eq!(task_list_value(&saved), task_list_value(&session));
+        assert_eq!(
+            saved.task_list_version_meta(),
+            session.task_list_version_meta()
+        );
+        if index == ambiguous {
+            assert!(
+                !result.success,
+                "unexpected replacement: {}",
+                task_list_value(&saved)
+            );
+            assert!(result.result.contains("id"), "{}", result.result);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(task_list_value(&saved), before);
+            assert_eq!(saved.task_list_version_meta(), version);
+            continue;
+        }
+        assert!(result.success, "{}", result.result);
+        let AgentEvent::TaskListUpdated { task_list, version } = rx.try_recv().unwrap() else {
+            panic!("expected a saved plan")
+        };
+        assert_eq!(
+            version.map(|v| v.to_string()),
+            saved.task_list_version_meta()
+        );
+        assert_eq!(json!(task_list), task_list_value(&saved));
+        if index > ambiguous {
+            let fresh = &task_list.items[0];
+            assert_eq!(fresh.id, "fresh");
+            assert!(fresh.evidence.is_empty() && fresh.blockers.is_empty());
+            assert_eq!(fresh.notes, fresh.description);
+            assert_eq!(fresh.transitions.len(), usize::from(!blocked));
+            if blocked {
+                assert!(
+                    TaskGraph::new(&task_list.items)
+                        .state("fresh")
+                        .unwrap()
+                        .ready
+                );
+                assert_eq!(fresh.effective_active_form(), None);
+            } else {
+                assert_eq!(fresh.effective_active_form(), Some("Draw a triangle"));
+                let circle = &task_list.items[1];
+                assert_eq!(circle.id, "a");
+                assert_eq!(circle.evidence.last().unwrap().summary, "Circle drawn");
+                assert_eq!(json!(circle), before["items"][0]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_task_replacement_cannot_move_retained_evidence() {
+    check_task_replacement_history(false).await;
+}
+
+#[tokio::test]
+async fn unrelated_task_replacement_cannot_inherit_a_blocker() {
+    check_task_replacement_history(true).await;
+}
+
 #[tokio::test]
 async fn task_status_updates_publish_the_executing_sessions_plan() {
     use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};

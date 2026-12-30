@@ -230,14 +230,23 @@ They also cannot change allowed mutations or permissions, acceptance criteria, o
     }
 }
 
-pub fn replace_or_append_last_user_message(session: &mut Session, content: String) -> usize {
-    use bamboo_agent_core::Role;
-
-    if let Some(index) = session
+pub(super) fn last_user_index(session: &Session) -> Option<usize> {
+    session
         .messages
         .iter()
-        .rposition(|message| matches!(message.role, Role::User))
-    {
+        .rposition(|message| message.role == bamboo_agent_core::Role::User)
+}
+
+pub fn replace_or_append_last_user_message(session: &mut Session, content: String) -> usize {
+    // An Inbox receipt owns its complete provider message. Never edit it or
+    // search past it for an earlier assignment.
+    if let Some(index) = last_user_index(session).filter(|&i| {
+        let input = &session.messages[i];
+        input.metadata_value("session_message").is_none()
+            && !session
+                .session_inbox_admission()
+                .is_some_and(|cursor| cursor.contains_str(&input.id))
+    }) {
         let rewrites_visible_history =
             session.messages[index].content != content && session.model_context_state.is_some();
         session.messages[index].content = content;
@@ -264,13 +273,7 @@ pub fn truncate_after_index(session: &mut Session, keep_last_index: usize) -> us
 }
 
 pub fn truncate_after_last_user(session: &mut Session) -> Result<usize, ChildSessionError> {
-    use bamboo_agent_core::Role;
-
-    let Some(last_user_idx) = session
-        .messages
-        .iter()
-        .rposition(|message| matches!(message.role, Role::User))
-    else {
+    let Some(last_user_idx) = last_user_index(session) else {
         return Err(ChildSessionError::Execution(
             "No user message found to retry from".to_string(),
         ));
