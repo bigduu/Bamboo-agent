@@ -102,7 +102,16 @@ pub(super) async fn observe(
 }
 
 fn assignments_settled(board: &Snapshot, project: &bamboo_domain::ProjectId) -> bool {
-    board
+    // Stopping the process and publishing its result are separate writes.
+    // A crash between them leaves the current assignment attached, even
+    // when its resources have all been released. Submit clears that link.
+    board.project.links.iter().all(|(id, linked)| {
+        linked != project
+            || board
+                .tickets
+                .get(id)
+                .is_some_and(|work| work.active_assignment.is_none())
+    }) && board
         .assignments
         .values()
         .all(|a| board.project.links.get(&a.work_id) != Some(project) || a.resources_settled())

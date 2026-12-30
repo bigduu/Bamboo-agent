@@ -80,6 +80,25 @@ fn recovered_monitor_fences_unsettled_assignments_and_cannot_select_ready_work()
         .process_stopped = false;
     assert!(!assignments_settled(&board, &project.id));
     assert!(assignments_settled(&board, &ProjectId::new()));
+
+    // Runtime recorded the stop but the submission never committed. The
+    // writer changes Running to OutcomeUnknown when it reopens the ledger.
+    let work = board.tickets.get_mut("submitted").unwrap();
+    work.current_submission = None;
+    work.active_assignment = Some("attempt".into());
+    board.submissions.clear();
+    use bamboo_tickets::AssignmentState;
+    for (attempt, state) in [
+        (AssignmentState::Running, WorkState::Active),
+        (AssignmentState::OutcomeUnknown, WorkState::Blocked),
+    ] {
+        board.tickets.get_mut("submitted").unwrap().state = state;
+        let assignment = board.assignments.get_mut("attempt").unwrap();
+        assignment.state = attempt;
+        assignment.process_stopped = true;
+        assert!(assignment.resources_settled());
+        assert!(!assignments_settled(&board, &project.id));
+    }
 }
 
 #[test]
