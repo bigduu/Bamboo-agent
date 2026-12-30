@@ -69,6 +69,217 @@ mod tests {
     use chrono::Utc;
     use std::sync::Arc;
 
+    async fn write_task(
+        session: &mut Session,
+        context: &mut Option<TaskLoopContext>,
+        tx: &mpsc::Sender<AgentEvent>,
+        config: &AgentLoopConfig,
+        args: serde_json::Value,
+    ) -> ToolResult {
+        use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+
+        let call = ToolCall::function("plan", "Task", args.to_string());
+        let ToolOutcome::Completed(result) = bamboo_tools::TaskTool::new()
+            .invoke(args, ToolCtx::none("plan"))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Task validation")
+        };
+        let id = session.id.clone();
+        super::super::maybe_handle_taskwrite(&call, &result, session, &id, tx, config, context)
+            .await
+            .unwrap_or(result)
+    }
+
+    #[tokio::test]
+    async fn resumed_task_tracks_success_after_reloading_repeated_read_failures() {
+        use bamboo_domain::TaskGraph;
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
+        let repository = Arc::new(crate::SessionRepository::new(
+            Default::default(),
+            store.clone(),
+            Arc::new(LockedSessionStore::new(store.clone())),
+        ));
+        let id = "resume-root";
+        store
+            .save_session(&Session::new(id, "model"))
+            .await
+            .unwrap();
+        let mut session = repository.load(id).await.unwrap();
+        let config = AgentLoopConfig {
+            persistence: Some(repository),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut context = None;
+        let create = json!({"tasks":[{"id":"red","content":"Check red","status":"in_progress"}]});
+        assert!(
+            write_task(&mut session, &mut context, &tx, &config, create)
+                .await
+                .success
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::TaskListUpdated { .. })
+        ));
+        for round in 1..=3 {
+            let call = ToolCall::function(format!("missing-{round}"), "Read", "{}");
+            track_task_progress(
+                &mut context,
+                &tx,
+                &session,
+                &call,
+                &ToolResult::text(false, "sample missing"),
+                round,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(AgentEvent::TaskListItemProgress { .. })
+            ));
+        }
+        finalize_session(
+            context,
+            &mut session,
+            &tx,
+            id,
+            &config,
+            None,
+            true,
+            &mut AgentRuntimeState::new(id),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::TaskListUpdated { .. })
+        ));
+        let cold = SessionStoreV2::for_test(directory.path()).await;
+        let mut session = cold.load_session(id).await.unwrap().unwrap();
+        let blocked = session.task_list.as_ref().unwrap().items[0].clone();
+        assert_eq!(blocked.status, TaskItemStatus::Blocked);
+        assert_eq!(blocked.blockers.len(), 1);
+        assert_eq!(blocked.blockers[0].kind, TaskBlockerKind::ToolFailure);
+        assert_eq!(blocked.evidence.len(), 3);
+
+        let mut context = TaskLoopContext::from_session(&session);
+        let resume = json!({"updates":[{"id":"red","status":"in_progress"}]});
+        let result = write_task(&mut session, &mut context, &tx, &config, resume).await;
+        assert!(result.success, "{}", result.result);
+        let AgentEvent::TaskListUpdated { task_list, .. } = rx.try_recv().unwrap() else {
+            panic!("expected resumed snapshot")
+        };
+        let saved = SessionStoreV2::for_test(directory.path())
+            .await
+            .expect_session(id)
+            .await;
+        assert_eq!(json!(saved.task_list), json!(task_list));
+        assert_eq!(task_list.items[0].status, TaskItemStatus::InProgress);
+        assert!(
+            task_list.items[0].blockers.is_empty(),
+            "{:?}",
+            task_list.items[0].blockers
+        );
+        assert!(TaskGraph::new(&task_list.items)
+            .state("red")
+            .unwrap()
+            .executable());
+        assert_eq!(
+            context.as_ref().unwrap().active_item_id.as_deref(),
+            Some("red")
+        );
+
+        let read = ToolCall::function("found-red", "Read", "{}");
+        track_task_progress(
+            &mut context,
+            &tx,
+            &session,
+            &read,
+            &ToolResult::text(true, "red sample"),
+            4,
+        )
+        .await;
+        let AgentEvent::TaskListItemProgress {
+            item_id,
+            item: Some(item),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("missing progress on resumed item")
+        };
+        assert_eq!(item_id, "red");
+        let receipt = item.evidence.last().unwrap();
+        assert_eq!(receipt.tool_call_id.as_deref(), Some("found-red"));
+        assert_eq!(receipt.success, Some(true));
+
+        let finish =
+            json!({"updates":[{"id":"red","status":"completed","evidence":"Red checked"}]});
+        let result = write_task(&mut session, &mut context, &tx, &config, finish).await;
+        assert!(result.success, "{}", result.result);
+        let saved = SessionStoreV2::for_test(directory.path())
+            .await
+            .expect_session(id)
+            .await;
+        let done = &saved.task_list.as_ref().unwrap().items[0];
+        assert_eq!(done.status, TaskItemStatus::Completed);
+        assert!(done.blockers.is_empty());
+        assert!(done.evidence.starts_with(&blocked.evidence));
+        assert!(done.transitions.starts_with(&blocked.transitions));
+        assert_eq!(done.transitions.len(), blocked.transitions.len() + 2);
+        for prompt in [
+            saved.format_task_list_for_prompt(),
+            context.unwrap().format_for_prompt(),
+        ] {
+            assert!(
+                prompt.contains("Red checked") && prompt.contains("[tool_call_id: found-red]"),
+                "{prompt}"
+            );
+            assert!(!prompt.contains("Blocked by:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_task_still_requires_its_unfinished_prerequisite() {
+        let mut session = Session::new("root", "model");
+        let mut step = TaskItem::new("red".into(), "Check red".into(), TaskItemStatus::Blocked);
+        step.depends_on.push("prepare".into());
+        step.add_blocker(TaskBlocker {
+            kind: TaskBlockerKind::ToolFailure,
+            summary: "sample missing".into(),
+            ..Default::default()
+        });
+        let prepare = TaskItem::new("prepare".into(), "Prepare".into(), TaskItemStatus::Pending);
+        session.set_task_list(TaskList::at(
+            "root".into(),
+            "Plan".into(),
+            vec![prepare, step],
+            Utc::now(),
+        ));
+        let mut context = TaskLoopContext::from_session(&session);
+        let (tx, mut rx) = mpsc::channel(4);
+        let resume = serde_json::json!({"updates":[{"id":"red","status":"in_progress"}]});
+        let before = serde_json::to_value(&session.task_list).unwrap();
+        let result = write_task(
+            &mut session,
+            &mut context,
+            &tx,
+            &AgentLoopConfig::default(),
+            resume,
+        )
+        .await;
+        assert!(
+            !result.success && result.result.contains("prerequisites"),
+            "{}",
+            result.result
+        );
+        assert_eq!(serde_json::to_value(&session.task_list).unwrap(), before);
+        assert!(context.unwrap().active_item_id.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn progress_event_carries_the_rich_item_and_monotonic_version() {
         let now = Utc::now();

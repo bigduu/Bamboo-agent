@@ -85,6 +85,19 @@ pub enum TaskItemStatus {
     Blocked,
 }
 
+impl TaskItemStatus {
+    /// A retry or completion retires the automatic failure hold. Individual
+    /// attempts and the blocked transition remain in the step's history.
+    pub fn resolve_tool_failures(&self, blockers: &mut Vec<TaskBlocker>) -> bool {
+        if !matches!(self, Self::InProgress | Self::Completed) {
+            return false;
+        }
+        let before = blockers.len();
+        blockers.retain(|blocker| blocker.kind != TaskBlockerKind::ToolFailure);
+        blockers.len() != before
+    }
+}
+
 /// High-level phase of a task item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -324,7 +337,8 @@ impl TaskItem {
         self.blockers.push(blocker);
     }
 
-    /// Transition to a new status and record the change.
+    /// Return whether the status or active blockers changed. Reapplying a
+    /// status can repair a stale blocker without adding a duplicate transition.
     pub fn transition_to(
         &mut self,
         status: TaskItemStatus,
@@ -332,12 +346,12 @@ impl TaskItem {
         round: Option<u32>,
     ) -> bool {
         let reason = reason.and_then(crate::trim_nonempty);
-
+        let resolved = status.resolve_tool_failures(&mut self.blockers);
         if self.status == status {
             if let Some(reason) = reason {
                 self.append_notes(reason);
             }
-            return false;
+            return resolved;
         }
 
         let transition = TaskTransition {

@@ -492,9 +492,7 @@ impl TaskTool {
             let mut item = existing_item.unwrap_or_default();
             item.id = task_id;
             item.description = description.clone();
-            if item.status != effective_status {
-                item.transition_to(effective_status, gate_note.as_deref(), None);
-            }
+            item.transition_to(effective_status, gate_note.as_deref(), None);
             item.depends_on = depends_on;
             item.notes = if let Some(gate_note) = gate_note {
                 if notes.trim().is_empty() {
