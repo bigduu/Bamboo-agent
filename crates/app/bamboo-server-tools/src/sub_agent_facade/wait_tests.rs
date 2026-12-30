@@ -301,20 +301,19 @@ fn compact_wait_only_reports_local_review_after_host_confirmation() {
 
 #[tokio::test]
 async fn compact_wait_forwards_one_scheduling_claim_per_original_worker_batch() {
-    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, ToolCall};
     let mut child = Session::new_child("worker", "root", "model", "review");
-    let calls = ["specific", "first", "second"].map(|id| ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: if id == "specific" {
+    let calls = ["specific", "first", "second"].map(|id| {
+        ToolCall::function(
+            id,
+            "SubAgent",
+            if id == "specific" {
                 json!({"intent":"wait","target":"grandchild"})
             } else {
                 json!({"intent":"wait"})
             }
             .to_string(),
-        },
+        )
     });
     let message = Message::assistant("", Some(calls.to_vec()));
     let anchor = message.id.clone();

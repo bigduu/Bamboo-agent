@@ -1,7 +1,8 @@
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 use std::collections::HashMap;
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 use super::super::api_types::{ImportServersRequest, ImportServersResponse};
 use super::super::mutation_error_response;
@@ -50,9 +51,10 @@ pub async fn import_servers(
     }
 
     if incoming_by_id.is_empty() {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("No servers found under 'mcpServers'")
-        }));
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "No servers found under 'mcpServers'",
+        );
     }
 
     let server_ids: Vec<String> = {

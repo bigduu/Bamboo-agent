@@ -103,11 +103,7 @@ pub(super) fn mode(session: &Session) -> Option<String> {
         .map(str::to_owned)
 }
 pub(super) fn permission_mode(session: &Session) -> SessionPermissionMode {
-    session
-        .agent_runtime_state
-        .as_ref()
-        .map(|state| state.effective_permission_mode())
-        .unwrap_or_default()
+    session.runtime_permission_mode()
 }
 
 #[derive(Clone)]
@@ -246,10 +242,7 @@ impl Policy {
             root_revision: session.root_tool_authority_revision,
             thinking_mode: session.root_thinking_mode(),
             permission_mode: permission_mode(session),
-            plan: session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|s| s.plan_mode.is_some()),
+            plan: session.has_plan_overlay(),
             workspace: workspace_identity(session)?,
             project: session.project_id_meta(),
             ceiling: ceiling(session)?,
@@ -288,11 +281,7 @@ impl Policy {
     fn check_execution_session(&self, session: &Session) -> Result<(), ToolError> {
         self.check_execution_identity(session)?;
         if permission_mode(session) != self.permission_mode
-            || session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|s| s.plan_mode.is_some())
-                != self.plan
+            || session.has_plan_overlay() != self.plan
         {
             return Err(denied("Native Session permission policy changed"));
         }
@@ -322,11 +311,7 @@ impl Policy {
         let tightened = self.permission_mode == SessionPermissionMode::Bypass
             && permission_mode(session) == SessionPermissionMode::Default;
         if (!tightened && permission_mode(session) != self.permission_mode)
-            || session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|s| s.plan_mode.is_some())
-                != self.plan
+            || session.has_plan_overlay() != self.plan
         {
             return Err(denied("Native Session permission policy changed"));
         }

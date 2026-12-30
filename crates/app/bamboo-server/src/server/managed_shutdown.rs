@@ -505,6 +505,7 @@ fn stop_requested(marker: &Path) -> bool {
 mod tests {
     use super::*;
     use actix_web::{web, App, HttpResponse, HttpServer};
+    use bamboo_infrastructure::test_support::within_secs;
     use std::net::TcpListener;
     use std::sync::Arc;
     use tokio::sync::Notify;
@@ -620,27 +621,20 @@ mod tests {
                 .await
                 .unwrap()
         });
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
+        within_secs(5, entered.notified()).await;
         assert!(directory.path().join("ready").is_file());
         File::create_new(directory.path().join("stop")).unwrap();
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        within_secs(5, async {
             while tokio::net::TcpStream::connect(address).await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(!stopping.is_finished());
         finish.notify_one();
         assert_eq!(request.await.unwrap(), "finished");
-        tokio::time::timeout(Duration::from_secs(5), stopping)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        within_secs(5, stopping).await.unwrap().unwrap();
         state.shutdown().await;
     }
 }

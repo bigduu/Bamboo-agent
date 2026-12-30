@@ -244,11 +244,7 @@ pub(super) async fn apply(
     // The next field must use the version that was just saved.
     *expected_version = match commit.await {
         Ok(Ok(version)) => version,
-        Ok(Err(error))
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-        {
+        Ok(Err(error)) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) => {
             return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
                 "error": {
                     "type": "api_error",

@@ -87,9 +87,7 @@ fn parse_skill_id(arguments: &str) -> Option<String> {
     parsed
         .get("skill_id")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 /// Gets usage breakdown across core tools, skills, and MCP tools.

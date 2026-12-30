@@ -439,20 +439,13 @@ pub fn plan_legacy_skill_history(
 mod tests {
     use super::*;
     use crate::session_app::skill_input::tests::{selection, snapshot};
-    use bamboo_agent_core::{FunctionCall, Session, ToolCall};
+    use bamboo_agent_core::{Session, ToolCall};
     use bamboo_skills::activation::DynamicContextBlock;
     use chrono::{Duration, Utc};
     use serde_json::json;
 
     fn call(id: &str, name: &str, args: Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(id, name, args.to_string())
     }
 
     fn fixture() -> (

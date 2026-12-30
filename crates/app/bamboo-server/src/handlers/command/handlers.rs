@@ -59,12 +59,11 @@ async fn session_resource_context(
     legacy_workspace_path: Option<&str>,
 ) -> Result<SessionResourceContext, AppError> {
     if legacy_workspace_path.is_some_and(|value| !value.trim().is_empty()) {
-        return Err(AppError::BadRequest(
-            "workspace_path is deprecated; provide session_id so workspace access is session-bound"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "workspace_path is deprecated; provide session_id so workspace access is session-bound",
         ));
     }
-    let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(session_id) = session_id.and_then(bamboo_domain::trim_nonempty) else {
         return Ok(SessionResourceContext {
             workspace: None,
             project_id: None,
@@ -200,7 +199,7 @@ pub async fn get_command(
         }
         "workflow" => {
             if !is_safe_workflow_name(&id) {
-                return Err(AppError::BadRequest("Invalid workflow name".to_string()));
+                return Err(AppError::bad_request("Invalid workflow name"));
             }
 
             let store = scoped_skill_store(app_state.get_ref(), &context).await?;

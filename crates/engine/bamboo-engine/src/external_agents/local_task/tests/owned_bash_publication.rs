@@ -2,7 +2,6 @@
 //! final publication barrier. The controlled provider only chooses the tool;
 //! it neither launches nor terminates the process on behalf of the runtime.
 use super::*;
-use bamboo_agent_core::tools::FunctionCall;
 
 struct BashCeiling;
 #[async_trait]
@@ -42,19 +41,16 @@ impl LLMProvider for BashProvider {
             .any(|tool| tool.function.name == "exec_command"));
         assert!(!tools.iter().any(|tool| tool.function.name == "Bash"));
         Ok(Box::pin(futures::stream::iter(vec![
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                id: "owned-builtin-bash".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "exec_command".into(),
-                    arguments: serde_json::json!({
-                        "cmd": self.command,
-                        "workdir": self.workspace,
-                        "yield_time_ms": 1000,
-                    })
-                    .to_string(),
-                },
-            }])),
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                "owned-builtin-bash",
+                "exec_command",
+                serde_json::json!({
+                    "cmd": self.command,
+                    "workdir": self.workspace,
+                    "yield_time_ms": 1000,
+                })
+                .to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -147,12 +143,7 @@ async fn sdk_owned_bash_stops_before_publication(shutdown: bool) {
             match events.recv().await.unwrap() {
                 AgentEvent::SessionHistoryCommitted { session_id } => {
                     assert_eq!(session_id, child.id);
-                    let durable = harness
-                        .store
-                        .load_session(&child.id)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    let durable = harness.store.expect_session(&child.id).await;
                     assert_eq!(durable.metadata["runtime.local_task.state"], "stopped");
                     let source =
                         crate::execution::ChildCompletionSource::from_committed_session(&durable)
@@ -296,14 +287,11 @@ impl LLMProvider for QuietCommandProvider {
             _ => panic!("the same command must finish without another launch or poll"),
         };
         Ok(Box::pin(futures::stream::iter(vec![
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                id: format!("quiet-command-{call}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: args.to_string(),
-                },
-            }])),
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                format!("quiet-command-{call}"),
+                name,
+                args.to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ])))
     }

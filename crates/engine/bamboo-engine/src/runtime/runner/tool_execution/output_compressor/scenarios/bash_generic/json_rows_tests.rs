@@ -325,17 +325,7 @@ async fn json_rows_runtime_child() {
             original_tokens >= 10_000,
             "fixture reaches semantic compression tier"
         );
-        let outcome = ToolExecutionOutcome {
-            output_cap: None,
-            portable_tool: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(true, raw.clone())),
-            needs_human: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-        };
+        let outcome = ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())));
         let output = output_compressor::maybe_compress(
             "Bash",
             r#"{"command":"cat records.json"}"#,

@@ -5,9 +5,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{
-    FunctionCall, FunctionSchema, ToolCall, ToolExecutor, ToolResult, ToolSchema,
-};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutor, ToolResult, ToolSchema};
 use bamboo_agent_core::{Message, Session};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
 use bamboo_tools::tools::exec_command::ExecCommandScope;
@@ -79,24 +77,26 @@ impl LLMProvider for Provider {
             assert!(messages.iter().all(|m| !m.content.contains(DRAFT)));
         }
         let chunk = match round {
-            4 if matches!(self.1, Scenario::Chat | Scenario::ForeignShell | Scenario::Healthy) => {
+            4 if matches!(
+                self.1,
+                Scenario::Chat | Scenario::ForeignShell | Scenario::Healthy
+            ) =>
+            {
                 LLMChunk::Token(FINAL.into())
             }
             5 => LLMChunk::Token(DRAFT.into()),
             6 if self.1 == Scenario::Fail => return Err(LLMError::Auth("review failed".into())),
             6 if self.1 == Scenario::Accept => LLMChunk::Token(FINAL.into()),
-            0..=4 | 6 => LLMChunk::ToolCalls(vec![ToolCall {
-                id: format!("command-{round}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "exec_command".into(),
-                    arguments: json!({"cmd":match round {
-                        0 => "cat > convert.py <<'PY'\nvalue = original * 1729\nPY".to_owned(),
-                        1 | 2 => "python3 - <<'PY'\nassert actual == 0x6c1 * original\nPY".to_owned(),
-                        _ => format!("check-{round}"),
-                    }}).to_string(),
-                },
-            }]),
+            0..=4 | 6 => LLMChunk::ToolCalls(vec![ToolCall::function(
+                format!("command-{round}"),
+                "exec_command",
+                json!({"cmd":match round {
+                    0 => "cat > convert.py <<'PY'\nvalue = original * 1729\nPY".to_owned(),
+                    1 | 2 => "python3 - <<'PY'\nassert actual == 0x6c1 * original\nPY".to_owned(),
+                    _ => format!("check-{round}"),
+                }})
+                .to_string(),
+            )]),
             _ => panic!("unexpected retry"),
         };
         Ok(Box::pin(stream::iter([Ok(chunk), Ok(LLMChunk::Done)])))
@@ -129,13 +129,12 @@ impl ToolExecutor for Shell {
     fn list_tools(&self) -> Vec<ToolSchema> {
         ["exec_command", "write_stdin"]
             .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".into(),
-                function: FunctionSchema {
-                    name: name.into(),
-                    description: "Check records".into(),
-                    parameters: json!({"type":"object","properties":{"cmd":{"type":"string"}}}),
-                },
+            .map(|name| {
+                ToolSchema::function(
+                    name,
+                    "Check records",
+                    json!({"type":"object","properties":{"cmd":{"type":"string"}}}),
+                )
             })
             .collect()
     }
@@ -169,13 +168,7 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
     let mut config = AgentLoopConfig {
         system_prompt: Some("Inspect the evidence.".into()),
         model_name: Some("model".into()),
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         ..Default::default()
     };
     config.run_budget.max_rounds = max_rounds;

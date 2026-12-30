@@ -1339,20 +1339,8 @@ mod tests {
         let mut client = ChildClient::connect(&endpoint).await.unwrap();
         client
             .send(ParentFrame::Run(RunSpec {
-                assignment: "one two".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
                 execution_epoch: 1,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..RunSpec::new("one two")
             }))
             .await
             .unwrap();
@@ -1417,22 +1405,7 @@ mod tests {
             .await
             .expect("correct bearer should connect");
         client
-            .send(ParentFrame::Run(RunSpec {
-                assignment: "go".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }))
+            .send(ParentFrame::Run(RunSpec::new("go")))
             .await
             .unwrap();
         let mut terminal = None;
@@ -1484,25 +1457,13 @@ mod tests {
         let mut client = ChildClient::connect(endpoint).await.unwrap();
         client
             .send(ParentFrame::Run(RunSpec {
-                assignment: assignment.into(),
                 logical_session: Some(crate::proto::LogicalSessionIdentity {
                     creation: None,
                     session_id: logical_session_id.to_string(),
                     parent_session_id: Some("logical-parent".to_string()),
                     root_session_id: "logical-root".to_string(),
                 }),
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..RunSpec::new(assignment)
             }))
             .await
             .unwrap();
@@ -1618,22 +1579,7 @@ mod tests {
 
         let mut client = ChildClient::connect(&endpoint).await.unwrap();
         client
-            .send(ParentFrame::Run(RunSpec {
-                assignment: "start".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }))
+            .send(ParentFrame::Run(RunSpec::new("start")))
             .await
             .unwrap();
         // mid-run in-band message
@@ -1707,25 +1653,13 @@ mod tests {
         let mut client = ChildClient::connect(&endpoint).await.unwrap();
         client
             .send(ParentFrame::Run(RunSpec {
-                assignment: "wait".into(),
                 logical_session: Some(crate::proto::LogicalSessionIdentity {
                     creation: None,
                     session_id: "logical-child".to_string(),
                     parent_session_id: Some("logical-parent".to_string()),
                     root_session_id: "logical-root".to_string(),
                 }),
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..RunSpec::new("wait")
             }))
             .await
             .unwrap();
@@ -1808,22 +1742,7 @@ mod tests {
 
         let mut client = ChildClient::connect(&endpoint).await.unwrap();
         client
-            .send(ParentFrame::Run(RunSpec {
-                assignment: "go".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }))
+            .send(ParentFrame::Run(RunSpec::new("go")))
             .await
             .unwrap();
 
@@ -1870,22 +1789,7 @@ mod tests {
         let a = tokio::spawn(async move {
             let mut client = ChildClient::connect(&endpoint_a).await.unwrap();
             client
-                .send(ParentFrame::Run(RunSpec {
-                    assignment: "__sleep_ms:300 alpha only".into(),
-                    logical_session: None,
-                    project_id: None,
-                    reasoning_effort: None,
-                    permission_policy: None,
-                    messages: Vec::new(),
-                    activation_run_id: None,
-                    execution_epoch: 0,
-                    forwarded_idle_drafts: false,
-                    forwarded_parent_work: false,
-                    session_peer_discovery: false,
-                    session_peer_send: false,
-                    initial_session_messages: Vec::new(),
-                    secrets: Default::default(),
-                }))
+                .send(ParentFrame::Run(RunSpec::new("__sleep_ms:300 alpha only")))
                 .await
                 .unwrap();
             collect_stream(client).await
@@ -1896,22 +1800,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let mut client = ChildClient::connect(&endpoint_b).await.unwrap();
             client
-                .send(ParentFrame::Run(RunSpec {
-                    assignment: "beta only".into(),
-                    logical_session: None,
-                    project_id: None,
-                    reasoning_effort: None,
-                    permission_policy: None,
-                    messages: Vec::new(),
-                    activation_run_id: None,
-                    execution_epoch: 0,
-                    forwarded_idle_drafts: false,
-                    forwarded_parent_work: false,
-                    session_peer_discovery: false,
-                    session_peer_send: false,
-                    initial_session_messages: Vec::new(),
-                    secrets: Default::default(),
-                }))
+                .send(ParentFrame::Run(RunSpec::new("beta only")))
                 .await
                 .unwrap();
             collect_stream(client).await
@@ -2027,22 +1916,7 @@ mod tests {
 
         // First run: goes live, emits its token, then parks on cancellation.
         client
-            .send(ParentFrame::Run(RunSpec {
-                assignment: "first".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }))
+            .send(ParentFrame::Run(RunSpec::new("first")))
             .await
             .unwrap();
         loop {
@@ -2060,22 +1934,7 @@ mod tests {
 
         // Second run: must supersede (cancel) the first — defect A fix.
         client
-            .send(ParentFrame::Run(RunSpec {
-                assignment: "second".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }))
+            .send(ParentFrame::Run(RunSpec::new("second")))
             .await
             .unwrap();
 

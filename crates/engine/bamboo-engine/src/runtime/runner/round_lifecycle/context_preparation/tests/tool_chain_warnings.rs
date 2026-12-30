@@ -19,14 +19,7 @@ impl io::Write for Logs {
 }
 
 fn call(id: &str, name: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: r#"{"path":"private-argument"}"#.into(),
-        },
-    }
+    ToolCall::function(id, name, r#"{"path":"private-argument"}"#)
 }
 
 fn reload(session: &Session) -> Session {

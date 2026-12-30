@@ -16,15 +16,11 @@ struct Fixture {
 impl Fixture {
     async fn new(initial: &Session, runtime: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let first = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let first = SessionStoreV2::for_test(home.path()).await;
         save(&first, initial, runtime).await.unwrap();
         // Load the published index before testing a second independent writer.
         // Otherwise its runtime save would take the new-session full-save fallback.
-        let second = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let second = SessionStoreV2::for_test(home.path()).await;
         assert!(second.get_index_entry(&initial.id).await.is_some());
         Self {
             first,
@@ -101,7 +97,7 @@ async fn reject_without_writes(store: &SessionStoreV2, candidate: &Session) {
 }
 
 async fn assert_context(store: &SessionStoreV2, expected: &Session) {
-    let current = store.load_session(&expected.id).await.unwrap().unwrap();
+    let current = store.expect_session(&expected.id).await;
     assert_eq!(current.project_id_meta(), expected.project_id_meta());
     assert_eq!(current.metadata_version, expected.metadata_version);
     assert_eq!(current.created_at, expected.created_at);
@@ -144,12 +140,7 @@ async fn independent_stores_reject_stale_project_full_and_runtime_snapshots() {
     for authoritative_runtime in [false, true] {
         let initial = root();
         let fixture = Fixture::new(&initial, false).await;
-        let mut stale = fixture
-            .second
-            .load_session(&initial.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut stale = fixture.second.expect_session(&initial.id).await;
         let mut current = initial.clone();
         current.metadata_version += 1;
         current.set_project_id_meta("project-b");
@@ -171,22 +162,15 @@ async fn independent_stores_reject_stale_project_full_and_runtime_snapshots() {
 async fn independent_stores_cannot_undo_root_tool_authority_with_stale_snapshots() {
     let initial = root();
     let fixture = Fixture::new(&initial, false).await;
-    let stale = fixture
-        .second
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stale = fixture.second.expect_session(&initial.id).await;
     let mut selected = stale.clone();
     selected.set_root_orchestration_only(true).unwrap();
     assert!(fixture.first.save_runtime_state(&selected).await.is_err());
     fixture.first.save_session(&selected).await.unwrap();
     assert!(fixture
         .second
-        .load_session(&initial.id)
+        .expect_session(&initial.id)
         .await
-        .unwrap()
-        .unwrap()
         .root_orchestration_only_enabled());
 
     reject_without_writes(&fixture.second, &stale).await;
@@ -194,22 +178,15 @@ async fn independent_stores_cannot_undo_root_tool_authority_with_stale_snapshots
     same_revision_false.root_orchestration_only = false;
     reject_without_writes(&fixture.second, &same_revision_false).await;
 
-    let mut disabled = fixture
-        .second
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut disabled = fixture.second.expect_session(&initial.id).await;
     disabled.set_root_orchestration_only(false).unwrap();
     assert!(fixture.second.save_runtime_state(&disabled).await.is_err());
     fixture.second.save_session(&disabled).await.unwrap();
     assert_eq!(disabled.root_tool_authority_revision, 2);
     assert!(!fixture
         .first
-        .load_session(&initial.id)
+        .expect_session(&initial.id)
         .await
-        .unwrap()
-        .unwrap()
         .root_orchestration_only_enabled());
     reject_without_writes(&fixture.first, &selected).await;
     fixture.finish().await;
@@ -220,9 +197,7 @@ async fn root_reads_fail_closed_after_runtime_sidecar_loss_or_corruption() {
     for selected in [false, true] {
         for corrupt in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let first = SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap();
+            let first = SessionStoreV2::for_test(home.path()).await;
             let mut session = root();
             if selected {
                 session.set_root_orchestration_only(true).unwrap();
@@ -241,9 +216,7 @@ async fn root_reads_fail_closed_after_runtime_sidecar_loss_or_corruption() {
             } else {
                 fs::remove_file(&runtime).await.unwrap();
             }
-            let reopened = SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap();
+            let reopened = SessionStoreV2::for_test(home.path()).await;
             assert!(reopened.get_index_entry(&session.id).await.is_some());
             for error in [
                 reopened.load_session(&session.id).await.unwrap_err(),
@@ -320,9 +293,7 @@ async fn restored_stale_valid_root_sidecar_cannot_reopen_or_overwrite_tool_autho
 async fn root_control_plane_rejects_child_kind_and_foreign_id_sidecars_after_reopen() {
     for foreign_id in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let first = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let first = SessionStoreV2::for_test(home.path()).await;
         let mut selected = root();
         selected.set_root_orchestration_only(true).unwrap();
         first.save_session(&selected).await.unwrap();
@@ -351,9 +322,7 @@ async fn root_control_plane_rejects_child_kind_and_foreign_id_sidecars_after_reo
         first.flush_search_index().await;
         drop(first);
 
-        let reopened = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         for error in [
             reopened.load_session(&selected.id).await.unwrap_err(),
             reopened
@@ -435,12 +404,7 @@ async fn unchanged_project_accepts_newer_ui_revision_and_rejects_lower_revision(
         current.title = "New UI title".into();
         current.pinned = true;
         save(&fixture.second, &current, runtime).await.unwrap();
-        let persisted = fixture
-            .first
-            .load_session(&current.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = fixture.first.expect_session(&current.id).await;
         assert_eq!(persisted.title, "New UI title");
         assert!(persisted.pinned);
         assert_context(&fixture.first, &current).await;
@@ -488,12 +452,7 @@ async fn root_creation_time_is_immutable_even_with_a_newer_revision() {
 async fn deleting_and_recreating_a_root_does_not_revalidate_its_old_snapshot() {
     let initial = root();
     let fixture = Fixture::new(&initial, false).await;
-    let stale = fixture
-        .second
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stale = fixture.second.expect_session(&initial.id).await;
     assert!(fixture.first.delete_session(&initial.id).await.unwrap());
     let mut replacement = fixture
         .first
@@ -581,12 +540,7 @@ async fn new_roots_and_ordinary_runtime_updates_preserve_model_history_and_permi
         fixture.second.save_runtime_state(&current).await.unwrap();
         assert_eq!(files(&fixture.first, &initial.id).await[0], main_before);
         assert_context(&fixture.first, &current).await;
-        let authority = fixture
-            .first
-            .load_root_authority(&current.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let authority = fixture.first.expect_root_authority(&current.id).await;
         assert_eq!(authority.created_at, current.created_at);
         assert_eq!(authority.metadata_version, current.metadata_version);
         assert_eq!(authority.project_id_meta(), current.project_id_meta());
@@ -777,12 +731,7 @@ async fn full_creation_retry_accepts_only_empty_known_directories_without_canoni
         if contents == "empty" {
             fixture.second.save_session(&candidate).await.unwrap();
             assert_context(&fixture.second, &candidate).await;
-            let authority = fixture
-                .first
-                .load_root_authority(&candidate.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let authority = fixture.first.expect_root_authority(&candidate.id).await;
             assert_eq!(authority.created_at, candidate.created_at);
             assert_eq!(authority.project_id_meta(), candidate.project_id_meta());
         } else {
@@ -865,12 +814,7 @@ async fn missing_main_allows_only_full_retry_with_the_exact_runtime_root_context
     );
     assert_eq!(completed[1], before[1]);
     assert_context(&fixture.first, &initial).await;
-    let authority = fixture
-        .first
-        .load_root_authority(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let authority = fixture.first.expect_root_authority(&initial.id).await;
     assert_eq!(authority.created_at, initial.created_at);
     assert_eq!(authority.project_id_meta(), initial.project_id_meta());
     assert_eq!(authority.metadata_version, initial.metadata_version);
@@ -881,12 +825,8 @@ async fn missing_main_allows_only_full_retry_with_the_exact_runtime_root_context
 async fn runtime_save_with_a_stale_index_preserves_canonical_history_and_task_generation() {
     for global_entry_missing in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let stale_store = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
-        let publisher = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let stale_store = SessionStoreV2::for_test(home.path()).await;
+        let publisher = SessionStoreV2::for_test(home.path()).await;
         let mut stale = root();
         stale.task_list = Some(TaskList {
             session_id: stale.id.clone(),
@@ -927,11 +867,7 @@ async fn runtime_save_with_a_stale_index_preserves_canonical_history_and_task_ge
         assert!(candidate.messages.len() < published.messages.len());
         stale_store.save_runtime_state(&candidate).await.unwrap();
         assert_eq!(files(&publisher, &published.id).await[0], before[0]);
-        let authority = publisher
-            .load_root_authority(&published.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let authority = publisher.expect_root_authority(&published.id).await;
         assert_eq!(authority.project_id_meta().as_deref(), Some("project-b"));
         assert_eq!(authority.metadata_version, candidate.metadata_version);
         assert_eq!(authority.created_at, published.created_at);
@@ -975,9 +911,7 @@ async fn root_tool_proof_crash_order_fails_closed_for_enable_and_explicit_disabl
             RootToolProofFault::Committed,
         ] {
             let home = tempfile::tempdir().unwrap();
-            let writer = SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap();
+            let writer = SessionStoreV2::for_test(home.path()).await;
             let mut initial = root();
             if !enable {
                 initial.set_root_orchestration_only(true).unwrap();
@@ -990,12 +924,10 @@ async fn root_tool_proof_crash_order_fails_closed_for_enable_and_explicit_disabl
             writer.flush_search_index().await;
             drop(writer);
 
-            let reopened = SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap();
+            let reopened = SessionStoreV2::for_test(home.path()).await;
             if fault == RootToolProofFault::Committed {
                 for loaded in [
-                    reopened.load_session(&incoming.id).await.unwrap().unwrap(),
+                    reopened.expect_session(&incoming.id).await,
                     reopened
                         .load_runtime_control_plane(&incoming.id)
                         .await
@@ -1042,9 +974,7 @@ async fn root_tool_proof_crash_order_fails_closed_for_enable_and_explicit_disabl
 async fn missing_corrupt_or_stale_root_tool_proof_never_reopens_authority() {
     for damage in ["missing", "corrupt", "stale"] {
         let home = tempfile::tempdir().unwrap();
-        let writer = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let writer = SessionStoreV2::for_test(home.path()).await;
         let initial = root();
         writer.save_session(&initial).await.unwrap();
         let proof =
@@ -1061,9 +991,7 @@ async fn missing_corrupt_or_stale_root_tool_proof_never_reopens_authority() {
         }
         writer.flush_search_index().await;
         drop(writer);
-        let reopened = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         for error in [
             reopened.load_session(&selected.id).await.unwrap_err(),
             reopened
@@ -1089,9 +1017,7 @@ async fn missing_corrupt_or_stale_root_tool_proof_never_reopens_authority() {
 #[tokio::test]
 async fn one_time_root_tool_proof_migration_requires_a_valid_existing_pair() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let initial = root();
     writer.save_session(&initial).await.unwrap();
     let proof = directory(&writer, &initial.id).join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
@@ -1102,17 +1028,13 @@ async fn one_time_root_tool_proof_migration_requires_a_valid_existing_pair() {
     writer.flush_search_index().await;
     drop(writer);
 
-    let migrated = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let migrated = SessionStoreV2::for_test(home.path()).await;
     assert!(proof.exists());
     assert!(migrated.load_session(&initial.id).await.unwrap().is_some());
     fs::remove_file(&proof).await.unwrap();
     migrated.flush_search_index().await;
     drop(migrated);
-    let later = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let later = SessionStoreV2::for_test(home.path()).await;
     assert!(!proof.exists());
     assert!(later.load_session(&initial.id).await.is_err());
     later.flush_search_index().await;
@@ -1213,12 +1135,7 @@ async fn first_terminal_root_mode_fence_upgrades_legacy_proof_and_blocks_v1_writ
     let proof: serde_json::Value =
         serde_json::from_slice(&fs::read(&proof_path).await.unwrap()).unwrap();
     assert_eq!(proof["version"], 2);
-    let durable = fixture
-        .first
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.first.expect_session(&initial.id).await;
     assert_eq!(durable.root_tool_authority_revision, 0);
     let before = files(&fixture.first, &initial.id).await;
     assert!(legacy_v1_save_if_proof_matches(&fixture.second, &durable)
@@ -1226,9 +1143,7 @@ async fn first_terminal_root_mode_fence_upgrades_legacy_proof_and_blocks_v1_writ
         .is_err());
     assert_eq!(files(&fixture.first, &initial.id).await, before);
 
-    let restarted = SessionStoreV2::new(fixture.home.path().into())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(fixture.home.path()).await;
     assert_eq!(
         restarted.root_mode_operation(&recover).await.unwrap(),
         fenced
@@ -1280,19 +1195,12 @@ async fn recovery_fence_prevents_late_root_mode_commit_across_stores_and_restart
             ..
         })
     ));
-    let durable = fixture
-        .second
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.second.expect_session(&initial.id).await;
     assert!(!durable.root_orchestration_only_enabled());
     assert_eq!(durable.root_tool_authority_revision, 0);
     assert_eq!(durable.root_mode_transition_epoch, 1);
     assert_eq!(durable.messages.len(), initial.messages.len());
-    let restarted = SessionStoreV2::new(fixture.home.path().to_path_buf())
-        .await
-        .unwrap();
+    let restarted = SessionStoreV2::for_test(fixture.home.path()).await;
     assert_eq!(
         restarted.root_mode_operation(&recover).await.unwrap(),
         fence
@@ -1384,12 +1292,7 @@ async fn started_select_blocked_before_admission_cannot_pass_recovery_fence() {
             ..
         })
     ));
-    let durable = fixture
-        .first
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.first.expect_session(&initial.id).await;
     assert!(!durable.root_orchestration_only_enabled());
     assert_eq!(durable.root_mode_transition_epoch, 1);
     fixture.finish().await;
@@ -1410,20 +1313,10 @@ async fn stale_full_and_runtime_saves_cannot_erase_terminal_root_mode_receipt() 
     assert!(fixture.second.save_session(&initial).await.is_err());
     assert!(fixture.second.save_runtime_state(&initial).await.is_err());
 
-    let mut fresh = fixture
-        .second
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut fresh = fixture.second.expect_session(&initial.id).await;
     fresh.set_last_run_status("succeeded");
     fixture.second.save_runtime_state(&fresh).await.unwrap();
-    let durable = fixture
-        .first
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.first.expect_session(&initial.id).await;
     assert_eq!(durable.root_mode_transition_epoch, 1);
     assert_eq!(durable.root_mode_operations.len(), 1);
     assert!(durable.root_orchestration_only_enabled());
@@ -1480,12 +1373,7 @@ async fn root_mode_commit_replays_and_conflicting_concurrent_revision_cannot_win
             ..
         }
     ));
-    let durable = fixture
-        .first
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.first.expect_session(&initial.id).await;
     assert!(durable.root_orchestration_only_enabled());
     assert_eq!(durable.root_tool_authority_revision, 1);
     assert_eq!(durable.root_mode_transition_epoch, 1);
@@ -1604,12 +1492,7 @@ async fn evicted_root_mode_receipt_cannot_reuse_its_operation_identity_at_new_ep
         );
         fixture.second.root_mode_operation(&next).await.unwrap();
     }
-    let durable = fixture
-        .first
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.first.expect_session(&initial.id).await;
     assert_eq!(durable.root_mode_transition_epoch, 9);
     assert_eq!(
         durable.root_mode_operations.len(),
@@ -1637,12 +1520,7 @@ async fn evicted_root_mode_receipt_cannot_reuse_its_operation_identity_at_new_ep
             .kind(),
         io::ErrorKind::InvalidInput
     );
-    let after = fixture
-        .second
-        .load_session(&initial.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = fixture.second.expect_session(&initial.id).await;
     assert_eq!(after.root_mode_transition_epoch, 9);
     assert_eq!(
         after.root_tool_authority_revision,
@@ -1665,9 +1543,7 @@ async fn evicted_root_mode_receipt_cannot_reuse_its_operation_identity_at_new_ep
 async fn migration_does_not_commit_a_legacy_sidecar_ahead_of_main_selection() {
     for enable in [true, false] {
         let home = tempfile::tempdir().unwrap();
-        let writer = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let writer = SessionStoreV2::for_test(home.path()).await;
         let mut main = root();
         if !enable {
             main.set_root_orchestration_only(true).unwrap();
@@ -1691,9 +1567,7 @@ async fn migration_does_not_commit_a_legacy_sidecar_ahead_of_main_selection() {
         writer.flush_search_index().await;
         drop(writer);
 
-        let reopened = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         assert!(!directory
             .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE)
             .exists());
@@ -1720,9 +1594,7 @@ async fn migration_does_not_commit_a_legacy_sidecar_ahead_of_main_selection() {
 #[tokio::test]
 async fn migration_does_not_prove_a_structurally_damaged_legacy_main() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let initial = root();
     writer.save_session(&initial).await.unwrap();
     let directory = directory(&writer, &initial.id);
@@ -1741,9 +1613,7 @@ async fn migration_does_not_prove_a_structurally_damaged_legacy_main() {
         .unwrap();
     writer.flush_search_index().await;
     drop(writer);
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(!directory
         .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE)
         .exists());
@@ -1759,9 +1629,7 @@ async fn migration_does_not_prove_a_structurally_damaged_legacy_main() {
 #[tokio::test]
 async fn legacy_main_only_root_without_index_reports_recovery_not_absence() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let initial = root();
     writer.save_session(&initial).await.unwrap();
     fs::remove_file(directory(&writer, &initial.id).join(RUNTIME_SIDECAR_FILE))
@@ -1772,9 +1640,7 @@ async fn legacy_main_only_root_without_index_reports_recovery_not_absence() {
     writer.flush_search_index().await;
     drop(writer);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     for error in [
         reopened.load_session(&initial.id).await.unwrap_err(),
         reopened
@@ -1798,9 +1664,7 @@ async fn legacy_main_only_root_without_index_reports_recovery_not_absence() {
 #[tokio::test]
 async fn retained_revoked_root_miss_uses_bounded_identity_evidence() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let mut initial = root();
     initial.add_message(Message::user("x".repeat(4 * 1024 * 1024)));
     let foreign = Session::new("foreign-root", "model");
@@ -1819,9 +1683,7 @@ async fn retained_revoked_root_miss_uses_bounded_identity_evidence() {
     fs::remove_file(writer.index_path()).await.unwrap();
     drop(writer);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(reopened.get_index_entry(&initial.id).await.is_none());
     let retained = directory(&reopened, &initial.id);
     let runtime = retained.join(RUNTIME_SIDECAR_FILE);
@@ -1878,9 +1740,7 @@ async fn retained_revoked_root_miss_uses_bounded_identity_evidence() {
 #[tokio::test]
 async fn legacy_root_proof_migration_precedes_prepared_task_journal_recovery() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let initial = root();
     let child = Session::new_child("z-task-child", &initial.id, "model", "child");
     writer.save_session(&initial).await.unwrap();
@@ -1913,9 +1773,7 @@ async fn legacy_root_proof_migration_precedes_prepared_task_journal_recovery() {
     writer.flush_search_index().await;
     drop(writer);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(proof.exists());
     assert!(reopened
         .runtime_task_journal_paths()
@@ -1931,9 +1789,7 @@ async fn legacy_root_proof_migration_precedes_prepared_task_journal_recovery() {
 #[tokio::test]
 async fn legacy_root_proof_migration_precedes_committed_copy_recovery() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let source = Session::new("copy-source", "model");
     writer.save_session(&source).await.unwrap();
     let copied = writer
@@ -1969,9 +1825,7 @@ async fn legacy_root_proof_migration_precedes_committed_copy_recovery() {
     writer.flush_search_index().await;
     drop(writer);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(reopened.get_index_entry(&copied.id).await.is_some());
     assert!(reopened.load_session(&source.id).await.unwrap().is_some());
     assert!(reopened.load_session(&copied.id).await.unwrap().is_some());
@@ -1988,9 +1842,7 @@ async fn legacy_root_proof_migration_precedes_committed_copy_recovery() {
 #[tokio::test]
 async fn invalid_proof_during_index_rebuild_retains_recovery_lookup_without_sidecar_projection() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let mut selected = root();
     selected.set_root_orchestration_only(true).unwrap();
     writer.save_session(&selected).await.unwrap();
@@ -2001,9 +1853,7 @@ async fn invalid_proof_during_index_rebuild_retains_recovery_lookup_without_side
     writer.flush_search_index().await;
     drop(writer);
 
-    let rebuilt = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let rebuilt = SessionStoreV2::for_test(home.path()).await;
     assert!(rebuilt.get_index_entry(&selected.id).await.is_some());
     let error = rebuilt.load_session(&selected.id).await.unwrap_err();
     assert!(error
@@ -2022,9 +1872,7 @@ async fn invalid_proof_during_index_rebuild_retains_recovery_lookup_without_side
 async fn full_root_reads_reject_child_kind_and_foreign_identity_even_after_index_rebuild() {
     for tamper in ["child-kind", "foreign-id"] {
         let home = tempfile::tempdir().unwrap();
-        let writer = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let writer = SessionStoreV2::for_test(home.path()).await;
         let mut selected = root();
         selected.set_root_orchestration_only(true).unwrap();
         writer.save_session(&selected).await.unwrap();
@@ -2064,9 +1912,7 @@ async fn full_root_reads_reject_child_kind_and_foreign_identity_even_after_index
         writer.flush_search_index().await;
         drop(writer);
 
-        let rebuilt = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let rebuilt = SessionStoreV2::for_test(home.path()).await;
         assert!(!matches!(
             rebuilt.load_session(&selected.id).await,
             Ok(Some(_))
@@ -2084,14 +1930,8 @@ async fn full_root_reads_reject_child_kind_and_foreign_identity_even_after_index
 #[tokio::test]
 async fn admission_reads_full_canonical_root_history_without_repairing_stale_index() {
     let home = tempfile::tempdir().unwrap();
-    let stale = std::sync::Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let stale = SessionStoreV2::shared_for_test(home.path()).await;
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let mut initial = root();
     initial.add_message(Message::assistant("iteration complete", None));
     initial.add_message(Message::user("pending counted-loop repeat"));
@@ -2108,10 +1948,8 @@ async fn admission_reads_full_canonical_root_history_without_repairing_stale_ind
     );
     let before = files(&writer, &initial.id).await;
     assert!(writer
-        .load_root_authority(&initial.id)
+        .expect_root_authority(&initial.id)
         .await
-        .unwrap()
-        .unwrap()
         .messages
         .is_empty());
     let locked = crate::LockedSessionStore::new(stale.clone());
@@ -2167,11 +2005,7 @@ async fn admission_reads_reject_partial_corrupt_or_mismatched_root_without_write
         "missing-proof",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let writer = std::sync::Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let writer = SessionStoreV2::shared_for_test(home.path()).await;
         let mut initial = root();
         initial.set_root_orchestration_only(true).unwrap();
         writer.save_session(&initial).await.unwrap();
@@ -2293,9 +2127,7 @@ async fn full_save_does_not_overwrite_a_structurally_invalid_main_transcript() {
 #[tokio::test]
 async fn selected_root_copy_has_an_independent_durable_proof() {
     let home = tempfile::tempdir().unwrap();
-    let writer = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let writer = SessionStoreV2::for_test(home.path()).await;
     let mut selected = root();
     selected.set_root_orchestration_only(true).unwrap();
     writer.save_session(&selected).await.unwrap();
@@ -2324,9 +2156,7 @@ async fn selected_root_copy_has_an_independent_durable_proof() {
     assert_ne!(source_proof, copy_proof);
     writer.flush_search_index().await;
     drop(writer);
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(reopened
         .load_runtime_control_plane(&copied.id)
         .await
@@ -2341,9 +2171,7 @@ async fn selected_root_copy_has_an_independent_durable_proof() {
 #[tokio::test]
 async fn root_control_plane_read_cost_is_bounded_for_large_transcript() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let small = Session::new("small-proof-root", "model");
     store.save_session(&small).await.unwrap();
     let mut large = Session::new("large-proof-root", "model");

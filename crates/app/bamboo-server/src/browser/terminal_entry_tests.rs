@@ -16,18 +16,8 @@ pub(super) async fn delete_via_subagent_tool(state: &AppState, parent: &str, chi
         .invoke(
             json!({"action":"delete","child_session_id":child}),
             ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(parent),
-                root_session_id: None,
-                tool_call_id: "synthetic-browser-child-delete",
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none("synthetic-browser-child-delete")
             }
             .to_tool_ctx(),
         )
@@ -72,7 +62,7 @@ fn adapter(state: &AppState) -> crate::tools::ChildSessionAdapter {
 #[tokio::test]
 async fn subagent_delete_purges_child_profile_and_preserves_parent_state() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::new(home.path().into()).await.unwrap();
+    let state = AppState::for_test(home.path()).await;
     let parent = Session::new("adapter-parent", "synthetic-model");
     let child = Session::new_child_of("adapter-child", &parent, "synthetic-model", "fixture child");
     state.storage.save_session(&parent).await.unwrap();
@@ -113,9 +103,7 @@ async fn child_adapter_preserves_unindexed_canonical_child_profile_and_cache() {
     let home = tempfile::tempdir().unwrap();
     let parent = Session::new("adapter-parent", "synthetic-model");
     let child = Session::new_child_of("adapter-child", &parent, "synthetic-model", "fixture child");
-    let store = bamboo_storage::SessionStoreV2::new(home.path().into())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
     store.save_session(&parent).await.unwrap();
     store.save_session(&child).await.unwrap();
     store.flush_search_index().await;
@@ -126,16 +114,13 @@ async fn child_adapter_preserves_unindexed_canonical_child_profile_and_cache() {
         .await
         .unwrap();
     drop(store);
-    let state = AppState::new(home.path().into()).await.unwrap();
+    let state = AppState::for_test(home.path()).await;
     assert!(state
         .session_store
         .get_index_entry(&child.id)
         .await
         .is_none());
-    state.sessions.insert(
-        child.id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-    );
+    state.sessions.publish(child.clone());
     let path = seed(&home.path().join("browser-profiles"), &child.id);
     let result = adapter(&state)
         .delete_child_session(&parent.id, &child.id)
@@ -160,7 +145,7 @@ async fn child_adapter_preserves_unindexed_canonical_child_profile_and_cache() {
 #[tokio::test]
 async fn child_adapter_reports_and_retries_profile_cleanup_after_storage_deletion() {
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::new(home.path().into()).await.unwrap();
+    let state = AppState::for_test(home.path()).await;
     let parent = Session::new("adapter-parent", "synthetic-model");
     let child = Session::new_child_of("adapter-child", &parent, "synthetic-model", "fixture child");
     state.storage.save_session(&parent).await.unwrap();

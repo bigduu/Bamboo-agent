@@ -2,6 +2,7 @@ use super::*;
 use crate::external_agents::runtime::CompositeExternalChildRunner;
 use crate::session_app::child_completion_coordinator::session_resume_lock;
 use bamboo_domain::{AgentRuntimeState, AgentStatusState, ChildWaitPolicy, SuspensionState};
+use bamboo_infrastructure::test_support::await_within;
 
 async fn waiting_worker(harness: &Harness) -> Session {
     let worker = harness.child("worker", "Collect both findings").await;
@@ -25,12 +26,7 @@ async fn waiting_worker(harness: &Harness) -> Session {
         .unwrap();
     assert_eq!(pending, 2);
     assert_eq!(worker.host_run_id(), Some("prior"));
-    harness
-        .store
-        .load_session(&worker.id)
-        .await
-        .unwrap()
-        .unwrap()
+    harness.store.expect_session(&worker.id).await
 }
 
 async fn clear_wait(harness: &Harness, expected: &Session) -> io::Result<bool> {
@@ -84,12 +80,7 @@ async fn overlapping_completion_waits_for_the_successor_host_without_bypassing_f
     let completion = async {
         let lock = session_resume_lock(&prior.id);
         let _held = lock.lock().await;
-        let durable = harness
-            .store
-            .load_session(&prior.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = harness.store.expect_session(&prior.id).await;
         assert_eq!(durable.host_run_id(), Some(run));
         assert!(clear_wait(&harness, &durable).await.unwrap());
         assert!(
@@ -118,13 +109,8 @@ async fn overlapping_completion_waits_for_the_successor_host_without_bypassing_f
     worker.set_last_run_status("running");
     persistence.save_runtime_session(&mut worker).await.unwrap();
     drop(startup);
-    tokio::time::timeout(WAIT, completion).await.unwrap();
-    let latest = harness
-        .store
-        .load_session(&worker.id)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, completion).await;
+    let latest = harness.store.expect_session(&worker.id).await;
     assert!(latest
         .agent_runtime_state
         .as_ref()
@@ -180,11 +166,7 @@ async fn waiting_for_capacity_allows_completion_and_does_not_rearm_a_cleared_wai
             assert!(clear_wait(&harness, &worker).await.unwrap());
         }
         drop(slot);
-        tokio::time::timeout(WAIT, prepare)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
+        await_within(WAIT, prepare).await.unwrap().unwrap()
     };
     startup.reconcile(&mut worker, run);
     let assert_clear = |session: &Session| {
@@ -207,12 +189,7 @@ async fn waiting_for_capacity_allows_completion_and_does_not_rearm_a_cleared_wai
     worker.set_last_run_status("running");
     persistence.save_runtime_session(&mut worker).await.unwrap();
     drop(startup);
-    let latest = harness
-        .store
-        .load_session(&worker.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let latest = harness.store.expect_session(&worker.id).await;
     assert_clear(&latest);
     harness
         .runner
@@ -259,9 +236,7 @@ async fn cancel_while_locked(shutdown: bool) {
                 cancel.cancel();
             }
         };
-        let (_, result) = tokio::time::timeout(WAIT, async { tokio::join!(abort, prepare) })
-            .await
-            .unwrap();
+        let (_, result) = await_within(WAIT, async { tokio::join!(abort, prepare) }).await;
         assert!(matches!(
             result,
             Err(ChildPreparationError::ResumeWaitCancelled)
@@ -270,12 +245,7 @@ async fn cancel_while_locked(shutdown: bool) {
     assert_eq!(harness.runner.admission.available_permits(), before);
     drop(held);
     assert!(lease.try_lock().is_ok());
-    let latest = harness
-        .store
-        .load_session(&worker.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let latest = harness.store.expect_session(&worker.id).await;
     assert_eq!(latest.host_run_id(), Some("prior"));
     assert!(latest
         .agent_runtime_state
@@ -307,7 +277,7 @@ async fn ordinary_inbox_follow_up_returns_to_the_lock_holder_before_startup() {
         .await
         .unwrap();
     let before = harness.runner.admission.available_permits();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         harness
             .router
             .reconcile_wake(&child.id, chrono::Utc::now())
@@ -319,8 +289,7 @@ async fn ordinary_inbox_follow_up_returns_to_the_lock_holder_before_startup() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(
         control.calls.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -377,19 +346,13 @@ async fn pending_clarification_still_blocks_inbox_reactivation_before_startup() 
         .prepare_activation(&admission)
         .await
         .unwrap();
-    tokio::time::timeout(
+    await_within(
         WAIT,
         harness.router.reconcile_wake(&child.id, chrono::Utc::now()),
     )
     .await
-    .unwrap()
     .unwrap();
-    let latest = harness
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let latest = harness.store.expect_session(&child.id).await;
     assert!(latest.has_pending_question());
     assert!(harness.router.current_run_id(&child.id).await.is_none());
     assert_eq!(harness.inbox.inspect(&child.id).await.unwrap().pending, 1);
@@ -397,8 +360,5 @@ async fn pending_clarification_still_blocks_inbox_reactivation_before_startup() 
         control.calls.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    tokio::time::timeout(WAIT, harness.runner.shutdown())
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, harness.runner.shutdown()).await.unwrap();
 }

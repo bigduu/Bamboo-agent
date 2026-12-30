@@ -1,11 +1,11 @@
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 use bamboo_agent_core::{
-    BashCompletionInfo, BashCompletionSink, FunctionCall, ToolCall, ToolCtx, ToolOutcome,
-    ToolSchema,
+    BashCompletionInfo, BashCompletionSink, ToolCall, ToolCtx, ToolOutcome, ToolSchema,
 };
 use bamboo_llm::{LLMChunk, LLMError, LLMStream};
 use futures::stream;
@@ -120,7 +120,7 @@ impl LLMProvider for IgnoredQuietReminder {
                     assert_eq!(round, 2);
                     tokio::time::resume();
                     std::fs::write(gate, b"release").unwrap();
-                    tokio::time::timeout(Duration::from_secs(5), async {
+                    within_secs(5, async {
                         while bamboo_tools::tools::bash_runtime::get_shell(&handle)
                             .unwrap()
                             .status()
@@ -129,8 +129,7 @@ impl LLMProvider for IgnoredQuietReminder {
                             tokio::time::sleep(Duration::from_millis(1)).await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     vec![tool_call(
                         "feedback-final",
                         "write_stdin",
@@ -566,7 +565,7 @@ async fn cancelling_the_runner_during_a_poll_keeps_the_delivered_command_readabl
         }
         panic!("poll did not enter the real runner");
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (result, ()) = within_secs(10, async {
         tokio::join!(
             run_pipeline(
                 &mut session,
@@ -580,8 +579,7 @@ async fn cancelling_the_runner_during_a_poll_keeps_the_delivered_command_readabl
             observer
         )
     })
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(result, Err(AgentError::Cancelled)));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -615,14 +613,7 @@ async fn cancelling_the_runner_during_a_poll_keeps_the_delivered_command_readabl
 }
 
 fn tool_call(id: &str, name: &str, args: Value) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    }
+    ToolCall::function(id, name, args.to_string())
 }
 
 fn result_for(messages: &[Message], id: &str) -> Value {
@@ -668,13 +659,7 @@ fn fixture(session_id: &str) -> (Session, AgentLoopConfig, LoopRunState) {
     let config = AgentLoopConfig {
         model_name: Some("model".into()),
         persistence: Some(Arc::new(NoopPersistence)),
-        prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: crate::runtime::config::PromptMemoryFlags::default(),
         run_budget: bamboo_config::RunBudgetConfig {
             max_rounds: Some(4),
             ..Default::default()
@@ -974,15 +959,14 @@ async fn outstanding_model_polled_exec_does_not_arm_legacy_bash_wait_or_resume()
     );
 
     tokio::fs::write(&gate, b"release").await.unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
+    let result = within_secs(
+        10,
         poll.invoke(
             json!({"session_id": handle, "chars": "", "yield_time_ms": 30_000}),
             ctx,
         ),
     )
     .await
-    .unwrap()
     .unwrap();
     let ToolOutcome::Completed(result) = result else {
         panic!("poll returns its final tool result directly");

@@ -10,7 +10,7 @@ use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
 async fn tool_history_masks_values_and_preserves_tool_contracts_on_the_wire() {
-    use bamboo_domain::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+    use bamboo_domain::{ToolCall, ToolSchema};
     let mut config = Config::default();
     config.http_proxy = "http://127.0.0.1:9".into();
     config
@@ -22,25 +22,15 @@ async fn tool_history_masks_values_and_preserves_tool_contracts_on_the_wire() {
         Message::user("check"),
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "call_fixture".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "fixture_fn".into(),
-                    arguments: args.into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("call_fixture", "fixture_fn", args)]),
         ),
         Message::tool_result("call_fixture", args),
     ];
-    let tools = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "fixture_fn".into(),
-            description: "check fixture".into(),
-            parameters: json!({"type":"object","properties":{"fixture":{"type":"string"},"name":{"type":"string"}},"required":["fixture","name"]}),
-        },
-    }];
+    let tools = [ToolSchema::function(
+        "fixture_fn",
+        "check fixture",
+        json!({"type":"object","properties":{"fixture":{"type":"string"},"name":{"type":"string"}},"required":["fixture","name"]}),
+    )];
     for (kind, responses, function, declaration, schema, argument) in [
         (
             "openai",
@@ -394,7 +384,7 @@ async fn masking_agent_restores_fragmented_echo_and_masks_it_again_on_replay() {
 async fn echo_round_trip(replies: bool, paths: bool) {
     use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
     use crate::LLMChunk;
-    use bamboo_domain::{FunctionCall, Session, ToolCall};
+    use bamboo_domain::{Session, ToolCall};
     use futures::StreamExt;
 
     let server = MockServer::start().await;
@@ -486,14 +476,7 @@ async fn echo_round_trip(replies: bool, paths: bool) {
 
     history.push(Message::assistant(
         reply,
-        Some(vec![ToolCall {
-            id: "call_read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: args,
-            },
-        }]),
+        Some(vec![ToolCall::function("call_read", "Read", args)]),
     ));
     history.push(Message::tool_result("call_read", "ok"));
     let _next_stream = scope_completion_diagnostics(

@@ -830,10 +830,7 @@ mod tests {
         let mut link = connect_parent(&endpoint).await;
         let run_id = MsgId::new();
         link.run_id = Some(run_id.clone());
-        let worker_ref = AgentRef {
-            session_id: "child".into(),
-            role: None,
-        };
+        let worker_ref = AgentRef::session("child");
         let mut worker = BrokerClient::connect(&endpoint, worker_ref.clone(), "t")
             .await
             .unwrap();
@@ -854,14 +851,8 @@ mod tests {
             worker
                 .deliver(
                     "parent",
-                    InboxMessage {
-                        id,
-                        from: worker_ref.clone(),
-                        kind,
-                        body,
-                        created_at: Utc::now(),
-                        correlation_id: Some(run_id.clone()),
-                    },
+                    InboxMessage::new(id, worker_ref.clone(), kind, body)
+                        .with_correlation_id(run_id.clone()),
                 )
                 .await
                 .unwrap();
@@ -887,14 +878,13 @@ mod tests {
         worker
             .deliver(
                 "parent",
-                InboxMessage {
-                    id: MsgId::new(),
-                    from: worker_ref.clone(),
-                    kind: InboxKind::Outcome,
-                    body: serde_json::to_value(ChildOutcome::completed("successor")).unwrap(),
-                    created_at: Utc::now(),
-                    correlation_id: Some(successor_run),
-                },
+                InboxMessage::new(
+                    MsgId::new(),
+                    worker_ref.clone(),
+                    InboxKind::Outcome,
+                    serde_json::to_value(ChildOutcome::completed("successor")).unwrap(),
+                )
+                .with_correlation_id(successor_run),
             )
             .await
             .unwrap();
@@ -947,10 +937,7 @@ mod tests {
         let mut first = connect_parent(&endpoint).await;
         let old_run = MsgId::new();
         first.run_id = Some(old_run.clone());
-        let worker_ref = AgentRef {
-            session_id: "child".into(),
-            role: None,
-        };
+        let worker_ref = AgentRef::session("child");
         let mut worker = BrokerClient::connect(&endpoint, worker_ref.clone(), "t")
             .await
             .unwrap();
@@ -958,14 +945,13 @@ mod tests {
         worker
             .deliver(
                 "parent",
-                InboxMessage {
-                    id: outcome_id.clone(),
-                    from: worker_ref,
-                    kind: InboxKind::Outcome,
-                    body: serde_json::to_value(ChildOutcome::completed("done")).unwrap(),
-                    created_at: Utc::now(),
-                    correlation_id: Some(old_run),
-                },
+                InboxMessage::new(
+                    outcome_id.clone(),
+                    worker_ref,
+                    InboxKind::Outcome,
+                    serde_json::to_value(ChildOutcome::completed("done")).unwrap(),
+                )
+                .with_correlation_id(old_run),
             )
             .await
             .unwrap();
@@ -1019,24 +1005,20 @@ mod tests {
             let mut link = connect_parent(&endpoint).await;
             let run_id = MsgId::new();
             link.run_id = Some(run_id.clone());
-            let worker_ref = AgentRef {
-                session_id: "child".into(),
-                role: None,
-            };
+            let worker_ref = AgentRef::session("child");
             let mut worker = BrokerClient::connect(&endpoint, worker_ref.clone(), "t")
                 .await
                 .unwrap();
             worker
                 .deliver(
                     "parent",
-                    InboxMessage {
-                        id: MsgId::new(),
-                        from: worker_ref,
-                        kind: InboxKind::Outcome,
-                        body: serde_json::to_value(outcome).unwrap(),
-                        created_at: Utc::now(),
-                        correlation_id: Some(run_id),
-                    },
+                    InboxMessage::new(
+                        MsgId::new(),
+                        worker_ref,
+                        InboxKind::Outcome,
+                        serde_json::to_value(outcome).unwrap(),
+                    )
+                    .with_correlation_id(run_id),
                 )
                 .await
                 .unwrap();
@@ -1084,43 +1066,21 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_ep,
-                AgentRef {
-                    session_id: "child".into(),
-                    role: None,
-                },
+                AgentRef::session("child"),
                 "t",
                 Arc::new(EchoExecutor),
             )
             .await;
         });
 
-        let mut link = BrokerChildLink::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "parent".into(),
-                role: None,
-            },
-            "t",
-            "child",
-        )
-        .await
-        .unwrap();
+        let mut link =
+            BrokerChildLink::connect(&endpoint, AgentRef::session("parent"), "t", "child")
+                .await
+                .unwrap();
 
         link.send(ParentFrame::Run(RunSpec {
-            assignment: "hello world".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
-            activation_run_id: None,
             execution_epoch: 1,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("hello world")
         }))
         .await
         .unwrap();
@@ -1176,31 +1136,14 @@ mod tests {
     fn spawn_worker(endpoint: &str, exec: Arc<dyn bamboo_subagent::ChildExecutor>) {
         let ep = endpoint.to_string();
         tokio::spawn(async move {
-            let _ = serve_executor(
-                &ep,
-                AgentRef {
-                    session_id: "child".into(),
-                    role: None,
-                },
-                "t",
-                exec,
-            )
-            .await;
+            let _ = serve_executor(&ep, AgentRef::session("child"), "t", exec).await;
         });
     }
 
     async fn connect_parent(endpoint: &str) -> BrokerChildLink {
-        BrokerChildLink::connect(
-            endpoint,
-            AgentRef {
-                session_id: "parent".into(),
-                role: None,
-            },
-            "t",
-            "child",
-        )
-        .await
-        .expect("connect link")
+        BrokerChildLink::connect(endpoint, AgentRef::session("parent"), "t", "child")
+            .await
+            .expect("connect link")
     }
 
     /// An executor that emits a `ready` event then returns the FIRST steer it
@@ -1294,25 +1237,13 @@ mod tests {
         let mut link = connect_parent(&endpoint).await;
 
         link.send(ParentFrame::Run(RunSpec {
-            assignment: "go".into(),
             logical_session: Some(bamboo_subagent::LogicalSessionIdentity {
                 creation: None,
                 session_id: "logical-child".to_string(),
                 parent_session_id: Some("logical-parent".to_string()),
                 root_session_id: "logical-root".to_string(),
             }),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("go")
         }))
         .await
         .unwrap();
@@ -1353,25 +1284,13 @@ mod tests {
         spawn_worker(&endpoint, Arc::new(TypedSteer));
         let mut link = connect_parent(&endpoint).await;
         link.send(ParentFrame::Run(RunSpec {
-            assignment: "go".into(),
             logical_session: Some(bamboo_subagent::LogicalSessionIdentity {
                 creation: None,
                 session_id: "logical-child".to_string(),
                 parent_session_id: Some("logical-parent".to_string()),
                 root_session_id: "logical-root".to_string(),
             }),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new("go")
         }))
         .await
         .unwrap();
@@ -1418,24 +1337,9 @@ mod tests {
         spawn_worker(&endpoint, Arc::new(AskApproval));
         let mut link = connect_parent(&endpoint).await;
 
-        link.send(ParentFrame::Run(RunSpec {
-            assignment: "do the dangerous thing".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
-        }))
-        .await
-        .unwrap();
+        link.send(ParentFrame::Run(RunSpec::new("do the dangerous thing")))
+            .await
+            .unwrap();
 
         let mut saw_request = false;
         let result = loop {

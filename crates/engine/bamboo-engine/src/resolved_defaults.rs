@@ -225,17 +225,6 @@ mod openai_protocol_tests;
 mod tests {
     use super::*;
 
-    macro_rules! test_config {
-        (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };
-        (@assign $config:ident, memory, $value:expr) => { *$config.memory_mut() = $value; };
-        (@assign $config:ident, subagents, $value:expr) => { *$config.subagents_mut() = $value; };
-        (@assign $config:ident, $field:ident, $value:expr) => { $config.$field = $value; };
-        ($($field:ident: $value:expr),* $(,)?) => {{
-            let mut config = Config::default();
-            $(test_config!(@assign config, $field, $value);)*
-            config
-        }};
-    }
     use bamboo_agent_core::tools::ToolSchema;
     use bamboo_agent_core::Message;
     use bamboo_config::{DefaultsConfig, FeatureFlags, OpenAIConfig, ProviderConfigs};
@@ -341,34 +330,27 @@ mod tests {
 
     fn config_with_area_defaults() -> Config {
         let defaults = DefaultsConfig {
-            chat: ProviderModelRef::new("openai", "gpt-chat"),
             fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
             task_summary: Some(ProviderModelRef::new("openai", "gpt-summary")),
-            vision: None,
             memory_background: Some(ProviderModelRef::new("openai", "gpt-memory")),
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: HashMap::new(),
+            ..DefaultsConfig::for_chat(ProviderModelRef::new("openai", "gpt-chat"))
         };
-        test_config! {
-            provider: "openai".to_string(),
-            features: FeatureFlags {
-                provider_model_ref: true,
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
+        };
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test-secret-key".to_string(),
+                model: Some("gpt-chat".to_string()),
                 ..Default::default()
-            },
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test-secret-key".to_string(),
-                    model: Some("gpt-chat".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            defaults: Some(defaults),
-        }
+            }),
+            ..Default::default()
+        };
+        config.defaults = Some(defaults);
+        config
     }
 
     /// The whole point of extraction: resolution must reflect *distinct*

@@ -1,3 +1,4 @@
+pub(super) use bamboo_domain::is_lowercase_hex_64 as valid_digest;
 use std::{path::Path, sync::Mutex};
 
 use bamboo_agent_core::{tools::ToolExecutor, ToolResult};
@@ -43,13 +44,6 @@ pub(super) fn command_sha256(command: &str) -> Option<String> {
         && command.len() <= MAX_TEST_COMMAND_BYTES
         && !command.contains('\0'))
     .then(|| hex::encode(Sha256::digest(command.as_bytes())))
-}
-
-pub(super) fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 pub(super) fn workspace(path: &str) -> bool {

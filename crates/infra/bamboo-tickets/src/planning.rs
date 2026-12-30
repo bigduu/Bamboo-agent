@@ -82,13 +82,13 @@ pub(crate) fn set(
     let ticket = snapshot
         .tickets
         .get_mut(ticket_id)
-        .ok_or_else(|| Error::InvalidTransition("ticket not found".into()))?;
+        .ok_or_else(|| Error::invalid("ticket not found"))?;
     if ticket.record_revision != expected_record_revision {
         return Err(Error::RevisionConflict);
     }
     if ticket.archived {
-        return Err(Error::InvalidTransition(
-            "unarchive the Ticket before editing planning metadata".into(),
+        return Err(Error::invalid(
+            "unarchive the Ticket before editing planning metadata",
         ));
     }
     ticket.priority = priority.clone();
@@ -106,9 +106,7 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         if snapshot.schema < 7
             && (!is_default_priority(&ticket.priority) || ticket.expected_completion_at.is_some())
         {
-            return Err(Error::InvalidTransition(
-                "Ticket planning metadata requires schema 7".into(),
-            ));
+            return Err(Error::invalid("Ticket planning metadata requires schema 7"));
         }
         validate_deadline(ticket.expected_completion_at.as_deref())?;
     }

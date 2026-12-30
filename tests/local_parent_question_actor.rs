@@ -120,8 +120,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 (json!({"content":"ROOT_WAITING_FOR_CHILD"}), "stop")
             }
             2 => {
-                let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-                let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+                let store = SessionStoreV2::for_test(probe.data.clone()).await;
+                let parent = store.expect_session(ROOT_ID).await;
                 let requests = question_in_parent(&parent);
                 assert_eq!(requests.len(), 1, "one durable direct-parent request");
                 assert_eq!(requests[0].question, QUESTION);
@@ -145,7 +145,7 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     // Force the legal completion/final-save ordering which used
                     // to resurrect the Root's inherited, untagged child wait.
                     tokio::time::timeout(Duration::from_secs(15), async {
-                        let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
+                        let store = SessionStoreV2::for_test(probe.data.clone()).await;
                         let child_id = store
                             .list_index_entries()
                             .await
@@ -154,7 +154,7 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                             .unwrap()
                             .id;
                         loop {
-                            let child = store.load_session(&child_id).await.unwrap().unwrap();
+                            let child = store.expect_session(&child_id).await;
                             if child.last_run_status().as_deref() == Some("completed") {
                                 break;
                             }
@@ -284,7 +284,7 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bamboo_infrastructure::test_support::within_secs(30, async {
         loop {
             assert!(host.0.try_wait().unwrap().is_none(), "Host exited");
             if client
@@ -298,8 +298,7 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let chat = client
         .post(format!("{base}/chat"))
         .json(&json!({"session_id":ROOT_ID,"message":"Delegate the color task and wait for its result.","model":"question-root","provider":"openai","model_ref":{"provider":"openai","model":"question-root"},"thinking_mode":"ultra","permission_mode":"bypass","workspace_path":workspace,"project_id":project.id}))
@@ -311,10 +310,10 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
         "chat: {}",
         chat.text().await.unwrap()
     );
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     let first_cut = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
-            let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+            let parent = store.expect_session(ROOT_ID).await;
             if let Some(wait) = parent
                 .agent_runtime_state
                 .as_ref()
@@ -324,12 +323,8 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
                     && probe.first_child_ready.load(Ordering::SeqCst)
                 {
                     assert_eq!(wait.child_session_ids.len(), 1);
-                    let fresh = SessionStoreV2::new(data.clone()).await.unwrap();
-                    let child = fresh
-                        .load_session(&wait.child_session_ids[0])
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    let fresh = SessionStoreV2::for_test(data.clone()).await;
+                    let child = fresh.expect_session(&wait.child_session_ids[0]).await;
                     assert_eq!(wait.child_session_ids, [child.id.clone()]);
                     break (
                         child.id,
@@ -352,7 +347,7 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
     let (child_id, child_birth, original_wait) = match first_cut {
         Ok(cut) => cut,
         Err(_) => {
-            let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+            let parent = store.expect_session(ROOT_ID).await;
             let child_rows: Vec<_> = store
                 .list_index_entries()
                 .await
@@ -375,13 +370,13 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
     };
     // The first Store was opened before the Child was created. Reopen its
     // index so subsequent Child reads use the published canonical path.
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     probe.release_first_child.store(true, Ordering::SeqCst);
     probe.wake.notify_waiters();
     let second_cut = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
-            let child = store.load_session(&child_id).await.unwrap().unwrap();
-            let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+            let child = store.expect_session(&child_id).await;
+            let parent = store.expect_session(ROOT_ID).await;
             let requests = question_in_parent(&parent);
             assert!(requests.len() <= 1, "stable question delivery id");
             if (complete_child_before_parent_reply
@@ -445,8 +440,8 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
     })
     .await;
     if second_cut.is_err() {
-        let child = store.load_session(&child_id).await.unwrap().unwrap();
-        let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+        let child = store.expect_session(&child_id).await;
+        let parent = store.expect_session(ROOT_ID).await;
         let log = std::fs::read_to_string(data.join("host.log")).unwrap_or_default();
         panic!(
             "question continuation cut: root_calls={} child_calls={} child_status={:?} pending={:?} resolution={:?} parent_status={:?} wait={:?} original_wait={original_wait:?} requests={:?} parent_messages={:?} host_log_tail={:?}",
@@ -473,8 +468,8 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
     probe.wake.notify_waiters();
     let terminal = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let child = store.load_session(&child_id).await.unwrap().unwrap();
-            let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+            let child = store.expect_session(&child_id).await;
+            let parent = store.expect_session(ROOT_ID).await;
             if child.last_run_status().as_deref() == Some("completed")
                 && parent.last_run_status().as_deref() == Some("completed")
                 && parent
@@ -527,8 +522,8 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
     .await;
     if terminal.is_err() {
         let diagnostic = tokio::time::timeout(Duration::from_secs(3), async {
-            let child = store.load_session(&child_id).await.unwrap().unwrap();
-            let parent = store.load_session(ROOT_ID).await.unwrap().unwrap();
+            let child = store.expect_session(&child_id).await;
+            let parent = store.expect_session(ROOT_ID).await;
             let parent_actor = store.inspect_actor(ROOT_ID).await;
             let child_actor = store.inspect_actor(&child_id).await;
             json!({"early":complete_child_before_parent_reply,
@@ -561,8 +556,8 @@ async fn parent_question_round_trip(complete_child_before_parent_reply: bool) {
         panic!("same Child must complete and wake the original Parent wait once");
     }
     drop(host);
-    let cold = SessionStoreV2::new(data).await.unwrap();
-    let child = cold.load_session(&child_id).await.unwrap().unwrap();
+    let cold = SessionStoreV2::for_test(data).await;
+    let child = cold.expect_session(&child_id).await;
     assert_eq!(child.created_at, child_birth);
     assert!(child
         .messages

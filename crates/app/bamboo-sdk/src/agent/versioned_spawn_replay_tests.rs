@@ -297,19 +297,15 @@ async fn pending_spawn_fixture(
     } else {
         json!({"action":"create", "prompt":"bounded child instruction"})
     };
-    *fixture.probe.next_call.lock().unwrap() = Some(ToolCall {
-        id: CALL.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: if historical_child {
-                "SubAgent"
-            } else {
-                "default::spawnSession"
-            }
-            .into(),
-            arguments: args.to_string(),
+    *fixture.probe.next_call.lock().unwrap() = Some(ToolCall::function(
+        CALL,
+        if historical_child {
+            "SubAgent"
+        } else {
+            "default::spawnSession"
         },
-    });
+        args.to_string(),
+    ));
     let agent = if historical_child {
         let config = Arc::new(PermissionConfig::new());
         config.set_ask_rules(["SubAgent".into()]);

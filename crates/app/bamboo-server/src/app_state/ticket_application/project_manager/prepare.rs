@@ -26,7 +26,7 @@ impl TicketApplication {
         let ticket = snapshot
             .tickets
             .get(&work_id)
-            .ok_or_else(|| Error::InvalidTransition("Work not found".into()))?;
+            .ok_or_else(|| Error::invalid("Work not found"))?;
         if ticket.kind != TicketKind::Work
             || ticket.parent.is_some()
             || ticket.archived
@@ -39,8 +39,8 @@ impl TicketApplication {
                 .values()
                 .any(|child| child.parent.as_deref() == Some(work_id.as_str()))
         {
-            return Err(Error::InvalidTransition(
-                "Only unexecuted top-level leaf Work can be prepared".into(),
+            return Err(Error::invalid(
+                "Only unexecuted top-level leaf Work can be prepared",
             ));
         }
         if snapshot
@@ -49,9 +49,7 @@ impl TicketApplication {
             .get(&work_id)
             .is_some_and(|id| id != &project_id)
         {
-            return Err(Error::ScopeDenied(
-                "Work is already linked to another Project".into(),
-            ));
+            return Err(Error::denied("Work is already linked to another Project"));
         }
         let previous = snapshot
             .project
@@ -101,7 +99,7 @@ impl TicketApplication {
             let owner = |path: &str| {
                 projects
                     .workspace_owner_for_project(path, Some(&project_id))
-                    .map_err(|error| Error::ScopeDenied(error.to_string()))
+                    .map_err(Error::denied)
             };
             if owner(&repo)?.is_none_or(|p| p.id != project.id) {
                 return Err(Error::ScopeDenied(format!(
@@ -185,14 +183,14 @@ impl TicketApplication {
             Ok((project, tree, register))
         })
         .await
-        .map_err(|e| Error::AuthorityUnavailable(e.to_string()))??;
+        .map_err(Error::unavailable)??;
         let (mut binding, workspace) = execution_workspace(&project, tree)
-            .ok_or_else(|| Error::InvalidTransition("Expected a named worktree branch".into()))?;
+            .ok_or_else(|| Error::invalid("Expected a named worktree branch"))?;
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         host.creator
             .check_original_caller(caller)
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         // Git discovery may outlive a config edit or another Work command.
         // Do not register a checkout against the old selection.
         let (_, fresh) = service.published()?;
@@ -210,7 +208,7 @@ impl TicketApplication {
                 .creator
                 .projects
                 .bind_workspace(&project.id, project.revision, binding)
-                .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+                .map_err(Error::denied)?;
             binding = updated
                 .workspace_bindings
                 .iter()

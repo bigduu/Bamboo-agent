@@ -88,11 +88,11 @@ impl TicketWorkerPlan {
         let assignment = snapshot
             .assignments
             .get(assignment_id)
-            .ok_or_else(|| Error::InvalidTransition("assignment missing".into()))?;
+            .ok_or_else(|| Error::invalid("assignment missing"))?;
         let receipt = assignment
             .runtime
             .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("Runtime admission not confirmed".into()))?;
+            .ok_or_else(|| Error::denied("Runtime admission not confirmed"))?;
         let authority = Authority::from_verified_host(
             snapshot.binding.clone(),
             Principal::Worker {
@@ -136,7 +136,7 @@ impl TicketWorkerPlan {
             .get_or_init(|| WorkSessionIdentity::from_session(session))
             != &identity
         {
-            return Err(Error::ScopeDenied("LocalPlan Session birth changed".into()));
+            return Err(Error::denied("LocalPlan Session birth changed"));
         }
         self.project_session(session)
     }
@@ -148,9 +148,7 @@ impl TicketWorkerPlan {
                 .as_ref()
                 .is_none_or(|s| s.run_id != self.run_id)
         {
-            return Err(Error::ScopeDenied(
-                "LocalPlan requires its exact Session Run".into(),
-            ));
+            return Err(Error::denied("LocalPlan requires its exact Session Run"));
         }
         Ok(())
     }
@@ -186,19 +184,19 @@ impl TicketWorkerPlan {
             || self.managed_birth.is_none()
                 && (identity.parent_birth.is_none() || identity.root != self.supervisor_session_id)
         {
-            return Err(Error::ScopeDenied(
-                "Work workspace requires its bound Session birth".into(),
+            return Err(Error::denied(
+                "Work workspace requires its bound Session birth",
             ));
         }
         let dispatch = ticket_runtime::read_dispatch(session)?
-            .ok_or_else(|| Error::ScopeDenied("Work dispatch binding missing".into()))?;
+            .ok_or_else(|| Error::denied("Work dispatch binding missing"))?;
         ticket_runtime::require_dispatch_permission(&self.service, &dispatch)?;
         let (_, snapshot) = self.service.published()?;
         let assignment = &snapshot.assignments[&self.assignment_id];
         let intent = snapshot
             .intents
             .get(&assignment.dispatch_key)
-            .ok_or_else(|| Error::ScopeDenied("Work dispatch intent missing".into()))?;
+            .ok_or_else(|| Error::denied("Work dispatch intent missing"))?;
         let exact_dispatch = if let Some(target) = &intent.immutable_spec.managed_root {
             dispatch.receipt.is_none()
                 && bamboo_orchestration::managed_work::matches_root(
@@ -217,9 +215,7 @@ impl TicketWorkerPlan {
                     &intent.immutable_spec,
                 )?)
         {
-            return Err(Error::ScopeDenied(
-                "Work workspace execution identity changed".into(),
-            ));
+            return Err(Error::denied("Work workspace execution identity changed"));
         }
         let Some(expected) = intent.immutable_spec.workspace.as_ref() else {
             return Ok(None);
@@ -242,8 +238,8 @@ impl TicketWorkerPlan {
             != Some(expected_path)
             || recorded_path.as_deref() != Some(expected_path)
         {
-            return Err(Error::ScopeDenied(
-                "Work workspace differs from its exact dispatch".into(),
+            return Err(Error::denied(
+                "Work workspace differs from its exact dispatch",
             ));
         }
         let context_hash = snapshot
@@ -251,9 +247,7 @@ impl TicketWorkerPlan {
             .assignment_contexts
             .get(&self.assignment_id);
         if context_hash != intent.immutable_spec.project_context_hash.as_ref() {
-            return Err(Error::ScopeDenied(
-                "Work Project context binding changed".into(),
-            ));
+            return Err(Error::denied("Work Project context binding changed"));
         }
         let context = context_hash
             .map(|hash| {
@@ -262,7 +256,7 @@ impl TicketWorkerPlan {
                     .contexts
                     .get(hash)
                     .cloned()
-                    .ok_or_else(|| Error::ScopeDenied("Work Project context missing".into()))
+                    .ok_or_else(|| Error::denied("Work Project context missing"))
             })
             .transpose()?;
         let hash = context
@@ -278,8 +272,8 @@ impl TicketWorkerPlan {
                     || context.workspace_binding.path != expected.repo
             })
         {
-            return Err(Error::ScopeDenied(
-                "Work Project context differs from its dispatch".into(),
+            return Err(Error::denied(
+                "Work Project context differs from its dispatch",
             ));
         }
         Ok(context)
@@ -292,9 +286,7 @@ impl TicketWorkerPlan {
         let projection_revision = self
             .task_projection_base
             .checked_add(assignment.plan.plan_revision)
-            .ok_or_else(|| {
-                Error::ResourceBlocked("LocalPlan projection revision exhausted".into())
-            })?;
+            .ok_or_else(|| Error::blocked("LocalPlan projection revision exhausted"))?;
         session.task_list = (!assignment.plan.steps.is_empty()).then(|| TaskList {
             session_id: self.session_id.clone(),
             title: format!(
@@ -350,9 +342,7 @@ impl TicketWorkerPlan {
             || tool_call_id.len() > 128
             || session.metadata.get(TICKET_LOCAL_PLAN_KEY) != Some(&self.assignment_id)
         {
-            return Err(Error::ScopeDenied(
-                "LocalPlan execution identity changed".into(),
-            ));
+            return Err(Error::denied("LocalPlan execution identity changed"));
         }
         let (_, snapshot) = self.service.published()?;
         let assignment = &snapshot.assignments[&self.assignment_id];
@@ -368,15 +358,16 @@ impl TicketWorkerPlan {
         {
             self.service.execute(&self.authority, &command)?;
             self.project_session(session)?;
-            return session.task_list.clone().ok_or_else(|| {
-                Error::InvalidTransition("Task produced an empty authoritative plan".into())
-            });
+            return session
+                .task_list
+                .clone()
+                .ok_or_else(|| Error::invalid("Task produced an empty authoritative plan"));
         }
         self.service.authorize_tool(&self.authority, "Task")?;
         let question = question_prompt(args)?;
         let task_list =
             TaskTool::task_list_from_work_args(args, &self.session_id, session.task_list.as_ref())
-                .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+                .map_err(Error::invalid)?;
         let steps = task_list
             .items
             .iter()
@@ -424,9 +415,10 @@ impl TicketWorkerPlan {
         // Receipt replay may occur after a newer plan write. Never project the
         // old call's payload over the current authoritative plan.
         self.project_session(session)?;
-        session.task_list.clone().ok_or_else(|| {
-            Error::InvalidTransition("Task produced an empty authoritative plan".into())
-        })
+        session
+            .task_list
+            .clone()
+            .ok_or_else(|| Error::invalid("Task produced an empty authoritative plan"))
     }
 }
 
@@ -441,8 +433,8 @@ fn question_prompt(args: &serde_json::Value) -> Result<Option<String>> {
     };
     let q: Question = serde_json::from_value(raw.clone())?;
     if q.prompt.trim().is_empty() || q.prompt.len() > 2048 {
-        return Err(Error::InvalidTransition(
-            "question prompt must be 1..2048 UTF-8 bytes".into(),
+        return Err(Error::invalid(
+            "question prompt must be 1..2048 UTF-8 bytes",
         ));
     }
     Ok(Some(q.prompt))

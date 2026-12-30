@@ -307,7 +307,7 @@ async fn scoped_delivery_rechecks_actual_native_expiry_after_expected_run_retain
 #[tokio::test]
 async fn ordinary_root_and_child_without_scoped_carrier_do_not_require_runtime_or_census() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let root = Session::new("ordinary-root-no-scoped", "model");
     let child = Session::new_child_of("ordinary-child-no-scoped", &root, "model", "child");
     store.save_session(&root).await.unwrap();

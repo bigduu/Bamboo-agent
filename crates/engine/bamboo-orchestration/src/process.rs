@@ -102,13 +102,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        owner.set_task_list(TaskList {
-            session_id: owner.id.clone(),
-            title: "private".into(),
-            created_at: now,
-            updated_at: now,
-            items,
-        });
+        owner.set_task_list(TaskList::at(owner.id.clone(), "private".into(), items, now));
         owner.set_task_list_version_meta("19");
         let view = snapshot(&owner, now);
         assert_eq!(view["process_v1"]["revision"], "19");

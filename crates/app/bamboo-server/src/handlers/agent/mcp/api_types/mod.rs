@@ -10,6 +10,4 @@ pub use response::{
     McpServerConfigApi, ServerListResponse, ToolInfo, ToolListResponse, TransportConfigApi,
 };
 
-pub(super) fn to_api_config(server: &bamboo_mcp::McpServerConfig) -> McpServerConfigApi {
-    config_map::to_api_config(server)
-}
+pub(super) use config_map::to_api_config;

@@ -29,13 +29,7 @@ fn contract() -> Contract {
 }
 fn create(contract: Contract) -> Vec<Operation> {
     vec![
-        Operation::Create {
-            temp_id: "w".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract,
-            depends_on: BTreeSet::new(),
-        },
+        Operation::create_work("w".into(), contract),
         Operation::Ready {
             work_id: "w".into(),
         },

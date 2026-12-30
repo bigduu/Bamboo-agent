@@ -353,11 +353,7 @@ impl Fixture {
                 project_id: self.project.clone(),
                 project_revision: 1,
                 resource_revision: 1,
-                workspace_binding: WorkspaceBinding {
-                    path: repo,
-                    label: None,
-                    git_common_dir: None,
-                },
+                workspace_binding: WorkspaceBinding::path_only(repo),
                 contract_revision: work.contract_revision,
                 contract: work.contract,
                 sources: BTreeMap::from([("spec".into(), "v1".into())]),
@@ -1514,13 +1510,7 @@ fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart(
     );
     let mut ops = Vec::new();
     for id in ["a", "b"] {
-        ops.push(Operation::Create {
-            temp_id: id.into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract(id),
-            depends_on: Default::default(),
-        });
+        ops.push(Operation::create_work(id.into(), contract(id)));
         ops.push(Operation::Ready { work_id: id.into() });
     }
     let command = service.prepare_command(&who, "initial", ops).unwrap();

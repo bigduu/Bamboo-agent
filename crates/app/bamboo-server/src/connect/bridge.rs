@@ -205,12 +205,7 @@ enum AskResolution {
 /// helper instead.
 type ResolvedConnectRunConfig = bamboo_engine::resolved_defaults::ResolvedDefaultRunConfig;
 
-fn resolve_connect_run_config(
-    config_snapshot: &Config,
-    provider_registry: &Arc<ProviderRegistry>,
-) -> ResolvedConnectRunConfig {
-    bamboo_engine::resolved_defaults::resolve_default_run_config(config_snapshot, provider_registry)
-}
+use bamboo_engine::resolved_defaults::resolve_default_run_config as resolve_connect_run_config;
 
 // Construct the same resolver used by Connect's new-run execution. The
 // provider key comes from the resolved run, not a later global default.
@@ -1432,6 +1427,7 @@ async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
 
     // Exercise the exact builder installed for a Connect new run. This is a
     // resolver-level test, not a complete platform/session execution.
@@ -1742,25 +1738,14 @@ mod tests {
         // `AgentEvent::Error` (non-retryable auth error), which is exactly
         // what these tests need to observe a run reach a terminal state
         // quickly without any real network access.
-        let state = AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(dir.path()).await;
         {
             let mut cfg = state.config.write().await;
             cfg.provider = "openai".to_string();
             cfg.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
-                api_key: String::new(),
-                api_key_from_env: false,
-                api_key_encrypted: None,
-                credential_ref: None,
-                base_url: None,
                 model: Some("gpt-4o-mini".to_string()),
-                fast_model: None,
-                vision_model: None,
-                reasoning_effort: None,
-                responses_only_models: Vec::new(),
-                request_overrides: None,
                 extra: Default::default(),
+                ..Default::default()
             });
         }
         // Keep the original terminal-auth fixture while exercising the new
@@ -1806,7 +1791,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_startup_rejects_concurrent_model_patch_before_provider_call() {
-        use actix_web::{test, web, App};
+        use actix_web::web;
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let state = web::Data::new(state);
         let ctx = ConnectContext {
@@ -1837,21 +1822,13 @@ mod tests {
         let platform = FakePlatform::new("fake");
         let platform_trait: Arc<dyn Platform> = platform.clone();
         let reply = inbound("connect-startup-race", "user", "m1", "racing turn").reply_ctx;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let run = bridge.run_prompt(key, platform_trait, &reply, "racing turn");
         let patch = async {
             tokio::time::timeout(Duration::from_secs(5), hook.reached.notified())
                 .await
                 .expect("Connect must reach the startup gate");
-            let response = test::call_service(&app, test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{}", initial.id))
-                .set_json(serde_json::json!({"model_ref": {"provider":"startup-a", "model":"startup-model"}}))
-                .to_request()).await;
+            let response = app.patch_json(&format!("/api/v1/sessions/{}", initial.id), serde_json::json!({"model_ref": {"provider":"startup-a", "model":"startup-model"}})).await;
             hook.resume.notify_one();
             response
         };
@@ -1866,12 +1843,7 @@ mod tests {
             .await
             .iter()
             .any(|text| text.contains("bound startup execution profile changed")));
-        let durable = state
-            .storage
-            .load_session(&initial.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = state.storage.expect_session(&initial.id).await;
         assert_eq!(
             durable.model_ref,
             Some(bamboo_domain::ProviderModelRef::new(
@@ -2084,7 +2056,7 @@ mod tests {
             .await;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state.stop_config_watcher_for_test();
         let mut config = state.config.read().await.clone();
         config.provider = "account-a".into();
@@ -2583,11 +2555,9 @@ mod tests {
             .create_with_bindings(
                 "Workspace Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.path().to_string_lossy().into_owned(),
+                )],
             )
             .expect("Workspace Owner");
         let mut projects = HashMap::new();
@@ -2985,11 +2955,7 @@ mod tests {
 
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
 
@@ -3080,11 +3046,7 @@ mod tests {
             .unwrap();
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), render_handle)
@@ -3448,11 +3410,7 @@ mod tests {
 
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
 
@@ -3714,11 +3672,7 @@ mod tests {
             .unwrap();
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
 

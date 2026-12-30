@@ -264,10 +264,10 @@ async fn independent_roots_discover_and_deliver_one_run_scoped_peer_message() {
     })
     .await;
 
-    let storage = SessionStoreV2::new(data.clone()).await.unwrap();
+    let storage = SessionStoreV2::for_test(data.clone()).await;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let receiver = storage.load_session(RECIPIENT).await.unwrap().unwrap();
+            let receiver = storage.expect_session(RECIPIENT).await;
             if receiver.last_run_status().as_deref() == Some("completed") {
                 assert_eq!(
                     receiver

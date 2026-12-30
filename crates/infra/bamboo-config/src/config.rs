@@ -337,6 +337,21 @@ pub struct EnvVarEntry {
     pub description: Option<String>,
 }
 
+impl EnvVarEntry {
+    /// An inline value before credential extraction or configuration discovery.
+    pub fn inline(name: impl Into<String>, value: impl Into<String>, secret: bool) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            secret,
+            value_encrypted: None,
+            credential_ref: None,
+            configured: false,
+            description: None,
+        }
+    }
+}
+
 /// Default work area configuration.
 ///
 /// Allows Bamboo to operate without an explicit initial workspace while still
@@ -1404,6 +1419,30 @@ pub struct ConnectPlatformConfig {
     /// for the approvals/admin phase of epic #447.
     #[serde(default)]
     pub admin_from: Vec<String>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl ConnectPlatformConfig {
+    /// Start with no stored credentials, project binding or configured senders.
+    pub fn for_test(platform_type: String) -> Self {
+        Self {
+            platform_type,
+            id: None,
+            project_id: None,
+            token: None,
+            token_encrypted: None,
+            token_credential_ref: None,
+            token_configured: false,
+            app_id: None,
+            app_secret: None,
+            app_secret_encrypted: None,
+            app_secret_credential_ref: None,
+            app_secret_configured: false,
+            domain: None,
+            allow_from: Vec::new(),
+            admin_from: Vec::new(),
+        }
+    }
 }
 
 /// Deprecated in-process IM bridge. Existing entries remain supported during
@@ -2657,6 +2696,25 @@ pub struct DefaultsConfig {
     /// Falls back to `sub_agent`, then `fast`, then `chat` when no match is found.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub subagent_models: HashMap<String, bamboo_domain::ProviderModelRef>,
+}
+
+impl DefaultsConfig {
+    /// Use the selected chat model, leaving all task-specific overrides unset.
+    pub fn for_chat(chat: bamboo_domain::ProviderModelRef) -> Self {
+        Self {
+            chat,
+            fast: None,
+            task_summary: None,
+            vision: None,
+            memory_background: None,
+            planning: None,
+            search: None,
+            code_review: None,
+            work_review: None,
+            sub_agent: None,
+            subagent_models: HashMap::new(),
+        }
+    }
 }
 
 /// Request hook configuration.
@@ -6617,9 +6675,7 @@ mod tests {
         // default (per-field, not all-or-nothing).
         let tighten_one = RunBudgetConfig {
             max_total_tokens: Some(5_000),
-            max_tool_calls: None,
-            max_subagents: None,
-            max_rounds: None,
+            ..Default::default()
         };
         let merged = config_default.merged_with_override(Some(&tighten_one));
         assert_eq!(merged.max_total_tokens, Some(5_000));
@@ -6664,10 +6720,8 @@ mod tests {
         // The round cap tightens the same way: a request can cap rounds below
         // an unlimited config default but never raise a configured ceiling.
         let tighten_rounds = RunBudgetConfig {
-            max_total_tokens: None,
-            max_tool_calls: None,
-            max_subagents: None,
             max_rounds: Some(20),
+            ..Default::default()
         };
         let merged = unlimited_default.merged_with_override(Some(&tighten_rounds));
         assert_eq!(merged.max_rounds, Some(20));
@@ -6947,10 +7001,8 @@ mod tests {
             repair_required: false,
             password_hash: Some("deadbeef".to_string()),
             password_salt: Some("01020304".to_string()),
-            password_credential_ref: None,
             password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
+            ..Default::default()
         };
         let value = serde_json::to_value(&access).expect("serialize");
         let obj = value.as_object().expect("object");
@@ -6978,10 +7030,9 @@ mod tests {
             repair_required: false,
             password_hash: Some("deadbeef".to_string()),
             password_salt: Some("01020304".to_string()),
-            password_credential_ref: None,
             password_configured: false,
-            updated_at: None,
             devices: vec![device.clone()],
+            ..Default::default()
         };
         let value = serde_json::to_value(&access).expect("serialize");
         assert!(value.as_object().unwrap().contains_key("devices"));
@@ -7200,22 +7251,14 @@ mod tests {
         let mut config = Config::default();
         config.env_vars.extend([
             EnvVarEntry {
-                name: "SECRET_TOKEN".to_string(),
-                value: "top-secret".to_string(),
-                secret: true,
-                value_encrypted: None,
-                credential_ref: None,
                 configured: true,
                 description: Some("Service token".to_string()),
+                ..EnvVarEntry::inline("SECRET_TOKEN", "top-secret", true)
             },
             EnvVarEntry {
-                name: "API_BASE".to_string(),
-                value: "https://internal.example".to_string(),
-                secret: false,
-                value_encrypted: None,
-                credential_ref: None,
                 configured: true,
                 description: Some("Internal API base".to_string()),
+                ..EnvVarEntry::inline("API_BASE", "https://internal.example", false)
             },
         ]);
 
@@ -7304,13 +7347,8 @@ mod tests {
         // Seed the global cache with a marker "owned" by the live config.
         let mut live = Config::default();
         live.env_vars.extend([EnvVarEntry {
-            name: "BAMBOO_CACHE_OWNER_40".to_string(),
-            value: "live".to_string(),
-            secret: false,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
-            description: None,
+            ..EnvVarEntry::inline("BAMBOO_CACHE_OWNER_40", "live", false)
         }]);
         live.publish_env_vars();
         assert_eq!(
@@ -7908,21 +7946,9 @@ mod tests {
         token_encrypted: &str,
     ) -> ConnectPlatformConfig {
         ConnectPlatformConfig {
-            id: None,
-            project_id: None,
-            platform_type: platform_type.to_string(),
-            token: None,
             token_encrypted: Some(token_encrypted.to_string()),
-            token_credential_ref: None,
-            token_configured: false,
-            app_id: None,
-            app_secret: None,
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
-            domain: None,
             allow_from: vec!["user-1".to_string()],
-            admin_from: Vec::new(),
+            ..ConnectPlatformConfig::for_test(platform_type.to_string())
         }
     }
 
@@ -8651,21 +8677,11 @@ mod tests {
 
         let mut config = Config::create_default();
         config.connect.platforms = vec![ConnectPlatformConfig {
-            id: None,
-            project_id: None,
-            platform_type: "feishu".to_string(),
-            token: None,
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
             app_id: Some("cli_real_app_id".to_string()),
             app_secret: Some("plain-app-secret".to_string()),
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
             domain: Some("lark".to_string()),
             allow_from: vec!["ou_1".to_string()],
-            admin_from: Vec::new(),
+            ..ConnectPlatformConfig::for_test("feishu".to_string())
         }];
 
         config
@@ -8697,21 +8713,11 @@ mod tests {
 
         let mut config = Config::create_default();
         config.connect.platforms = vec![ConnectPlatformConfig {
-            id: None,
-            project_id: None,
-            platform_type: "feishu".to_string(),
-            token: None,
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
             app_id: Some("cli_real_app_id".to_string()),
             app_secret: Some("plain-app-secret".to_string()),
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
             domain: Some("lark".to_string()),
             allow_from: vec!["ou_1".to_string()],
-            admin_from: Vec::new(),
+            ..ConnectPlatformConfig::for_test("feishu".to_string())
         }];
         config
             .save_to_dir(temp.path.clone())
@@ -8813,17 +8819,9 @@ mod tests {
         config.provider = "openai".to_string();
         config.providers.openai = Some(OpenAIConfig {
             api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
             model: Some("gpt-main".to_string()),
             fast_model: Some("gpt-fast".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: BTreeMap::new(),
-            api_key_from_env: false,
+            ..Default::default()
         });
         config.memory.0 = Some(MemoryConfig {
             background_model: Some("memory-fast".to_string()),
@@ -8844,17 +8842,8 @@ mod tests {
         // but an explicitly re-set key and non-env keys must NOT be touched.
         let openai = |api_key: &str, from_env: bool| OpenAIConfig {
             api_key: api_key.to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: None,
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: BTreeMap::new(),
             api_key_from_env: from_env,
+            ..Default::default()
         };
 
         // Env-sourced key dropped by the round-trip → restored.
@@ -8897,16 +8886,7 @@ mod tests {
         let openai = |api_key: &str, enc: Option<&str>| OpenAIConfig {
             api_key: api_key.to_string(),
             api_key_encrypted: enc.map(str::to_string),
-            credential_ref: None,
-            base_url: None,
-            model: None,
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: BTreeMap::new(),
-            api_key_from_env: false,
+            ..Default::default()
         };
 
         // Empty plaintext + existing ciphertext → ciphertext preserved (the bug).
@@ -9011,17 +8991,9 @@ mod tests {
         config.provider = "openai".to_string();
         config.providers.openai = Some(OpenAIConfig {
             api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
             model: Some("gpt-main".to_string()),
             fast_model: Some("gpt-fast".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: BTreeMap::new(),
-            api_key_from_env: false,
+            ..Default::default()
         });
 
         assert_eq!(
@@ -9203,17 +9175,8 @@ mod tests {
         config.provider = "openai".to_string();
         config.providers.openai = Some(OpenAIConfig {
             api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
             model: Some("gpt-main".to_string()),
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: BTreeMap::new(),
-            api_key_from_env: false,
+            ..Default::default()
         });
 
         assert_eq!(
@@ -9989,13 +9952,8 @@ mod tests {
         let temp_home = TempHome::new();
         let mut config = Config::default();
         config.env_vars.push(EnvVarEntry {
-            name: "TOKEN".to_string(),
-            value: String::new(),
-            secret: true,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
-            description: None,
+            ..EnvVarEntry::inline("TOKEN", String::new(), true)
         });
         let path = temp_home.path.join("config.json");
 
@@ -10043,17 +10001,9 @@ mod tests {
         config.provider = "openai".to_string();
         config.providers.openai = Some(OpenAIConfig {
             api_key: "sk-test-provider-key".to_string(),
-            api_key_encrypted: None,
             credential_ref: Some(reference),
-            base_url: None,
-            model: None,
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
             extra: Default::default(),
-            api_key_from_env: false,
+            ..Default::default()
         });
 
         config
@@ -10321,13 +10271,8 @@ mod tests {
         let mut config = Config::default();
         config.env_vars.extend([
             EnvVarEntry {
-                name: "A".to_string(),
-                value: "val_a".to_string(),
-                secret: false,
-                value_encrypted: None,
-                credential_ref: None,
                 configured: true,
-                description: None,
+                ..EnvVarEntry::inline("A", "val_a", false)
             },
             EnvVarEntry {
                 name: "B".to_string(),
@@ -10371,13 +10316,8 @@ mod tests {
         let mut config = Config::default();
         config.env_vars.extend([
             EnvVarEntry {
-                name: "PLAIN".to_string(),
-                value: "visible".to_string(),
-                secret: false,
-                value_encrypted: None,
-                credential_ref: None,
                 configured: true,
-                description: None,
+                ..EnvVarEntry::inline("PLAIN", "visible", false)
             },
             EnvVarEntry {
                 name: "SECRET".to_string(),
@@ -10401,13 +10341,8 @@ mod tests {
         let mut config = Config::default();
         config.env_vars.extend([
             EnvVarEntry {
-                name: "OPEN".to_string(),
-                value: "val".to_string(),
-                secret: false,
-                value_encrypted: None,
-                credential_ref: None,
                 configured: true,
-                description: None,
+                ..EnvVarEntry::inline("OPEN", "val", false)
             },
             EnvVarEntry {
                 name: "HIDDEN".to_string(),
@@ -10566,13 +10501,8 @@ mod tests {
         let _lock = crate::test_support::env_cache_lock_acquire();
         let mut config = Config::default();
         config.env_vars.extend([EnvVarEntry {
-            name: "TEST_PUBLISH".to_string(),
-            value: "pub_value".to_string(),
-            secret: false,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
-            description: None,
+            ..EnvVarEntry::inline("TEST_PUBLISH", "pub_value", false)
         }]);
 
         config.publish_env_vars();
@@ -10588,12 +10518,10 @@ mod tests {
     fn broker_token_round_trips_encrypt_sanitize_hydrate() {
         let mut config = Config::default();
         config.subagents.broker = Some(BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:9600".to_string(),
             token: "super-secret-token".to_string(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
 
         // Persist path: encrypt then sanitize (what save_to_dir does).
@@ -10620,12 +10548,10 @@ mod tests {
         // A redacted round-trip (token empty) must not wipe the stored ciphertext.
         let mut config = Config::default();
         config.subagents.broker = Some(BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "ws://h:9600".to_string(),
-            token: String::new(),
             token_encrypted: Some("existing-cipher".to_string()),
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         config.refresh_broker_token_encrypted().unwrap();
         assert_eq!(
@@ -10780,13 +10706,9 @@ mod tests {
         let mut config = Config::default();
         config.env_vars.extend([
             EnvVarEntry {
-                name: "KEY1".to_string(),
-                value: "val1".to_string(),
-                secret: false,
-                value_encrypted: None,
-                credential_ref: None,
                 configured: true,
                 description: Some("First key".to_string()),
+                ..EnvVarEntry::inline("KEY1", "val1", false)
             },
             EnvVarEntry {
                 name: "KEY2".to_string(),
@@ -10812,22 +10734,6 @@ mod tests {
     }
 
     // ---- defaults.* model resolution tests ----
-
-    fn model_defaults(chat: bamboo_domain::ProviderModelRef) -> DefaultsConfig {
-        DefaultsConfig {
-            chat,
-            fast: None,
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        }
-    }
 
     fn legacy_openai_model(model: &str, fast_model: Option<&str>) -> OpenAIConfig {
         OpenAIConfig {
@@ -10863,7 +10769,7 @@ mod tests {
         let config = model_resolution_config(
             true,
             Some(legacy_openai_model("legacy-gpt-4o", None)),
-            model_defaults(bamboo_domain::ProviderModelRef::new(
+            DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new(
                 "anthropic",
                 "claude-3-7-sonnet",
             )),
@@ -10876,7 +10782,7 @@ mod tests {
         let config = model_resolution_config(
             false,
             Some(legacy_openai_model("legacy-gpt-4o", None)),
-            model_defaults(bamboo_domain::ProviderModelRef::new(
+            DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new(
                 "anthropic",
                 "claude-3-7-sonnet",
             )),
@@ -10894,7 +10800,7 @@ mod tests {
                     "anthropic",
                     "claude-3-5-haiku",
                 )),
-                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+                ..DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
             },
         );
         assert_eq!(
@@ -10913,7 +10819,7 @@ mod tests {
                     "anthropic",
                     "claude-3-5-haiku",
                 )),
-                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+                ..DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
             },
         );
         assert_eq!(
@@ -10927,7 +10833,7 @@ mod tests {
         let config = model_resolution_config(
             true,
             None,
-            model_defaults(bamboo_domain::ProviderModelRef::new(
+            DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new(
                 "anthropic",
                 "claude-3-7-sonnet",
             )),
@@ -10952,7 +10858,7 @@ mod tests {
                     "anthropic",
                     "claude-3-5-haiku",
                 )),
-                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+                ..DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
             },
         );
         assert_eq!(
@@ -10971,7 +10877,7 @@ mod tests {
                     "anthropic",
                     "claude-3-5-haiku",
                 )),
-                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+                ..DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
             },
         );
         assert_eq!(
@@ -10994,7 +10900,7 @@ mod tests {
                     "anthropic",
                     "claude-3-5-haiku",
                 )),
-                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+                ..DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
             },
         );
         assert_eq!(

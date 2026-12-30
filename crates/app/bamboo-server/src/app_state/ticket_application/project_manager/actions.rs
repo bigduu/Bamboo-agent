@@ -20,9 +20,7 @@ impl TicketApplication {
         request: Maintenance,
     ) -> Result<Value> {
         if request.reason.trim().is_empty() || request.reason.len() > 512 {
-            return Err(Error::InvalidTransition(
-                "A reason of 1 to 512 bytes is required".into(),
-            ));
+            return Err(Error::invalid("A reason of 1 to 512 bytes is required"));
         }
         let operation_id = SessionMessageId::stable(
             "manager-maintenance-v1",
@@ -98,9 +96,7 @@ impl TicketApplication {
                 contract.allowed_tools = allowed_tools;
                 contract.user_acceptance_required = true;
                 if contract == ticket.contract {
-                    return Err(Error::InvalidTransition(
-                        "The Ticket already has this contract".into(),
-                    ));
+                    return Err(Error::invalid("The Ticket already has this contract"));
                 }
                 if !contract.allowed_tools.contains("Task")
                     || contract
@@ -110,7 +106,7 @@ impl TicketApplication {
                     || contract.allowed_tools.contains("Write")
                         == ticket.required_new_files.is_empty()
                 {
-                    return Err(Error::InvalidTransition("Require Task, optional Read and Write only for user-declared outputs. Ask the user to configure output paths first.".into()));
+                    return Err(Error::invalid("Require Task, optional Read and Write only for user-declared outputs. Ask the user to configure output paths first."));
                 }
                 Operation::UpdateContract {
                     work_id: id,

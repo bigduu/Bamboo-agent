@@ -236,7 +236,7 @@ async fn assert_public_direct_retains_unknown_running(sequence: RunningSequence)
         bamboo_domain::AgentStatusState::Failed
     );
     let start_receipt = paired_result(&fixture.session.messages, "start");
-    let durable = storage.load_session(SESSION_ID).await.unwrap().unwrap();
+    let durable = storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap(), Some(state.clone()));
     assert_eq!(paired_result(&durable.messages, "start"), start_receipt);
 
@@ -259,7 +259,7 @@ async fn assert_public_direct_retains_unknown_running(sequence: RunningSequence)
             != Some("counted_loop_iteration")));
     fixture.session.add_message(genuine);
     storage.save_session(&fixture.session).await.unwrap();
-    let after_user = storage.load_session(SESSION_ID).await.unwrap().unwrap();
+    let after_user = storage.expect_session(SESSION_ID).await;
     assert_eq!(
         after_user.messages.last().unwrap().content,
         GENUINE_FOLLOWUP

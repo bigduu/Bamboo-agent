@@ -5,9 +5,7 @@ use super::*;
 use crate::runtime::counted_loop::{read_loop_state, CountedLoopConfig};
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{
-    FunctionCall, ToolCall, ToolError, ToolExecutionContext, ToolResult, ToolSchema,
-};
+use bamboo_agent_core::tools::{ToolCall, ToolError, ToolExecutionContext, ToolResult, ToolSchema};
 use bamboo_agent_core::{Message, Role};
 use bamboo_llm::{LLMChunk, LLMStream};
 use serde::Serialize;
@@ -22,14 +20,7 @@ const CONTENT: &str = "The synthetic identifier is violet.";
 const ANSWER: &str = "The identifier is violet.";
 
 fn call() -> ToolCall {
-    ToolCall {
-        id: "read-1".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Read".into(),
-            arguments: r#"{"file_path":"synthetic-note"}"#.into(),
-        },
-    }
+    ToolCall::function("read-1", "Read", r#"{"file_path":"synthetic-note"}"#)
 }
 
 fn fingerprint(value: impl Serialize) -> String {
@@ -119,12 +110,7 @@ impl ToolExecutor for FrozenRun {
                 ctx.bypass_permissions, ctx.auto_approve_permissions, ctx.plan_read_only,
             )),
         }));
-        Ok(ToolResult {
-            success: true,
-            result: CONTENT.into(),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(true, CONTENT))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -146,11 +132,7 @@ enum Variant {
 async fn replay(variant: Variant) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::new("frozen-read", MODEL);
-    let storage = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().into())
-            .await
-            .unwrap(),
-    );
+    let storage = bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
     storage.save_session(&session).await.unwrap();
     let mut config = AgentLoopConfig {
         counted_loop: Some(CountedLoopConfig::new(1, 4)),
@@ -205,7 +187,7 @@ async fn replay(variant: Variant) -> Value {
     for required in ["start", "result", "complete"] {
         assert_eq!(events.iter().filter(|e| **e == required).count(), 1);
     }
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert!(durable
         .messages
         .iter()

@@ -7,7 +7,7 @@ use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::TaskList;
 use bamboo_tools::TaskTool;
 
-pub(super) async fn maybe_handle_taskwrite(
+pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     tool_call: &ToolCall,
     result: &ToolResult,
     session: &mut Session,

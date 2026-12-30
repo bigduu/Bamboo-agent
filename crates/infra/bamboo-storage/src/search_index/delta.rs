@@ -4,7 +4,7 @@ use bamboo_domain::session::history::is_hidden_from_ui;
 
 use super::{
     cjk_bigram_projection, literal_trigram_projection, params, session_history_search_artifact_ids,
-    Connection, OptionalExtension, Role, Session, SessionKind,
+    Connection, OptionalExtension, Session, SessionKind,
 };
 
 // Counts track logical ordinary/FTS rows, excluding FTS shadow-table internals.
@@ -151,15 +151,6 @@ fn message_text_matches(
     Ok(Some(row.get::<_, String>(column)?.as_str()) == expected)
 }
 
-pub(super) fn role_name(role: &Role) -> &'static str {
-    match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
-}
-
 pub(super) fn sync_session(
     conn: &Connection,
     session: &Session,
@@ -271,7 +262,7 @@ pub(super) fn sync_session(
         let mut next = MessageMetadata {
             rowid: old.as_ref().map_or(0, |(row, _)| row.rowid),
             index: index as i64,
-            role: role_name(&message.role).to_string(),
+            role: message.role.as_str().to_string(),
             compressed: message.compressed,
             created_at: message.created_at.to_rfc3339(),
             history_search_artifact: history_search_artifacts.contains(&message.id),

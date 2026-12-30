@@ -173,10 +173,7 @@ fn durable_approval(
     let mut approved = false;
     let mut terminal_seen = false;
     for message in &parent.messages {
-        let marker = message
-            .metadata
-            .as_ref()
-            .and_then(|meta| meta.get("session_message"));
+        let marker = message.metadata_value("session_message");
         let same_request = marker.is_some_and(|marker| {
             marker
                 .pointer("/body/data/request_generation")
@@ -412,9 +409,8 @@ mod tests {
     use super::*;
     use bamboo_domain::{
         ActorActivationClaim, ActorDirectoryPort, ParentRequestActivation, ParentRequestActor,
-        ParentRequestDelegation, SessionMessageBody, SessionMessageContent, SessionMessageKind,
-        SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
-        PARENT_REQUEST_VERSION,
+        ParentRequestDelegation, SessionMessageBody, SessionMessageContent, SessionProviderMessage,
+        SessionRuntimeInstruction, PARENT_REQUEST_VERSION,
     };
     use bamboo_tools::permission::{PermissionMode, PermissionType, RiskLevel};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -469,14 +465,11 @@ mod tests {
             },
         };
         let content = SessionMessageContent::text("fixture direct-parent permission request");
-        let mut envelope = SessionMessageEnvelope {
+        let mut envelope = SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: "direct_parent_permission_review".into(),
-            },
-            target_session_id: parent.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            "direct_parent_permission_review".into(),
+            parent.id.clone(),
+            SessionRuntimeInstruction {
                 instruction: "direct_parent_forced_permission_request_v1".into(),
                 content: Some(content.clone()),
                 provider_message: Some(SessionProviderMessage {
@@ -490,13 +483,10 @@ mod tests {
                     "project_id":child.project_id_meta(), "request_generation":permission.request_generation,
                     "operation_digest":digest, "policy_revision":permission.policy_revision,
                 })),
-            }),
-            created_at: scope.deadline() - chrono::Duration::seconds(240),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            },
+            scope.deadline() - chrono::Duration::seconds(240),
+            None,
+        );
         assert!(ParentRequest::from_forced_permission_envelope(&envelope).is_some());
         parent
             .messages
@@ -538,8 +528,8 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             assert!(scope.is_current(parent, child).await);
             if self.durable {
-                let mut parent = self.store.load_session(parent).await.unwrap().unwrap();
-                let child = self.store.load_session(child).await.unwrap().unwrap();
+                let mut parent = self.store.expect_session(parent).await;
+                let child = self.store.expect_session(child).await;
                 let permission: PermissionRequest =
                     serde_json::from_value(body["permission_request"].clone()).unwrap();
                 record_decision(&mut parent, &child, &permission, scope, true);
@@ -560,11 +550,7 @@ mod tests {
     impl Fixture {
         async fn new(durable: bool) -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let parent = Session::new("local-approval-parent", "test-model");
             store.save_session(&parent).await.unwrap();
             let child =
@@ -572,15 +558,13 @@ mod tests {
             store.save_session(&child).await.unwrap();
             let now = chrono::Utc::now();
             let activation = store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: child.id.clone(),
-                    run_id: "local-approval-run".into(),
-                    lease_owner: "local-host".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(5),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                .claim_activation(&ActorActivationClaim::local_for(
+                    child.id.clone(),
+                    "local-approval-run".into(),
+                    "local-host".into(),
                     now,
-                })
+                    chrono::Duration::minutes(5),
+                ))
                 .await
                 .unwrap();
             store
@@ -669,10 +653,8 @@ mod tests {
             .proxy
             .context
             .store
-            .load_session(&f.proxy.context.owner.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&f.proxy.context.owner.parent_session_id)
+            .await;
         assert_eq!(parent.messages.len(), 2);
         assert!(f
             .proxy

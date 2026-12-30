@@ -46,9 +46,7 @@ struct Offer {
 pub(super) struct Offers(parking_lot::Mutex<HashMap<Uuid, Offer>>);
 
 fn unavailable() -> Error {
-    Error::ResourceBlocked(
-        "Codex handoff expired or was already claimed; prepare a new handoff".into(),
-    )
+    Error::blocked("Codex handoff expired or was already claimed; prepare a new handoff")
 }
 
 impl Offers {
@@ -62,9 +60,7 @@ impl Offers {
         let mut offers = self.0.lock();
         offers.retain(|_, offer| offer.expires_at > now && offer.selector != selector);
         if offers.len() >= MAX_OFFERS {
-            return Err(Error::ResourceBlocked(
-                "too many pending Codex handoffs".into(),
-            ));
+            return Err(Error::blocked("too many pending Codex handoffs"));
         }
         let offer_id = Uuid::new_v4();
         offers.insert(
@@ -100,7 +96,7 @@ fn select_work<'a>(
     selector: &WorkSelector,
 ) -> Result<(&'a Ticket, Option<&'a Assignment>)> {
     if selector.work_id.is_empty() || selector.work_id.len() > 256 {
-        return Err(Error::InvalidTransition("invalid Work ID".into()));
+        return Err(Error::invalid("invalid Work ID"));
     }
     let work = snapshot
         .tickets
@@ -110,7 +106,7 @@ fn select_work<'a>(
                 && work.scope_id == snapshot.binding.scope_id
                 && snapshot.project.links.get(&work.id) == Some(&selector.project_id)
         })
-        .ok_or_else(|| Error::ScopeDenied("Work does not belong to the selected Project".into()))?;
+        .ok_or_else(|| Error::denied("Work does not belong to the selected Project"))?;
     if work.generation != selector.generation
         || work.record_revision != selector.record_revision
         || snapshot.authority_epoch != selector.authority_epoch
@@ -118,7 +114,7 @@ fn select_work<'a>(
         return Err(Error::RevisionConflict);
     }
     if work.archived || matches!(work.state, WorkState::Accepted | WorkState::Cancelled) {
-        return Err(Error::InvalidTransition("Work is closed".into()));
+        return Err(Error::invalid("Work is closed"));
     }
     let attempt = snapshot
         .assignments
@@ -149,17 +145,14 @@ impl TicketApplication {
                 &context.project_id == project
                     && context.contract_revision == work.contract_revision
             })
-            .ok_or_else(|| {
-                Error::ResourceBlocked("Work needs a current Project workspace binding".into())
-            })?;
+            .ok_or_else(|| Error::blocked("Work needs a current Project workspace binding"))?;
         self.validate_project_context(project, Some(context), false)?;
         let binding = Path::new(&context.workspace_binding.path);
         let workspace = attempt.and_then(|attempt| attempt.workspace.as_ref());
         let selected = workspace
             .map(|workspace| Path::new(&workspace.worktree))
             .unwrap_or(binding);
-        let unavailable =
-            || Error::ResourceBlocked("the Work workspace is unavailable on this host".into());
+        let unavailable = || Error::blocked("the Work workspace is unavailable on this host");
         if !selected.is_dir() || !binding.is_dir() {
             return Err(unavailable());
         }
@@ -177,8 +170,8 @@ impl TicketApplication {
             let selected_git =
                 bamboo_projects::resolve_git_common_dir(selected).map_err(|_| unavailable())?;
             if binding_git.is_none() || binding_git != selected_git {
-                return Err(Error::ScopeDenied(
-                    "Work checkout no longer matches the selected Project".into(),
+                return Err(Error::denied(
+                    "Work checkout no longer matches the selected Project",
                 ));
             }
         }
@@ -255,9 +248,7 @@ impl TicketApplication {
     ) -> Result<PreparedOffer> {
         let (service, _) = self.authority(principal).await?;
         if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "current Work scope is unavailable".into(),
-            ));
+            return Err(Error::unavailable("current Work scope is unavailable"));
         }
         let (_, snapshot) = service.published()?;
         let (work, attempt) = select_work(&snapshot, &selector)?;
@@ -276,9 +267,7 @@ impl TicketApplication {
         let offer = self.codex_handoffs.pending(id)?;
         let (service, _) = self.authority(principal).await?;
         if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "current Work scope is unavailable".into(),
-            ));
+            return Err(Error::unavailable("current Work scope is unavailable"));
         }
         let (commit, snapshot) = service.published()?;
         if snapshot.binding.scope_id != offer.scope_id {

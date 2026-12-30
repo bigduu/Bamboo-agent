@@ -164,9 +164,7 @@ impl RetainedOutputLog {
         let text = std::str::from_utf8(&window).expect("polled capture is normalized UTF-8");
         let end = json_output_prefix_end(text, budget);
         if end == 0 && start < self.bytes.len() {
-            return Err(ToolError::InvalidArguments(
-                "max_output_tokens cannot fit the next log character; increase it and retry the same output_offset".into(),
-            ));
+            return Err(ToolError::invalid_arguments("max_output_tokens cannot fit the next log character; increase it and retry the same output_offset"));
         }
         Ok(text[..end].to_owned())
     }
@@ -277,14 +275,14 @@ impl PolledShellState {
             .get_or_init(|| Arc::new(Semaphore::new(MAX_EXEC_SESSIONS)))
             .clone()
             .try_acquire_owned()
-            .map_err(|_| ToolError::Execution("Exec session capacity exhausted; finish or stop an existing session before starting another command".into()))?;
+            .map_err(|_| ToolError::execution("Exec session capacity exhausted; finish or stop an existing session before starting another command"))?;
         let log_permit = retain_output
             .then(|| {
                 LOG_CAPACITY
                     .get_or_init(|| Arc::new(Semaphore::new(MAX_OUTPUT_LOGS)))
                     .clone()
                     .try_acquire_owned()
-                    .map_err(|_| ToolError::Execution("Exec output log capacity exhausted; retry with retain_output=false or wait for a retained log to expire".into()))
+                    .map_err(|_| ToolError::execution("Exec output log capacity exhausted; retry with retain_output=false or wait for a retained log to expire"))
             })
             .transpose()?;
         Ok(Arc::new(Self {
@@ -345,18 +343,14 @@ impl PolledShellState {
         log_read: bool,
     ) -> Result<(), ToolError> {
         if command_id.is_some() && command_id != self.command_id {
-            return Err(ToolError::InvalidArguments(
-                "command_id does not match this session_id. Use both values from the same exec_command result. No input sent or output consumed.".into(),
-            ));
+            return Err(ToolError::invalid_arguments("command_id does not match this session_id. Use both values from the same exec_command result. No input sent or output consumed."));
         }
         if command_id.is_none()
             && self.command_id.is_some()
             && !log_read
             && bash_runtime::uncollected_polled_shells_for_session(owner).len() > 1
         {
-            return Err(ToolError::InvalidArguments(
-                "Multiple command results are outstanding. Choose the intended exec_command result and pass its command_id with its session_id. No input sent or output consumed.".into(),
-            ));
+            return Err(ToolError::invalid_arguments("Multiple command results are outstanding. Choose the intended exec_command result and pass its command_id with its session_id. No input sent or output consumed."));
         }
         Ok(())
     }
@@ -621,14 +615,13 @@ pub(super) async fn read_retained_output(
         let receipt = scope.read_receipt(owner, id, command_id, offset, max_output_tokens)?;
         return Ok(result_outcome(&receipt));
     }
-    let shell = owned_shell(owner, id).ok_or_else(|| {
-        ToolError::Execution("Exec log not found or not owned by this session".into())
-    })?;
+    let shell = owned_shell(owner, id)
+        .ok_or_else(|| ToolError::execution("Exec log not found or not owned by this session"))?;
     let state = shell.polled.as_ref().expect("validated exec session");
     state.check_command(owner, command_id, true)?;
     let output = state.output.lock().await;
     let log = output.retained_log.as_ref().ok_or_else(|| {
-        ToolError::Execution("This command was not started with retain_output=true".into())
+        ToolError::execution("This command was not started with retain_output=true")
     })?;
     let page = log.read(offset, max_output_tokens)?;
     let next_offset = offset + page.len() as u64;
@@ -954,9 +947,9 @@ pub(crate) fn yield_duration(requested: Option<u64>) -> u64 {
 }
 
 pub(crate) fn owner_session(ctx: &ToolCtx) -> Result<&str, ToolError> {
-    ctx.session_id().filter(|id| !id.is_empty()).ok_or_else(|| {
-        ToolError::InvalidArguments("Exec sessions require an owning session".into())
-    })
+    ctx.session_id()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ToolError::invalid_arguments("Exec sessions require an owning session"))
 }
 
 impl ExecSessionResult {
@@ -1127,9 +1120,7 @@ fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<Path
     })?;
     let requested = match workdir {
         Some(value) if value.trim().is_empty() => {
-            return Err(ToolError::InvalidArguments(
-                "'workdir' cannot be empty".into(),
-            ));
+            return Err(ToolError::invalid_arguments("'workdir' cannot be empty"));
         }
         Some(value) => Path::new(value.trim()).to_path_buf(),
         None => workspace.clone(),
@@ -1143,13 +1134,11 @@ fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<Path
         ToolError::InvalidArguments(format!("Invalid workdir '{}': {error}", resolved.display()))
     })?;
     if !canonical.is_dir() {
-        return Err(ToolError::InvalidArguments(
-            "workdir must be a directory".into(),
-        ));
+        return Err(ToolError::invalid_arguments("workdir must be a directory"));
     }
     if !canonical.starts_with(&workspace) {
-        return Err(ToolError::InvalidArguments(
-            "workdir must stay within the current session workspace".into(),
+        return Err(ToolError::invalid_arguments(
+            "workdir must stay within the current session workspace",
         ));
     }
     Ok(canonical)
@@ -1323,8 +1312,8 @@ impl Tool for ExecCommandTool {
         let policy = ProjectShell::from_host(ctx.session_id())?;
         // Serde can decode structs from positional arrays. This API requires named fields.
         if !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()) {
-            return Err(ToolError::InvalidArguments(
-                "exec_command arguments and any supplied assumption must be objects".into(),
+            return Err(ToolError::invalid_arguments(
+                "exec_command arguments and any supplied assumption must be objects",
             ));
         }
         let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
@@ -1332,8 +1321,8 @@ impl Tool for ExecCommandTool {
         })?;
         let owner = owner_session(&ctx)?;
         if parsed.cmd.trim().is_empty() || parsed.cmd.len() > MAX_COMMAND_BYTES {
-            return Err(ToolError::InvalidArguments(
-                "cmd must be nonempty and at most 65536 bytes".into(),
+            return Err(ToolError::invalid_arguments(
+                "cmd must be nonempty and at most 65536 bytes",
             ));
         }
         if let Some(prediction) = &parsed.assumption {
@@ -1342,7 +1331,7 @@ impl Tool for ExecCommandTool {
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
             None if evaluation::enabled() => resolve_cwd(owner, parsed.workdir.as_deref())
-                .map_err(|_| ToolError::InvalidArguments("Invalid evaluation workdir".into()))?,
+                .map_err(|_| ToolError::invalid_arguments("Invalid evaluation workdir"))?,
             None => resolve_cwd(owner, parsed.workdir.as_deref())?,
         };
         let state = PolledShellState::create(parsed.retain_output, parsed.service)?;

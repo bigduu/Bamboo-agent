@@ -1,5 +1,5 @@
-use crate::error::ResponseResult;
-use actix_web::{web, HttpRequest, HttpResponse, ResponseError};
+use crate::error::{json_error, ResponseResult};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::future::boxed_for_debug;
 
 use super::{ChatRequest, ChatResponse};
@@ -57,8 +57,7 @@ fn sync_runtime_workspace(
     workspace_source: &str,
 ) {
     if let Some(workspace) = workspace_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .map(std::path::PathBuf::from)
         .and_then(|path| std::fs::canonicalize(&path).ok().or(Some(path)))
     {
@@ -82,10 +81,7 @@ async fn persist_and_cache_session_locked(
     session: &bamboo_agent_core::Session,
 ) -> std::io::Result<()> {
     state.persistence.storage().save_session(session).await?;
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-    );
+    state.sessions.publish(session.clone());
     Ok(())
 }
 
@@ -96,13 +92,11 @@ async fn save_and_cache_session_locked(
     persist_and_cache_session_locked(state, session)
         .await
         .map_err(|error| {
-            HttpResponse::InternalServerError()
-                .json(serde_json::json!({
-                    "error": crate::error::error_value(format!(
-                        "Failed to persist chat session: {error}"
-                    ))
-                }))
-                .into()
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to persist chat session: {error}"),
+            )
+            .into()
         })
 }
 
@@ -893,9 +887,10 @@ async fn handle_goal_command(
         Ok(_) => {}
         Err(e) => {
             tracing::error!(session_id = %session_id, "Failed to persist gold_config: {e}");
-            return HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(format!("Failed to update goal config: {e}"))
-            }));
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to update goal config: {e}"),
+            );
         }
     }
 

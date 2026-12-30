@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bamboo_domain::{ConversationSummary, Message};
+use bamboo_domain::{ConversationSummary, Message, Role};
 use rusqlite::types::Value;
 use tempfile::TempDir;
 
@@ -1268,7 +1268,7 @@ fn deletion_and_pruning_use_keyed_fts_access_among_unrelated_sessions() {
 
 #[test]
 fn guarded_append_matches_full_sync_across_edits_visibility_and_reset() {
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
 
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("delta.db");
@@ -1337,14 +1337,11 @@ fn guarded_append_matches_full_sync_across_edits_visibility_and_reset() {
     // The new call changes the artifact flag of an existing result.
     session.messages.push(Message::assistant(
         "call",
-        Some(vec![ToolCall {
-            id: "late".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_history".into(),
-                arguments: r#"{"action":"search_current"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "late",
+            "session_history",
+            r#"{"action":"search_current"}"#,
+        )]),
     ));
     check(&session, 0);
     session.messages.clear();

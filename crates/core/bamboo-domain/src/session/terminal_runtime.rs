@@ -6,6 +6,14 @@ use crate::{AgentRuntimeState, AgentStatusState};
 
 const HOST_RUN_ID: &str = "runtime.host_run_id";
 
+/// Terminal child runs as recorded in the session index. Unknown statuses stay active.
+pub fn is_terminal_child_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "error" | "timeout" | "cancelled" | "skipped"
+    )
+}
+
 impl Session {
     /// A managed replacement must explicitly resume this Root before normal
     /// execution or Inbox wake can take ownership of its parked round.

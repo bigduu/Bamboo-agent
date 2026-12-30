@@ -5,6 +5,7 @@ use bamboo_domain::{
     ActorActivation, ActorDirectoryEntry, Role, Session, SessionInboxPort, SessionMessageId,
     Storage,
 };
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_server::{configure_routes, AppState};
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use chrono::Utc;
@@ -12,10 +13,7 @@ use serde_json::{json, Value};
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -92,8 +90,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             })
             .count();
         assert_eq!(count, 1, "one provider-visible typed input after recovery");
-        let store = Arc::new(SessionStoreV2::new(probe.home.clone()).await.unwrap());
-        let canonical = store.load_session(ROOT).await.unwrap().unwrap();
+        let store = SessionStoreV2::shared_for_test(probe.home.clone()).await;
+        let canonical = store.expect_session(ROOT).await;
         let workspace = canonical.workspace_path_meta().unwrap();
         assert_eq!(
             Path::new(&workspace).canonicalize().unwrap(),
@@ -201,7 +199,7 @@ impl Host {
             cut,
             log: log_path,
         };
-        host.base = tokio::time::timeout(WAIT, async {
+        host.base = await_within(WAIT, async {
             loop {
                 assert!(
                     host.child.as_mut().unwrap().try_wait().unwrap().is_none(),
@@ -214,8 +212,7 @@ impl Host {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         host
     }
 
@@ -296,9 +293,8 @@ async fn first_chat_exact_receipt_survives_host_process_loss() {
             .send()
     };
     let mut first = Host::start(home.path(), false).await;
-    let initial_index_size = SessionStoreV2::new(home.path().into())
+    let initial_index_size = SessionStoreV2::for_test(home.path())
         .await
-        .unwrap()
         .list_index_entries()
         .await
         .len();
@@ -361,7 +357,7 @@ async fn first_chat_exact_receipt_survives_host_process_loss() {
     first.stop().await;
 
     let mut restarted = Host::start(home.path(), false).await;
-    let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(home.path()).await;
     let inbox = FileSessionInbox::new(storage.clone(), Default::default());
     let index_size = storage.list_index_entries().await.len();
     assert_eq!(index_size, initial_index_size + payloads.len());
@@ -387,7 +383,7 @@ async fn first_chat_exact_receipt_survives_host_process_loss() {
                 assert_eq!(recovered[field], receipt[field], "{key} {field}");
             }
         }
-        let session = storage.load_session(id).await.unwrap().unwrap();
+        let session = storage.expect_session(id).await;
         let input = receipt["message_id"].as_str().unwrap();
         assert_eq!(session.messages.iter().filter(|m| m.id == input).count(), 1);
         assert!(inbox
@@ -397,7 +393,7 @@ async fn first_chat_exact_receipt_survives_host_process_loss() {
         assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
     }
     restarted.stop().await;
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(reopened.list_index_entries().await.len(), index_size);
     let primary_calls = provider
         .received_requests()
@@ -518,7 +514,7 @@ async fn host_fixture_subprocess_entry() {
         let directory = home.join("sessions").join(ROOT);
         actix_web::rt::spawn(async move {
             for _ in 0..6 {
-                tokio::time::timeout(WAIT, reached.wait()).await.unwrap();
+                await_within(WAIT, reached.wait()).await;
                 // An earlier full save can precede the first owned claim that
                 // creates this queue. The crash cut still requires a claim.
                 let has_claim = match std::fs::read_dir(directory.join("inbox/cur")) {
@@ -534,7 +530,7 @@ async fn host_fixture_subprocess_entry() {
                 let next = held
                     .session_store
                     .pause_full_save_before_filesystem_commit_for_test(ROOT);
-                tokio::time::timeout(WAIT, release.wait()).await.unwrap();
+                await_within(WAIT, release.wait()).await;
                 (reached, release) = next;
             }
             panic!("owned checkpoint cut did not appear within six full saves");
@@ -644,7 +640,7 @@ async fn assert_owned_input_restart(cut: Restart) {
         .unwrap(),
     )
     .unwrap();
-    let original = SessionStoreV2::new(home.clone()).await.unwrap();
+    let original = SessionStoreV2::for_test(home.clone()).await;
     let mut root = Session::new(ROOT, "owned-root");
     if canonical_workspace {
         std::fs::create_dir_all(&workspace).unwrap();
@@ -728,7 +724,7 @@ async fn assert_owned_input_restart(cut: Restart) {
     a.stop().await;
     // The caller may lose the response during Host shutdown. The physical
     // owned transport above, rather than this HTTP receipt, proves delivery.
-    let _ = tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    let _ = await_within(WAIT, sending).await.unwrap();
     assert!(
         cur[0].exists(),
         "Host shutdown preserves the uncheckpointed typed transport"
@@ -744,8 +740,8 @@ async fn assert_owned_input_restart(cut: Restart) {
         + WAIT;
     tokio::time::timeout(recovery_window, async {
         loop {
-            let store = SessionStoreV2::new(home.clone()).await.unwrap();
-            let session = store.load_session(ROOT).await.unwrap().unwrap();
+            let store = SessionStoreV2::for_test(home.clone()).await;
+            let session = store.expect_session(ROOT).await;
             if session
                 .messages
                 .iter()
@@ -764,13 +760,10 @@ async fn assert_owned_input_restart(cut: Restart) {
             recovery_diagnostics(&home, &mut b, probe.calls.load(Ordering::SeqCst))
         )
     });
-    let canonical = SessionStoreV2::new(home.clone())
+    let canonical = SessionStoreV2::for_test(home.clone())
         .await
-        .unwrap()
-        .load_session(ROOT)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(ROOT)
+        .await;
     assert_eq!(
         Path::new(&canonical.workspace_path_meta().unwrap())
             .canonicalize()
@@ -811,10 +804,8 @@ async fn assert_owned_input_restart(cut: Restart) {
         SessionStoreV2::new(home.clone())
             .await
             .unwrap()
-            .load_session(ROOT)
+            .expect_session(ROOT)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .filter(|message| message.id == ID)
@@ -847,8 +838,8 @@ async fn assert_unfinished(probe: &Probe) -> ActorActivation {
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     let activation = owner(&probe.home).activation.unwrap();
     assert!(activation.finished_at.is_none());
-    let store = Arc::new(SessionStoreV2::new(probe.home.clone()).await.unwrap());
-    let session = store.load_session(ROOT).await.unwrap().unwrap();
+    let store = SessionStoreV2::shared_for_test(probe.home.clone()).await;
+    let session = store.expect_session(ROOT).await;
     assert_eq!(session.messages.iter().filter(|m| m.id == ID).count(), 1);
     assert!(session
         .messages

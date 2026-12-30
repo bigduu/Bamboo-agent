@@ -131,9 +131,7 @@ pub(crate) fn on_success_with_slots(
                 .compression_instructions
                 .as_deref()
                 .or(instructions.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+                .and_then(bamboo_domain::trim_nonempty_owned);
             let history = SegmentHistory::new(Some(storage), &saved, Some(route), prose, None);
             let policy = IdlePolicy::recent(&saved.compression_events, &model, prose, ratio);
             let planned = tokio::task::spawn_blocking(move || {

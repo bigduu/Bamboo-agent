@@ -277,10 +277,7 @@ impl ToolExecutor for OverlayToolExecutor {
     ) -> Result<Option<ToolOutcome>, ToolError> {
         match self.route(&call.function.name) {
             OverlayRoute::Overlay => {
-                let args = ctx
-                    .pre_parsed_args
-                    .cloned()
-                    .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+                let args = ctx.arguments_for(call);
                 self.check_overlay_permissions(call, &args, ctx).await
             }
             OverlayRoute::BaseExact(execution_name) => {
@@ -299,10 +296,7 @@ impl ToolExecutor for OverlayToolExecutor {
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
         if execution_name == self.overlay.name() {
-            let args = ctx
-                .pre_parsed_args
-                .cloned()
-                .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+            let args = ctx.arguments_for(call);
             self.check_overlay_permissions(call, &args, ctx).await
         } else if self.base.owns_exact_tool(execution_name) {
             self.base
@@ -444,7 +438,7 @@ mod tests {
 
     use serde_json::json;
 
-    use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCtx};
+    use bamboo_agent_core::tools::ToolCtx;
 
     struct BaseExecutor;
 
@@ -455,14 +449,6 @@ mod tests {
                 "base executor called for {}",
                 call.function.name
             )))
-        }
-
-        async fn execute_with_context(
-            &self,
-            call: &ToolCall,
-            _ctx: ToolExecutionContext<'_>,
-        ) -> Result<ToolResult, ToolError> {
-            self.execute(call).await
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
@@ -574,24 +560,12 @@ mod tests {
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "overlay".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, "overlay")))
         }
     }
 
     fn make_call(name: &str) -> ToolCall {
-        ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function("call_1", name.to_string(), "{}")
     }
 
     #[tokio::test]
@@ -662,23 +636,15 @@ mod tests {
                 return Err(ToolError::NotFound(call.function.name.clone()));
             }
             let result = self.result.clone()?;
-            Ok(ToolResult {
-                success: true,
-                result: result.to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(true, result.to_string()))
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: self.name.to_string(),
-                    description: "exact base tool".to_string(),
-                    parameters: json!({"type":"object"}),
-                },
-            }]
+            vec![ToolSchema::function(
+                self.name.to_string(),
+                "exact base tool",
+                json!({"type":"object"}),
+            )]
         }
 
         fn owns_exact_tool(&self, tool_name: &str) -> bool {
@@ -715,12 +681,10 @@ mod tests {
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: format!("overlay:{}", self.0),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                format!("overlay:{}", self.0),
+            )))
         }
     }
 
@@ -766,12 +730,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(call.function.name.clone());
-            Ok(ToolResult {
-                success: true,
-                result: "exact-base".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(true, "exact-base"))
         }
 
         async fn check_permissions_for(
@@ -792,14 +751,11 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "spawn_session".to_string(),
-                    description: "exact base tool".to_string(),
-                    parameters: json!({"type":"object"}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "spawn_session",
+                "exact base tool",
+                json!({"type":"object"}),
+            )]
         }
 
         fn owns_exact_tool(&self, tool_name: &str) -> bool {
@@ -997,14 +953,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn make_call_with_args(name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("call_1", name.to_string(), args.to_string())
     }
 
     /// An overlay tool named `memory` that records whether it was actually
@@ -1033,12 +982,7 @@ mod tests {
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
             self.invoked.store(true, Ordering::SeqCst);
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "purged".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, "purged")))
         }
     }
 
@@ -1218,12 +1162,7 @@ mod tests {
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
             *self.seen.lock().unwrap() = Some(args);
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, "ok")))
         }
     }
 

@@ -157,8 +157,7 @@ fn publish_credential_event(app_state: &AppState, revision: u64) {
 }
 
 fn parse_credential_ref(value: String) -> Result<CredentialRef, AppError> {
-    CredentialRef::parse(value)
-        .map_err(|_| AppError::BadRequest("invalid credential reference".to_string()))
+    CredentialRef::parse(value).map_err(|_| AppError::bad_request("invalid credential reference"))
 }
 
 async fn reject_managed_credential_ref(
@@ -168,9 +167,8 @@ async fn reject_managed_credential_ref(
     reject_reserved_credential_ref(credential_ref)?;
     let config = app_state.config.read().await;
     if config.proxy_auth_credential_ref.as_ref() == Some(credential_ref) {
-        return Err(AppError::BadRequest(
-            "active proxy credentials must be changed through the revisioned proxy-auth API"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "active proxy credentials must be changed through the revisioned proxy-auth API",
         ));
     }
     if config
@@ -178,25 +176,21 @@ async fn reject_managed_credential_ref(
         .iter()
         .any(|entry| entry.credential_ref.as_ref() == Some(credential_ref))
     {
-        return Err(AppError::BadRequest(
-            "env credentials must be changed through the revisioned env-vars API".to_string(),
+        return Err(AppError::bad_request(
+            "env credentials must be changed through the revisioned env-vars API",
         ));
     }
     if config.notifications.ntfy.credential_ref.as_ref() == Some(credential_ref)
         || config.notifications.bark.credential_ref.as_ref() == Some(credential_ref)
     {
-        return Err(AppError::BadRequest(
-            "notification credentials must be changed through the revisioned notification config API"
-            .to_string(),
-        ));
+        return Err(AppError::bad_request("notification credentials must be changed through the revisioned notification config API"));
     }
     if config.connect.platforms.iter().any(|platform| {
         platform.token_credential_ref.as_ref() == Some(credential_ref)
             || platform.app_secret_credential_ref.as_ref() == Some(credential_ref)
     }) {
-        return Err(AppError::BadRequest(
-            "connect credentials must be changed through the revisioned connect config API"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "connect credentials must be changed through the revisioned connect config API",
         ));
     }
     if config.access_control.as_ref().is_some_and(|access| {
@@ -206,9 +200,8 @@ async fn reject_managed_credential_ref(
                 .iter()
                 .any(|device| device.token_credential_ref.as_ref() == Some(credential_ref))
     }) {
-        return Err(AppError::BadRequest(
-            "access-control credentials must be changed through the revisioned access APIs"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "access-control credentials must be changed through the revisioned access APIs",
         ));
     }
     if config
@@ -221,10 +214,7 @@ async fn reject_managed_credential_ref(
                 .any(|reference| reference == credential_ref)
         })
     {
-        return Err(AppError::BadRequest(
-            "active cluster credentials must be changed through the dedicated revisioned cluster-fabric API"
-                .to_string(),
-        ));
+        return Err(AppError::bad_request("active cluster credentials must be changed through the dedicated revisioned cluster-fabric API"));
     }
     Ok(())
 }
@@ -239,14 +229,11 @@ fn is_access_recovery_credential_ref(credential_ref: &CredentialRef) -> bool {
 
 fn reject_reserved_credential_ref(credential_ref: &CredentialRef) -> Result<(), AppError> {
     if is_cluster_credential_ref(credential_ref) {
-        return Err(AppError::BadRequest(
-            "cluster credential references are reserved for the dedicated revisioned cluster-fabric API"
-                .to_string(),
-        ));
+        return Err(AppError::bad_request("cluster credential references are reserved for the dedicated revisioned cluster-fabric API"));
     }
     if is_access_recovery_credential_ref(credential_ref) {
-        return Err(AppError::BadRequest(
-            "credential reference is reserved for server-owned access recovery".to_string(),
+        return Err(AppError::bad_request(
+            "credential reference is reserved for server-owned access recovery",
         ));
     }
     Ok(())
@@ -292,11 +279,12 @@ pub(super) fn map_store_read_error(error: ConfigStoreError) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{test, App};
     use bamboo_config::{
         cluster_fabric::{
-            ClusterCredentialAction, ClusterNodeCredentialIntents, DeployProfile, Node,
-            NodePlacement, SshAuth, SshTarget, TrustLevel,
+            ClusterCredentialAction, ClusterNodeCredentialIntents, Node, NodePlacement, SshAuth,
+            SshTarget,
         },
         CredentialStatus,
     };
@@ -335,7 +323,7 @@ mod tests {
     async fn replace_is_redacted_stale_cas_is_409_and_feed_receives_change() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x41; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let mut feed = state.account_sink.subscribe();
         let app = test::init_service(
             App::new()
@@ -351,13 +339,13 @@ mod tests {
         )
         .await;
 
-        let replace = test::TestRequest::put()
-            .uri("/credentials/provider.openai.api_key")
-            .set_json(serde_json::json!({
+        let replace = crate::test_http::put_json(
+            "/credentials/provider.openai.api_key",
+            serde_json::json!({
                 "expected_revision": 0,
                 "value": "sk-never-return-this"
-            }))
-            .to_request();
+            }),
+        );
         let response = test::call_service(&app, replace).await;
         assert!(response.status().is_success());
         let bytes = test::read_body(response).await;
@@ -375,13 +363,13 @@ mod tests {
                 if section == "credentials"
         ));
 
-        let stale = test::TestRequest::put()
-            .uri("/credentials/provider.openai.api_key")
-            .set_json(serde_json::json!({
+        let stale = crate::test_http::put_json(
+            "/credentials/provider.openai.api_key",
+            serde_json::json!({
                 "expected_revision": 0,
                 "value": "stale"
-            }))
-            .to_request();
+            }),
+        );
         let stale_response = test::call_service(&app, stale).await;
         assert_eq!(
             stale_response.status(),
@@ -390,23 +378,21 @@ mod tests {
         let stale_body: serde_json::Value = test::read_body_json(stale_response).await;
         assert_eq!(stale_body["error"]["code"], "config_revision_conflict");
 
-        let forged_source = test::TestRequest::put()
-            .uri("/credentials/provider.openai.api_key")
-            .set_json(serde_json::json!({
+        let forged_source = crate::test_http::put_json(
+            "/credentials/provider.openai.api_key",
+            serde_json::json!({
                 "expected_revision": 1,
                 "value": "replacement",
                 "source": "migrated"
-            }))
-            .to_request();
+            }),
+        );
         let forged_response = test::call_service(&app, forged_source).await;
         assert_eq!(
             forged_response.status(),
             actix_web::http::StatusCode::BAD_REQUEST
         );
 
-        let get = test::TestRequest::get()
-            .uri("/credentials/provider.openai.api_key")
-            .to_request();
+        let get = crate::test_http::get("/credentials/provider.openai.api_key");
         let response = test::call_service(&app, get).await;
         let bytes = test::read_body(response).await;
         let body = String::from_utf8(bytes.to_vec()).unwrap();
@@ -418,16 +404,14 @@ mod tests {
     async fn status_api_reports_missing_and_backup_recovery_truthfully() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x42; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(App::new().app_data(state.clone()).route(
             "/credentials/{credential_ref}",
             web::get().to(get_credential_status),
         ))
         .await;
 
-        let missing = test::TestRequest::get()
-            .uri("/credentials/provider.openai.api_key")
-            .to_request();
+        let missing = crate::test_http::get("/credentials/provider.openai.api_key");
         let missing: serde_json::Value = test::call_and_read_body_json(&app, missing).await;
         assert_eq!(missing["revision"], 0);
         assert_eq!(missing["status"], "healthy");
@@ -444,9 +428,7 @@ mod tests {
             .unwrap();
         std::fs::write(state.credential_store.path(), b"{corrupt").unwrap();
 
-        let recovered = test::TestRequest::get()
-            .uri("/credentials/provider.openai.api_key")
-            .to_request();
+        let recovered = crate::test_http::get("/credentials/provider.openai.api_key");
         let recovered: serde_json::Value = test::call_and_read_body_json(&app, recovered).await;
         assert_eq!(recovered["revision"], 1);
         assert_eq!(recovered["status"], "degraded");
@@ -463,16 +445,14 @@ mod tests {
     #[actix_web::test]
     async fn corrupt_store_without_backup_is_redacted_server_error() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         std::fs::write(state.credential_store.path(), b"{private-corrupt-bytes").unwrap();
         let app = test::init_service(App::new().app_data(state).route(
             "/credentials/{credential_ref}",
             web::get().to(get_credential_status),
         ))
         .await;
-        let request = test::TestRequest::get()
-            .uri("/credentials/provider.openai.api_key")
-            .to_request();
+        let request = crate::test_http::get("/credentials/provider.openai.api_key");
         let response = test::call_service(&app, request).await;
         assert_eq!(
             response.status(),
@@ -487,7 +467,7 @@ mod tests {
     async fn generic_mutations_reject_the_active_proxy_credential_reference() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x43; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let reference = CredentialRef::parse("proxy.default.auth").unwrap();
         state
             .credential_store
@@ -520,13 +500,13 @@ mod tests {
         )
         .await;
 
-        let replace = test::TestRequest::put()
-            .uri("/credentials/proxy.default.auth")
-            .set_json(serde_json::json!({
+        let replace = crate::test_http::put_json(
+            "/credentials/proxy.default.auth",
+            serde_json::json!({
                 "expected_revision": 1,
                 "value": "replacement"
-            }))
-            .to_request();
+            }),
+        );
         let replace = test::call_service(&app, replace).await;
         assert_eq!(replace.status(), actix_web::http::StatusCode::BAD_REQUEST);
 
@@ -560,7 +540,7 @@ mod tests {
     #[actix_web::test]
     async fn generic_mutations_reject_active_connect_and_access_references() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let connect = CredentialRef::parse("connect.platform-one.token").unwrap();
         let access_password =
             bamboo_config::config_crypto::access_password_credential_ref().unwrap();
@@ -610,7 +590,7 @@ mod tests {
     async fn cluster_credential_namespace_is_hidden_and_reserved_without_an_owner() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x66; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let cluster_ref = CredentialRef::parse("cluster.unowned.password").unwrap();
         let ordinary_ref = CredentialRef::parse("custom.visible.token").unwrap();
         state
@@ -658,11 +638,7 @@ mod tests {
         )
         .await;
 
-        let list: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/credentials").to_request(),
-        )
-        .await;
+        let list: serde_json::Value = app.get_json("/credentials").await;
         assert_eq!(list["revision"], 2);
         assert_eq!(list["data"].as_array().unwrap().len(), 1);
         assert!(list.to_string().contains(ordinary_ref.as_str()));
@@ -670,14 +646,14 @@ mod tests {
 
         let uri = format!("/credentials/{}", cluster_ref.as_str());
         for request in [
-            test::TestRequest::get().uri(&uri).to_request(),
-            test::TestRequest::put()
-                .uri(&uri)
-                .set_json(serde_json::json!({
+            crate::test_http::get(&uri),
+            crate::test_http::put_json(
+                &uri,
+                serde_json::json!({
                     "expected_revision": 2,
                     "value": "generic-replacement"
-                }))
-                .to_request(),
+                }),
+            ),
             test::TestRequest::delete()
                 .uri(&uri)
                 .set_json(serde_json::json!({"expected_revision": 2}))
@@ -707,7 +683,7 @@ mod tests {
     async fn generic_replace_clear_and_reset_preserve_active_cluster_credentials() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x64; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let password_ref = bamboo_config::cluster_password_credential_ref("password-node").unwrap();
         let private_key_ref =
             bamboo_config::cluster_private_key_credential_ref("key-node").unwrap();
@@ -733,10 +709,10 @@ mod tests {
         state
             .update_cluster_fabric_credentials(0, intents, |config| {
                 config.cluster_fabric.nodes = vec![
-                    Node {
-                        id: "password-node".to_string(),
-                        label: "password-node".to_string(),
-                        placement: NodePlacement::Ssh(SshTarget {
+                    Node::trusted_for_test(
+                        "password-node".to_string(),
+                        "password-node".to_string(),
+                        NodePlacement::Ssh(SshTarget {
                             host: "password.example".to_string(),
                             port: 22,
                             username: "deploy".to_string(),
@@ -746,15 +722,11 @@ mod tests {
                             },
                             host_key_fingerprint: None,
                         }),
-                        trust_level: TrustLevel::Trusted,
-                        deploy: DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    },
-                    Node {
-                        id: "key-node".to_string(),
-                        label: "key-node".to_string(),
-                        placement: NodePlacement::Ssh(SshTarget {
+                    ),
+                    Node::trusted_for_test(
+                        "key-node".to_string(),
+                        "key-node".to_string(),
+                        NodePlacement::Ssh(SshTarget {
                             host: "key.example".to_string(),
                             port: 22,
                             username: "deploy".to_string(),
@@ -767,11 +739,7 @@ mod tests {
                             },
                             host_key_fingerprint: None,
                         }),
-                        trust_level: TrustLevel::Trusted,
-                        deploy: DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    },
+                    ),
                 ];
                 Ok(())
             })
@@ -816,17 +784,15 @@ mod tests {
 
         for reference in [&password_ref, &private_key_ref, &passphrase_ref] {
             let uri = format!("/credentials/{}", reference.as_str());
-            let replace = test::call_service(
-                &app,
-                test::TestRequest::put()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({
+            let replace = app
+                .put_json(
+                    &uri,
+                    serde_json::json!({
                         "expected_revision": credential_revision,
                         "value": "generic-replacement-must-not-win"
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(replace.status(), actix_web::http::StatusCode::BAD_REQUEST);
             let replace: serde_json::Value = test::read_body_json(replace).await;
             assert!(replace["error"]["message"]
@@ -852,16 +818,14 @@ mod tests {
                 .contains("dedicated revisioned cluster-fabric API"));
         }
 
-        let reset = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/credentials/reset")
-                .set_json(serde_json::json!({
+        let reset = app
+            .post_json(
+                "/credentials/reset",
+                serde_json::json!({
                     "expected_revision": credential_revision
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(reset.status(), actix_web::http::StatusCode::BAD_REQUEST);
         let reset: serde_json::Value = test::read_body_json(reset).await;
         assert!(reset["error"]["message"]
@@ -901,7 +865,7 @@ mod tests {
     #[actix_web::test]
     async fn generic_mutations_reject_env_refs_without_changing_any_layer() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         // Keep both runtime-cache publications and reads in this Actix
         // current-thread scope. Rejected handlers can still mutate the scoped
         // cache (and fail the assertion), while parallel AppState tests cannot
@@ -942,10 +906,10 @@ mod tests {
         )
         .await;
         for request in [
-            test::TestRequest::put()
-                .uri("/credentials/env.TOKEN.value")
-                .set_json(serde_json::json!({"expected_revision": 1, "value": "bad"}))
-                .to_request(),
+            crate::test_http::put_json(
+                "/credentials/env.TOKEN.value",
+                serde_json::json!({"expected_revision": 1, "value": "bad"}),
+            ),
             test::TestRequest::delete()
                 .uri("/credentials/env.TOKEN.value")
                 .set_json(serde_json::json!({"expected_revision": 1}))
@@ -968,7 +932,7 @@ mod tests {
     async fn reset_clears_all_orphans_in_one_cas_but_rejects_live_references() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x63; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let orphan = CredentialRef::parse("custom.orphan.token").unwrap();
         let active = CredentialRef::parse("env.ACTIVE.value").unwrap();
         state
@@ -1003,14 +967,12 @@ mod tests {
         )
         .await;
 
-        let rejected = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/credentials/reset")
-                .set_json(serde_json::json!({"expected_revision": 2}))
-                .to_request(),
-        )
-        .await;
+        let rejected = app
+            .post_json(
+                "/credentials/reset",
+                serde_json::json!({"expected_revision": 2}),
+            )
+            .await;
         assert_eq!(rejected.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert_eq!(state.credential_store.statuses().unwrap().len(), 2);
 
@@ -1022,14 +984,12 @@ mod tests {
             .env
             .commit(1, bamboo_config::EnvSection::default())
             .unwrap();
-        let reset = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/credentials/reset")
-                .set_json(serde_json::json!({"expected_revision": 2}))
-                .to_request(),
-        )
-        .await;
+        let reset = app
+            .post_json(
+                "/credentials/reset",
+                serde_json::json!({"expected_revision": 2}),
+            )
+            .await;
         assert!(reset.status().is_success());
         let reset: serde_json::Value = test::read_body_json(reset).await;
         assert_eq!(reset["revision"], 3);

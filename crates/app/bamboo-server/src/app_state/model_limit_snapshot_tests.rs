@@ -1,3 +1,4 @@
+use crate::test_http::TestApp as _;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -98,7 +99,7 @@ async fn write_limits_in_external_process(path: &std::path::Path, rows: &[serde_
 async fn compatibility_model_limit_lock_wait_keeps_worker_responsive_after_cancellation() {
     let _key = bamboo_config::encryption::set_test_encryption_key([0x65; 32]);
     let dir = tempfile::tempdir().unwrap();
-    let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.wait_for_boot_reconcile_services().await;
     state.stop_config_watcher_for_test();
     let state = Arc::new(state);
@@ -164,11 +165,7 @@ async fn compatibility_model_limit_lock_wait_keeps_worker_responsive_after_cance
         .await
         .expect("a held file lock must not block the single Actix worker")
         .unwrap();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get().uri("/responsive").to_request(),
-    )
-    .await;
+    let response = app.get("/responsive").await;
     assert!(response.status().is_success());
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(
@@ -357,7 +354,7 @@ async fn hosted_restart_loads_legacy_raw_model_limits_and_retains_them_until_rep
 
     // Use the real hosted constructor: it must inject the section reopened
     // from an already-installed modular layout into its assembled Agent.
-    let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(dir.path()).await;
     let section = state
         .config_facade
         .as_ref()
@@ -421,7 +418,7 @@ async fn compatibility_model_limit_writes_and_clear_reach_hosted_rounds_without_
     let _key = bamboo_config::encryption::set_test_encryption_key([0x64; 32]);
     let dir = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.stop_config_watcher_for_test();
     let state = web::Data::new(state);
     let section = state
@@ -478,14 +475,9 @@ async fn compatibility_model_limit_writes_and_clear_reach_hosted_rounds_without_
     .into_iter()
     .enumerate()
     {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/bamboo/config")
-                .set_json(json!({"model_limits": rows}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/bamboo/config", json!({"model_limits": rows}))
+            .await;
         assert!(response.status().is_success());
         let snapshot = section.snapshot();
         assert_eq!(snapshot.revision, initial_revision + run as u64 + 1);
@@ -580,14 +572,9 @@ async fn compatibility_model_limit_writes_and_clear_reach_hosted_rounds_without_
             .revision;
         assert_eq!(external_revision, local_before.revision + 1);
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/bamboo/config")
-                .set_json(json!({"model_limits": requested_rows}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/bamboo/config", json!({"model_limits": requested_rows}))
+            .await;
         assert!(response.status().is_success());
         let expected_revision = external_revision + u64::from(needs_write);
         assert_eq!(section.snapshot().revision, expected_revision);

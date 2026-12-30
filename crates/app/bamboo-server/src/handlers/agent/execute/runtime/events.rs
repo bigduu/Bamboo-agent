@@ -422,18 +422,15 @@ mod tests {
     /// Helper: create a minimal `TaskListUpdated` event for testing.
     fn task_list_updated() -> AgentEvent {
         AgentEvent::TaskListUpdated {
-            task_list: TaskList {
-                session_id: "test-session".to_string(),
-                title: "Test".to_string(),
-                items: vec![TaskItem {
-                    id: "t1".into(),
-                    description: "Do something".into(),
-                    status: TaskItemStatus::InProgress,
-                    ..TaskItem::default()
-                }],
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            },
+            task_list: TaskList::for_test(
+                "test-session".to_string(),
+                "Test".to_string(),
+                vec![TaskItem::new(
+                    "t1".into(),
+                    "Do something".into(),
+                    TaskItemStatus::InProgress,
+                )],
+            ),
             version: Some(1),
         }
     }
@@ -453,8 +450,7 @@ mod tests {
     #[tokio::test]
     async fn server_tokens_progress_without_the_shared_runner_registry() {
         let directory = tempfile::tempdir().unwrap();
-        let state =
-            actix_web::web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let id = "server-independent-tokens";
         let sender = state.get_session_event_sender(id).await;
         let mut receiver = sender.subscribe();
@@ -497,8 +493,7 @@ mod tests {
     #[tokio::test]
     async fn server_forwarder_keeps_internal_message_markers_off_the_session_stream() {
         let directory = tempfile::tempdir().unwrap();
-        let state =
-            actix_web::web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let id = "server-visible-message";
         let sender = state.get_session_event_sender(id).await;
         let mut receiver = sender.subscribe();
@@ -702,25 +697,19 @@ mod tests {
     }
 
     fn auto_answer_call(arguments: serde_json::Value) -> bamboo_agent_core::ToolCall {
-        bamboo_agent_core::ToolCall {
-            id: "call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: bamboo_agent_core::FunctionCall {
-                name: "report_gold_auto_answer".to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        bamboo_agent_core::ToolCall::function(
+            "call-1",
+            "report_gold_auto_answer",
+            arguments.to_string(),
+        )
     }
 
     fn gold_evaluation_call(arguments: serde_json::Value) -> bamboo_agent_core::ToolCall {
-        bamboo_agent_core::ToolCall {
-            id: "gold-evaluation-call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: bamboo_agent_core::FunctionCall {
-                name: "report_gold_evaluation".to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        bamboo_agent_core::ToolCall::function(
+            "gold-evaluation-call-1",
+            "report_gold_evaluation",
+            arguments.to_string(),
+        )
     }
 
     fn test_gold_config() -> GoldConfig {
@@ -1058,11 +1047,7 @@ mod tests {
         }));
         // Complete is NOT critical (terminal event is handled separately).
         assert!(!is_critical_event(&AgentEvent::Complete {
-            usage: bamboo_domain::TokenUsage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_tokens: 0,
-            },
+            usage: bamboo_domain::TokenUsage::from_counts(0, 0),
         }));
     }
 
@@ -1083,9 +1068,7 @@ mod tests {
     #[tokio::test]
     async fn event_forwarder_sends_events_even_with_zero_subscribers() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let state = actix_web::web::Data::new(state);
 
         let session_id = "test-session";
@@ -1171,11 +1154,7 @@ mod tests {
         use bamboo_domain::tool_types::ToolResultImage;
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = actix_web::web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "native-download-display";
         let sender = state.get_session_event_sender(session_id).await;
         let mut receiver = sender.subscribe();
@@ -1329,11 +1308,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_server_forwarder_cannot_publish_after_successor_reservation() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = actix_web::web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let session_id = "server-generation-race";
         let (session_tx, mut session_rx) = tokio::sync::broadcast::channel(16);
         let mut successor = bamboo_engine::runtime::execution::runner_state::AgentRunner::new();
@@ -1384,9 +1359,7 @@ mod tests {
     #[tokio::test]
     async fn event_forwarder_mirrors_durable_events_to_account_feed() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let state = actix_web::web::Data::new(state);
 
         let mut account_rx = state.account_sink.subscribe();
@@ -1512,9 +1485,7 @@ mod tests {
     #[tokio::test]
     async fn event_forwarder_suppresses_duplicate_lifecycle_before_all_observers() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
         let state = actix_web::web::Data::new(state);
         let session_id = "lifecycle-forwarder-dedupe";
         {
@@ -1600,9 +1571,7 @@ mod tests {
     #[tokio::test]
     async fn event_forwarder_caches_multiple_critical_events_in_order() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let state = actix_web::web::Data::new(state);
 
         let session_id = "test-critical-order";
@@ -1663,9 +1632,7 @@ mod tests {
         // Verify that with the new always-send behavior, a subscriber who joins
         // after events were sent can still receive new events live.
         let temp_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = AppState::for_test(temp_dir.path()).await;
         let state = actix_web::web::Data::new(state);
 
         let session_id = "test-late-sub";

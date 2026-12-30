@@ -1,9 +1,9 @@
 use super::*;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{
-    observed_tool_output_cap, scope_tool_output_cap, FunctionCall, Tool, ToolCall, ToolCtx,
-    ToolError, ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor, ToolOutcome,
-    ToolResult, ToolSchema,
+    observed_tool_output_cap, scope_tool_output_cap, Tool, ToolCall, ToolCtx, ToolError,
+    ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor, ToolOutcome, ToolResult,
+    ToolSchema,
 };
 use bamboo_domain::{AgentRuntimeState, PendingQuestionSource, RuntimeSessionPersistence};
 use bamboo_engine::session_app::respond::{
@@ -263,11 +263,7 @@ impl Tool for RegisteredProbeTool {
 impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
         let repo = SessionRepository::new(SessionCache::default(), storage, persistence.clone());
@@ -378,11 +374,7 @@ impl Fixture {
     }
 
     async fn reopen_store(&mut self) {
-        let store = Arc::new(
-            SessionStoreV2::new(self.directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(self.directory.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
         self.repo = SessionRepository::new(SessionCache::default(), storage, persistence.clone());
@@ -454,11 +446,11 @@ fn request(
 }
 
 fn waiting_result(request: &PermissionRequest) -> ToolResult {
-    ToolResult { success: false, result: json!({
+    ToolResult::text(false, json!({
         "status": "awaiting_permission_approval", "question": "Permission required", "options": ["Approve", "Deny"],
         "allow_custom": false, "permission_type": request.permission_type, "resource": request.resource,
         "permission_request": request,
-    }).to_string(), display_preference: Some("request_permissions".into()), images: vec![] }
+    }).to_string()).with_display_preference("request_permissions")
 }
 
 fn parked(id: &str, typed: bool) -> (Session, PermissionRequest) {
@@ -492,14 +484,11 @@ fn parked_for_tool(id: &str, typed: bool, tool: &str) -> (Session, PermissionReq
         request.tool_name = tool.into();
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: CALL.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: tool.into(),
-                    arguments: json!({"cmd": request.resource}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                CALL,
+                tool,
+                json!({"cmd": request.resource}).to_string(),
+            )]),
         ));
         let mut payload: Value = serde_json::from_str(&waiting_result(&request).result).unwrap();
         if !typed {
@@ -616,14 +605,7 @@ fn alias_call() -> ToolCall {
 }
 
 fn command_call(name: &str, command: &str) -> ToolCall {
-    ToolCall {
-        id: CALL.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: json!({"cmd": command}).to_string(),
-        },
-    }
+    ToolCall::function(CALL, name, json!({"cmd": command}).to_string())
 }
 
 fn current_request(session: &Session) -> PermissionRequest {

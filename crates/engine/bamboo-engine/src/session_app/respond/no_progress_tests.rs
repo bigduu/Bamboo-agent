@@ -1,19 +1,16 @@
 use super::*;
 use crate::session_app::no_progress::{create_question, STOP_OPTION};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 
 fn paused_session() -> Session {
     let mut session = Session::new("progress-response", "model");
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "real-read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: r#"{"path":"file"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "real-read",
+            "Read",
+            r#"{"path":"file"}"#,
+        )]),
     ));
     session.add_message(Message::tool_result_with_status(
         "real-read",

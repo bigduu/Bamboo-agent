@@ -84,8 +84,8 @@ async fn canonical_steer(
     message: &str,
 ) -> Result<serde_json::Value, ToolError> {
     if message.trim().is_empty() || message.len() > 16 * 1024 {
-        return Err(ToolError::InvalidArguments(
-            "Child steer message must contain 1..=16384 UTF-8 bytes".into(),
+        return Err(ToolError::invalid_arguments(
+            "Child steer message must contain 1..=16384 UTF-8 bytes",
         ));
     }
     let envelope = SessionMessageEnvelope {
@@ -147,8 +147,8 @@ async fn canonical_steer(
         }
         Err(error) => {
             tracing::warn!(%error, actor_id = %actor.actor_id, "legacy Child steer admission failed");
-            return Err(ToolError::Execution(
-                "Child steer was not admitted; inspect Child diagnostics before retrying".into(),
+            return Err(ToolError::execution(
+                "Child steer was not admitted; inspect Child diagnostics before retrying",
             ));
         }
     };
@@ -171,15 +171,12 @@ async fn authorize_direct_child(
     caller: &str,
     child: &Session,
 ) -> Result<ActorSession, ToolError> {
-    let unauthorized = || {
-        ToolError::Execution(
-            "target is not an existing direct Child Actor owned by this Root".into(),
-        )
-    };
+    let unauthorized =
+        || ToolError::execution("target is not an existing direct Child Actor owned by this Root");
     let parent = store
         .load_session(caller)
         .await
-        .map_err(|_| ToolError::Execution("canonical caller state is unavailable".into()))?
+        .map_err(|_| ToolError::execution("canonical caller state is unavailable"))?
         .ok_or_else(unauthorized)?;
     if parent.kind != SessionKind::Root
         || parent.id != caller
@@ -231,19 +228,17 @@ async fn canonical_query(
     question: &str,
 ) -> Result<serde_json::Value, ToolError> {
     if !matches!(question.trim(), "status" | "progress") {
-        return Err(ToolError::InvalidArguments(
-            "Host Actor query supports only question=status or question=progress; use SubAgent inspect for canonical details".into(),
-        ));
+        return Err(ToolError::invalid_arguments("Host Actor query supports only question=status or question=progress; use SubAgent inspect for canonical details"));
     }
     let session = store
         .load_session(&actor.actor_id)
         .await
-        .map_err(|_| ToolError::Execution("canonical Actor state is unavailable".into()))?
+        .map_err(|_| ToolError::execution("canonical Actor state is unavailable"))?
         .filter(|session| {
             actor.matches_session(session)
                 && actor.project_id.as_deref() == session.project_id_meta().as_deref()
         })
-        .ok_or_else(|| ToolError::Execution("canonical Actor identity changed".into()))?;
+        .ok_or_else(|| ToolError::execution("canonical Actor identity changed"))?;
     let recent_messages = session
         .messages
         .iter()
@@ -330,7 +325,7 @@ impl Tool for AskAgentTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let caller = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("ask_agent requires a session_id in tool context".to_string())
+            ToolError::execution("ask_agent requires a session_id in tool context")
         })?;
         let parsed: AskArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid ask_agent args: {e}")))?;
@@ -345,8 +340,8 @@ impl Tool for AskAgentTool {
             }
         };
         if ctx.plan_read_only && matches!(mode, AskMode::Steer) {
-            return Err(ToolError::Execution(
-                "ask_agent steer is unavailable in Plan mode".into(),
+            return Err(ToolError::execution(
+                "ask_agent steer is unavailable in Plan mode",
             ));
         }
         let timeout = Duration::from_secs(
@@ -361,9 +356,10 @@ impl Tool for AskAgentTool {
         // plane. A known but unauthorized Root/Child must never fall through to
         // a fabric worker whose mailbox happens to share its string id.
         if let Some((_, store)) = &self.deployments {
-            let saved = store.load_session(&parsed.target).await.map_err(|_| {
-                ToolError::Execution("canonical target state is unavailable".into())
-            })?;
+            let saved = store
+                .load_session(&parsed.target)
+                .await
+                .map_err(|_| ToolError::execution("canonical target state is unavailable"))?;
             if let Some(child) = saved {
                 let actor = authorize_direct_child(store, caller, &child).await?;
                 return match mode {
@@ -373,9 +369,8 @@ impl Tool for AskAgentTool {
                         if current.session_created_at != actor.session_created_at
                             || current.project_id != actor.project_id
                         {
-                            return Err(ToolError::Execution(
-                                "canonical Child identity changed while ask_agent was in flight"
-                                    .into(),
+                            return Err(ToolError::execution(
+                                "canonical Child identity changed while ask_agent was in flight",
                             ));
                         }
                         Ok(ToolOutcome::Completed(ToolResult::text(
@@ -387,7 +382,7 @@ impl Tool for AskAgentTool {
                     AskMode::Steer => {
                         authorize_direct_child(store, caller, &child).await?;
                         let messenger = self.messenger.as_ref().ok_or_else(|| {
-                            ToolError::Execution("logical SessionMessenger is unavailable".into())
+                            ToolError::execution("logical SessionMessenger is unavailable")
                         })?;
                         let delivered = canonical_steer(
                             messenger,
@@ -406,10 +401,7 @@ impl Tool for AskAgentTool {
                 };
             }
         }
-        let me = AgentRef {
-            session_id: caller.to_string(),
-            role: None,
-        };
+        let me = AgentRef::session(caller.to_string());
 
         let resolved = if let Some((registry, store)) = &self.deployments {
             resolve_ask_target(registry, Some(store), Some(caller), &parsed.target).await?
@@ -420,8 +412,8 @@ impl Tool for AskAgentTool {
         // stale registry entry turn into a raw broker mailbox address. Direct
         // callers using `new` retain the standalone legacy peer contract.
         if self.deployments.is_some() && resolved.is_none() {
-            return Err(ToolError::Execution(
-                "target is not a live deployment owned by the caller".into(),
+            return Err(ToolError::execution(
+                "target is not a live deployment owned by the caller",
             ));
         }
         let target = resolved
@@ -440,16 +432,16 @@ impl Tool for AskAgentTool {
                 let child = store
                     .load_session(&actor.actor_id)
                     .await
-                    .map_err(|_| ToolError::Execution("canonical Child is unavailable".into()))?
-                    .ok_or_else(|| ToolError::Execution("canonical Child is unavailable".into()))?;
+                    .map_err(|_| ToolError::execution("canonical Child is unavailable"))?
+                    .ok_or_else(|| ToolError::execution("canonical Child is unavailable"))?;
                 let current = authorize_direct_child(store, caller, &child).await?;
                 if current != *actor {
-                    return Err(ToolError::Execution(
-                        "deployment Actor identity changed before steer".into(),
+                    return Err(ToolError::execution(
+                        "deployment Actor identity changed before steer",
                     ));
                 }
                 let messenger = self.messenger.as_ref().ok_or_else(|| {
-                    ToolError::Execution("logical SessionMessenger is unavailable".into())
+                    ToolError::execution("logical SessionMessenger is unavailable")
                 })?;
                 let delivered = canonical_steer(
                     messenger,
@@ -476,17 +468,14 @@ impl Tool for AskAgentTool {
                 if current.is_none_or(|current| {
                     current.worker_id != bound.worker_id || current.activation != bound.activation
                 }) {
-                    return Err(ToolError::Execution(
-                        "deployment changed while ask_agent was in flight".into(),
+                    return Err(ToolError::execution(
+                        "deployment changed while ask_agent was in flight",
                     ));
                 }
-                return Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({"from":public_id,"mode":"query","snapshot":snapshot})
-                        .to_string(),
-                    display_preference: None,
-                    images: Vec::new(),
-                }));
+                return Ok(ToolOutcome::Completed(ToolResult::text(
+                    true,
+                    json!({"from":public_id,"mode":"query","snapshot":snapshot}).to_string(),
+                )));
             }
         }
         let answer = bamboo_broker::BrokerTarget::new(&self.endpoint, self.tls_ca_cert.as_deref())
@@ -494,9 +483,7 @@ impl Tool for AskAgentTool {
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "ask_agent transport failed");
-                ToolError::Execution(
-                    "ask_agent could not obtain a reply from the deployment".into(),
-                )
+                ToolError::execution("ask_agent could not obtain a reply from the deployment")
             })?;
 
         // A deployment may be stopped or its alias reused while the broker
@@ -508,8 +495,8 @@ impl Tool for AskAgentTool {
             if current.is_none_or(|current| {
                 current.worker_id != bound.worker_id || current.activation != bound.activation
             }) {
-                return Err(ToolError::Execution(
-                    "deployment changed while ask_agent was in flight".into(),
+                return Err(ToolError::execution(
+                    "deployment changed while ask_agent was in flight",
                 ));
             }
         }
@@ -519,12 +506,10 @@ impl Tool for AskAgentTool {
         } else {
             "query"
         };
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: json!({ "from": public_id, "mode": mode_str, "answer": answer }).to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            json!({ "from": public_id, "mode": mode_str, "answer": answer }).to_string(),
+        )))
     }
 }
 
@@ -584,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn host_child_steer_is_durable_idempotent_and_direct_parent_only() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("ask-root", "model");
         let child = Session::new_child_of("ask-child", &root, "model", "task");
         let other = Session::new("other-root", "model");

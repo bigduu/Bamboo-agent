@@ -61,8 +61,7 @@ fn ensure_live_bootstrap_canonical_file_sizes(directory: &Path) -> io::Result<()
         if !meta.file_type().is_file()
             || meta.len() > crate::session_merge::LIVE_BOOTSTRAP_SESSION_JSON_LIMIT as u64
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "live bootstrap canonical file exceeds limit or is invalid",
             ));
         }

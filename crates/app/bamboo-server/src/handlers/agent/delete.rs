@@ -3,9 +3,10 @@
 //! This module provides the HTTP endpoint for deleting chat sessions
 //! and cancelling in-flight agent executions.
 
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 /// Delete a chat session and cancel any running agent execution.
 ///
@@ -85,9 +86,7 @@ pub async fn handler(state: web::Data<AppState>, path: web::Path<String>) -> Res
         .map_err(|_| crate::error::json_internal_server_error("Session deletion interrupted"))?;
     Ok(match outcome {
         DeleteOutcome::Deleted => HttpResponse::Ok().finish(),
-        DeleteOutcome::Missing => HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found")
-        })),
+        DeleteOutcome::Missing => json_error(StatusCode::NOT_FOUND, "Session not found"),
         DeleteOutcome::EventQueueUnavailable(error) => {
             crate::events::session_event_queue_unavailable(error)
         }
@@ -350,7 +349,7 @@ mod tests {
             names
         }
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let profiles = home.path().join("browser-profiles");
         let real = crate::browser::test_profile_directory(&profiles, "unrelated-real-profile");
         std::fs::write(real.join("Cookies"), b"unrelated synthetic state").unwrap();
@@ -383,9 +382,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let root = Session::new("canonical-profile-root", "model");
         let child = Session::new_child_of("canonical-profile-child", &root, "model", "child");
-        let store = bamboo_storage::v2::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::v2::SessionStoreV2::for_test(home.path()).await;
         store.save_session(&root).await.unwrap();
         store.save_session(&child).await.unwrap();
         store.flush_search_index().await;
@@ -397,7 +394,7 @@ mod tests {
             .await
             .unwrap();
         drop(store);
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         assert!(state
             .session_store
             .get_index_entry(&child.id)
@@ -445,10 +442,7 @@ mod tests {
             &child.id,
         );
         std::fs::write(profile.join("Cookies"), b"preserve synthetic state").unwrap();
-        state.sessions.insert(
-            child.id.clone(),
-            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-        );
+        state.sessions.publish(child.clone());
         let response = handler(state.clone(), web::Path::from(child.id.clone()))
             .await
             .unwrap();
@@ -460,24 +454,13 @@ mod tests {
         assert!(state.sessions.contains_key(&child.id));
         assert_eq!(response.status(), actix_web::http::StatusCode::NOT_FOUND);
         state.session_store.rebuild_index_from_disk().await.unwrap();
-        assert_eq!(
-            state
-                .storage
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .id,
-            child.id
-        );
+        assert_eq!(state.storage.expect_session(&child.id).await.id, child.id);
     }
 
     #[tokio::test]
     async fn deleting_root_releases_root_and_child_workflow_activations() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let state = AppState::new(directory.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(directory.path()).await;
         let root = Session::new("delete-root", "model");
         let child = Session::new_child_of("delete-child", &root, "model", "child");
         state
@@ -490,14 +473,8 @@ mod tests {
             .save_session(&child)
             .await
             .expect("save child index");
-        state.sessions.insert(
-            root.id.clone(),
-            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(root.clone())),
-        );
-        state.sessions.insert(
-            child.id.clone(),
-            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-        );
+        state.sessions.publish(root.clone());
+        state.sessions.publish(child.clone());
         let ids = vec!["review".to_string()];
         for session_id in [&root.id, &child.id] {
             state
@@ -539,7 +516,7 @@ mod tests {
     {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let session = Session::new("delete-browser-partial-storage", "model");
         state.session_store.save_session(&session).await.unwrap();
         let profile = crate::browser::test_profile_directory(
@@ -580,7 +557,7 @@ mod tests {
     async fn failed_browser_cleanup_is_reported_and_missing_session_deletion_retries_it() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let session = Session::new("delete-browser-retry", "model");
         state.session_store.save_session(&session).await.unwrap();
         let profile = crate::browser::test_profile_directory(
@@ -622,7 +599,7 @@ mod tests {
     async fn cancelled_http_waiter_does_not_abandon_storage_or_browser_deletion() {
         use std::time::Duration;
         let directory = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let session = Session::new("delete-browser-cancelled-waiter", "model");
         state.session_store.save_session(&session).await.unwrap();
         let profile = crate::browser::test_profile_directory(

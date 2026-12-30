@@ -25,18 +25,8 @@ use serde_json::json;
 
 fn ctx_for(session: &str) -> ToolCtx {
     ToolCtx {
-        executing_caller: None,
-        executing_supervisor: None,
         session_id: Some(std::sync::Arc::from(session)),
-        tool_call_id: std::sync::Arc::from("call_1"),
-        event_tx: None,
-        available_tool_schemas: std::sync::Arc::from(Vec::new()),
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        async_completion_sink: None,
-        bash_completion_sink: None,
+        ..ToolCtx::none("call_1")
     }
 }
 

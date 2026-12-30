@@ -67,9 +67,7 @@ pub async fn set_proxy_auth(
         )
         .await?;
     let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "proxy mutation completed without a typed Core section envelope"
-        ))
+        anyhow::anyhow!("proxy mutation completed without a typed Core section envelope")
     })?;
     let credential = credential_status_view(
         config.proxy_auth_credential_ref.as_ref(),
@@ -182,6 +180,7 @@ pub async fn get_proxy_auth_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{test, App};
     use bamboo_config::{credential_ref, CredentialSource};
 
@@ -189,7 +188,7 @@ mod tests {
     async fn status_does_not_treat_an_orphan_canonical_credential_as_active_proxy_auth() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xa4; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .credential_store
             .replace(
@@ -206,9 +205,7 @@ mod tests {
         )
         .await;
 
-        let request = test::TestRequest::get()
-            .uri("/proxy-auth/status")
-            .to_request();
+        let request = crate::test_http::get("/proxy-auth/status");
         let response: serde_json::Value = test::call_and_read_body_json(&app, request).await;
         assert_eq!(response["credential_ref"], serde_json::Value::Null);
         assert_eq!(response["configured"], false);
@@ -220,7 +217,7 @@ mod tests {
     #[actix_web::test]
     async fn status_reports_valid_ciphertext_with_invalid_proxy_payload_as_error() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .update_proxy_auth_credential(
                 Some(bamboo_config::ProxyAuth {
@@ -249,13 +246,7 @@ mod tests {
                 .route("/proxy-auth/status", web::get().to(get_proxy_auth_status)),
         )
         .await;
-        let response: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/proxy-auth/status")
-                .to_request(),
-        )
-        .await;
+        let response: serde_json::Value = app.get_json("/proxy-auth/status").await;
         assert_eq!(response["revision"], 1);
         assert_eq!(response["credential_revision"], 2);
         assert_eq!(response["configured"], false);
@@ -270,13 +261,7 @@ mod tests {
                 2,
             )
             .unwrap();
-        let masked: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/proxy-auth/status")
-                .to_request(),
-        )
-        .await;
+        let masked: serde_json::Value = app.get_json("/proxy-auth/status").await;
         assert_eq!(masked["credential_revision"], 3);
         assert_eq!(masked["configured"], false);
         assert_eq!(masked["state"], "error");
@@ -285,7 +270,7 @@ mod tests {
     #[actix_web::test]
     async fn exact_status_reports_wrong_encryption_key_as_error() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         state
             .update_proxy_auth_credential(
                 Some(bamboo_config::ProxyAuth {
@@ -321,7 +306,7 @@ mod tests {
     #[actix_web::test]
     async fn proxy_auth_update_requires_revision_and_stale_write_is_conflict() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let mut events = state.account_sink.subscribe();
         let app = test::init_service(
             App::new()
@@ -330,15 +315,15 @@ mod tests {
         )
         .await;
 
-        let set = test::TestRequest::post()
-            .uri("/proxy-auth")
-            .set_json(serde_json::json!({
+        let set = crate::test_http::post_json(
+            "/proxy-auth",
+            serde_json::json!({
                 "expected_revision": 0,
                 "action": "replace",
                 "username": "proxy-user",
                 "password": "proxy-secret"
-            }))
-            .to_request();
+            }),
+        );
         let response = test::call_service(&app, set).await;
         assert!(response.status().is_success());
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -348,7 +333,7 @@ mod tests {
         assert_eq!(body["credential_ref"], "proxy.default.auth");
         assert!(!body.to_string().contains("proxy-secret"));
         assert_eq!(body["section"]["revision"], 1);
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let event = bamboo_infrastructure::test_support::within_secs(2, async {
             loop {
                 let event = events.recv().await.unwrap();
                 if matches!(
@@ -360,8 +345,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged { ref section, revision: 1 }
@@ -376,14 +360,14 @@ mod tests {
         };
         let committed_credentials = std::fs::read(dir.path().join("credentials.json")).unwrap();
 
-        let stale = test::TestRequest::post()
-            .uri("/proxy-auth")
-            .set_json(serde_json::json!({
+        let stale = crate::test_http::post_json(
+            "/proxy-auth",
+            serde_json::json!({
                 "expected_revision": 0,
                 "username": "stale-user",
                 "password": "stale-secret"
-            }))
-            .to_request();
+            }),
+        );
         let stale = test::call_service(&app, stale).await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
         let stale_body = String::from_utf8(test::read_body(stale).await.to_vec()).unwrap();
@@ -413,13 +397,13 @@ mod tests {
             "stale conflict changed the committed credential document"
         );
 
-        let clear = test::TestRequest::post()
-            .uri("/proxy-auth")
-            .set_json(serde_json::json!({
+        let clear = crate::test_http::post_json(
+            "/proxy-auth",
+            serde_json::json!({
                 "expected_revision": 1,
                 "action": "clear"
-            }))
-            .to_request();
+            }),
+        );
         let clear = test::call_service(&app, clear).await;
         assert!(clear.status().is_success());
         let body: serde_json::Value = test::read_body_json(clear).await;

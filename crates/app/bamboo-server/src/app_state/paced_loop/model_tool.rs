@@ -57,9 +57,7 @@ impl HumanInput<'_> {
             .find(|message| message.id == self.receipt.id.as_str());
         let human_message = exact_input.filter(|message| {
             message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
+                .metadata_value("session_message")
                 .and_then(|value| SessionMessageEnvelope::deserialize(value).ok())
                 .is_some_and(|envelope| {
                     envelope.target_session_id.as_str() == session.id
@@ -165,14 +163,10 @@ impl Tool for SessionLoopTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let request: Request = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("Invalid session loop action or fields".into())
-        })?;
-        let unavailable = || {
-            ToolError::Execution(
-                "Session loop control requires a live user turn in this chat".into(),
-            )
-        };
+        let request: Request = serde_json::from_value(args)
+            .map_err(|_| ToolError::invalid_arguments("Invalid session loop action or fields"))?;
+        let unavailable =
+            || ToolError::execution("Session loop control requires a live user turn in this chat");
         let id = ctx.session_id().ok_or_else(unavailable)?;
         let caller = ctx.executing_caller_for(id).ok_or_else(unavailable)?;
         let receipt = root_human_tool_input().ok_or_else(unavailable)?;
@@ -183,8 +177,8 @@ impl Tool for SessionLoopTool {
             })
             .ok_or_else(unavailable)?;
         if ctx.plan_read_only && !matches!(request, Request::Status) {
-            return Err(ToolError::Execution(
-                "Plan mode does not allow changing a session loop".into(),
+            return Err(ToolError::execution(
+                "Plan mode does not allow changing a session loop",
             ));
         }
         let loops = self.loops.upgrade().ok_or_else(unavailable)?;
@@ -204,7 +198,7 @@ impl Tool for SessionLoopTool {
                 _ => ToolError::Execution(error.to_string()),
             })?;
         let result = serde_json::to_string(&json!({ "loop": result }))
-            .map_err(|_| ToolError::Execution("Could not describe the session loop".into()))?;
+            .map_err(|_| ToolError::execution("Could not describe the session loop"))?;
         Ok(ToolOutcome::Completed(ToolResult::text(true, result)))
     }
 }

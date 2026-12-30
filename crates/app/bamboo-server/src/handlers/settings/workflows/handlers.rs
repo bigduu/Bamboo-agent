@@ -1,4 +1,5 @@
 use crate::error::{json_error, ResponseResult};
+use bamboo_domain::is_lowercase_hex_64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -123,8 +124,7 @@ pub async fn list_workflow_catalog(
     let store = if let Some(session_id) = query
         .session_id
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
     {
         let _session_guard = app_state.persistence.acquire_lock(session_id).await;
         let session = app_state
@@ -195,13 +195,6 @@ pub(super) struct CloneTargetScope {
     pub(super) session_guard: Option<bamboo_storage::session_merge::SessionLockGuard>,
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn session_project_scope_error(
     error: crate::project_context::ProjectWorkspaceValidationError,
 ) -> HttpResponse {
@@ -259,8 +252,7 @@ pub(super) async fn clone_target_scope(
         }
         CloneWorkflowTarget::Project => {
             let session_id = session_id
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
                 .ok_or_else(|| {
                     json_error(
                         StatusCode::BAD_REQUEST,
@@ -376,7 +368,7 @@ pub async fn clone_workflow(
     if workflow_id == bamboo_skills::SKILL_CURATOR_ID
         || !is_safe_workflow_name(&workflow_id)
         || payload.revision == 0
-        || !valid_sha256(&payload.content_digest)
+        || !is_lowercase_hex_64(&payload.content_digest)
     {
         return Ok(json_error(
             StatusCode::BAD_REQUEST,
@@ -779,7 +771,7 @@ fn exact_migration(
 ) -> bool {
     use serde_json::Value;
     let prior = metadata.get("legacy_migration_description_override");
-    let same_description = match description.map(str::trim).filter(|v| !v.is_empty()) {
+    let same_description = match description.and_then(bamboo_domain::trim_nonempty) {
         Some(text) => prior.and_then(Value::as_str) == Some(text),
         // A missing key does not prove the prior request had no override.
         None => prior.is_some_and(Value::is_null),
@@ -818,7 +810,7 @@ where
 {
     let session_id = payload.session_id.trim();
     if session_id.is_empty() {
-        return Err(AppError::BadRequest("session_id is required".to_string()));
+        return Err(AppError::bad_request("session_id is required"));
     }
 
     let _session_guard = app_state.persistence.acquire_lock(session_id).await;
@@ -830,7 +822,7 @@ where
         .map_err(AppError::StorageError)?
         .ok_or_else(|| AppError::NotFound(format!("Session '{session_id}'")))?;
     let project_id = crate::project_context::resource_project_id(&session)
-        .map_err(|_| AppError::BadRequest("Session Project identity is invalid".to_string()))?;
+        .map_err(|_| AppError::bad_request("Session Project identity is invalid"))?;
     let persisted_workspace = crate::project_context::session_workspace_override(&session);
     let workspace = crate::project_context::validate_workspace_assignment_with_resolver(
         &app_state.project_store,
@@ -840,7 +832,7 @@ where
     )
     .map_err(|error| match error.into_resource_error() {
         AppError::BadRequest(_) => {
-            AppError::BadRequest("Session Project/workspace assignment is invalid".to_string())
+            AppError::bad_request("Session Project/workspace assignment is invalid")
         }
         internal => internal,
     })?;
@@ -849,7 +841,7 @@ where
         &app_state,
         project_id.as_ref(),
         workspace.as_deref(),
-        |_| AppError::BadRequest("Assigned Project is unavailable".to_string()),
+        |_| AppError::bad_request("Assigned Project is unavailable"),
     )
     .await?;
     store
@@ -870,7 +862,7 @@ where
         ));
     }
 
-    let unavailable = || AppError::BadRequest("Legacy workflow source is unavailable".to_string());
+    let unavailable = || AppError::bad_request("Legacy workflow source is unavailable");
     let catalog_source = store
         .get_legacy_workflow_source(&workflow_id)
         .await
@@ -934,7 +926,7 @@ where
         Some((accepted.revision, accepted.content_digest.as_str())),
         payload.description.as_deref(),
     )
-    .map_err(|_| AppError::BadRequest("Legacy workflow cannot be migrated".to_string()))?;
+    .map_err(|_| AppError::bad_request("Legacy workflow cannot be migrated"))?;
     if existing_migration {
         let same_request = store
             .get_skill(&workflow_id)
@@ -1096,7 +1088,7 @@ pub async fn get_workflow(
     if !is_safe_workflow_name(&name) {
         // An invalid (malformed) name is a 400, matching every other workflow
         // handler — not a 404, which would imply a valid-but-absent workflow. #97.
-        return Err(AppError::BadRequest("Invalid workflow name".to_string()));
+        return Err(AppError::bad_request("Invalid workflow name"));
     }
 
     let dir = app_state.app_data_dir.join("workflows");
@@ -1137,7 +1129,7 @@ pub async fn save_workflow(
     let _io_guard = legacy_workflow_io_lock().lock().await;
     let name = payload.name.trim();
     if !is_safe_workflow_name(name) {
-        return Err(AppError::BadRequest("Invalid workflow name".to_string()));
+        return Err(AppError::bad_request("Invalid workflow name"));
     }
 
     let dir = app_state.app_data_dir.join("workflows");
@@ -1190,7 +1182,7 @@ pub async fn delete_workflow(
     let _io_guard = legacy_workflow_io_lock().lock().await;
     let name = workflow_name.into_inner();
     if !is_safe_workflow_name(&name) {
-        return Err(AppError::BadRequest("Invalid workflow name".to_string()));
+        return Err(AppError::bad_request("Invalid workflow name"));
     }
 
     let dir = app_state.app_data_dir.join("workflows");
@@ -1211,7 +1203,7 @@ pub async fn delete_workflow(
         .store()
         .remove_legacy_workflow(&file_path, &skill_id)
         .await
-        .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+        .map_err(|error| anyhow::anyhow!(error))?;
     if !removed {
         return Err(AppError::NotFound(format!("Workflow '{name}'")));
     }

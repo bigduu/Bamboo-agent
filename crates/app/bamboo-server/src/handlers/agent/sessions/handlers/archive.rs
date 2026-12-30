@@ -268,7 +268,7 @@ fn archive_unavailable(cause: impl std::fmt::Display) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{http::Method, test, App};
+    use actix_web::{http::Method, test};
     use bamboo_domain::{Message, Session};
     use serde_json::{json, Value};
 
@@ -288,7 +288,7 @@ mod tests {
     #[actix_web::test]
     async fn owner_can_preview_archive_read_and_continue_the_same_session_after_restart() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut original = Session::new(ID, "test-model");
         original.title = "Original title".into();
         original.title_generated = true;
@@ -307,12 +307,7 @@ mod tests {
             .unwrap();
         let plain = tokio::fs::read(&main).await.unwrap();
         let logical = bamboo_storage::v2::read_session_main_snapshot(&main).unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let remote = test::call_service(
             &app,
             test::TestRequest::post()
@@ -342,12 +337,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let history: Value =
             test::call_and_read_body_json(&app, owner(Method::GET, HISTORY).to_request()).await;
         assert_eq!(history["messages"][0]["content"], "archive-history-marker");
@@ -370,7 +360,7 @@ mod tests {
         let admitted = state.admit_chat_for_execute(ID).await.unwrap();
         drop(admitted);
 
-        let continued = state.storage.load_session(ID).await.unwrap().unwrap();
+        let continued = state.storage.expect_session(ID).await;
         assert_eq!(
             continued.root_mode_birth_token(),
             original.root_mode_birth_token()

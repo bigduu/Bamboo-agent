@@ -225,6 +225,7 @@ pub(super) fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_infrastructure::test_support::await_within;
 
     #[test]
     fn ready_is_exact_bounded_and_bound_to_the_native_attempt() {
@@ -286,9 +287,7 @@ mod tests {
         let owners = lifecycle.owners.lock().unwrap().clone();
         assert_eq!(owners.len(), 1);
         for owner in owners {
-            tokio::time::timeout(super::super::BROWSER_REAP_DEADLINE, owner.wait())
-                .await
-                .unwrap();
+            await_within(super::super::BROWSER_REAP_DEADLINE, owner.wait()).await;
             assert!(!owner.is_quarantined());
         }
         assert!(!path.exists());
@@ -326,9 +325,7 @@ mod tests {
         assert!(result.is_err());
         let owners = lifecycle.owners.lock().unwrap().clone();
         for owner in owners {
-            tokio::time::timeout(super::super::BROWSER_REAP_DEADLINE, owner.wait())
-                .await
-                .unwrap();
+            await_within(super::super::BROWSER_REAP_DEADLINE, owner.wait()).await;
             assert!(!owner.is_quarantined());
         }
         assert!(!lifecycle
@@ -385,9 +382,7 @@ mod tests {
             Some(admitted.cleanup),
         )
         .unwrap();
-        tokio::time::timeout(super::super::BROWSER_CLOSE_DEADLINE, cleanup.wait())
-            .await
-            .unwrap();
+        await_within(super::super::BROWSER_CLOSE_DEADLINE, cleanup.wait()).await;
         assert!(cleanup.is_quarantined());
         assert!(control.join(".bamboo-profile-launch-active-v1").is_file());
         assert!(control
@@ -430,9 +425,7 @@ mod tests {
         assert!(result.is_err());
         let owners = lifecycle.owners.lock().unwrap().clone();
         for owner in owners {
-            tokio::time::timeout(super::super::BROWSER_REAP_DEADLINE, owner.wait())
-                .await
-                .unwrap();
+            await_within(super::super::BROWSER_REAP_DEADLINE, owner.wait()).await;
             assert!(owner.is_quarantined());
         }
         assert!(control

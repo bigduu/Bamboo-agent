@@ -10,7 +10,7 @@ async fn large_history_fixture() -> (
     Session,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("cleanup-large-history-root", "model");
     let child = Session::new_child_of("cleanup-large-history-child", &root, "model", "child");
     let survivor = Session::new("cleanup-large-history-survivor", "model");
@@ -121,7 +121,7 @@ async fn large_history_recursive_deletion_keeps_post_delete_observations_availab
 #[tokio::test]
 async fn cleanup_observations_reject_ambiguous_and_linked_placements() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("cleanup-observation-target", "model");
     let other = Session::new("cleanup-observation-other-root", "model");
     store.save_session(&root).await.unwrap();

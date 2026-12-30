@@ -224,7 +224,7 @@ fn compact_root_outcomes_are_committed_without_disclosing_history_to_graph_reade
 #[tokio::test]
 async fn root_outcomes_reject_generic_forgery_and_legacy_clear_without_side_effects() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let with_outcome = synthetic_outcome_session();
     let mut initial = with_outcome.clone();
     initial
@@ -247,7 +247,7 @@ async fn root_outcomes_reject_generic_forgery_and_legacy_clear_without_side_effe
     // Seed a synthetic committed Main. A production producer must instead
     // prove its retained Actor and publish through a fenced transaction.
     std::fs::write(directory.join("session.json"), encoded(&with_outcome)).unwrap();
-    let loaded = store.load_session(&initial.id).await.unwrap().unwrap();
+    let loaded = store.expect_session(&initial.id).await;
     assert_eq!(
         loaded
             .runtime_metadata
@@ -305,7 +305,7 @@ async fn stale_outcome_full_save_adopts_main_and_runtime_callback_is_untrusted()
     use crate::session_merge::LockedSessionStore;
 
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let with_outcome = synthetic_outcome_session();
     let mut stale = with_outcome.clone();
     stale
@@ -368,7 +368,7 @@ async fn stale_outcome_full_save_adopts_main_and_runtime_callback_is_untrusted()
         .await
         .unwrap();
     assert_eq!(*runtime_published.lock().unwrap(), Some(None));
-    let durable = store.load_session(&stale.id).await.unwrap().unwrap();
+    let durable = store.expect_session(&stale.id).await;
     assert_eq!(
         durable
             .runtime_metadata
@@ -440,10 +440,8 @@ async fn runtime_only_fallback_keeps_main_outcomes_on_jsonl_storage() {
     );
     assert_eq!(
         jsonl
-            .load_session(&session.id)
+            .expect_session(&session.id)
             .await
-            .unwrap()
-            .unwrap()
             .runtime_metadata
             .unwrap()
             .supervised_root_outcomes,
@@ -457,7 +455,7 @@ async fn outcome_changed_after_merge_read_rejects_full_save_and_callback() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let home = tempfile::tempdir().unwrap();
-    let inner = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let inner = SessionStoreV2::shared_for_test(home.path()).await;
     let with_outcome = synthetic_outcome_session();
     let mut stale = with_outcome.clone();
     stale
@@ -503,10 +501,8 @@ async fn outcome_changed_after_merge_read_rejects_full_save_and_callback() {
     assert!(!published.load(Ordering::SeqCst));
     assert_eq!(
         inner
-            .load_session(&with_outcome.id)
+            .expect_session(&with_outcome.id)
             .await
-            .unwrap()
-            .unwrap()
             .runtime_metadata
             .unwrap()
             .supervised_root_outcomes,
@@ -808,7 +804,7 @@ fn compact_max_management_receipts_preserve_tombstones_and_bound_rejects() {
 #[tokio::test]
 async fn compact_every_named_publisher_reopens_exact_main_and_legacy_runtime() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut session = Session::new("publishers", "model");
     session.add_message(Message::system("system"));
     session.add_message(Message::user("history"));
@@ -831,13 +827,13 @@ async fn compact_every_named_publisher_reopens_exact_main_and_legacy_runtime() {
         store.root_mode_operation(&operation).await.unwrap(),
         RootModeOperationDecision::Terminal(_)
     ));
-    session = store.load_session(&session.id).await.unwrap().unwrap();
+    session = store.expect_session(&session.id).await;
     assert_pair(&dir, &session);
     session.title = "newer Runtime title".into();
     session.metadata_version += 1;
     store.save_runtime_state(&session).await.unwrap();
     store.clear_session(&session.id).await.unwrap();
-    let cleared = store.load_session(&session.id).await.unwrap().unwrap();
+    let cleared = store.expect_session(&session.id).await;
     assert_pair(&dir, &cleared);
     assert_eq!(cleared.title, "newer Runtime title");
     assert_eq!(cleared.messages.len(), 1);
@@ -862,24 +858,20 @@ async fn compact_every_named_publisher_reopens_exact_main_and_legacy_runtime() {
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let supervisor_session = store
-        .load_session(&supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor_session = store.expect_session(&supervisor.session_id).await;
     assert_pair(
         &home.path().join("sessions").join(&supervisor.session_id),
         &supervisor_session,
     );
     drop(store);
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     for id in [
         "publishers",
         "copy",
         "fallback",
         DEFAULT_SUPERVISOR_SESSION_ID,
     ] {
-        let actual = reopened.load_session(id).await.unwrap().unwrap();
+        let actual = reopened.expect_session(id).await;
         assert_pair(&home.path().join("sessions").join(id), &actual);
     }
 }
@@ -887,7 +879,7 @@ async fn compact_every_named_publisher_reopens_exact_main_and_legacy_runtime() {
 #[tokio::test]
 async fn compact_capacity_full_clear_copy_preflight_preserves_own_state_and_attachments() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut huge = Session::new("oversized-new", "model");
     huge.set_project_id_meta("x".repeat(compact_main::SECTION_CAP));
     assert!(store
@@ -950,7 +942,7 @@ async fn compact_capacity_full_clear_copy_preflight_preserves_own_state_and_atta
 #[tokio::test]
 async fn compact_actual_main_authority_readers_reject_contradiction_without_repair() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let session = Session::new("corrupt", "model");
     store.save_session(&session).await.unwrap();
     let directory = home.path().join("sessions/corrupt");
@@ -1019,7 +1011,7 @@ async fn compact_actual_main_authority_readers_reject_contradiction_without_repa
 #[tokio::test]
 async fn compact_proof_migrations_and_legacy_supervisor_classification_never_mint_from_mismatch() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("proof-root", "model");
     store.save_session(&root).await.unwrap();
     let directory = home.path().join("sessions/proof-root");
@@ -1068,9 +1060,7 @@ async fn compact_proof_migrations_and_legacy_supervisor_classification_never_min
         .exists());
 
     let legacy_home = tempfile::tempdir().unwrap();
-    let legacy = SessionStoreV2::new(legacy_home.path().into())
-        .await
-        .unwrap();
+    let legacy = SessionStoreV2::for_test(legacy_home.path()).await;
     let directory = legacy_home
         .path()
         .join("sessions")
@@ -1098,7 +1088,7 @@ async fn compact_actor_default_classifier_rejects_unseen_flat_tamper_snapshot_ob
     };
     let home = tempfile::tempdir().unwrap();
     let canonical = home.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(canonical.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(canonical.clone()).await;
     let session = Session::new("actor", "model");
     store.save_session(&session).await.unwrap();
     store.inspect_actor("actor").await.unwrap();
@@ -1139,7 +1129,7 @@ async fn compact_actor_default_classifier_rejects_unseen_flat_tamper_snapshot_ob
 #[tokio::test]
 async fn compact_runtime_task_management_and_sidecar_reconstruction_retain_exact_main() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut root = Session::new("retained", "model");
     store.save_session(&root).await.unwrap();
     let directory = home.path().join("sessions/retained");
@@ -1236,12 +1226,12 @@ async fn compact_started_main_replace_keeps_old_or_new_whole_encoding_after_call
         DurableWritePhase::AfterReplace,
     ] {
         let home = tempfile::tempdir().unwrap();
-        let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let first = SessionStoreV2::shared_for_test(home.path()).await;
         let original = Session::new("barrier", "model");
         first.save_session(&original).await.unwrap();
         let directory = home.path().join("sessions/barrier");
         let old = std::fs::read(directory.join("session.json")).unwrap();
-        let second = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let second = SessionStoreV2::shared_for_test(home.path()).await;
         let mut next = original.clone();
         next.title = "committed 🪷".into();
         next.metadata_version = 1;

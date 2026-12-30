@@ -4,7 +4,7 @@
 use crate::runtime::execution::{ChildCompletion, ChildCompletionHandler, ChildCompletionSource};
 use crate::{
     Agent, ChildCompletionCoordinator, SessionActivationLaunch, SessionActivationReserveOutcome,
-    SessionActivationRouter, SessionActivationSpawner, SessionMessenger, SessionSnapshot,
+    SessionActivationRouter, SessionActivationSpawner, SessionMessenger,
 };
 use async_trait::async_trait;
 use bamboo_domain::storage::Storage;
@@ -190,7 +190,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
     use bamboo_domain::RuntimeSessionPersistence;
     let first_arm = matches!(race, CallbackRace::RejectedAfterArm);
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(temp.path()).await;
     let storage: Arc<dyn Storage> = store.clone();
     let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
     let inbox = Arc::new(InboxProbe {
@@ -319,16 +319,13 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
         .save_runtime_session(&mut reply)
         .await
         .unwrap();
-    cache.insert(
-        reply.id.clone(),
-        Arc::new(SessionSnapshot::new(reply.clone())),
-    );
+    cache.publish(reply.clone());
     let registration = router.register_run(&reply.id, "reply-run").await.unwrap();
     if first_arm {
         // The runner has just read its successfully published safety-net wait.
         // Deliver the rejection after that read, before either late save.
         assert_eq!(
-            wait(&store.load_session(&reply.id).await.unwrap().unwrap()),
+            wait(&store.expect_session(&reply.id).await),
             Some(&inherited)
         );
         let state = reply.agent_runtime_state.as_mut().unwrap();
@@ -361,7 +358,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
         error: child.last_run_error(),
         completed_at: child.updated_at,
         source: ChildCompletionSource::from_committed_session(
-            &store.load_session(&child.id).await.unwrap().unwrap(),
+            &store.expect_session(&child.id).await,
         ),
     };
     assert!(
@@ -370,7 +367,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
     );
     coordinator.on_child_completed(completion.clone()).await;
     assert!(
-        wait(&store.load_session(&parent.id).await.unwrap().unwrap()).is_none(),
+        wait(&store.expect_session(&parent.id).await).is_none(),
         "actual callback must first commit clear"
     );
     assert!(
@@ -419,7 +416,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
     let interim = [
         wait(&reply).is_some(),
         wait(&cache.get(&parent.id).unwrap().read()).is_some(),
-        wait(&store.load_session(&parent.id).await.unwrap().unwrap()).is_some(),
+        wait(&store.expect_session(&parent.id).await).is_some(),
     ];
     if let Some(owner) = binding {
         reply.set_last_run_status(if wait(&reply).is_some() {
@@ -431,7 +428,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
             .save_finalized_runtime_session(&mut reply)
             .await
             .unwrap();
-        let saved = store.load_session(&reply.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&reply.id).await;
         for snapshot in [
             &reply,
             &saved,
@@ -458,7 +455,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
             .await
             .unwrap();
     }
-    let final_wait = wait(&store.load_session(&parent.id).await.unwrap().unwrap()).is_some();
+    let final_wait = wait(&store.expect_session(&parent.id).await).is_some();
     let activation = coordinator.reserve_activation(&parent.id, 1).await.unwrap();
     let blocked = matches!(activation, SessionActivationReserveOutcome::NoWork);
     eprintln!("{checkpoint:?}: actual callback cleared wait and staged one reply-run deferred outcome; checkpoint caller/cache/durable={interim:?}; inherited-final durable_wait={final_wait}; real_successor_guard_NoWork={blocked}; ACKs={}", inbox.acks.load(Ordering::SeqCst));
@@ -479,7 +476,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
     ));
     drop(activation); // Keep this a storage/admission test; never launch a provider.
 
-    let mut successor = store.load_session(&parent.id).await.unwrap().unwrap();
+    let mut successor = store.expect_session(&parent.id).await;
     if first_arm {
         let owner = run_repository
             .bind_root_actor_execution(&successor, "successor-run")
@@ -518,7 +515,7 @@ async fn prove_callback_transition(checkpoint: Checkpoint, race: CallbackRace) {
     assert!(inbox.was_admitted(&parent.id, &outcome.id).await.unwrap());
     assert_eq!(inbox.inspect(&parent.id).await.unwrap().pending, 0);
     assert_eq!(inbox.inspect(&parent.id).await.unwrap().claimed, 0);
-    let durable = store.load_session(&parent.id).await.unwrap().unwrap();
+    let durable = store.expect_session(&parent.id).await;
     assert_eq!(
         durable
             .messages
@@ -562,7 +559,7 @@ async fn inherited_root_wait_uses_actual_bound_full_runtime_and_owned_input_writ
     use bamboo_domain::{ActorActivationFinish, RuntimeSessionPersistence};
     for write in 0..4 {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let mut original = Session::new("inherited-owned-root", "model");
         let mut state = AgentRuntimeState::new("original-run");
         state.status = AgentStatusState::Suspended;
@@ -574,7 +571,7 @@ async fn inherited_root_wait_uses_actual_bound_full_runtime_and_owned_input_writ
         original.agent_runtime_state = Some(state);
         original.add_message(bamboo_domain::Message::user("original task"));
         store.save_session(&original).await.unwrap();
-        let independent = SessionStoreV2::new(directory.path().into()).await.unwrap();
+        let independent = SessionStoreV2::for_test(directory.path()).await;
         let host = crate::SessionRepository::new(
             Arc::default(),
             store.clone(),
@@ -659,11 +656,7 @@ async fn inherited_root_wait_uses_actual_bound_full_runtime_and_owned_input_writ
             }
             _ => unreachable!(),
         }
-        let durable = independent
-            .load_session(&original.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = independent.expect_session(&original.id).await;
         let cached = crate::read_cached_session(host.cache(), &original.id).unwrap();
         for saved in [&incoming, &durable, &cached] {
             let runtime = saved.agent_runtime_state.as_ref().unwrap();
@@ -704,8 +697,7 @@ async fn inherited_root_wait_uses_actual_bound_full_runtime_and_owned_input_writ
             .unwrap();
         // Explicit activation finish now projects its trusted terminal state.
         // Only the later rejected stale writer must leave these bytes intact.
-        let before =
-            serde_json::to_value(store.load_session(&original.id).await.unwrap().unwrap()).unwrap();
+        let before = serde_json::to_value(store.expect_session(&original.id).await).unwrap();
         let cached_before =
             serde_json::to_value(crate::read_cached_session(host.cache(), &original.id)).unwrap();
         incoming.add_message(bamboo_domain::Message::assistant(
@@ -714,7 +706,7 @@ async fn inherited_root_wait_uses_actual_bound_full_runtime_and_owned_input_writ
         ));
         assert!(bound.save_runtime_session(&mut incoming).await.is_err());
         assert_eq!(
-            serde_json::to_value(store.load_session(&original.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(store.expect_session(&original.id).await).unwrap(),
             before
         );
         assert_eq!(
@@ -777,7 +769,7 @@ async fn actual_reservation_handoff_freezes_inherited_wait_and_none_before_first
         let inherited_present = mode != 1;
         let unsupported = mode == 2;
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let mut original = Session::new("inherited-reservation-entry", "model");
         let mut state = AgentRuntimeState::new("original-run");
         state.status = AgentStatusState::Idle;
@@ -792,7 +784,7 @@ async fn actual_reservation_handoff_freezes_inherited_wait_and_none_before_first
         original.agent_runtime_state = Some(state);
         original.add_message(bamboo_domain::Message::user("entrypoint task"));
         store.save_session(&original).await.unwrap();
-        let independent = SessionStoreV2::new(directory.path().into()).await.unwrap();
+        let independent = SessionStoreV2::for_test(directory.path()).await;
         let cache: crate::SessionCache = Arc::default();
         let host = crate::SessionRepository::new(
             cache.clone(),
@@ -918,11 +910,7 @@ async fn actual_reservation_handoff_freezes_inherited_wait_and_none_before_first
         })
         .await
         .expect("cancelled entrypoint completes without provider work");
-        let durable = independent
-            .load_session(&original.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = independent.expect_session(&original.id).await;
         assert_eq!(wait(&durable), expected.as_ref());
         if unsupported {
             assert!(crate::read_cached_session(&cache, &original.id).is_none());

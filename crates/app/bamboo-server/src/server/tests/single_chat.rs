@@ -353,7 +353,7 @@ async fn reserve_root_handoff_predecessor(
     else {
         panic!("idle Root must reserve its writer");
     };
-    let session = state.storage.load_session(id).await.unwrap().unwrap();
+    let session = state.storage.expect_session(id).await;
     predecessor
         .bind_root_actor(&state.agent, &session)
         .await
@@ -380,13 +380,7 @@ async fn single_chat_goal_kickoff_has_one_owner_and_replays_after_restart() {
     assert_eq!(busy.status(), reqwest::StatusCode::CONFLICT);
     let busy: Value = busy.json().await.unwrap();
     assert_eq!(busy["error"]["code"], "goal_start_busy", "{busy}");
-    let blocked = fixture
-        .state
-        .storage
-        .load_session(&id)
-        .await
-        .unwrap()
-        .unwrap();
+    let blocked = fixture.state.storage.expect_session(&id).await;
     assert!(!blocked.metadata.contains_key(GOLD_CONFIG_METADATA_KEY));
     assert!(blocked.messages.iter().all(|m| !m.content.contains(GOAL)));
     assert_eq!(
@@ -437,13 +431,7 @@ async fn single_chat_goal_kickoff_has_one_owner_and_replays_after_restart() {
         .unwrap();
     assert_eq!(repeated, started);
     wait_for_reply(&fixture.http, &fixture.api, &id, "answer to goal kickoff").await;
-    let saved = fixture
-        .state
-        .storage
-        .load_session(&id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = fixture.state.storage.expect_session(&id).await;
     let kickoff: Vec<_> = saved
         .messages
         .iter()
@@ -502,7 +490,7 @@ async fn single_chat_goal_kickoff_has_one_owner_and_replays_after_restart() {
         send(&api, "A different goal").await.unwrap().status(),
         reqwest::StatusCode::CONFLICT
     );
-    let cold = reopened.storage.load_session(&id).await.unwrap().unwrap();
+    let cold = reopened.storage.expect_session(&id).await;
     assert_eq!(
         cold.messages.iter().filter(|m| &m.id == kickoff_id).count(),
         1
@@ -595,7 +583,7 @@ async fn single_chat_followup_yields_to_a_root_successor() {
     );
     wait_for_reply(&http, &api, id, "answer to follow-up").await;
     wait_for_idle_root(&state, id).await;
-    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(id).await;
     assert_eq!(
         saved
             .messages
@@ -722,7 +710,7 @@ async fn resume_during_root_handoff(phase: SuccessorPhase) {
                 let (entered, release) = pause_history_commit_for_test(id);
                 gate.release.notify_one();
                 entered.await.unwrap();
-                let canonical = state.storage.load_session(id).await.unwrap().unwrap();
+                let canonical = state.storage.expect_session(id).await;
                 assert_eq!(canonical.last_run_status().as_deref(), Some("completed"));
                 assert!(state
                     .session_store
@@ -756,7 +744,7 @@ async fn resume_during_root_handoff(phase: SuccessorPhase) {
         if phase != SuccessorPhase::Running {
             let inbox = state.session_inbox.inspect(id).await.unwrap();
             assert_eq!((inbox.pending, inbox.claimed), (0, 0));
-            let session = state.storage.load_session(id).await.unwrap().unwrap();
+            let session = state.storage.expect_session(id).await;
             let input = SessionMessageId::parse("queued-before-plain-resume").unwrap();
             assert_eq!(
                 session
@@ -795,7 +783,7 @@ async fn resume_during_root_handoff(phase: SuccessorPhase) {
     }
     wait_for_reply(&http, &api, id, "answer to follow-up").await;
     wait_for_idle_root(&state, id).await;
-    let session = state.storage.load_session(id).await.unwrap().unwrap();
+    let session = state.storage.expect_session(id).await;
     assert_eq!(
         session
             .messages

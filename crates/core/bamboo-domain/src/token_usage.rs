@@ -26,6 +26,15 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// Count a prompt and completion when no provider-specific total is available.
+    pub fn from_counts(prompt_tokens: u64, completion_tokens: u64) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        }
+    }
+
     /// Accumulate another usage snapshot into this one.
     pub fn add_assign(&mut self, other: TokenUsage) {
         self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
@@ -37,7 +46,7 @@ impl TokenUsage {
 
     /// Recompute `total_tokens` from the two component fields.
     pub fn recompute_total(&mut self) {
-        self.total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
+        *self = Self::from_counts(self.prompt_tokens, self.completion_tokens);
     }
 
     /// Normalize all counters to the lossless signed-64 durable range.
@@ -87,16 +96,8 @@ mod tests {
 
     #[test]
     fn add_assign_accumulates() {
-        let mut usage1 = TokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-        let usage2 = TokenUsage {
-            prompt_tokens: 200,
-            completion_tokens: 100,
-            total_tokens: 300,
-        };
+        let mut usage1 = TokenUsage::from_counts(100, 50);
+        let usage2 = TokenUsage::from_counts(200, 100);
         usage1.add_assign(usage2);
         assert_eq!(usage1.prompt_tokens, 300);
         assert_eq!(usage1.completion_tokens, 150);
@@ -135,11 +136,7 @@ mod tests {
             completion_tokens: MAX_DURABLE_TOKEN_COUNT - 3,
             total_tokens: MAX_DURABLE_TOKEN_COUNT,
         };
-        usage.add_assign_durable(TokenUsage {
-            prompt_tokens: 10,
-            completion_tokens: 20,
-            total_tokens: 30,
-        });
+        usage.add_assign_durable(TokenUsage::from_counts(10, 20));
 
         assert_eq!(usage.prompt_tokens, MAX_DURABLE_TOKEN_COUNT);
         assert_eq!(usage.completion_tokens, MAX_DURABLE_TOKEN_COUNT);

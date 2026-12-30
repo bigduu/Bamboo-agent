@@ -83,7 +83,7 @@ pub enum Admission<'a> {
 
 pub fn decide<'a>(snapshot: &'a Snapshot, command: &Command) -> Result<Admission<'a>> {
     if command.binding != snapshot.binding {
-        return Err(Error::ScopeDenied("command scope".into()));
+        return Err(Error::denied("command scope"));
     }
     if let Some(receipt) = snapshot.receipts.get(&command.operation_id) {
         // Only skip preflight. Never return this receipt to the requester

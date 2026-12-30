@@ -1,17 +1,10 @@
 use super::*;
 use bamboo_agent::agent::TokenBudgetUsage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::ConversationSummary;
 
 fn create_tool_call(id: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "read_file".to_string(),
-            arguments: "{\"path\":\"/tmp/file.txt\"}".to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), "read_file", "{\"path\":\"/tmp/file.txt\"}")
 }
 
 #[actix_web::test]
@@ -31,14 +24,7 @@ async fn test_patch_message_persists_and_clears_derived_context() {
         total_tokens: 30,
         max_context_tokens: 4000,
         budget_limit: 100,
-        truncation_occurred: false,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
     session.conversation_summary = Some(ConversationSummary::new("summary", 2, 5));
 

@@ -409,7 +409,7 @@ async fn root_child_six_native_kinds_preserve_exact_raw_prefix_and_control_plane
                 committed.provider_transcript.groups().len(),
                 old_groups.len() + 1
             );
-            let reopened = second.load_session(ID).await.unwrap().unwrap();
+            let reopened = second.expect_session(ID).await;
             assert_eq!(reopened.messages.last().unwrap().content, "appended 🪷");
             no_temps(&directory);
         }
@@ -517,7 +517,7 @@ async fn native_actor_byte_retention_counts_and_preserves_raw_fields() {
         peer.append_actor_transcript(req).await,
         Err(ActorTranscriptAppendError::PrefixConflict)
     ));
-    let loaded = peer.load_session(ID).await.unwrap().unwrap();
+    let loaded = peer.expect_session(ID).await;
     assert_eq!(loaded.provider_transcript, committed.provider_transcript);
     assert_eq!(files(&directory), after);
 }
@@ -615,7 +615,7 @@ async fn transcript_checkpoint_after_presentation_commit_preserves_the_visible_t
         let (store, peer, _, request) = setup(home.path(), child, ProviderFamily::OpenAi).await;
         let directory = actor_dir(home.path(), child);
         let original = files(&directory);
-        let mut renamed = store.load_session(ID).await.unwrap().unwrap();
+        let mut renamed = store.expect_session(ID).await;
         renamed.title = "Renamed during the run".into();
         renamed.title_generated = true;
         renamed.title_version += 1;
@@ -639,7 +639,7 @@ async fn transcript_checkpoint_after_presentation_commit_preserves_the_visible_t
         assert_eq!(committed.messages.last().unwrap().content, "appended 🪷");
         assert_eq!(files(&directory)[1..], after_title[1..]);
         assert_eq!(std::fs::read(&presentation_path).unwrap(), presentation);
-        let reopened = store.load_session(ID).await.unwrap().unwrap();
+        let reopened = store.expect_session(ID).await;
         assert_eq!(reopened.title, renamed.title);
         assert_eq!(reopened.messages.len(), committed.messages.len());
     }
@@ -1157,13 +1157,7 @@ async fn caller_abort_keeps_all_guards_until_the_complete_job_commits() {
     released(&store);
     assert_eq!(&files(&directory)[1..], &original[1..]);
     assert_eq!(
-        second
-            .load_session(ID)
-            .await
-            .unwrap()
-            .unwrap()
-            .messages
-            .len(),
+        second.expect_session(ID).await.messages.len(),
         session.messages.len() + 1
     );
     no_temps(&directory);
@@ -1309,14 +1303,11 @@ async fn compact_main_append_preserves_legacy_absence_and_rejects_initial_or_fin
 async fn actor_glob_pair_preserves_physical_prefix_and_rejects_every_unsupported_tail() {
     let home = tempfile::tempdir().unwrap();
     let (store, second, _, mut req) = setup(home.path(), true, ProviderFamily::OpenAi).await;
-    let call = bamboo_domain::ToolCall {
-        id: "actual-glob-call".into(),
-        tool_type: "function".into(),
-        function: bamboo_domain::FunctionCall {
-            name: "Glob".into(),
-            arguments: r#"{"pattern":"marker.txt","limit":1}"#.into(),
-        },
-    };
+    let call = bamboo_domain::ToolCall::function(
+        "actual-glob-call",
+        "Glob",
+        r#"{"pattern":"marker.txt","limit":1}"#,
+    );
     req.messages = vec![
         Message::assistant("Inspecting the assigned path", Some(vec![call])),
         Message::tool_result("actual-glob-call", "marker.txt"),
@@ -1403,7 +1394,7 @@ async fn actor_glob_pair_preserves_physical_prefix_and_rejects_every_unsupported
         serde_json::to_value(&actual.messages[req.expected_messages.len()..]).unwrap(),
         serde_json::to_value(&req.messages).unwrap()
     );
-    let cold = second.load_session(ID).await.unwrap().unwrap();
+    let cold = second.expect_session(ID).await;
     assert_eq!(
         serde_json::to_value(&cold.messages).unwrap(),
         serde_json::to_value(&actual.messages).unwrap()

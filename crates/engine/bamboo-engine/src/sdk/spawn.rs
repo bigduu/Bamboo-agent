@@ -1163,6 +1163,7 @@ async fn run_child_spawn_inner(
 mod actor_host_wait_tests {
     use super::*;
     use bamboo_domain::ChildWaitPolicy;
+    use bamboo_infrastructure::test_support::within_secs;
 
     fn prepared_waiting_session() -> bamboo_agent_core::Session {
         let mut session =
@@ -1271,10 +1272,7 @@ mod actor_host_wait_tests {
         waiting.abort();
         assert!(waiting.await.unwrap_err().is_cancelled());
         release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), finished_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(1, finished_rx).await.unwrap();
     }
 
     #[tokio::test]
@@ -1296,8 +1294,8 @@ mod actor_host_wait_tests {
         });
         entered_rx.await.unwrap();
         let done = CancellationToken::new();
-        tokio::time::timeout(
-            Duration::from_secs(1),
+        within_secs(
+            1,
             LocalChildAuxiliaryTasks {
                 done: done.clone(),
                 tasks: vec![("forwarder", task)],
@@ -1305,7 +1303,6 @@ mod actor_host_wait_tests {
             .drain(),
         )
         .await
-        .unwrap()
         .unwrap();
         assert!(done.is_cancelled());
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));

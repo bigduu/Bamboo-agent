@@ -57,18 +57,18 @@ impl McpToolExecutor {
             || !matches!(serde_json::from_str::<serde_json::Value>(&call.function.arguments),
                 Ok(serde_json::Value::Object(map)) if map.is_empty())
         {
-            return Err(ToolError::InvalidArguments(
-                "Expected a reviewed MCP read with empty arguments".into(),
+            return Err(ToolError::invalid_arguments(
+                "Expected a reviewed MCP read with empty arguments",
             ));
         }
         let (resolved, args) = self.prepare_call(call)?;
         if !reviewed.same_published_tool(&resolved) || args != serde_json::json!({}) {
-            return Err(ToolError::Execution("MCP read binding expired".into()));
+            return Err(ToolError::execution("MCP read binding expired"));
         }
         self.manager
             .call_reviewed_read(reviewed, args, recheck)
             .await
-            .map_err(|_| ToolError::Execution("MCP read failed".into()))
+            .map_err(|_| ToolError::execution("MCP read failed"))
     }
 
     /// Convert MCP result content into a text string plus any returned images.
@@ -231,12 +231,7 @@ impl McpToolExecutor {
                 let text = Self::append_structured_content(text, &result.structured_content);
                 if result.is_error {
                     // Errors are textual; don't forward images.
-                    Ok(ToolResult {
-                        success: false,
-                        result: text,
-                        display_preference: None,
-                        images: Vec::new(),
-                    })
+                    Ok(ToolResult::text(false, text))
                 } else {
                     Ok(ToolResult {
                         success: true,
@@ -355,9 +350,7 @@ impl ToolExecutor for McpToolExecutor {
             .ok_or_else(|| ToolError::NotFound(name.into()))?;
         match self.manager.skill_mode(&alias.server_id) {
             Some(false) => Ok(None),
-            None => Err(ToolError::Execution(
-                "MCP settings are changing. Retry.".into(),
-            )),
+            None => Err(ToolError::execution("MCP settings are changing. Retry.")),
             Some(true) => Ok(Some(bamboo_agent_core::tools::executor::McpSkillTool {
                 instructions: if include_instructions {
                     snapshot
@@ -381,8 +374,8 @@ impl ToolExecutor for McpToolExecutor {
             .skill_prompts(name, requested)
             .await
             .map_err(|_| {
-                ToolError::Execution(
-                    "MCP prompt unavailable. Check the name and required string arguments.".into(),
+                ToolError::execution(
+                    "MCP prompt unavailable. Check the name and required string arguments.",
                 )
             })
     }
@@ -596,10 +589,7 @@ impl ToolExecutor for CompositeToolExecutor {
                     .await
             }
             CompositeRoute::Secondary { execution_name } => {
-                let args = ctx
-                    .pre_parsed_args
-                    .cloned()
-                    .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+                let args = ctx.arguments_for(call);
                 self.builtin
                     .check_permissions_for_resolved(call, &execution_name, &args, ctx)
                     .await
@@ -619,10 +609,7 @@ impl ToolExecutor for CompositeToolExecutor {
                 .check_permissions_for_exact(call, execution_name, ctx)
                 .await
         } else if self.mcp.owns_exact_tool(execution_name) {
-            let args = ctx
-                .pre_parsed_args
-                .cloned()
-                .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+            let args = ctx.arguments_for(call);
             self.builtin
                 .check_permissions_for_resolved(call, execution_name, &args, ctx)
                 .await
@@ -770,7 +757,7 @@ fn join_guidance(first: Option<String>, second: Option<String>) -> Option<String
 mod tests {
     use super::*;
     use crate::types::McpContentItem;
-    use bamboo_agent_core::{FunctionCall, FunctionSchema};
+
     use mockall::mock;
     use mockall::predicate::*;
 
@@ -829,14 +816,11 @@ mod tests {
         }
 
         fn schema(name: &str) -> ToolSchema {
-            ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: name.to_string(),
-                    description: "routing stub".to_string(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
-            }
+            ToolSchema::function(
+                name.to_string(),
+                "routing stub",
+                serde_json::json!({"type":"object"}),
+            )
         }
     }
 
@@ -857,12 +841,7 @@ mod tests {
             if let Some(error) = &self.error {
                 return Err(error.clone());
             }
-            Ok(ToolResult {
-                success: true,
-                result: self.label.to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(true, self.label.to_string()))
         }
 
         async fn check_permissions_for(
@@ -1167,12 +1146,8 @@ mod tests {
                     allow_custom: false,
                     source: bamboo_agent_core::PendingQuestionSource::default(),
                 },
-                result: ToolResult {
-                    success: true,
-                    result: "{}".into(),
-                    display_preference: Some("conclusion_with_options".into()),
-                    images: Vec::new(),
-                },
+                result: ToolResult::text(true, "{}")
+                    .with_display_preference("conclusion_with_options"),
             })
         }
         fn list_tools(&self) -> Vec<ToolSchema> {
@@ -1258,14 +1233,7 @@ mod tests {
     }
 
     fn create_test_tool_call(name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: "test-id".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("test-id", name.to_string(), args.to_string())
     }
 
     #[test]
@@ -1435,14 +1403,9 @@ mod tests {
             .expect_execute()
             .returning(|_| Err(ToolError::NotFound("not found".to_string())));
 
-        mock_mcp.expect_execute().returning(|_| {
-            Ok(ToolResult {
-                success: true,
-                result: "MCP result".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
-        });
+        mock_mcp
+            .expect_execute()
+            .returning(|_| Ok(ToolResult::text(true, "MCP result")));
 
         mock_builtin
             .expect_list_tools()
@@ -1463,24 +1426,16 @@ mod tests {
         let mut mock_mcp = MockToolExecutor::new();
 
         // Built-in succeeds, MCP should not be called
-        mock_builtin.expect_execute().returning(|_| {
-            Ok(ToolResult {
-                success: true,
-                result: "Built-in result".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
-        });
+        mock_builtin
+            .expect_execute()
+            .returning(|_| Ok(ToolResult::text(true, "Built-in result")));
 
         mock_builtin.expect_list_tools().returning(|| {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "builtin_tool".to_string(),
-                    description: "A built-in tool".to_string(),
-                    parameters: serde_json::json!({}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "builtin_tool",
+                "A built-in tool",
+                serde_json::json!({}),
+            )]
         });
         mock_mcp.expect_list_tools().returning(Vec::new);
 
@@ -1503,14 +1458,11 @@ mod tests {
             .returning(|_| Err(ToolError::Execution("Built-in error".to_string())));
 
         mock_builtin.expect_list_tools().returning(|| {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "builtin_tool".to_string(),
-                    description: "A built-in tool".to_string(),
-                    parameters: serde_json::json!({}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "builtin_tool",
+                "A built-in tool",
+                serde_json::json!({}),
+            )]
         });
         mock_mcp.expect_list_tools().returning(Vec::new);
 
@@ -1531,25 +1483,19 @@ mod tests {
         let mut mock_mcp = MockToolExecutor::new();
 
         mock_builtin.expect_list_tools().returning(|| {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "builtin_tool".to_string(),
-                    description: "Built-in tool".to_string(),
-                    parameters: serde_json::json!({}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "builtin_tool",
+                "Built-in tool",
+                serde_json::json!({}),
+            )]
         });
 
         mock_mcp.expect_list_tools().returning(|| {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "mcp_tool".to_string(),
-                    description: "MCP tool".to_string(),
-                    parameters: serde_json::json!({}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "mcp_tool",
+                "MCP tool",
+                serde_json::json!({}),
+            )]
         });
 
         let composite = CompositeToolExecutor::new(Arc::new(mock_builtin), Arc::new(mock_mcp));

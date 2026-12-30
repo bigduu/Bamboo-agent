@@ -1,5 +1,6 @@
 //! Actual selected HTTP runs and the exact-run output adapter.
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use futures::StreamExt;
 
 const SYNTHETIC_PROVIDER_ERROR: &str = "synthetic nonretryable provider failure";
@@ -174,12 +175,7 @@ async fn start_output_without_reader(
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     body["run_id"].as_str().unwrap().to_owned()
 }
 async fn committed_visible_text(
@@ -209,7 +205,7 @@ async fn committed_visible_text(
     .expect("selected visible text was not published through the real HTTP output boundary");
 }
 async fn committed_output(state: &web::Data<AppState>, id: &str, run: &str, birth: &str) -> Value {
-    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    within_secs(15, async {
         loop {
             let (status, body) = output(state, id, run, Some(birth)).await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -220,7 +216,6 @@ async fn committed_output(state: &web::Data<AppState>, id: &str, run: &str, birt
         }
     })
     .await
-    .unwrap()
 }
 
 async fn wait_for_output_finalization(state: &web::Data<AppState>, id: &str) {
@@ -272,7 +267,7 @@ async fn run_output_real_selected_execution_replays_after_history_and_never_foll
         .was_admitted(id, &durable_receipt(&sibling).id)
         .await
         .unwrap());
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     assert!(state
         .session_store
         .root_actor_input_required(&root)
@@ -517,7 +512,7 @@ async fn run_output_real_cancel_and_error_keep_exact_visible_prefix() {
             "{final_status:?}"
         );
         wait_for_output_finalization(&state, id).await;
-        let body = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let body = within_secs(15, async {
             loop {
                 let (status, body) = output(&state, id, &run, Some(birth)).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
@@ -533,8 +528,7 @@ async fn run_output_real_cancel_and_error_keep_exact_visible_prefix() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(body.to_string().contains("VISIBLE_PREFIX"));
         assert!(!body.to_string().contains("PRIVATE_REASONING_NOT_OUTPUT"));
         assert_eq!(body["run_id"], run);
@@ -556,10 +550,8 @@ async fn run_output_headers_nonselected_run_and_recreated_root_fail_closed() {
     seed(&state, id).await;
     let birth = state
         .storage
-        .load_session(id)
+        .expect_session(id)
         .await
-        .unwrap()
-        .unwrap()
         .created_at
         .to_rfc3339();
     assert_eq!(
@@ -603,10 +595,8 @@ async fn run_output_headers_nonselected_run_and_recreated_root_fail_closed() {
         .unwrap();
     let new_birth = state
         .storage
-        .load_session(id)
+        .expect_session(id)
         .await
-        .unwrap()
-        .unwrap()
         .created_at
         .to_rfc3339();
     assert_ne!(birth, new_birth);
@@ -648,7 +638,7 @@ async fn run_output_cancelled_before_binding_never_starts_title_or_primary() {
         .insert(id.into(), std::sync::Weak::new());
     let input = chat(&state, id, "cancel this startup before output binding").await;
     let cancel_at_real_binding = tokio::spawn(async move {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        within_secs(10, async {
             loop {
                 let executor = {
                     bindings()
@@ -665,7 +655,6 @@ async fn run_output_cancelled_before_binding_never_starts_title_or_primary() {
             }
         })
         .await
-        .unwrap()
     });
     let (status, body, _) = request_headers(
         &state,
@@ -758,18 +747,11 @@ async fn run_output_waits_for_root_recreation_and_rechecks_supervisor_owner() {
                 .await
                 .unwrap();
         }
-        let replacement = state
-            .storage
-            .load_root_authority(id)
-            .await
-            .unwrap()
-            .unwrap();
+        let replacement = state.storage.expect_root_authority(id).await;
         assert_ne!(replacement.created_at.to_rfc3339(), birth);
         assert_eq!(replacement.authority_identity.is_ordinary(), !supervisor);
         drop(guard);
-        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(15), read)
-            .await
-            .unwrap();
+        let (status, body) = within_secs(15, read).await;
         assert_eq!(
             status,
             if supervisor {
@@ -795,7 +777,7 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     let (bootstrap, _) = start_output(&state, id, "ROOT_BOOTSTRAP", &provider).await;
     provider.release.notify_one();
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     assert!(state
         .session_store
         .root_actor_input_required(&root)
@@ -850,12 +832,7 @@ async fn root_chat_receipt_actual_http_retry_conflict_selected_cancel_and_siblin
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     committed_visible_text(&state, id, &run, birth, "ROOT_CHAT_SELECTED").await;
     let (status, visible) = output(&state, id, &run, Some(birth)).await;
     assert_eq!(status, StatusCode::OK, "{visible}");
@@ -913,7 +890,7 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
     let birth = bootstrap["session_created_at"].as_str().unwrap();
     committed_output(&state, id, &bootstrap_run, birth).await;
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     assert!(state
         .session_store
         .root_actor_input_required(&root)
@@ -927,12 +904,7 @@ async fn root_chat_receipt_real_coordinator_can_consume_before_execute_without_o
     assert_eq!(status, StatusCode::CREATED, "{raw}");
     assert!(raw["message_id"].is_string(), "{raw}");
     assert!(raw["ingress_seq"].as_u64().unwrap() > 0);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     let mut input = raw.clone();
     input["session_created_at"] = json!(birth);
     assert!(state

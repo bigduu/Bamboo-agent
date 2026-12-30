@@ -549,7 +549,7 @@ async fn provider_entered(probe: &ProviderProbe, count: usize, state: &AppState,
     })
     .await;
     if observed.is_err() {
-        let child = state.storage.load_session(id).await.unwrap().unwrap();
+        let child = state.storage.expect_session(id).await;
         panic!(
             "real legacy provider request {count} missing: status={:?}, error={:?}",
             child.last_run_status(),
@@ -653,7 +653,7 @@ fn pending_runs(home: &Path, child_id: &str) -> Vec<(PathBuf, bamboo_subagent::I
 async fn wait_completed(state: &AppState, home: &Path, id: &str, run_id: &str) -> Session {
     tokio::time::timeout(WAIT, async {
         loop {
-            let child = state.storage.load_session(id).await.unwrap().unwrap();
+            let child = state.storage.expect_session(id).await;
             if matches!(
                 child.last_run_status().as_deref(),
                 Some("error" | "timeout" | "cancelled")
@@ -798,7 +798,7 @@ async fn wait_parent_settled(
                     "unexpected requests: {unexpected:#?}"
                 );
             }
-            let parent = state.storage.load_session(PARENT).await.unwrap().unwrap();
+            let parent = state.storage.expect_session(PARENT).await;
             if matches!(
                 parent.last_run_status().as_deref(),
                 Some("error" | "timeout" | "cancelled")
@@ -1236,13 +1236,10 @@ async fn run_fixture() {
         .unwrap());
     let backlog = state.session_inbox.inspect(child_id).await.unwrap();
     assert_eq!((backlog.pending, backlog.claimed), (0, 0));
-    let cold = SessionStoreV2::new(home.clone())
+    let cold = SessionStoreV2::for_test(home.clone())
         .await
-        .unwrap()
-        .load_session(child_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(child_id)
+        .await;
     assert_eq!(
         serde_json::to_value(&cold.messages).unwrap(),
         serde_json::to_value(&completed.messages).unwrap(),

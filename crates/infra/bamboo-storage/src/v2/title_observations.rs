@@ -9,10 +9,7 @@ use bamboo_domain::{
 };
 
 fn conflict(message: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(message.into()),
-    )
+    SessionAuthorityConflict::would_block(message)
 }
 
 fn normalized(session: &Session) -> Session {

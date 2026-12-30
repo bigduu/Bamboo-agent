@@ -97,9 +97,7 @@ impl NativeWorkTokenBudget {
     ) -> Result<Option<Arc<Self>>> {
         let Some(service) = service else {
             if ticket_runtime::read_dispatch(session)?.is_some() {
-                return Err(Error::AuthorityUnavailable(
-                    "Ticket token authority unavailable".into(),
-                ));
+                return Err(Error::unavailable("Ticket token authority unavailable"));
             }
             return Ok(None);
         };
@@ -108,22 +106,20 @@ impl NativeWorkTokenBudget {
         let mut dispatch = None;
         for _ in 0..32 {
             if chain.iter().any(|stamp| stamp.id == id) {
-                return Err(Error::ScopeDenied("cyclic Native ancestry".into()));
+                return Err(Error::denied("cyclic Native ancestry"));
             }
             let canonical = storage
                 .load_runtime_control_plane(&id)
                 .await?
-                .ok_or_else(|| Error::ScopeDenied("Native ancestor missing".into()))?;
+                .ok_or_else(|| Error::denied("Native ancestor missing"))?;
             if chain.is_empty() && !SessionStamp::from_session(session).matches(&canonical) {
-                return Err(Error::ScopeDenied(
-                    "Native execution incarnation changed".into(),
-                ));
+                return Err(Error::denied("Native execution incarnation changed"));
             }
             if dispatch.is_none() {
                 if let Some(actual) = ticket_runtime::read_dispatch(&canonical)? {
                     if canonical.id != ticket_runtime::ticket_child_id(&actual.dispatch_key) {
-                        return Err(Error::ScopeDenied(
-                            "Native budget binding is outside its canonical Ticket child".into(),
+                        return Err(Error::denied(
+                            "Native budget binding is outside its canonical Ticket child",
                         ));
                     }
                     dispatch = Some(actual);
@@ -134,8 +130,8 @@ impl NativeWorkTokenBudget {
                 let published = service.published()?.1;
                 if published.binding.supervisor_session_id != canonical.id {
                     return if dispatch.is_some() {
-                        Err(Error::ScopeDenied(
-                            "Ticket budget scope differs from Native ancestry".into(),
+                        Err(Error::denied(
+                            "Ticket budget scope differs from Native ancestry",
                         ))
                     } else {
                         Ok(None)
@@ -159,7 +155,7 @@ impl NativeWorkTokenBudget {
                 if binding != published.binding
                     || dispatch.as_ref().is_some_and(|d| d.binding != binding)
                 {
-                    return Err(Error::ScopeDenied("Ticket budget binding changed".into()));
+                    return Err(Error::denied("Ticket budget binding changed"));
                 }
                 return Ok(Some(Arc::new(Self {
                     service,
@@ -171,17 +167,15 @@ impl NativeWorkTokenBudget {
                 })));
             }
             if canonical.kind != SessionKind::Child {
-                return Err(Error::ScopeDenied(
-                    "Native ancestry must use canonical Child sessions".into(),
+                return Err(Error::denied(
+                    "Native ancestry must use canonical Child sessions",
                 ));
             }
             id = canonical
                 .parent_session_id
-                .ok_or_else(|| Error::ScopeDenied("Native parent missing".into()))?;
+                .ok_or_else(|| Error::denied("Native parent missing"))?;
         }
-        Err(Error::ResourceBlocked(
-            "Native budget ancestry exceeds bound".into(),
-        ))
+        Err(Error::blocked("Native budget ancestry exceeds bound"))
     }
 
     async fn authority(&self) -> Result<Authority> {
@@ -192,41 +186,39 @@ impl NativeWorkTokenBudget {
         )
         .await?;
         if binding != self.binding {
-            return Err(Error::ScopeDenied(
-                "Native budget Supervisor changed".into(),
-            ));
+            return Err(Error::denied("Native budget Supervisor changed"));
         }
         for stamp in &self.chain {
             let canonical = self
                 .storage
                 .load_runtime_control_plane(&stamp.id)
                 .await?
-                .ok_or_else(|| Error::ScopeDenied("Native budget ancestor missing".into()))?;
+                .ok_or_else(|| Error::denied("Native budget ancestor missing"))?;
             if !stamp.matches(&canonical) {
-                return Err(Error::ScopeDenied("Native budget ancestry changed".into()));
+                return Err(Error::denied("Native budget ancestry changed"));
             }
             if let Some(actual) = ticket_runtime::read_dispatch(&canonical)? {
                 if self.dispatch.as_ref() != Some(&actual) {
-                    return Err(Error::ScopeDenied("Native budget dispatch changed".into()));
+                    return Err(Error::denied("Native budget dispatch changed"));
                 }
             }
         }
         let dispatch = self.dispatch.as_ref().ok_or_else(|| {
-            Error::ResourceBlocked("configured scope requires an attributable Work dispatch".into())
+            Error::blocked("configured scope requires an attributable Work dispatch")
         })?;
         ticket_runtime::require_dispatch_permission(&self.service, dispatch)?;
         let snapshot = self.service.published()?.1;
         let spec = &snapshot
             .intents
             .get(&dispatch.dispatch_key)
-            .ok_or_else(|| Error::ScopeDenied("Native budget dispatch missing".into()))?
+            .ok_or_else(|| Error::denied("Native budget dispatch missing"))?
             .immutable_spec;
         let expected = self.managed_receipt.as_ref().or(dispatch.receipt.as_ref());
         if !matches!(ticket_runtime::query_dispatch(self.storage.as_ref(), &self.service, &dispatch.dispatch_key, spec).await?,
             ticket_runtime::DispatchObservation::Admitted { receipt } if expected == Some(&receipt))
         {
-            return Err(Error::ScopeDenied(
-                "Native budget requires the original admitted attempt".into(),
+            return Err(Error::denied(
+                "Native budget requires the original admitted attempt",
             ));
         }
         Ok(Authority::from_verified_host(binding, Principal::Runtime))

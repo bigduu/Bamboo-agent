@@ -150,10 +150,8 @@ async fn http_clear_authority_refusal_preserves_ordinary_and_supervisor_state() 
                     .unwrap();
                 state
                     .storage
-                    .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
+                    .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
                     .await
-                    .unwrap()
-                    .unwrap()
             } else {
                 Session::new("clear-ordinary", "model")
             };
@@ -165,15 +163,13 @@ async fn http_clear_authority_refusal_preserves_ordinary_and_supervisor_state() 
             let now = chrono::Utc::now();
             let activation = state
                 .session_store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: id.clone(),
-                    run_id: "synthetic-clear-run".into(),
-                    lease_owner: "synthetic-clear-owner".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(5),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                .claim_activation(&ActorActivationClaim::local_for(
+                    id.clone(),
+                    "synthetic-clear-run".into(),
+                    "synthetic-clear-owner".into(),
                     now,
-                })
+                    chrono::Duration::minutes(5),
+                ))
                 .await
                 .unwrap();
             state

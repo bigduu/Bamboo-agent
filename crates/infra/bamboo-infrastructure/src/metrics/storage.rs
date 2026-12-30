@@ -1599,18 +1599,7 @@ impl MetricsStorage for SqliteMetricsStorage {
             );
 
             let sql = format!(
-                "SELECT COUNT(*), \
-                 COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0), \
-                 COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0), \
-                 COALESCE(SUM(prompt_tokens), 0), \
-                 COALESCE(SUM(completion_tokens), 0), \
-                 COALESCE(SUM(total_tokens), 0), \
-                 SUM(cache_creation_input_tokens), \
-                 SUM(cache_read_input_tokens), \
-                 SUM(cache_write_input_tokens), \
-                 SUM(reasoning_output_tokens), \
-                 AVG(CASE WHEN completed_at IS NOT NULL THEN \
-                     (julianday(completed_at) - julianday(started_at)) * 86400000 END) \
+                "SELECT {FORWARD_AGGREGATES} \
                  FROM forward_request_metrics {}",
                 where_clause
             );
@@ -1622,25 +1611,8 @@ impl MetricsStorage for SqliteMetricsStorage {
                     total_requests: row.get::<_, i64>(0)? as u64,
                     successful_requests: row.get::<_, i64>(1)? as u64,
                     failed_requests: row.get::<_, i64>(2)? as u64,
-                    total_tokens: TokenUsage {
-                        prompt_tokens: row.get::<_, i64>(3)? as u64,
-                        completion_tokens: row.get::<_, i64>(4)? as u64,
-                        total_tokens: row.get::<_, i64>(5)? as u64,
-                    },
-                    token_details: ForwardTokenDetails {
-                        cache_creation_input_tokens: row
-                            .get::<_, Option<i64>>(6)?
-                            .map(|value| value as u64),
-                        cache_read_input_tokens: row
-                            .get::<_, Option<i64>>(7)?
-                            .map(|value| value as u64),
-                        cache_write_input_tokens: row
-                            .get::<_, Option<i64>>(8)?
-                            .map(|value| value as u64),
-                        reasoning_output_tokens: row
-                            .get::<_, Option<i64>>(9)?
-                            .map(|value| value as u64),
-                    },
+                    total_tokens: token_usage_from_row(row, 3)?,
+                    token_details: forward_token_details(row, 6)?,
                     avg_duration_ms: avg_duration.map(|d| d as u64),
                 })
             })?;
@@ -1665,18 +1637,7 @@ impl MetricsStorage for SqliteMetricsStorage {
             );
 
             let sql = format!(
-                "SELECT endpoint, COUNT(*), \
-                 COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0), \
-                 COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0), \
-                 COALESCE(SUM(prompt_tokens), 0), \
-                 COALESCE(SUM(completion_tokens), 0), \
-                 COALESCE(SUM(total_tokens), 0), \
-                 SUM(cache_creation_input_tokens), \
-                 SUM(cache_read_input_tokens), \
-                 SUM(cache_write_input_tokens), \
-                 SUM(reasoning_output_tokens), \
-                 AVG(CASE WHEN completed_at IS NOT NULL THEN \
-                     (julianday(completed_at) - julianday(started_at)) * 86400000 END) \
+                "SELECT endpoint, {FORWARD_AGGREGATES} \
                  FROM forward_request_metrics {} \
                  GROUP BY endpoint ORDER BY COUNT(*) DESC",
                 where_clause
@@ -1693,25 +1654,8 @@ impl MetricsStorage for SqliteMetricsStorage {
                     requests: row.get::<_, i64>(1)? as u64,
                     successful: row.get::<_, i64>(2)? as u64,
                     failed: row.get::<_, i64>(3)? as u64,
-                    tokens: TokenUsage {
-                        prompt_tokens: row.get::<_, i64>(4)? as u64,
-                        completion_tokens: row.get::<_, i64>(5)? as u64,
-                        total_tokens: row.get::<_, i64>(6)? as u64,
-                    },
-                    token_details: ForwardTokenDetails {
-                        cache_creation_input_tokens: row
-                            .get::<_, Option<i64>>(7)?
-                            .map(|value| value as u64),
-                        cache_read_input_tokens: row
-                            .get::<_, Option<i64>>(8)?
-                            .map(|value| value as u64),
-                        cache_write_input_tokens: row
-                            .get::<_, Option<i64>>(9)?
-                            .map(|value| value as u64),
-                        reasoning_output_tokens: row
-                            .get::<_, Option<i64>>(10)?
-                            .map(|value| value as u64),
-                    },
+                    tokens: token_usage_from_row(row, 4)?,
+                    token_details: forward_token_details(row, 7)?,
                     avg_duration_ms: avg_duration.map(|d| d as u64),
                 });
             }
@@ -1778,20 +1722,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                     status_code: row.get::<_, Option<i64>>(6)?.map(|s| s as u16),
                     status,
                     token_usage,
-                    token_details: ForwardTokenDetails {
-                        cache_creation_input_tokens: row
-                            .get::<_, Option<i64>>(11)?
-                            .map(|value| value as u64),
-                        cache_read_input_tokens: row
-                            .get::<_, Option<i64>>(12)?
-                            .map(|value| value as u64),
-                        cache_write_input_tokens: row
-                            .get::<_, Option<i64>>(13)?
-                            .map(|value| value as u64),
-                        reasoning_output_tokens: row
-                            .get::<_, Option<i64>>(14)?
-                            .map(|value| value as u64),
-                    },
+                    token_details: forward_token_details(row, 11)?,
                     error: row.get(15)?,
                     duration_ms: compute_duration_ms(started_at, completed_at),
                 });
@@ -1870,11 +1801,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                     date,
                     total_sessions: row.get::<_, i64>(1)? as u32,
                     total_rounds: 0,
-                    total_token_usage: TokenUsage {
-                        prompt_tokens: row.get::<_, i64>(2)? as u64,
-                        completion_tokens: row.get::<_, i64>(3)? as u64,
-                        total_tokens: row.get::<_, i64>(4)? as u64,
-                    },
+                    total_token_usage: token_usage_from_row(row, 2)?,
                     total_tool_calls: 0,
                     prompt_cached_tool_outputs: 0,
                     model_breakdown: HashMap::new(),
@@ -2097,11 +2024,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                         .entry(model.clone())
                         .or_insert_with(|| empty_model_metrics(model));
                     entry.rounds = row.get::<_, i64>(1)? as u64;
-                    entry.tokens = TokenUsage {
-                        prompt_tokens: row.get::<_, i64>(2)? as u64,
-                        completion_tokens: row.get::<_, i64>(3)? as u64,
-                        total_tokens: row.get::<_, i64>(4)? as u64,
-                    };
+                    entry.tokens = token_usage_from_row(row, 2)?;
                     entry.prompt_cached_tool_outputs = row.get::<_, i64>(5)? as u64;
                 }
             }
@@ -2190,11 +2113,7 @@ impl MetricsStorage for SqliteMetricsStorage {
                     started_at,
                     completed_at,
                     total_rounds: row.get::<_, i64>(4)? as u32,
-                    total_token_usage: TokenUsage {
-                        prompt_tokens: row.get::<_, i64>(5)? as u64,
-                        completion_tokens: row.get::<_, i64>(6)? as u64,
-                        total_tokens: row.get::<_, i64>(7)? as u64,
-                    },
+                    total_token_usage: token_usage_from_row(row, 5)?,
                     tool_call_count: row.get::<_, i64>(8)? as u32,
                     prompt_cached_tool_outputs: row.get::<_, i64>(9)? as u64,
                     prompt_cached_tool_tokens_saved: row.get::<_, i64>(10)? as u64,
@@ -3112,6 +3031,46 @@ fn empty_model_metrics(model: String) -> ModelMetrics {
     }
 }
 
+// Keep the column order identical in the total and per-endpoint queries.
+const FORWARD_AGGREGATES: &str = "COUNT(*), \
+    COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0), \
+    COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0), \
+    COALESCE(SUM(prompt_tokens), 0), \
+    COALESCE(SUM(completion_tokens), 0), \
+    COALESCE(SUM(total_tokens), 0), \
+    SUM(cache_creation_input_tokens), \
+    SUM(cache_read_input_tokens), \
+    SUM(cache_write_input_tokens), \
+    SUM(reasoning_output_tokens), \
+    AVG(CASE WHEN completed_at IS NOT NULL THEN \
+        (julianday(completed_at) - julianday(started_at)) * 86400000 END)";
+
+// These reporting projections share a column layout. Durable accounting uses
+// checked conversions and must continue to reject invalid stored amounts.
+fn token_usage_from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<TokenUsage> {
+    Ok(TokenUsage {
+        prompt_tokens: row.get::<_, i64>(first)? as u64,
+        completion_tokens: row.get::<_, i64>(first + 1)? as u64,
+        total_tokens: row.get::<_, i64>(first + 2)? as u64,
+    })
+}
+
+fn forward_token_details(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> rusqlite::Result<ForwardTokenDetails> {
+    let read = |index: usize| {
+        row.get::<_, Option<i64>>(index)
+            .map(|n| n.map(|value| value as u64))
+    };
+    Ok(ForwardTokenDetails {
+        cache_creation_input_tokens: read(first)?,
+        cache_read_input_tokens: read(first + 1)?,
+        cache_write_input_tokens: read(first + 2)?,
+        reasoning_output_tokens: read(first + 3)?,
+    })
+}
+
 /// Builds a SQL WHERE clause for forward request metrics queries.
 ///
 /// Constructs a WHERE clause based on the provided filter criteria,
@@ -3684,11 +3643,7 @@ fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<R
             model: row.get(2)?,
             started_at,
             completed_at,
-            token_usage: TokenUsage {
-                prompt_tokens: row.get::<_, i64>(6)? as u64,
-                completion_tokens: row.get::<_, i64>(7)? as u64,
-                total_tokens: row.get::<_, i64>(8)? as u64,
-            },
+            token_usage: token_usage_from_row(row, 6)?,
             tool_calls: load_tool_calls(connection, &round_id)?,
             status,
             prompt_cached_tool_outputs: row.get::<_, i64>(9)? as u32,
@@ -3828,11 +3783,7 @@ fn load_round_aggregates_by_day(
             date,
             DailyRoundAggregate {
                 total_rounds: row.get::<_, i64>(1)? as u32,
-                token_usage: TokenUsage {
-                    prompt_tokens: row.get::<_, i64>(2)? as u64,
-                    completion_tokens: row.get::<_, i64>(3)? as u64,
-                    total_tokens: row.get::<_, i64>(4)? as u64,
-                },
+                token_usage: token_usage_from_row(row, 2)?,
                 prompt_cached_tool_outputs: row.get::<_, i64>(5)? as u64,
             },
         );
@@ -3889,14 +3840,10 @@ fn load_model_breakdown_by_day(
 
     while let Some(row) = rows.next()? {
         let date = NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")?;
-        by_day.entry(date).or_default().insert(
-            row.get::<_, String>(1)?,
-            TokenUsage {
-                prompt_tokens: row.get::<_, i64>(2)? as u64,
-                completion_tokens: row.get::<_, i64>(3)? as u64,
-                total_tokens: row.get::<_, i64>(4)? as u64,
-            },
-        );
+        by_day
+            .entry(date)
+            .or_default()
+            .insert(row.get::<_, String>(1)?, token_usage_from_row(row, 2)?);
     }
 
     Ok(by_day)
@@ -4412,11 +4359,7 @@ mod tests {
                 "round-a",
                 started_at,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 10,
-                    completion_tokens: 15,
-                    total_tokens: 25,
-                },
+                TokenUsage::from_counts(10, 15),
                 3,
                 0,
                 None,
@@ -4493,11 +4436,7 @@ mod tests {
             .await
             .expect("compression");
 
-        let first_usage = TokenUsage {
-            prompt_tokens: 10,
-            completion_tokens: 2,
-            total_tokens: 12,
-        };
+        let first_usage = TokenUsage::from_counts(10, 2);
         storage
             .complete_round(
                 first_round,
@@ -4546,11 +4485,7 @@ mod tests {
             .await
             .expect("replayed round completion");
 
-        let second_usage = TokenUsage {
-            prompt_tokens: 20,
-            completion_tokens: 3,
-            total_tokens: 23,
-        };
+        let second_usage = TokenUsage::from_counts(20, 3);
         storage
             .insert_round_start(second_round, session_id, "model-b", second_started)
             .await
@@ -4577,11 +4512,7 @@ mod tests {
         assert_eq!(detail.session.total_rounds, 2);
         assert_eq!(
             detail.session.total_token_usage,
-            TokenUsage {
-                prompt_tokens: 30,
-                completion_tokens: 5,
-                total_tokens: 35,
-            }
+            TokenUsage::from_counts(30, 5)
         );
         assert_eq!(detail.session.prompt_cached_tool_outputs, 3);
         assert_eq!(detail.session.prompt_cached_tool_tokens_saved, 18);
@@ -4652,11 +4583,7 @@ mod tests {
                 "overflow-r2",
                 now,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 7,
-                    completion_tokens: 11,
-                    total_tokens: 18,
-                },
+                TokenUsage::from_counts(7, 11),
                 0,
                 0,
                 None,
@@ -4725,11 +4652,7 @@ mod tests {
                     "concurrent-r1",
                     now,
                     RoundStatus::Success,
-                    TokenUsage {
-                        prompt_tokens: 10,
-                        completion_tokens: 1,
-                        total_tokens: 11,
-                    },
+                    TokenUsage::from_counts(10, 1),
                     0,
                     0,
                     None,
@@ -4751,11 +4674,7 @@ mod tests {
                     "concurrent-r2",
                     now,
                     RoundStatus::Success,
-                    TokenUsage {
-                        prompt_tokens: 20,
-                        completion_tokens: 2,
-                        total_tokens: 22,
-                    },
+                    TokenUsage::from_counts(20, 2),
                     0,
                     0,
                     None,
@@ -4804,11 +4723,7 @@ mod tests {
             .expect("session detail");
         assert_eq!(
             detail.session.total_token_usage,
-            TokenUsage {
-                prompt_tokens: 30,
-                completion_tokens: 3,
-                total_tokens: 33,
-            },
+            TokenUsage::from_counts(30, 3),
             "the last session writer must include both completed rounds"
         );
     }
@@ -4854,11 +4769,7 @@ mod tests {
                 "rollback-target",
                 now,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 5,
-                    completion_tokens: 7,
-                    total_tokens: 12,
-                },
+                TokenUsage::from_counts(5, 7),
                 0,
                 0,
                 None,
@@ -4930,11 +4841,7 @@ mod tests {
                 "r1",
                 day_a,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                TokenUsage::from_counts(1, 1),
                 0,
                 0,
                 None,
@@ -5001,11 +4908,7 @@ mod tests {
                 "daily-r1",
                 now,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 3,
-                    completion_tokens: 7,
-                    total_tokens: 10,
-                },
+                TokenUsage::from_counts(3, 7),
                 0,
                 0,
                 None,
@@ -5292,11 +5195,7 @@ mod tests {
                 // deliberately locked to the round's non-null start timestamp.
                 day_one + chrono::Duration::seconds(2),
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 10,
-                    completion_tokens: 1,
-                    total_tokens: 11,
-                },
+                TokenUsage::from_counts(10, 1),
                 1,
                 0,
                 None,
@@ -5334,11 +5233,7 @@ mod tests {
                 "day-two-round",
                 day_two + chrono::Duration::seconds(2),
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 20,
-                    completion_tokens: 2,
-                    total_tokens: 22,
-                },
+                TokenUsage::from_counts(20, 2),
                 2,
                 0,
                 None,
@@ -5638,11 +5533,7 @@ mod tests {
                     rid,
                     ts,
                     RoundStatus::Success,
-                    TokenUsage {
-                        prompt_tokens: 1,
-                        completion_tokens: 1,
-                        total_tokens: 2,
-                    },
+                    TokenUsage::from_counts(1, 1),
                     0,
                     0,
                     None,
@@ -5727,11 +5618,7 @@ mod tests {
                 "in-range-round",
                 end_of_day,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                TokenUsage::from_counts(1, 1),
                 0,
                 0,
                 None,
@@ -5752,11 +5639,7 @@ mod tests {
                 "out-of-range-round",
                 next_day_midnight,
                 RoundStatus::Success,
-                TokenUsage {
-                    prompt_tokens: 2,
-                    completion_tokens: 2,
-                    total_tokens: 4,
-                },
+                TokenUsage::from_counts(2, 2),
                 0,
                 0,
                 None,
@@ -5827,11 +5710,7 @@ mod tests {
                 now + chrono::Duration::milliseconds(25),
                 Some(200),
                 ForwardStatus::Success,
-                Some(TokenUsage {
-                    prompt_tokens: 80,
-                    completion_tokens: 20,
-                    total_tokens: 100,
-                }),
+                Some(TokenUsage::from_counts(80, 20)),
                 Some(ForwardTokenDetails {
                     cache_creation_input_tokens: None,
                     cache_read_input_tokens: Some(32),

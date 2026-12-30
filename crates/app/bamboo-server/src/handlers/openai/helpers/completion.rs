@@ -2,7 +2,7 @@ use bamboo_llm::api::models::{
     ChatCompletionResponse, ChatMessage, Content, ResponseChoice, Role, ToolCall, Usage,
 };
 
-pub(super) fn build_completion_response(
+pub(in crate::handlers::openai) fn build_completion_response(
     content: String,
     tool_calls: Option<Vec<ToolCall>>,
     model: &str,

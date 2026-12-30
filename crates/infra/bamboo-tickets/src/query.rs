@@ -398,9 +398,7 @@ impl TicketService {
         fixed_commit: Option<&str>,
     ) -> Result<ReadEnvelope<Vec<TicketSummary>>> {
         if !(1..=100).contains(&limit) || filter.query.len() > 512 {
-            return Err(Error::InvalidTransition(
-                "search limit 1..100, query <=512 bytes".into(),
-            ));
+            return Err(Error::invalid("search limit 1..100, query <=512 bytes"));
         }
         let query_hash = content_hash(&canonical_bytes(filter)?);
         let (commit, snapshot) =
@@ -492,8 +490,7 @@ impl TicketService {
         let (commit, snapshot) =
             self.query_snapshot(authority, "submission", None, fixed_commit)?;
         validate_authority(authority, &snapshot)?;
-        let missing =
-            || Error::InvalidTransition("submission absent for this Work at snapshot".into());
+        let missing = || Error::invalid("submission absent for this Work at snapshot");
         let work = snapshot
             .tickets
             .get(work_id)
@@ -513,7 +510,7 @@ impl TicketService {
                     && assignment.contract_revision == submission.contract_revision
                     && assignment.runtime.as_ref() == Some(&submission.runtime)
             })
-            .ok_or_else(|| Error::ScopeDenied("submission assignment identity mismatch".into()))?;
+            .ok_or_else(|| Error::denied("submission assignment identity mismatch"))?;
         let facts = SubmissionFacts {
             binding: snapshot.binding.clone(),
             work_state: work.state,
@@ -567,8 +564,8 @@ impl TicketService {
         );
         if ids.len() > 32 || depth > 4 || !(128..=WORK_CONTEXT_BYTES_LIMIT).contains(&budget_bytes)
         {
-            return Err(Error::InvalidTransition(
-                "inspect <=32 IDs, depth<=4, budget 128..65536".into(),
+            return Err(Error::invalid(
+                "inspect <=32 IDs, depth<=4, budget 128..65536",
             ));
         }
         if options.sections.contains(&InspectSection::Controls) {
@@ -587,14 +584,14 @@ impl TicketService {
             selected.extend(children);
         }
         if !selected.is_subset(&refs) {
-            return Err(Error::ScopeDenied("inspect outside capability refs".into()));
+            return Err(Error::denied("inspect outside capability refs"));
         }
         let mut data = Vec::new();
         for id in selected {
             let mut ticket = snapshot
                 .tickets
                 .get(&id)
-                .ok_or_else(|| Error::InvalidTransition("inspect ID absent at snapshot".into()))?
+                .ok_or_else(|| Error::invalid("inspect ID absent at snapshot"))?
                 .clone();
             let assignments: Vec<_> = snapshot
                 .assignments
@@ -693,7 +690,7 @@ impl TicketService {
         cursor: Option<&ReadCursor>,
     ) -> Result<ReadEnvelope<Vec<WorkChange>>> {
         if !(1..=100).contains(&limit) {
-            return Err(Error::InvalidTransition("changes limit 1..100".into()));
+            return Err(Error::invalid("changes limit 1..100"));
         }
         // Old cursor offsets cannot survive adding Sprint rows to historical commits.
         let hash = content_hash(&canonical_bytes(
@@ -795,9 +792,9 @@ impl TicketService {
         let assignment = snapshot
             .assignments
             .get(assignment_id)
-            .ok_or_else(|| Error::InvalidTransition("assignment absent".into()))?;
+            .ok_or_else(|| Error::invalid("assignment absent"))?;
         if !can_read_private(authority, assignment_id) {
-            return Err(Error::ScopeDenied("sibling context denied".into()));
+            return Err(Error::denied("sibling context denied"));
         }
         build_context_packet(&snapshot, assignment, budget_bytes, |artifact, budget| {
             self.read_artifact(authority, artifact, budget)
@@ -857,8 +854,8 @@ impl TicketService {
                     | Operation::Reopen { .. }
             ) && !(managed_start.is_some() && matches!(op, Operation::SetProjectContext { .. }))
         }) {
-            return Err(Error::InvalidTransition(
-                "dispatch accepts start/steer/cancel/retry only".into(),
+            return Err(Error::invalid(
+                "dispatch accepts start/steer/cancel/retry only",
             ));
         }
         self.execute_with_root_selection(authority, command, managed_start)
@@ -947,9 +944,7 @@ pub(crate) fn build_context_packet(
                 return Err(Error::ContextBudgetExceeded);
             }
             let utf8 = String::from_utf8(bytes).map_err(|_| {
-                Error::AuthorityUnavailable(
-                    "input Artifact requires a supported lossless UTF-8 resolver".into(),
-                )
+                Error::unavailable("input Artifact requires a supported lossless UTF-8 resolver")
             })?;
             input_artifacts.push(ContextArtifact {
                 source: input.clone(),

@@ -1,12 +1,13 @@
 //! Actual Native Host installs the budget on provider entry; only the model is local.
 use actix_web::{http::StatusCode, test, web, App};
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{Message, Storage, WorkspaceBinding};
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::{provider::ProviderModelInfo, LLMChunk, LLMError, LLMProvider, LLMStream};
 use bamboo_tickets::{
-    Authority, Contract, Operation, Principal, ProjectContextSnapshot, StepStatus, TicketKind,
-    WorkState, WorkTokenBudget, WorkTokenLimits,
+    Authority, Contract, Operation, Principal, ProjectContextSnapshot, StepStatus, WorkState,
+    WorkTokenBudget, WorkTokenLimits,
 };
 use futures::StreamExt;
 use serde_json::json;
@@ -127,18 +128,12 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
         if binding_revision == 7 {
             // Seed an existing, sealed historical scope using the real public
             // stores before the Host opens it. No ledger bytes are rewritten.
-            let storage = bamboo_storage::SessionStoreV2::new(physical.clone())
-                .await
-                .unwrap();
+            let storage = bamboo_storage::SessionStoreV2::for_test(physical.clone()).await;
             let bootstrap = storage
                 .get_or_create_default_supervisor(MODEL)
                 .await
                 .unwrap();
-            let mut supervisor = storage
-                .load_session(&bootstrap.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut supervisor = storage.expect_session(&bootstrap.session_id).await;
             supervisor
                 .set_root_orchestration_only(initial_ultra)
                 .unwrap();
@@ -180,10 +175,8 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
         assert_eq!(sealed_binding.binding_revision, binding_revision);
         let initial_supervisor = state
             .storage
-            .load_root_authority(&sealed_binding.supervisor_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&sealed_binding.supervisor_session_id)
+            .await;
         assert_eq!(
             initial_supervisor.root_orchestration_only_enabled(),
             initial_ultra
@@ -201,11 +194,7 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
             .bind_workspace(
                 &manifest.id,
                 manifest.revision,
-                WorkspaceBinding {
-                    path: workspace.repo.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace.repo.clone()),
             )
             .unwrap();
         let app = test::init_service(
@@ -227,13 +216,7 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
                 &owner,
                 "budget-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract.clone(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("work".into(), contract.clone()),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: manifest.id.clone(),
@@ -357,10 +340,8 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
             // after a real mode change while its first provider call is held.
             let mut supervisor = state
                 .storage
-                .load_session(&sealed_binding.supervisor_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&sealed_binding.supervisor_session_id)
+                .await;
             supervisor
                 .set_root_orchestration_only(!initial_ultra)
                 .unwrap();
@@ -368,12 +349,9 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
             assert_eq!(supervisor.supervisor_orchestration_revision(), Some(1));
             assert_eq!(service.published().unwrap().1.binding, sealed_binding);
         }
-        first.reply.send(LLMChunk::ToolCalls(vec![ToolCall { id: "budget-task".into(), tool_type: "function".into(), function: FunctionCall { name: "Task".into(), arguments: json!({"tasks":[{"id":"step","content":"Finish the attributable plan","status":"completed"}]}).to_string() } }])).unwrap();
+        first.reply.send(LLMChunk::ToolCalls(vec![ToolCall::function("budget-task", "Task", json!({"tasks":[{"id":"step","content":"Finish the attributable plan","status":"completed"}]}).to_string())])).unwrap();
         if !exhausted {
-            let second = tokio::time::timeout(WAIT, requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let second = await_within(WAIT, requests.recv()).await.unwrap();
             let budget = ledger(&service, &owner);
             assert_eq!(
                 budget.total_charged,
@@ -391,7 +369,7 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
                 .send(LLMChunk::Token("Actual bounded native result".into()))
                 .unwrap();
         }
-        tokio::time::timeout(WAIT, async {
+        await_within(WAIT, async {
             loop {
                 let snapshot = service.published().unwrap().1;
                 let failed_terminal = if exhausted {
@@ -421,8 +399,7 @@ async fn native_host_reserves_before_calls_and_blocks_exhausted_continuation() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let snapshot = service.published().unwrap().1;
         let budget = ledger(&service, &owner);
         assert_eq!(snapshot.binding, sealed_binding);

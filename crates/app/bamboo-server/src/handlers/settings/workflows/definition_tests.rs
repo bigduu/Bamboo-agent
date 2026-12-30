@@ -1,5 +1,7 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test as webtest, App};
+use bamboo_infrastructure::test_support::within_secs;
 
 fn definition(id: &str, revision: u64) -> Value {
     json!({
@@ -94,37 +96,19 @@ fn authored_skill_metadata_is_bounded_and_not_a_frontmatter_injection() {
 #[actix_web::test]
 async fn unsupported_update_is_501_while_create_and_read_stay_available() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data.path()).await;
     let app = webtest::init_service(App::new().app_data(state).service(routes())).await;
-    let response = webtest::call_service(
-        &app,
-        webtest::TestRequest::post()
-            .uri("/definitions")
-            .set_json(json!({"target":"user","description":"Read unchanged", "definition":definition("authored-flow",1)}))
-            .to_request(),
-    )
+    let response = app.post_json("/definitions", json!({"target":"user","description":"Read unchanged", "definition":definition("authored-flow",1)}))
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let first: Value = webtest::read_body_json(response).await;
     let bundle = data.path().join("skills/authored-flow");
     let original_definition = std::fs::read(bundle.join("workflow.yaml")).unwrap();
     let original_skill = std::fs::read(bundle.join("SKILL.md")).unwrap();
-    let response = webtest::call_service(
-        &app,
-        webtest::TestRequest::put()
-            .uri("/definitions/authored-flow")
-            .set_json(json!({"target":"user","expected_revision":1,"expected_digest":first["content_digest"],"expected_skill_digest":first["skill_digest"],"definition":definition("authored-flow",2)}))
-            .to_request(),
-    )
+    let response = app.put_json("/definitions/authored-flow", json!({"target":"user","expected_revision":1,"expected_digest":first["content_digest"],"expected_skill_digest":first["skill_digest"],"definition":definition("authored-flow",2)}))
     .await;
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
-    let unchanged: Value = webtest::call_and_read_body_json(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/authored-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let unchanged: Value = app.get_json("/definitions/authored-flow?target=user").await;
     assert_eq!(unchanged["content_digest"], first["content_digest"]);
     assert_eq!(unchanged["skill_digest"], first["skill_digest"]);
     assert_eq!(unchanged["definition"]["revision"], 1);
@@ -143,17 +127,10 @@ async fn unsupported_update_is_501_while_create_and_read_stay_available() {
 async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
     let data = tempfile::tempdir().unwrap();
     let home = data.path().canonicalize().unwrap();
-    let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+    let state = AppState::test_data(home.clone()).await;
     let app = webtest::init_service(App::new().app_data(state.clone()).service(routes())).await;
     let create = json!({"target":"user","description":"Inspect the checkout", "definition":definition("authored-flow",1)});
-    let response = webtest::call_service(
-        &app,
-        webtest::TestRequest::post()
-            .uri("/definitions")
-            .set_json(&create)
-            .to_request(),
-    )
-    .await;
+    let response = app.post_json("/definitions", &create).await;
     let status = response.status();
     let bytes = webtest::read_body(response).await;
     assert_eq!(
@@ -186,22 +163,9 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
     assert!(!serde_json::to_string(&catalog)
         .unwrap()
         .contains("Run this versioned orchestration"));
-    let duplicate = webtest::call_service(
-        &app,
-        webtest::TestRequest::post()
-            .uri("/definitions")
-            .set_json(&create)
-            .to_request(),
-    )
-    .await;
+    let duplicate = app.post_json("/definitions", &create).await;
     assert_eq!(duplicate.status(), StatusCode::CONFLICT);
-    let response = webtest::call_service(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/authored-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/definitions/authored-flow?target=user").await;
     let status = response.status();
     let bytes = webtest::read_body(response).await;
     assert_eq!(
@@ -220,14 +184,7 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
     let mut next = definition("authored-flow", 2);
     next["steps"][0]["args"] = json!({"path":"new-snapshot.txt"});
     let update = json!({"target":"user","expected_revision":1,"expected_digest":first["content_digest"],"expected_skill_digest":first["skill_digest"],"definition":next});
-    let response = webtest::call_service(
-        &app,
-        webtest::TestRequest::put()
-            .uri("/definitions/authored-flow")
-            .set_json(&update)
-            .to_request(),
-    )
-    .await;
+    let response = app.put_json("/definitions/authored-flow", &update).await;
     let status = response.status();
     let bytes = webtest::read_body(response).await;
     assert_eq!(
@@ -259,22 +216,9 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
             .is_err(),
         "new runs cannot silently select a stale revision"
     );
-    let stale = webtest::call_service(
-        &app,
-        webtest::TestRequest::put()
-            .uri("/definitions/authored-flow")
-            .set_json(&update)
-            .to_request(),
-    )
-    .await;
+    let stale = app.put_json("/definitions/authored-flow", &update).await;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
-    let unchanged: Value = webtest::call_and_read_body_json(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/authored-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let unchanged: Value = app.get_json("/definitions/authored-flow?target=user").await;
     assert_eq!(unchanged["content_digest"], second["content_digest"]);
 
     let bundle_path = data.path().join("skills/authored-flow");
@@ -284,13 +228,7 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
         "invocation_policy: {explicit: false, automatic: false}\n",
     )
     .unwrap();
-    let denied_policy: Value = webtest::call_and_read_body_json(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/authored-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let denied_policy: Value = app.get_json("/definitions/authored-flow?target=user").await;
     assert_eq!(
         denied_policy["invocation_policy"]["explicit"], false,
         "read reflects actual host policy rather than inventing authority"
@@ -301,13 +239,7 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
     external["invocation_policy"] = json!({"explicit":true,"automatic":true});
     let external_bytes = serde_json::to_vec_pretty(&external).unwrap();
     std::fs::write(&path, &external_bytes).unwrap();
-    let read = webtest::call_service(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/authored-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let read = app.get("/definitions/authored-flow?target=user").await;
     assert_eq!(
         read.status(),
         StatusCode::CONFLICT,
@@ -315,7 +247,7 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
     );
     use sha2::Digest;
     let external_digest = hex::encode(sha2::Sha256::digest(&external_bytes));
-    let response = webtest::call_service(&app, webtest::TestRequest::put().uri("/definitions/authored-flow").set_json(json!({"target":"user","expected_revision":2,"expected_digest":external_digest,"expected_skill_digest":first["skill_digest"],"definition":definition("authored-flow",3)})).to_request()).await;
+    let response = app.put_json("/definitions/authored-flow", json!({"target":"user","expected_revision":2,"expected_digest":external_digest,"expected_skill_digest":first["skill_digest"],"definition":definition("authored-flow",3)})).await;
     assert_eq!(
         response.status(),
         StatusCode::CONFLICT,
@@ -327,7 +259,7 @@ async fn authoring_create_read_update_conflicts_and_pinned_revisions() {
 #[actix_web::test]
 async fn authoring_rejects_invalid_unknown_and_existing_bundles_without_writes() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data.path()).await;
     let app = webtest::init_service(App::new().app_data(state).service(routes())).await;
     for bad in [
         json!({"target":"user","description":"Bad","definition":definition("invalid-flow",0)}),
@@ -338,28 +270,19 @@ async fn authoring_rejects_invalid_unknown_and_existing_bundles_without_writes()
         json!({"target":"project","description":"Bad","definition":definition("invalid-flow",1)}),
         json!({"target":"user","session_id":"arbitrary","description":"Bad","definition":definition("invalid-flow",1)}),
     ] {
-        let response = webtest::call_service(
-            &app,
-            webtest::TestRequest::post()
-                .uri("/definitions")
-                .set_json(bad)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/definitions", bad).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
     assert!(!data.path().join("skills/invalid-flow").exists());
-    let builtin = webtest::call_service(&app, webtest::TestRequest::post().uri("/definitions").set_json(json!({"target":"user","description":"Do not shadow builtins","definition":definition("review",1)})).to_request()).await;
+    let builtin = app.post_json("/definitions", json!({"target":"user","description":"Do not shadow builtins","definition":definition("review",1)})).await;
     assert_eq!(builtin.status(), StatusCode::CONFLICT);
     assert!(!data.path().join("skills/review").exists());
-    let response = webtest::call_service(
-        &app,
-        webtest::TestRequest::post()
-            .uri("/definitions/validate")
-            .set_json(json!({"definition":definition("validate-only",1)}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            "/definitions/validate",
+            json!({"definition":definition("validate-only",1)}),
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = webtest::read_body_json(response).await;
     assert_eq!(body["execution_authorized"], false);
@@ -369,7 +292,7 @@ async fn authoring_rejects_invalid_unknown_and_existing_bundles_without_writes()
 #[actix_web::test]
 async fn authoring_project_scope_uses_durable_session_and_remains_isolated() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data.path()).await;
     let project = state
         .project_store
         .create("Authoring Project", None)
@@ -380,29 +303,24 @@ async fn authoring_project_scope_uses_durable_session_and_remains_isolated() {
     state.storage.save_session(&session).await.unwrap();
     // Deliberately poison the cache: writes must use the persisted assignment.
     session.set_project_id_meta(other.id.to_string());
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
+    state.sessions.publish(session);
     let app = webtest::init_service(App::new().app_data(state.clone()).service(routes())).await;
     let fixture_file = data.path().join("readonly-fixture.txt");
     std::fs::write(&fixture_file, "PROJECT_AUTHORING_READ_ONLY_MARKER").unwrap();
     let mut project_definition = definition("project-flow", 1);
     project_definition["steps"][0]["args"] = json!({"file_path":fixture_file});
-    let stale_project = webtest::call_service(
-        &app,
-        webtest::TestRequest::post()
-            .uri("/definitions")
-            .set_json(json!({
+    let stale_project = app
+        .post_json(
+            "/definitions",
+            json!({
                 "target": "project", "session_id": "definition-project-session",
                 "expected_project_id": other.id, "description": "Wrong project",
                 "definition": project_definition,
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(stale_project.status(), StatusCode::CONFLICT);
-    let response = webtest::call_service(&app,webtest::TestRequest::post().uri("/definitions").set_json(json!({"target":"project","session_id":"definition-project-session","expected_project_id":project.id,"description":"Project-owned definition","definition":project_definition})).to_request()).await;
+    let response = app.post_json("/definitions", json!({"target":"project","session_id":"definition-project-session","expected_project_id":project.id,"description":"Project-owned definition","definition":project_definition})).await;
     let status = response.status();
     let bytes = webtest::read_body(response).await;
     assert_eq!(
@@ -427,13 +345,7 @@ async fn authoring_project_scope_uses_durable_session_and_remains_isolated() {
         .join("skills/project-flow")
         .exists());
     assert!(!data.path().join("skills/project-flow").exists());
-    let user_read = webtest::call_service(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/project-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let user_read = app.get("/definitions/project-flow?target=user").await;
     assert_eq!(user_read.status(), StatusCode::NOT_FOUND);
 
     let catalog_response = super::super::list_workflow_catalog(
@@ -525,7 +437,7 @@ async fn project_workflow_executes_relative_tools_in_durable_workspace_and_honor
     std::fs::create_dir(&workspace_b).unwrap();
     std::fs::write(workspace_a.join("only-a.txt"), "A").unwrap();
     std::fs::write(workspace_b.join("only-b.txt"), "B").unwrap();
-    let state = web::Data::new(AppState::new(data.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data.path()).await;
     let project_a = state
         .project_store
         .create_with_project_path("Workspace A", None, workspace_a.to_string_lossy(), vec![])
@@ -547,10 +459,7 @@ async fn project_workflow_executes_relative_tools_in_durable_workspace_and_honor
         bamboo_skills::WORKFLOW_ORCHESTRATION_OPT_IN_METADATA_KEY.to_string(),
         "true".to_string(),
     );
-    state.sessions.insert(
-        stale.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(stale)),
-    );
+    state.sessions.publish(stale);
     state.workspace_resolver.publish_resolved_workspace(
         &durable.id,
         workspace_b.clone(),
@@ -560,7 +469,7 @@ async fn project_workflow_executes_relative_tools_in_durable_workspace_and_honor
     flow["steps"][0]["tool"] = json!("Glob");
     flow["steps"][0]["args"] = json!({"pattern":"*.txt"});
     let app = webtest::init_service(App::new().app_data(state.clone()).service(routes())).await;
-    let create = webtest::call_service(&app, webtest::TestRequest::post().uri("/definitions").set_json(json!({"target":"project","session_id":durable.id,"description":"Relative Project inspection","definition":flow})).to_request()).await;
+    let create = app.post_json("/definitions", json!({"target":"project","session_id":durable.id,"description":"Relative Project inspection","definition":flow})).await;
     let status = create.status();
     let bytes = webtest::read_body(create).await;
     assert_eq!(
@@ -620,10 +529,7 @@ async fn project_workflow_executes_relative_tools_in_durable_workspace_and_honor
         bamboo_skills::WORKFLOW_ORCHESTRATION_OPT_IN_METADATA_KEY.to_string(),
         "true".to_string(),
     );
-    state.sessions.insert(
-        stale.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(stale)),
-    );
+    state.sessions.publish(stale);
     state
         .workflow_runs
         .list_for_session(&durable.id)
@@ -680,7 +586,7 @@ async fn project_workflow_executes_relative_tools_in_durable_workspace_and_honor
         .restart_for_session(&durable.id, &recovery.run_id)
         .await
         .unwrap();
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let terminal = within_secs(5, async {
         loop {
             let progress = state
                 .workflow_runs
@@ -693,8 +599,7 @@ async fn project_workflow_executes_relative_tools_in_durable_workspace_and_honor
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         terminal.status,
         bamboo_domain::WorkflowRunStatus::Succeeded,
@@ -716,7 +621,7 @@ async fn unassigned_legacy_session_keeps_its_durable_workspace() {
     let workspace = data.path().join("legacy-workspace");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("legacy-marker.txt"), "legacy").unwrap();
-    let state = web::Data::new(AppState::new(data.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data.path()).await;
     let mut session = bamboo_agent_core::Session::new("legacy-workflow-owner", "test-model");
     session.workspace = Some(workspace.to_string_lossy().into_owned());
     assert!(session.workspace_path_meta().is_none());
@@ -725,15 +630,19 @@ async fn unassigned_legacy_session_keeps_its_durable_workspace() {
     flow["steps"][0]["tool"] = json!("Glob");
     flow["steps"][0]["args"] = json!({"pattern":"*.txt"});
     let app = webtest::init_service(App::new().app_data(state.clone()).service(routes())).await;
-    let response = webtest::call_service(&app, webtest::TestRequest::post().uri("/definitions")
-        .set_json(json!({"target":"user","description":"Legacy workspace inspection","definition":flow})).to_request()).await;
+    let response = app
+        .post_json(
+            "/definitions",
+            json!({"target":"user","description":"Legacy workspace inspection","definition":flow}),
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let started = state
         .workflow_runs
         .start(&session.id, "legacy-workspace-flow", 1, json!({}), None)
         .await
         .unwrap();
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let terminal = within_secs(5, async {
         loop {
             let progress = state
                 .workflow_runs
@@ -746,8 +655,7 @@ async fn unassigned_legacy_session_keeps_its_durable_workspace() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         terminal.status,
         bamboo_domain::WorkflowRunStatus::Succeeded,
@@ -764,44 +672,27 @@ async fn unassigned_legacy_session_keeps_its_durable_workspace() {
 async fn nested_definitions_require_available_pins_and_cannot_cycle_through_replaced_root() {
     let data = tempfile::tempdir().unwrap();
     let home = data.path().canonicalize().unwrap();
-    let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+    let state = AppState::test_data(home.clone()).await;
     let app = webtest::init_service(App::new().app_data(state.clone()).service(routes())).await;
     let mut nested = definition("nested-flow", 1);
     nested["steps"][0] =
         json!({"id":"inspect","type":"workflow","workflow_id":"leaf-flow","revision":1,"args":{}});
     let create_nested = json!({"target":"user","description":"Nested pin","definition":nested});
-    let missing = webtest::call_service(
-        &app,
-        webtest::TestRequest::post()
-            .uri("/definitions")
-            .set_json(&create_nested)
-            .to_request(),
-    )
-    .await;
+    let missing = app.post_json("/definitions", &create_nested).await;
     assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
     assert!(!data.path().join("skills/nested-flow").exists());
-    let first: Value = webtest::call_and_read_body_json(&app, webtest::TestRequest::post().uri("/definitions").set_json(json!({"target":"user","description":"Leaf pin","definition":definition("leaf-flow",1)})).to_request()).await;
+    let first: Value = webtest::call_and_read_body_json(&app, crate::test_http::post_json("/definitions", json!({"target":"user","description":"Leaf pin","definition":definition("leaf-flow",1)}))).await;
     assert_eq!(first["catalog_available"], true);
     let nested: Value = webtest::call_and_read_body_json(
         &app,
-        webtest::TestRequest::post()
-            .uri("/definitions")
-            .set_json(&create_nested)
-            .to_request(),
+        crate::test_http::post_json("/definitions", &create_nested),
     )
     .await;
     assert_eq!(nested["catalog_available"], true);
     let mut cyclic = definition("leaf-flow", 2);
     cyclic["steps"][0] = json!({"id":"inspect","type":"workflow","workflow_id":"nested-flow","revision":1,"args":{}});
     let update = |definition: Value| json!({"target":"user","expected_revision":1,"expected_digest":first["content_digest"],"expected_skill_digest":first["skill_digest"],"definition":definition});
-    let rejected = webtest::call_service(
-        &app,
-        webtest::TestRequest::put()
-            .uri("/definitions/leaf-flow")
-            .set_json(update(cyclic))
-            .to_request(),
-    )
-    .await;
+    let rejected = app.put_json("/definitions/leaf-flow", update(cyclic)).await;
     let status = rejected.status();
     let bytes = webtest::read_body(rejected).await;
     assert_eq!(
@@ -819,22 +710,11 @@ async fn nested_definitions_require_available_pins_and_cannot_cycle_through_repl
             .get_workflow_root("leaf-flow")
             .await,
     );
-    let updated = webtest::call_service(
-        &app,
-        webtest::TestRequest::put()
-            .uri("/definitions/leaf-flow")
-            .set_json(update(definition("leaf-flow", 2)))
-            .to_request(),
-    )
-    .await;
+    let updated = app
+        .put_json("/definitions/leaf-flow", update(definition("leaf-flow", 2)))
+        .await;
     assert_eq!(updated.status(), StatusCode::OK);
-    let unavailable: Value = webtest::call_and_read_body_json(
-        &app,
-        webtest::TestRequest::get()
-            .uri("/definitions/nested-flow?target=user")
-            .to_request(),
-    )
-    .await;
+    let unavailable: Value = app.get_json("/definitions/nested-flow?target=user").await;
     assert_eq!(unavailable["definition"]["revision"], 1);
     assert_eq!(
         unavailable["catalog_available"], false,

@@ -1614,7 +1614,7 @@ fn resolve_model_selection(
     provider: &Option<String>,
     default_provider: &str,
 ) -> Result<ModelSelection, String> {
-    let cli_provider = provider.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let cli_provider = provider.as_deref().and_then(bamboo_domain::trim_nonempty);
 
     // Split an explicit `provider:model` spec, if any — shared grammar (#246).
     let (spec_provider, bare_model) = match model.as_deref() {
@@ -1752,16 +1752,9 @@ mod tests {
 
     #[test]
     fn prompt_tools_matches_results_only_to_this_prompts_calls() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+        use bamboo_agent_core::tools::ToolCall;
 
-        let call = |id: &str| ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let call = |id: &str| ToolCall::function(id, "Read", "{}");
         let mut session = Session::new("fixture", "model");
         session.add_message(Message::assistant("", Some(vec![call("old")])));
         let prompt = Message::user("read the files");

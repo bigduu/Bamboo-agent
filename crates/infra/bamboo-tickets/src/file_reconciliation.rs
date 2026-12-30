@@ -44,9 +44,7 @@ fn request_budget(operation_id: &str, evidence: &str) -> Result<()> {
         || evidence.trim().is_empty()
         || evidence.len() > 4096
     {
-        return Err(Error::InvalidTransition(
-            "invalid file reconciliation request".into(),
-        ));
+        return Err(Error::invalid("invalid file reconciliation request"));
     }
     Ok(())
 }
@@ -59,30 +57,27 @@ fn verified_offline(store: &crate::store::FileStore) -> bool {
 
 pub(crate) fn write_intent(assignment: &Assignment, effect_id: &str) -> Result<FileOperation> {
     if assignment.workspace.is_none() {
-        return Err(Error::InvalidTransition(
-            "file intent lacks an isolated workspace".into(),
-        ));
+        return Err(Error::invalid("file intent lacks an isolated workspace"));
     }
     let effect = assignment
         .effects
         .get(effect_id)
-        .ok_or_else(|| Error::InvalidTransition("file effect missing".into()))?;
-    let intent = effect.file_intent.as_ref().ok_or_else(|| {
-        Error::ResourceBlocked("legacy file effect lacks a frozen request".into())
-    })?;
+        .ok_or_else(|| Error::invalid("file effect missing"))?;
+    let intent = effect
+        .file_intent
+        .as_ref()
+        .ok_or_else(|| Error::blocked("legacy file effect lacks a frozen request"))?;
     let runtime = assignment
         .runtime
         .as_ref()
-        .ok_or_else(|| Error::InvalidTransition("file intent lacks Runtime receipt".into()))?;
+        .ok_or_else(|| Error::invalid("file intent lacks Runtime receipt"))?;
     let principal = format!(
         "worker:{}:{}:{}:{}",
         assignment.id, assignment.generation, runtime.run_id, runtime.session_id
     );
     let op: FileOperation = serde_json::from_str(&intent.canonical_request)?;
     let FileOperation::Write { content, .. } = &op else {
-        return Err(Error::InvalidTransition(
-            "file intent is not a write".into(),
-        ));
+        return Err(Error::invalid("file intent is not a write"));
     };
     if !effect_id.starts_with("worker-file/")
         || intent.principal != principal
@@ -95,9 +90,7 @@ pub(crate) fn write_intent(assignment: &Assignment, effect_id: &str) -> Result<F
             .as_ref()
             .is_none_or(|a| a.sha256 != content_hash(content.as_bytes()))
     {
-        return Err(Error::InvalidTransition(
-            "invalid immutable file intent".into(),
-        ));
+        return Err(Error::invalid("invalid immutable file intent"));
     }
     Ok(op)
 }
@@ -107,9 +100,7 @@ pub(crate) fn validate_file_intents(snapshot: &Snapshot) -> Result<()> {
         for (id, effect) in &assignment.effects {
             if effect.file_intent.is_some() {
                 if snapshot.schema < 4 {
-                    return Err(Error::AuthorityUnavailable(
-                        "frozen file intent requires schema 4".into(),
-                    ));
+                    return Err(Error::unavailable("frozen file intent requires schema 4"));
                 }
                 write_intent(assignment, id)?;
             }
@@ -130,21 +121,18 @@ impl TicketService {
         evidence: &str,
     ) -> Result<FileReconciliationPlan> {
         let store = self.inner.lock().expect("store mutex");
-        let (commit, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (commit, snapshot) = store.require_published("no verified snapshot")?;
         validate_authority(authority, snapshot)?;
         authority.user()?;
         request_budget(operation_id, evidence)?;
         let assignment = snapshot
             .assignments
             .get(assignment_id)
-            .ok_or_else(|| Error::InvalidTransition("Assignment missing".into()))?;
+            .ok_or_else(|| Error::invalid("Assignment missing"))?;
         let effect = assignment
             .effects
             .get(effect_id)
-            .ok_or_else(|| Error::InvalidTransition("file effect missing".into()))?;
+            .ok_or_else(|| Error::invalid("file effect missing"))?;
         let mut plan = FileReconciliationPlan {
             snapshot: commit.clone(),
             assignment_id: assignment_id.into(),
@@ -165,7 +153,7 @@ impl TicketService {
         let workspace = assignment
             .workspace
             .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("file effect has no workspace".into()))?;
+            .ok_or_else(|| Error::denied("file effect has no workspace"))?;
         plan.observed_sha256 = observed_hash(&store, workspace, &file_path)?;
         plan.file_path = Some(file_path);
         plan.reason = if store.health != Health::Writable && !verified_offline(&store) {
@@ -208,26 +196,21 @@ impl TicketService {
         request: &FileReconcileRequest,
     ) -> Result<OperationReceipt> {
         let mut store = self.inner.lock().expect("store mutex");
-        let (commit, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (commit, snapshot) = store.require_published("no verified snapshot")?;
         validate_authority(authority, snapshot)?;
         authority.user()?;
         if request.binding != snapshot.binding {
-            return Err(Error::ScopeDenied("reconciliation scope binding".into()));
+            return Err(Error::denied("reconciliation scope binding"));
         }
         request_budget(&request.operation_id, &request.evidence)?;
         let canonical = canonical_bytes(request)?;
         if canonical.len() > 32768 {
-            return Err(Error::InvalidTransition(
-                "file reconciliation request exceeds budget".into(),
-            ));
+            return Err(Error::invalid("file reconciliation request exceeds budget"));
         }
         let hash = content_hash(&canonical);
         if let Some(receipt) = snapshot.receipts.get(&request.operation_id) {
             if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("receipt subject".into()));
+                return Err(Error::denied("receipt subject"));
             }
             return if receipt.request_hash == hash {
                 Ok(receipt.clone())
@@ -248,12 +231,12 @@ impl TicketService {
         let assignment = snapshot
             .assignments
             .get(&request.assignment_id)
-            .ok_or_else(|| Error::InvalidTransition("Assignment missing".into()))?;
+            .ok_or_else(|| Error::invalid("Assignment missing"))?;
         if request.expected_assignment_revision != assignment.record_revision {
             return Err(Error::RevisionConflict);
         }
         if !assignment.process_stopped || assignment.state != AssignmentState::OutcomeUnknown {
-            return Err(Error::ResourceBlocked("actual stopped Run required".into()));
+            return Err(Error::blocked("actual stopped Run required"));
         }
         let FileOperation::Write { file_path, .. } = write_intent(assignment, &request.effect_id)?
         else {
@@ -267,9 +250,7 @@ impl TicketService {
         ) || effect.action_fingerprint != request.expected_request_hash
             || artifact.sha256 != request.intended_sha256
         {
-            return Err(Error::InvalidTransition(
-                "file effect identity changed".into(),
-            ));
+            return Err(Error::invalid("file effect identity changed"));
         }
         if observed_hash(
             &store,
@@ -280,9 +261,7 @@ impl TicketService {
             return Err(Error::RevisionConflict);
         }
         if snapshot.receipts.contains_key(&request.effect_id) {
-            return Err(Error::InvalidTransition(
-                "unresolved effect already has a receipt".into(),
-            ));
+            return Err(Error::invalid("unresolved effect already has a receipt"));
         }
         let intent = effect.file_intent.as_ref().expect("frozen intent").clone();
         let artifact = artifact.clone();

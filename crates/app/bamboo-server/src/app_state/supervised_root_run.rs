@@ -41,7 +41,7 @@ pub(super) struct SupervisedRootRunController {
 
 fn original_supervisor(caller: &SessionCallerReference) -> Result<SupervisorReference, ToolError> {
     let SessionAuthorityIdentity::Supervisor { incarnation_id } = &caller.authority_identity else {
-        return Err(ToolError::Execution("original Supervisor required".into()));
+        return Err(ToolError::execution("original Supervisor required"));
     };
     Ok(SupervisorReference {
         session_id: caller.session_id.clone(),
@@ -358,7 +358,7 @@ impl SupervisedRootRunController {
             .await
             .map_err(|error| {
                 tracing::debug!(%error, "Managed Root outcome evidence unavailable");
-                ToolError::Execution("managed_root_outcome_evidence_unavailable".into())
+                ToolError::execution("managed_root_outcome_evidence_unavailable")
             })
     }
 
@@ -424,7 +424,7 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
             .approval_runtime
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| ToolError::Execution("managed_approval_handoff_unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("managed_approval_handoff_unavailable"))?;
         let result = crate::handlers::agent::respond::decide_delegated_approval(
             actix_web::web::Data::from(state),
             &self.inbox,
@@ -434,7 +434,7 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
             decision,
         )
         .await
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
+        .map_err(ToolError::execution)?;
         Ok(ToolResult::text(true, result.to_string()))
     }
 
@@ -448,8 +448,8 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
 
         let observed = self.control(caller, target, None, None).await?;
         if observed.success {
-            let status: Value = serde_json::from_str(&observed.result)
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+            let status: Value =
+                serde_json::from_str(&observed.result).map_err(ToolError::execution)?;
             if status["status"] != "already_finished" {
                 return Ok(observed);
             }
@@ -459,7 +459,7 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
             .store
             .load_session(&target.session_id)
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         if let Some(root) = root.filter(|root| target.matches(root)) {
             if let Some(approval) = PendingApproval::capture(&supervisor, &root) {
                 return Ok(ToolResult::text(
@@ -484,7 +484,7 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
             .await
             .map_err(|error| {
                 tracing::debug!(%error, "Managed Root admission evidence unavailable");
-                ToolError::Execution("managed_root_admission_evidence_unavailable".into())
+                ToolError::execution("managed_root_admission_evidence_unavailable")
             })?;
         let Some(admission) = admission else {
             return Ok(ToolResult::text(
@@ -516,8 +516,8 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
     ) -> Result<ToolResult, ToolError> {
         let expected = Some(expected_run_id);
         let initial = self.control(caller, target, expected, None).await?;
-        let initial_status: Value = serde_json::from_str(&initial.result)
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let initial_status: Value =
+            serde_json::from_str(&initial.result).map_err(ToolError::execution)?;
         if !initial.success || initial_status["status"] == "already_finished" {
             return Ok(initial);
         }
@@ -547,8 +547,8 @@ impl SupervisedRootRunPort for SupervisedRootRunController {
         // The signal alone cannot authorize a read or name an outcome. Recheck
         // the canonical target and the exact run, even on timeout or replacement.
         let final_observation = self.control(caller, target, expected, None).await?;
-        let final_status: Value = serde_json::from_str(&final_observation.result)
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let final_status: Value =
+            serde_json::from_str(&final_observation.result).map_err(ToolError::execution)?;
         if !final_observation.success || final_status["status"] == "already_finished" {
             return Ok(final_observation);
         }

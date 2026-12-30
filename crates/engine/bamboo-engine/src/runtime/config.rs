@@ -204,8 +204,7 @@ impl GoldConfig {
         self.goal
             .as_deref()
             .or(self.evaluation_prompt.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
     }
 }
 
@@ -891,11 +890,7 @@ impl UntrustedExecutionInputs {
             if message.role != bamboo_agent_core::Role::User {
                 continue;
             }
-            let Some(proof) = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
-            else {
+            let Some(proof) = message.metadata_value("session_message") else {
                 continue;
             };
             if proof.get("id")?.as_str()? != message.id {
@@ -1833,13 +1828,7 @@ mod sdk_acceptance_tests {
             skip_initial_user_message: true,
             model_name: Some("synthetic-seal-model".into()),
             hook_runner: Arc::new(hooks),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             ..Default::default()
         }
     }

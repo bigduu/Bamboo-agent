@@ -116,11 +116,10 @@ impl Tool for SessionCoordinationTool {
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))
             .ok_or_else(|| {
-                ToolError::Execution("Session coordination requires an executing Session".into())
+                ToolError::execution("Session coordination requires an executing Session")
             })?;
-        let args = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("invalid session_coordination arguments".into())
-        })?;
+        let args = serde_json::from_value(args)
+            .map_err(|_| ToolError::invalid_arguments("invalid session_coordination arguments"))?;
         match args {
             CoordinationArgs::ListRunning { query, limit } => {
                 let limit = limit.unwrap_or(DEFAULT_LIMIT);
@@ -129,9 +128,8 @@ impl Tool for SessionCoordinationTool {
                         .as_ref()
                         .is_some_and(|query| query.len() > MAX_QUERY_BYTES)
                 {
-                    return Err(ToolError::InvalidArguments(
-                        "list_running allows 1 to 20 targets and a query of at most 128 bytes"
-                            .into(),
+                    return Err(ToolError::invalid_arguments(
+                        "list_running allows 1 to 20 targets and a query of at most 128 bytes",
                     ));
                 }
                 let mut targets = self
@@ -155,14 +153,14 @@ impl Tool for SessionCoordinationTool {
                 message,
             } => {
                 if ctx.plan_read_only {
-                    return Err(ToolError::Execution(
-                        "Session coordination send is unavailable in Plan mode".into(),
+                    return Err(ToolError::execution(
+                        "Session coordination send is unavailable in Plan mode",
                     ));
                 }
                 bamboo_domain::SessionInboxActivationIntent::for_expected_run(&expected_run_id)
                     .map_err(|_| {
-                        ToolError::InvalidArguments(
-                            "expected_run_id must be the run ID from list_running".into(),
+                        ToolError::invalid_arguments(
+                            "expected_run_id must be the run ID from list_running",
                         )
                     })?;
                 if bamboo_domain::validate_supervisor_target_id(&target_session_id).is_err()
@@ -171,8 +169,8 @@ impl Tool for SessionCoordinationTool {
                     || message.contains('\0')
                     || message.len() > bamboo_engine::session_messaging::MAX_PEER_MESSAGE_BYTES
                 {
-                    return Err(ToolError::InvalidArguments(
-                        "invalid coordination target, operation ID or message".into(),
+                    return Err(ToolError::invalid_arguments(
+                        "invalid coordination target, operation ID or message",
                     ));
                 }
                 if caller.session_id == target_session_id {
@@ -231,7 +229,7 @@ impl Tool for SessionCoordinationTool {
 }
 
 fn unavailable() -> ToolError {
-    ToolError::Execution("Session coordination target is unavailable in the current scope".into())
+    ToolError::execution("Session coordination target is unavailable in the current scope")
 }
 
 fn send_result(

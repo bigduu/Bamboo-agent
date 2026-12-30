@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use bamboo_agent_core::{
-    FunctionCall, ImageUrlRef, Message, MessagePart, Session, Storage, Tool, ToolCall, ToolCtx,
-    ToolError, ToolOutcome,
+    ImageUrlRef, Message, MessagePart, Session, Storage, Tool, ToolCall, ToolCtx, ToolError,
+    ToolOutcome,
 };
 use bamboo_server_tools::SessionInspectorTool;
 use bamboo_storage::SessionStoreV2;
@@ -16,14 +16,7 @@ fn context(session_id: &str, tool_call_id: &str) -> ToolCtx {
 }
 
 fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
 }
 
 fn history_call(id: &str, name: &str, action: &str) -> ToolCall {
@@ -61,11 +54,7 @@ fn returned_message_ids(result: &Value) -> Vec<String> {
 #[tokio::test]
 async fn read_slice_returns_the_saved_tool_text_when_the_model_view_has_a_preview() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("tool-preview-history", "test-model");
     let original = "header\n中间的原始日志\ntail";
     let source_sha256 = bamboo_domain::sha256_hex(original.as_bytes());
@@ -103,7 +92,7 @@ async fn read_slice_returns_the_saved_tool_text_when_the_model_view_has_a_previe
         )]),
     ));
     store.save_session(&session).await.unwrap();
-    let reopened = store.load_session(&session.id).await.unwrap().unwrap();
+    let reopened = store.expect_session(&session.id).await;
     assert!(reopened
         .model_context_state
         .unwrap()
@@ -124,11 +113,7 @@ async fn read_slice_returns_the_saved_tool_text_when_the_model_view_has_a_previe
 #[tokio::test]
 async fn read_current_pages_exact_atomic_turns_with_a_cursor_stable_across_retrieval_calls() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("read-current-session", "test-model");
     session.add_message(identified(Message::system("host context"), "system"));
     session.add_message(archived(identified(
@@ -232,7 +217,7 @@ async fn read_current_pages_exact_atomic_turns_with_a_cursor_stable_across_retri
         "read-page-one-call",
     ));
     store.save_session(&session).await.unwrap();
-    let before = serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap())
+    let before = serde_json::to_value(store.expect_session(&session.id).await)
         .expect("serialize before read");
 
     let tool = SessionInspectorTool::self_only(store.clone(), store.clone());
@@ -268,7 +253,7 @@ async fn read_current_pages_exact_atomic_turns_with_a_cursor_stable_across_retri
     assert!(!first.to_string().contains("GENERATED-READ-RESULT"));
     let cursor = first["next_cursor"].as_str().unwrap().to_string();
 
-    let after = serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap())
+    let after = serde_json::to_value(store.expect_session(&session.id).await)
         .expect("serialize after read");
     assert_eq!(
         after, before,
@@ -351,11 +336,7 @@ async fn read_current_pages_exact_atomic_turns_with_a_cursor_stable_across_retri
 #[tokio::test]
 async fn read_current_rejects_cross_session_stale_filter_and_malformed_cursors() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("cursor-session", "test-model");
     session.add_message(identified(Message::user("old one"), "old-one"));
     session.add_message(identified(
@@ -524,11 +505,7 @@ async fn read_current_rejects_cross_session_stale_filter_and_malformed_cursors()
 async fn archived_filter_survives_store_reopen() {
     let home = tempfile::tempdir().unwrap();
     {
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut session = Session::new("reopened-history-session", "test-model");
         session.add_message(archived(identified(
             Message::user("archived exact fact"),
@@ -566,11 +543,7 @@ async fn archived_filter_survives_store_reopen() {
         store.save_session(&session).await.unwrap();
     }
 
-    let reopened = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let reopened = SessionStoreV2::shared_for_test(home.path()).await;
     let tool = SessionInspectorTool::self_only(reopened.clone(), reopened.clone());
     let first = completed(
         tool.invoke(
@@ -599,11 +572,7 @@ async fn archived_filter_survives_store_reopen() {
         .all(|message| message["archived"] == true));
 
     let cursor = first["next_cursor"].as_str().unwrap().to_string();
-    let mut session = reopened
-        .load_session("reopened-history-session")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = reopened.expect_session("reopened-history-session").await;
     session.add_message(identified(
         Message::tool_result("reopen-read", first.to_string()),
         "reopen-read-result",
@@ -640,11 +609,7 @@ async fn archived_filter_survives_store_reopen() {
 #[tokio::test]
 async fn malformed_and_orphan_tool_protocol_messages_are_never_half_replayed() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("malformed-protocol-session", "test-model");
     session.add_message(identified(
         Message::user("inspect protocol"),
@@ -708,11 +673,7 @@ async fn malformed_and_orphan_tool_protocol_messages_are_never_half_replayed() {
 #[tokio::test]
 async fn read_current_enforces_defaults_ceilings_and_atomic_hard_budgets() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("budget-session", "test-model");
     for (user_id, answer_id, user, answer) in [
         ("old-user", "old-answer", "aa", "bb"),
@@ -852,11 +813,7 @@ async fn read_current_enforces_defaults_ceilings_and_atomic_hard_budgets() {
 #[tokio::test]
 async fn self_history_schema_rejects_authority_overrides() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let session = Session::new("strict-read-schema", "test-model");
     store.save_session(&session).await.unwrap();
 
@@ -918,11 +875,7 @@ async fn ordinary_root_can_search_and_page_oversized_paired_command_arguments() 
     use bamboo_domain::SessionCallerReference;
 
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let tool = SessionInspectorTool::current(store.clone(), store.clone());
     let legacy = SessionInspectorTool::self_only(store.clone(), store.clone());
     let mut session = Session::new("argument-test", "model");
@@ -983,7 +936,7 @@ async fn ordinary_root_can_search_and_page_oversized_paired_command_arguments() 
     ];
     session.add_message(Message::assistant("", Some(calls.clone())));
     store.save_session(&session).await.unwrap();
-    let session = store.load_session(&session.id).await.unwrap().unwrap();
+    let session = store.expect_session(&session.id).await;
     let authorized = |id: &str| {
         let mut ctx = context(&session.id, id);
         ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(&session)));

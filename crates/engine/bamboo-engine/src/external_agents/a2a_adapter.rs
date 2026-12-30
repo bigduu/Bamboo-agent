@@ -374,25 +374,12 @@ fn add_final_assistant_message(session: &mut bamboo_agent_core::Session, mapper:
     if text.is_empty() {
         return;
     }
-    session.messages.push(bamboo_agent_core::Message {
-        id: uuid::Uuid::new_v4().to_string(),
-        role: Role::Assistant,
-        content: text.to_string(),
-        reasoning: None,
-        reasoning_signature: None,
-        content_parts: None,
-        image_ocr: None,
-        phase: None,
-        tool_calls: None,
-        tool_call_id: None,
-        tool_success: None,
-        compressed: false,
-        compressed_by_event_id: None,
-        never_compress: false,
-        compression_level: 0,
-        created_at: chrono::Utc::now(),
-        metadata: None,
-    });
+    session.messages.push(bamboo_agent_core::Message::plain(
+        uuid::Uuid::new_v4().to_string(),
+        Role::Assistant,
+        text.to_string(),
+        chrono::Utc::now(),
+    ));
 }
 
 /// Convert Bamboo session messages into a single A2A `Message`.

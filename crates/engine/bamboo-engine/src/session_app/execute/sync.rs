@@ -15,13 +15,11 @@ pub fn evaluate_client_sync(
     let client_pending_question_tool_call_id = client_sync
         .client_pending_question_tool_call_id
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
     let server_pending_question_tool_call_id = server_snapshot
         .pending_question_tool_call_id
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
 
     if client_sync.client_has_pending_question != server_snapshot.has_pending_question {
         return Some(ExecuteSyncReason::PendingQuestionMismatch);
@@ -41,13 +39,11 @@ pub fn evaluate_client_sync(
     let client_last_message_id = client_sync
         .client_last_message_id
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
     let server_last_message_id = server_snapshot
         .last_message_id
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
 
     if client_last_message_id != server_last_message_id {
         return Some(ExecuteSyncReason::LastMessageIdMismatch);

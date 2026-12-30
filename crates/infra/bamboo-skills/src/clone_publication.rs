@@ -4,6 +4,7 @@
 //! journal to decide whether a target directory may be catalog-visible. Each
 //! bounded epoch is recoverable until completion, abort, or retirement.
 
+pub use bamboo_domain::is_lowercase_hex_64 as valid_sha256;
 use serde::{Deserialize, Serialize};
 
 pub const CLONE_MARKER_SCHEMA: u8 = 1;
@@ -202,13 +203,6 @@ pub fn clone_marker_record_bytes(marker: &ClonePublicationMarker) -> Option<Vec<
 
 pub fn clone_marker_name(workflow_id: &str) -> String {
     format!(".{workflow_id}.clone-v1.json")
-}
-
-pub fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn valid_staging_name(value: &str) -> bool {

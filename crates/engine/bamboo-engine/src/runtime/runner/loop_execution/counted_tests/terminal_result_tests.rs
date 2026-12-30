@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use std::sync::atomic::AtomicBool;
 
 struct AbortAfterPersistedStop(Arc<dyn Storage>);
@@ -13,7 +14,7 @@ impl AgentHook for AbortAfterPersistedStop {
             read_loop_state(session).unwrap().unwrap().status,
             LoopStatus::Stopped
         );
-        let durable = self.0.load_session(&session.id).await.unwrap().unwrap();
+        let durable = self.0.expect_session(&session.id).await;
         assert_eq!(
             read_loop_state(&durable).unwrap().unwrap().status,
             LoopStatus::Stopped
@@ -53,26 +54,17 @@ async fn counted_stopped_after_round_failure_persists_both_failure_snapshots() {
         .await;
         (session, result, events)
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-        .await
-        .unwrap();
+    within_secs(5, entered.notified()).await;
     stop.stop();
     release.notify_one();
-    let (mut session, result, events) =
-        tokio::time::timeout(std::time::Duration::from_secs(10), task)
-            .await
-            .unwrap()
-            .unwrap();
+    let (mut session, result, events) = within_secs(10, task).await.unwrap();
     assert!(result
         .unwrap_err()
         .to_string()
         .contains("synthetic stopped post-round failure"));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     assert_eq!(complete_count(&events), 0);
-    for snapshot in [
-        &session,
-        &storage.load_session(&session.id).await.unwrap().unwrap(),
-    ] {
+    for snapshot in [&session, &storage.expect_session(&session.id).await] {
         let state = read_loop_state(snapshot).unwrap().unwrap();
         assert_eq!(state.status, LoopStatus::Failed);
         assert_eq!(
@@ -92,7 +84,7 @@ async fn counted_stopped_after_round_failure_persists_both_failure_snapshots() {
         .checkpoint_runtime_session(&mut session)
         .await
         .unwrap();
-    let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&session.id).await;
     assert_eq!(
         read_loop_state(&durable).unwrap(),
         read_loop_state(&session).unwrap()
@@ -209,7 +201,7 @@ async fn counted_bounded_checkpoint_failure_matrix_never_publishes_success() {
                 .checkpoint_runtime_session(&mut session)
                 .await
                 .unwrap();
-            let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+            let durable = storage.expect_session(&session.id).await;
             assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
             assert_eq!(durable.agent_runtime_state, session.agent_runtime_state);
         }
@@ -345,7 +337,7 @@ async fn counted_finish_outcome_matrix_preserves_counters_and_generation_fence()
             );
             assert_eq!(final_state.generation, state.generation);
             assert_eq!(session.agent_runtime_state, Some(runtime));
-            let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+            let durable = storage.expect_session(&session.id).await;
             assert_eq!(read_loop_state(&durable).unwrap(), Some(final_state));
             assert_eq!(durable.agent_runtime_state, session.agent_runtime_state);
         }

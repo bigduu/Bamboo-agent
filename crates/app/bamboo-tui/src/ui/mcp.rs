@@ -1,6 +1,6 @@
 use super::catalog;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -37,9 +37,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let header = if compact {
         Line::from(Span::styled(
             format!(" MCP servers · {} configured", app.mcp.servers.len()),
-            Style::default()
-                .fg(colors::brand())
-                .add_modifier(Modifier::BOLD),
+            crate::theme::bold(colors::brand()),
         ))
     } else {
         catalog::action_header(
@@ -77,10 +75,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     // Tools for selected server
     let mut tool_lines: Vec<Line> = Vec::new();
     if !app.mcp.tools.is_empty() {
-        tool_lines.push(Line::from(Span::styled(
-            " Tools",
-            Style::default().fg(colors::brand()),
-        )));
+        tool_lines.push(Line::from(Span::styled(" Tools", colors::brand())));
         for tool in app
             .mcp
             .tools
@@ -102,7 +97,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 ),
                 chunks[2].width as usize,
             ),
-            Style::default().fg(colors::inactive()),
+            colors::inactive(),
         )));
     }
     let tools = Paragraph::new(tool_lines);
@@ -115,7 +110,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         app.key_hint(ActionContext::Mcp, ActionId::ShowTools),
         app.key_hint(ActionContext::Mcp, ActionId::Refresh),
     );
-    let footer = Paragraph::new(footer_text).style(Style::default().fg(colors::inactive()));
+    let footer = Paragraph::new(footer_text).style(colors::inactive());
     f.render_widget(footer, chunks[3]);
 }
 
@@ -125,9 +120,7 @@ fn server_row_line(
     width: u16,
 ) -> Line<'static> {
     let row_style = if selected {
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD)
+        crate::theme::bold(colors::brand())
     } else {
         Style::default().fg(colors::inactive())
     };

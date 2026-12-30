@@ -210,8 +210,7 @@ impl Claims {
                 ])
                 .flat_map(|s| s.split(" and permitted "))
                 .flat_map(|s| s.split(". "))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter_map(bamboo_domain::trim_nonempty)
             {
                 if part.len() > 2048 {
                     partial = true;
@@ -223,7 +222,7 @@ impl Claims {
                 if DONE.is_match(&row) && !negative(&row) && !UNCERTAIN.is_match(&row) {
                     completion_claims.push((index + 1, row.clone()));
                 }
-                for cell in row.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+                for cell in row.split('|').filter_map(bamboo_domain::trim_nonempty) {
                     if clauses.len() >= 512 {
                         partial = true;
                         break 'lines;

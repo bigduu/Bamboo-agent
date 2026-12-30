@@ -29,14 +29,10 @@ async fn authenticated_chat_references_survive_inbox_sdk_replay_and_exact_retry(
             .status(),
         reqwest::StatusCode::CONFLICT
     );
-    let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(f.data.clone()).await;
     let root = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let root = store
-                .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
             assert_ne!(
                 root.last_run_status().as_deref(),
                 Some("error"),
@@ -96,10 +92,8 @@ async fn authenticated_chat_references_survive_inbox_sdk_replay_and_exact_retry(
     assert_eq!(cold["ingress_seq"], first["ingress_seq"]);
     assert_eq!(
         store
-            .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
+            .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .filter(|m| m.id == "human-delivery-1481")

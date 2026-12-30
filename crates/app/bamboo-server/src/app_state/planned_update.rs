@@ -560,7 +560,7 @@ mod tests {
         let state = start_managed_host(&profile).await;
         let active = state.side_chats.update_admission.enter().unwrap();
         let mut preparation = state.begin_planned_update().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        bamboo_infrastructure::test_support::within_secs(10, async {
             loop {
                 match preparation.observe().await.unwrap() {
                     HostUpdateReadiness::Busy { message, .. } if message.contains("Side Chat") => {
@@ -573,8 +573,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(state.side_chats.update_admission.enter().is_err());
         drop(preparation);
         assert!(state

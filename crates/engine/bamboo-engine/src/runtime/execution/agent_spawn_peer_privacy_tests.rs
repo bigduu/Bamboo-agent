@@ -106,13 +106,7 @@ async fn failing_loop(
         guidance_active_run_id: Some(binding.owner.fence.run_id.clone()),
         session_inbox: Some(inbox),
         // No external memory/Project work is needed for this provider boundary.
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         ..Default::default()
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(128);
@@ -152,11 +146,7 @@ async fn failing_loop(
 #[tokio::test]
 async fn admitted_peer_survives_preoutput_error_and_resumed_startup_logs_no_body_or_route() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
     let mut root = Session::new("startup-privacy-root", "startup-privacy-model");
     root.set_project_id_meta("startup-privacy-project");
     store.save_session(&root).await.unwrap();
@@ -227,7 +217,7 @@ async fn admitted_peer_survives_preoutput_error_and_resumed_startup_logs_no_body
     )
     .await;
     finish(binding).await;
-    root = store.load_session(&root.id).await.unwrap().unwrap();
+    root = store.expect_session(&root.id).await;
     assert_eq!(root.last_run_status().as_deref(), Some("error"));
     assert_eq!(root.messages.last().unwrap().role, Role::User);
     assert_eq!(initial_user_message_for_session(&root), exact_peer_content);
@@ -311,11 +301,7 @@ async fn admitted_peer_survives_preoutput_error_and_resumed_startup_logs_no_body
 #[tokio::test]
 async fn ordinary_startup_preserves_provider_prompt_and_logs_only_metadata() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
     let mut session = Session::new("ordinary-startup-privacy", "startup-privacy-model");
     let prompt = "ORDINARY_PRIVATE_PROMPT 界\n\rpreserved";
     session.add_message(Message::user(prompt));

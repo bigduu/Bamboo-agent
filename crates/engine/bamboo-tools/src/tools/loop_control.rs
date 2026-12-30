@@ -121,16 +121,14 @@ impl Tool for LoopControlTool {
             .session_id()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
-                ToolError::Execution("loop_control requires the current session context".into())
+                ToolError::execution("loop_control requires the current session context")
             })?;
         if ctx.plan_read_only && !matches!(request, LoopControlRequest::Status) {
-            return Err(ToolError::Execution(
-                "Plan mode: loop_control mutation blocked".into(),
+            return Err(ToolError::execution(
+                "Plan mode: loop_control mutation blocked",
             ));
         }
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: json!({
+        Ok(ToolOutcome::Completed(ToolResult::text(true, json!({
                 "action": request.action(),
                 "session_id": session_id,
                 "status": "validated",
@@ -138,10 +136,7 @@ impl Tool for LoopControlTool {
                 "requires_owner_apply": true,
                 "message": "loop_control command validated only; the current session runner must apply it and return a durable receipt before ToolComplete."
             })
-            .to_string(),
-            display_preference: Some("json".into()),
-            images: Vec::new(),
-        }))
+            .to_string()).with_display_preference("json")))
     }
 }
 

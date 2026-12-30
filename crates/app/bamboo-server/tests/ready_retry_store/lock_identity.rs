@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_orchestration::ready_recovery::VersionedReadyRetry;
 use std::{fs, path::Path};
 
@@ -84,10 +85,7 @@ async fn replacement_during_publication(mutation: Mutation) {
             .compare_exchange(&first_key, Some(original.revision), reserved())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), receive)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, receive).await.unwrap();
     mutate_lock(root.path(), mutation);
     let successor = FileReadyRetryStore::new(root.path());
     let competing = tokio::time::timeout(
@@ -96,10 +94,7 @@ async fn replacement_during_publication(mutation: Mutation) {
     )
     .await;
     drop(release);
-    let stale = tokio::time::timeout(Duration::from_secs(5), writer)
-        .await
-        .unwrap()
-        .unwrap();
+    let stale = within_secs(5, writer).await.unwrap();
     let competing = competing.expect("a contender must finish without waiting for the held writer");
     let persisted = FileReadyRetryStore::new(root.path()).load(&stable).await;
     assert!(
@@ -194,10 +189,7 @@ async fn restored_lock_inode_cannot_hide_a_competing_publication() {
             .compare_exchange(&first_key, Some(1), reserved())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), receive)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, receive).await.unwrap();
     let canonical = root.path().join("ready-retry-v1.lock");
     let retired = root.path().join("retired.lock");
     fs::rename(&canonical, &retired).unwrap();
@@ -211,10 +203,7 @@ async fn restored_lock_inode_cannot_hide_a_competing_publication() {
     fs::remove_file(&canonical).unwrap();
     fs::rename(&retired, &canonical).unwrap();
     drop(release);
-    let first = tokio::time::timeout(Duration::from_secs(5), writer)
-        .await
-        .unwrap()
-        .unwrap();
+    let first = within_secs(5, writer).await.unwrap();
     let competing = competing.expect("the contender must finish while the writer is held");
     let persisted = FileReadyRetryStore::new(root.path()).load(&stable).await;
     assert!(

@@ -11,48 +11,37 @@ use super::TaskLoopContext;
 
 fn create_test_session() -> bamboo_agent_core::Session {
     let mut session = bamboo_agent_core::Session::new("test-session", "test-model");
-    let task_list = TaskList {
-        session_id: "test-session".to_string(),
-        title: "Test Tasks".to_string(),
-        items: vec![
-            TaskItem {
-                id: "task-1".to_string(),
-                description: "Read configuration file".to_string(),
-                status: TaskItemStatus::Pending,
-                depends_on: Vec::new(),
-                notes: String::new(),
-                ..TaskItem::default()
-            },
-            TaskItem {
-                id: "task-2".to_string(),
-                description: "Run tests".to_string(),
-                status: TaskItemStatus::Pending,
-                depends_on: Vec::new(),
-                notes: String::new(),
-                ..TaskItem::default()
-            },
+    let task_list = TaskList::for_test(
+        "test-session".to_string(),
+        "Test Tasks".to_string(),
+        vec![
+            TaskItem::new(
+                "task-1".to_string(),
+                "Read configuration file".to_string(),
+                TaskItemStatus::Pending,
+            ),
+            TaskItem::new(
+                "task-2".to_string(),
+                "Run tests".to_string(),
+                TaskItemStatus::Pending,
+            ),
         ],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    );
     session.set_task_list(task_list);
     session
 }
 
 fn create_dependency_session(root_status: TaskItemStatus) -> bamboo_agent_core::Session {
     let mut session = bamboo_agent_core::Session::new("dep-session", "test-model");
-    let task_list = TaskList {
-        session_id: "dep-session".to_string(),
-        title: "Dependency Tasks".to_string(),
-        items: vec![
-            TaskItem {
-                id: "task-1".to_string(),
-                description: "Prepare environment".to_string(),
-                status: root_status,
-                depends_on: Vec::new(),
-                notes: String::new(),
-                ..TaskItem::default()
-            },
+    let task_list = TaskList::for_test(
+        "dep-session".to_string(),
+        "Dependency Tasks".to_string(),
+        vec![
+            TaskItem::new(
+                "task-1".to_string(),
+                "Prepare environment".to_string(),
+                root_status,
+            ),
             TaskItem {
                 id: "task-2".to_string(),
                 description: "Read configuration file".to_string(),
@@ -62,9 +51,7 @@ fn create_dependency_session(root_status: TaskItemStatus) -> bamboo_agent_core::
                 ..TaskItem::default()
             },
         ],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    );
     session.set_task_list(task_list);
     session
 }
@@ -88,12 +75,7 @@ fn track_tool_execution_appends_record_for_active_item() {
 
     context.set_active_item("task-1");
 
-    let result = ToolResult {
-        success: true,
-        result: "OK".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "OK");
     context.track_tool_execution("read_file", &result, 1);
 
     assert_eq!(context.items[0].tool_calls.len(), 1);
@@ -230,12 +212,7 @@ fn format_for_prompt_shows_tool_call_count() {
 
     context.set_active_item("task-1");
 
-    let result = ToolResult {
-        success: true,
-        result: "OK".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "OK");
 
     context.track_tool_execution("read_file", &result, 1);
     context.track_tool_execution("write_file", &result, 2);
@@ -270,20 +247,15 @@ fn format_for_prompt_shows_progress_for_various_completion_states() {
 #[test]
 fn format_for_prompt_with_single_item() {
     let mut session = bamboo_agent_core::Session::new("test-session", "test-model");
-    let task_list = TaskList {
-        session_id: "test-session".to_string(),
-        title: "Single Task".to_string(),
-        items: vec![TaskItem {
-            id: "only-task".to_string(),
-            description: "Single task test".to_string(),
-            status: TaskItemStatus::InProgress,
-            depends_on: Vec::new(),
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test(
+        "test-session".to_string(),
+        "Single Task".to_string(),
+        vec![TaskItem::new(
+            "only-task".to_string(),
+            "Single task test".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    );
     session.set_task_list(task_list);
 
     let mut context =
@@ -302,27 +274,20 @@ fn format_for_prompt_with_single_item() {
 fn format_for_prompt_with_many_items() {
     let mut session = bamboo_agent_core::Session::new("test-session", "test-model");
     let items: Vec<TaskItem> = (1..=5)
-        .map(|i| TaskItem {
-            id: format!("task-{}", i),
-            description: format!("Task number {}", i),
-            status: if i <= 3 {
-                TaskItemStatus::Completed
-            } else {
-                TaskItemStatus::Pending
-            },
-            depends_on: Vec::new(),
-            notes: String::new(),
-            ..TaskItem::default()
+        .map(|i| {
+            TaskItem::new(
+                format!("task-{}", i),
+                format!("Task number {}", i),
+                if i <= 3 {
+                    TaskItemStatus::Completed
+                } else {
+                    TaskItemStatus::Pending
+                },
+            )
         })
         .collect();
 
-    let task_list = TaskList {
-        session_id: "test-session".to_string(),
-        title: "Many Tasks".to_string(),
-        items,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test("test-session".to_string(), "Many Tasks".to_string(), items);
     session.set_task_list(task_list);
 
     let context = TaskLoopContext::from_session(&session).expect("task context should initialize");
@@ -461,50 +426,34 @@ fn task_prompts_keep_the_last_tool_source_separate_from_later_notes() {
 #[test]
 fn format_for_prompt_mixed_statuses_with_tool_calls() {
     let mut session = bamboo_agent_core::Session::new("test-session", "test-model");
-    let task_list = TaskList {
-        session_id: "test-session".to_string(),
-        title: "Mixed Tasks".to_string(),
-        items: vec![
-            TaskItem {
-                id: "completed-task".to_string(),
-                description: "Already done".to_string(),
-                status: TaskItemStatus::Completed,
-                depends_on: Vec::new(),
-                notes: String::new(),
-                ..TaskItem::default()
-            },
-            TaskItem {
-                id: "active-task".to_string(),
-                description: "Working on it".to_string(),
-                status: TaskItemStatus::InProgress,
-                depends_on: Vec::new(),
-                notes: String::new(),
-                ..TaskItem::default()
-            },
-            TaskItem {
-                id: "blocked-task".to_string(),
-                description: "Cannot proceed".to_string(),
-                status: TaskItemStatus::Blocked,
-                depends_on: Vec::new(),
-                notes: String::new(),
-                ..TaskItem::default()
-            },
+    let task_list = TaskList::for_test(
+        "test-session".to_string(),
+        "Mixed Tasks".to_string(),
+        vec![
+            TaskItem::new(
+                "completed-task".to_string(),
+                "Already done".to_string(),
+                TaskItemStatus::Completed,
+            ),
+            TaskItem::new(
+                "active-task".to_string(),
+                "Working on it".to_string(),
+                TaskItemStatus::InProgress,
+            ),
+            TaskItem::new(
+                "blocked-task".to_string(),
+                "Cannot proceed".to_string(),
+                TaskItemStatus::Blocked,
+            ),
         ],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    );
     session.set_task_list(task_list);
 
     let mut context =
         TaskLoopContext::from_session(&session).expect("task context should initialize");
     context.set_active_item("active-task");
 
-    let result = ToolResult {
-        success: true,
-        result: "OK".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "OK");
     context.track_tool_execution("test_tool", &result, 1);
 
     let prompt = context.format_for_prompt();
@@ -546,12 +495,7 @@ fn auto_update_status_keeps_progress_without_assuming_success() {
     context.set_active_item("task-1");
     context.current_round = 1;
 
-    let success = ToolResult {
-        success: true,
-        result: "OK".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let success = ToolResult::text(true, "OK");
 
     context.track_tool_execution("read_file", &success, 1);
     context.auto_update_status("read_file", &success);
@@ -579,12 +523,7 @@ fn auto_update_status_does_not_auto_complete_when_completion_criteria_exist() {
     context.set_active_item("task-1");
     context.current_round = 1;
 
-    let success = ToolResult {
-        success: true,
-        result: "OK".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let success = ToolResult::text(true, "OK");
 
     context.track_tool_execution("read_file", &success, 1);
     context.auto_update_status("read_file", &success);
@@ -606,12 +545,7 @@ fn auto_update_status_marks_blocked_after_two_failures() {
     context.set_active_item("task-1");
     context.current_round = 1;
 
-    let failure = ToolResult {
-        success: false,
-        result: "Error".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let failure = ToolResult::text(false, "Error");
 
     context.track_tool_execution("read_file", &failure, 1);
     context.auto_update_status("read_file", &failure);
@@ -637,10 +571,10 @@ fn into_task_list_preserves_core_items() {
 #[test]
 fn round_trip_preserves_structured_fields() {
     let mut session = bamboo_agent_core::Session::new("rt-session", "test-model");
-    session.set_task_list(TaskList {
-        session_id: "rt-session".to_string(),
-        title: "RoundTrip".to_string(),
-        items: vec![TaskItem {
+    session.set_task_list(TaskList::for_test(
+        "rt-session".to_string(),
+        "RoundTrip".to_string(),
+        vec![TaskItem {
             id: "task-a".to_string(),
             description: "Run integration checks".to_string(),
             status: TaskItemStatus::InProgress,
@@ -676,9 +610,7 @@ fn round_trip_preserves_structured_fields() {
                 changed_at: Utc::now(),
             }],
         }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    ));
 
     let context = TaskLoopContext::from_session(&session).expect("task context should initialize");
     let round_tripped = context.into_task_list();
@@ -712,12 +644,7 @@ fn tool_execution_records_evidence_and_blockers() {
     context.set_active_item("task-1");
     context.current_round = 1;
 
-    let failure = ToolResult {
-        success: false,
-        result: "Permission denied while opening file".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let failure = ToolResult::text(false, "Permission denied while opening file");
     context.track_tool_execution("read_file", &failure, 1);
     context.auto_update_status("read_file", &failure);
     context.track_tool_execution("read_file", &failure, 2);

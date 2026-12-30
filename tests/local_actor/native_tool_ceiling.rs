@@ -110,8 +110,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             }
             _ => {
                 if probe.case.forced() {
-                    let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-                    let parent = disk.load_session("native-root").await.unwrap().unwrap();
+                    let disk = SessionStoreV2::for_test(probe.data.clone()).await;
+                    let parent = disk.expect_session("native-root").await;
                     let terminal = parent
                         .messages
                         .iter()
@@ -144,8 +144,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 json!({"cmd":"printf 'root shell' > root-shell.txt","workdir":probe.workspace}),
             ),
             1 => {
-                let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-                let root = disk.load_session("native-root").await.unwrap().unwrap();
+                let disk = SessionStoreV2::for_test(probe.data.clone()).await;
+                let root = disk.expect_session("native-root").await;
                 let source = root
                     .messages
                     .iter()
@@ -171,7 +171,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 call("SubAgent", args)
             }
             2 => {
-                let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
+                let disk = SessionStoreV2::for_test(probe.data.clone()).await;
                 let child = disk
                     .list_index_entries()
                     .await
@@ -194,8 +194,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 json!({"intent":"inspect","message":"forced_permission_audit"}),
             ),
             4 if probe.case.forced() => {
-                let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-                let parent = disk.load_session("native-root").await.unwrap().unwrap();
+                let disk = SessionStoreV2::for_test(probe.data.clone()).await;
+                let parent = disk.expect_session("native-root").await;
                 let request_id = parent
                     .messages
                     .iter()
@@ -244,8 +244,8 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             .to_string()
             .contains("parent agent's security reviewer")
     {
-        let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-        let parent = disk.load_session("native-root").await.unwrap().unwrap();
+        let disk = SessionStoreV2::for_test(probe.data.clone()).await;
+        let parent = disk.expect_session("native-root").await;
         let request = parent
             .messages
             .iter()
@@ -497,7 +497,7 @@ async fn fixture(case: Case) {
         "chat: {}",
         created.text().await.unwrap()
     );
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     let mut seen_wait = false;
     let mut checked_pending_request = false;
     let parent = tokio::time::timeout(Duration::from_secs(60), async {
@@ -507,7 +507,7 @@ async fn fixture(case: Case) {
                 "Host exited: {}",
                 std::fs::read_to_string(data.join("host.log")).unwrap()
             );
-            let parent = store.load_session("native-root").await.unwrap().unwrap();
+            let parent = store.expect_session("native-root").await;
             if case.forced()
                 && probe.reviews.load(Ordering::SeqCst) == 1
                 && !checked_pending_request
@@ -750,8 +750,8 @@ async fn fixture(case: Case) {
     host.0.wait().unwrap();
     drop(host);
     if case.forced() {
-        let cold = SessionStoreV2::new(data.clone()).await.unwrap();
-        let parent = cold.load_session("native-root").await.unwrap().unwrap();
+        let cold = SessionStoreV2::for_test(data.clone()).await;
+        let parent = cold.expect_session("native-root").await;
         assert!(parent
             .messages
             .iter()
@@ -805,11 +805,7 @@ async fn fixture(case: Case) {
         other.set_project_id_meta(project.id.to_string());
         other.workspace = Some(workspace.to_string_lossy().into_owned());
         cold.save_session(&other).await.unwrap();
-        let other = cold
-            .load_session("native-other-root")
-            .await
-            .unwrap()
-            .unwrap();
+        let other = cold.expect_session("native-other-root").await;
         assert_eq!(other.kind, SessionKind::Root);
         assert_eq!(other.root_session_id, other.id);
         assert_eq!(other.parent_session_id, None);

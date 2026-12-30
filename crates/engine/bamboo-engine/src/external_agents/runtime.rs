@@ -1080,12 +1080,9 @@ fn resolve_remote_placements(
             out.insert(
                 p.role.clone(),
                 super::actor_adapter::ResolvedRemotePlacement {
-                    endpoint: String::new(),
-                    token: None,
-                    ca_cert_file: None,
                     host_label: Some("remote".into()),
                     broker_peer: Some(Err(())),
-                    requirements: None,
+                    ..Default::default()
                 },
             );
             continue;

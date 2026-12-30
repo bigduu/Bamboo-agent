@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use actix_web::web;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::ToolExecutionContext;
 use bamboo_config::PluginTrustConfig;
 use bamboo_plugin::{
@@ -139,32 +139,20 @@ async fn install_bundle(
 }
 
 async fn execute_write(state: &AppState, call_id: &str, path: &Path, content: &str) -> Duration {
-    let call = ToolCall {
-        id: call_id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "Write".to_string(),
-            arguments: json!({"file_path": path, "content": content}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        call_id.to_string(),
+        "Write",
+        json!({"file_path": path, "content": content}).to_string(),
+    );
     let started = Instant::now();
     let result = state
         .tools_for(ToolSurface::Base)
         .execute_with_context(
             &call,
             ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("recorder-session"),
                 root_session_id: Some("recorder-root-session"),
-                tool_call_id: &call.id,
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             },
         )
         .await

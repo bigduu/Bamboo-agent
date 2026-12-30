@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 
 fn nested_map_flow() -> WorkflowRunDefinition {
     let mut flow = definition(
@@ -81,9 +82,8 @@ async fn nested_map_topology_survives_interruption_recovery_reload_and_restart()
     );
     let owner = first.clone();
     let task = tokio::spawn(async move { owner.run(request(flow, args)).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), started.acquire_many(4))
+    within_secs(10, started.acquire_many(4))
         .await
-        .unwrap()
         .unwrap()
         .forget();
     task.abort();
@@ -126,7 +126,7 @@ async fn nested_map_topology_survives_interruption_recovery_reload_and_restart()
         .restart(&run_id, true, vec!["read".into()])
         .await
         .unwrap();
-    let restarted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let restarted = within_secs(10, async {
         loop {
             let current = reopened
                 .progress(&started.run_id, 0)
@@ -139,8 +139,7 @@ async fn nested_map_topology_survives_interruption_recovery_reload_and_restart()
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(restarted.status, WorkflowRunStatus::Succeeded);
     assert_ne!(restarted.run_id, run_id);
     assert_eq!(mappings(&restarted), expected);

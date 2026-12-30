@@ -737,9 +737,7 @@ async fn token_budget_unknown_model_and_revoked_root_block_before_provider() {
         .is_err());
     // A valid historical service in another canonical namespace cannot lend
     // its binding to this Native ancestry, even when the Supervisor id matches.
-    let foreign_storage = SessionStoreV2::new(f.dir.path().join("foreign-host"))
-        .await
-        .unwrap();
+    let foreign_storage = SessionStoreV2::for_test(f.dir.path().join("foreign-host")).await;
     let bootstrap = foreign_storage
         .get_or_create_default_supervisor("fixture-model")
         .await
@@ -818,12 +816,7 @@ async fn token_budget_native_descendant_uses_original_work_and_rejects_lost_ance
 #[tokio::test]
 async fn token_budget_unconfigured_ordinary_child_preserves_legacy_and_later_config_fails_closed() {
     let f = Fixture::with_project(true).await;
-    let mut root = f
-        .storage
-        .load_root_authority(&f.supervisor.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut root = f.storage.expect_root_authority(&f.supervisor.id).await;
     root.set_root_orchestration_only(false).unwrap();
     f.storage.save_session(&root).await.unwrap();
     let child = Session::new_child_of(

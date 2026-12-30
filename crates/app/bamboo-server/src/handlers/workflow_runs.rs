@@ -1,11 +1,12 @@
 //! Safe HTTP facade for durable catalog-pinned workflow runs.
 
-use actix_web::{web, HttpResponse};
+use actix_web::{http::StatusCode, web, HttpResponse};
 use bamboo_engine::WorkflowRunError;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 use crate::workflow::{public_workflow_event, public_workflow_snapshot};
 
 #[derive(Debug, Deserialize)]
@@ -141,12 +142,8 @@ pub async fn continue_completed_prefix(
 
 pub(crate) fn workflow_error(error: WorkflowRunError) -> HttpResponse {
     match error {
-        WorkflowRunError::NotFound => HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("workflow run not found")
-        })),
-        WorkflowRunError::Terminal => HttpResponse::Conflict().json(serde_json::json!({
-            "error": crate::error::error_value("workflow run is already terminal")
-        })),
+        WorkflowRunError::NotFound => json_error(StatusCode::NOT_FOUND, "workflow run not found"),
+        WorkflowRunError::Terminal => json_error(StatusCode::CONFLICT, "workflow run is already terminal"),
         WorkflowRunError::Storage(details) => {
             tracing::error!(%details, "workflow HTTP storage unavailable");
             let recovery_run_id = recovery_run_id_from_storage_details(&details);
@@ -162,19 +159,13 @@ pub(crate) fn workflow_error(error: WorkflowRunError) -> HttpResponse {
                 }),
             })
         }
-        WorkflowRunError::Compile(_) => HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("workflow definition is invalid")
-        })),
-        WorkflowRunError::InvalidInput(_) => HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("workflow input is invalid")
-        })),
+        WorkflowRunError::Compile(_) => json_error(StatusCode::BAD_REQUEST, "workflow definition is invalid"),
+        WorkflowRunError::InvalidInput(_) => json_error(StatusCode::BAD_REQUEST, "workflow input is invalid"),
         WorkflowRunError::UnsupportedMonetaryBudget => HttpResponse::BadRequest().json(serde_json::json!({
             "error": crate::error::error_value("named agents without monetary measurement do not support a finite monetary budget"),
             "code": "workflow_monetary_budget_unsupported",
         })),
-        WorkflowRunError::Preflight(_) => HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("workflow preflight failed")
-        })),
+        WorkflowRunError::Preflight(_) => json_error(StatusCode::BAD_REQUEST, "workflow preflight failed"),
         WorkflowRunError::UpdateInProgress => HttpResponse::ServiceUnavailable().json(serde_json::json!({
             "error": crate::error::error_value(error.to_string()),
             "code": "managed_update_in_progress",

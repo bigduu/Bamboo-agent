@@ -121,14 +121,12 @@ async fn exercise(active: bool, wake: bool, tool: bool) {
         original_run = Some(run);
         call.reply
             .send(if tool {
-                LLMChunk::ToolCalls(vec![ToolCall {
-                    id: "mention-read".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: json!({"file_path":host._home.path().join("note.txt").canonicalize().unwrap()}).to_string(),
-                    },
-                }])
+                LLMChunk::ToolCalls(vec![ToolCall::function(
+                    "mention-read",
+                    "Read",
+                    json!({"file_path":host._home.path().join("note.txt").canonicalize().unwrap()})
+                        .to_string(),
+                )])
             } else {
                 LLMChunk::Token("Initial answer.".into())
             })
@@ -204,7 +202,7 @@ async fn exercise(active: bool, wake: bool, tool: bool) {
     assert!(calls.is_empty());
     let after = state.session_inbox.inspect(TARGET).await.unwrap();
     assert_eq!(after.pending, usize::from(!wake && !tool));
-    let saved = state.storage.load_session(TARGET).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(TARGET).await;
     assert_eq!(
         saved
             .messages

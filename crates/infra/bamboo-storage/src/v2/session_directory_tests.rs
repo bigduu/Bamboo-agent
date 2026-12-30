@@ -11,9 +11,7 @@ use bamboo_domain::{
 #[tokio::test]
 async fn index_entry_mirrors_last_human_input_mark() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut session = Session::new("mirror-human-input", "model");
     let at = chrono::Utc::now();
     let mut runtime = bamboo_domain::AgentRuntimeState::new("run-1");
@@ -48,9 +46,7 @@ async fn legacy_index_entry_without_human_input_deserializes() {
 #[tokio::test]
 async fn save_without_human_input_leaves_mirror_absent() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let session = Session::new("no-human-input", "model");
     store.save_session(&session).await.unwrap();
     let entry = store.get_index_entry("no-human-input").await.unwrap();
@@ -65,9 +61,7 @@ async fn supervised_fixture() -> (
     String,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let reference: SupervisorReference = (&store
         .get_or_create_default_supervisor("model")
         .await

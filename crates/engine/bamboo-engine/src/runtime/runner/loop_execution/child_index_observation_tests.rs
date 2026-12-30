@@ -91,8 +91,7 @@ async fn orphan_child_index_failure_preserves_history_and_existing_wait_exactly(
 
             let error = maybe_suspend_for_orphaned_children(&mut session, &config, &mut runtime)
                 .await
-                .err()
-                .expect("an unreadable child index must not mean no active children");
+                .expect_err("an unreadable child index must not mean no active children");
 
             assert!(matches!(&error, AgentError::Tool(_)));
             assert!(error
@@ -106,8 +105,7 @@ async fn orphan_child_index_failure_preserves_history_and_existing_wait_exactly(
             assert_eq!(storage.index_reads.load(Ordering::SeqCst), 1);
             assert_eq!(storage.saves.load(Ordering::SeqCst), 0);
             assert_eq!(
-                serde_json::to_value(inner.load_session(&session.id).await.unwrap().unwrap())
-                    .unwrap(),
+                serde_json::to_value(inner.expect_session(&session.id).await).unwrap(),
                 before_session,
             );
         }
@@ -118,13 +116,7 @@ fn orphan_child_index_runner_config(storage: Arc<dyn Storage>) -> AgentLoopConfi
     let mut config = config_with_storage(storage);
     config.model_name = Some("model".into());
     config.run_budget.max_rounds = Some(2);
-    config.prompt_memory_flags = crate::runtime::config::PromptMemoryFlags {
-        project_prompt_injection: false,
-        relevant_recall: false,
-        relevant_recall_rerank: false,
-        project_first_dream: false,
-        ledger_agenda: false,
-    };
+    config.prompt_memory_flags = crate::runtime::config::PromptMemoryFlags::default();
     config
 }
 

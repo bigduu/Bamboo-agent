@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::{http::StatusCode, test, web, App};
+use actix_web::{http::StatusCode, test, web};
 use bamboo_agent_core::tools::{Tool, ToolCtx};
 use bamboo_agent_core::{Session, ToolSchema};
 use bamboo_domain::{OverlapPolicy, ScheduleTrigger};
@@ -147,12 +147,7 @@ async fn run_now_does_not_persist_an_occurrence_after_update_commit() {
     let mut preparation = prepare_managed_update(&state).await;
     preparation.commit(|_| Ok(())).await.unwrap();
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let request = test::TestRequest::post()
         .uri(&format!("/api/v1/schedules/{}/run", schedule.id))
         .to_request();
@@ -194,12 +189,7 @@ async fn pending_manual_run_is_admitted_once_when_update_preparation_aborts() {
     let directory = tempfile::tempdir().unwrap();
     let (state, schedule) = managed_schedule(&directory).await;
     let preparation = prepare_managed_update(&state).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let request = test::TestRequest::post()
         .uri(&format!("/api/v1/schedules/{}/run", schedule.id))
         .to_request();
@@ -680,7 +670,7 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
         else {
             panic!("shared chat must survive reopening the schedule index")
         };
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         let fallback = state
             .workspace_resolver
             .preview_session_fallback(id)
@@ -697,7 +687,7 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
     assert_eq!(records[0].session_id, records[1].session_id);
     assert_ne!(records[0].run_id, records[1].run_id);
     let id = records[0].session_id.as_ref().unwrap();
-    let durable = state.storage.load_session(id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(id).await;
     assert_eq!(durable.metadata["schedule_run_id"], records[1].run_id);
     assert_eq!(durable.last_run_status().as_deref(), Some("completed"));
     let task_ids: Vec<_> = durable
@@ -729,12 +719,7 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
 async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
     let directory = tempfile::tempdir().unwrap();
     let (state, schedule, mut provider_entered) = held_schedule(&directory, true).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
     let mut runs = Vec::new();
     for _ in 0..3 {
@@ -826,10 +811,8 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
     let persisted = state
         .persistence
         .storage()
-        .load_session(&cancelled_session)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&cancelled_session)
+        .await;
     assert_eq!(persisted.last_run_status().as_deref(), Some("cancelled"));
     let mut terminal_events = Vec::new();
     let mut failed_notice = false;

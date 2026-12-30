@@ -1104,21 +1104,16 @@ fn all_active_prepared_context(
         .fold(0u32, |total, message| {
             total.saturating_add(counter.count_message(message))
         });
-    PreparedContext {
+    PreparedContext::unmodified(
         messages,
-        token_usage: TokenUsageBreakdown {
+        TokenUsageBreakdown {
             system_tokens,
             summary_tokens: 0,
             window_tokens,
             total_tokens: system_tokens.saturating_add(window_tokens),
             budget_limit: budget.max_request_input_tokens(),
         },
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    }
+    )
 }
 
 /// Counts the fields a provider may lower from a prepared message. Use this
@@ -2549,14 +2544,10 @@ fn set_compaction_usage(
         total_tokens,
         max_context_tokens: budget.max_context_tokens,
         budget_limit: usage.budget_limit,
-        truncation_occurred: false,
-        segments_removed: 0,
         prompt_cached_tool_outputs: prepared.prompt_cached_tool_outputs,
         prompt_cached_tool_tokens_saved: prepared.prompt_cached_tool_tokens_saved,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
         context_pressure: budget.context_pressure(total_tokens),
+        ..Default::default()
     });
 }
 
@@ -2585,8 +2576,7 @@ fn resolve_summary_model_route(
             .flatten()
     });
     Ok(model
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .map(|model| SummaryModelRoute {
             digest: models.summarization_route_digest,
             model: model.to_string(),
@@ -2606,9 +2596,7 @@ fn base_compression_instructions(session: &Session, config: &AgentLoopConfig) ->
         .compression_instructions
         .as_deref()
         .or(config.compression_instructions.as_deref())
-        .map(str::trim)
-        .filter(|instructions| !instructions.is_empty())
-        .map(str::to_owned)
+        .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 fn make_context_summarizer(

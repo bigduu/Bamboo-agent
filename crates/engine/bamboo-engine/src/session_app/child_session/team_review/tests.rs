@@ -1,7 +1,7 @@
 use super::*;
 use bamboo_domain::{
-    FunctionCall, Message, SessionChildOutcome, SessionMessageContent, SessionMessageEnvelope,
-    SessionMessageId, SessionMessageKind, SessionMessageSource, SessionProviderMessage, ToolCall,
+    Message, SessionChildOutcome, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
+    SessionMessageKind, SessionMessageSource, SessionProviderMessage, ToolCall,
 };
 use serde_json::{json, Value};
 
@@ -28,14 +28,11 @@ fn dispatch(root: &mut Session, label: &str, actor: &str, follow: bool) {
     // A provider may legitimately reuse the ID on another assistant turn.
     root.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: args.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "call",
+            "SubAgent",
+            args.to_string(),
+        )]),
     ));
     let mut receipt = Message::tool_result("call", result.to_string());
     receipt.metadata = Some(json!({"tool_name":"SubAgent"}));
@@ -237,14 +234,11 @@ fn malformed_plans_and_ambiguous_dispatches_cannot_satisfy_the_review() {
 fn wait_reply(s: &mut Session, target: &str, row: Value) {
     s.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "wait".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"intent":"wait","target":target}).to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "wait",
+            "SubAgent",
+            json!({"intent":"wait","target":target}).to_string(),
+        )]),
     ));
     let mut receipt = Message::tool_result(
         "wait",
@@ -891,17 +885,11 @@ fn notify(
 #[test]
 fn update_schema_requires_both_validated_outcomes_and_a_pending_owner_action() {
     use super::super::dispatch_schema as dispatch;
-    use bamboo_agent_core::tools::{FunctionSchema, ToolSchema};
+    use bamboo_agent_core::tools::ToolSchema;
     let mut s = natural("请安排两名成员进行独立审核，追加任务交回原成员。用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 读取自己的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。第一轮，一人只读 a.log 提取数量，另一人只读 b.log 列出异常。给原成员追加任务，让其读取 c.log，给出变动后的数量。只回复一行 DOC=文件名.log:结果，整数。");
     let projected = |session: &Session| {
-        let mut schema = ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "SubAgent".into(),
-                description: dispatch::description().into(),
-                parameters: dispatch::parameters(),
-            },
-        };
+        let mut schema =
+            ToolSchema::function("SubAgent", dispatch::description(), dispatch::parameters());
         assert!(dispatch::project_dispatch(session, &mut schema));
         assert!(dispatch::is_read_projection(&[schema.clone()]));
         schema.function.parameters
@@ -961,14 +949,11 @@ fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() 
         }
         root.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "control".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: args.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "control",
+                "SubAgent",
+                args.to_string(),
+            )]),
         ));
         let mut reply = Message::tool_result("control", result.to_string());
         reply.metadata = Some(json!({"tool_name":"SubAgent"}));
@@ -1117,15 +1102,12 @@ fn pending_read_update(reverse: bool) -> Session {
 
 fn only_update(parent: &Session) -> Option<ToolCall> {
     use super::super::dispatch_schema;
-    use bamboo_agent_core::tools::{FunctionSchema, ToolSchema};
-    let mut schema = ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "SubAgent".into(),
-            description: dispatch_schema::description().into(),
-            parameters: dispatch_schema::parameters(),
-        },
-    };
+    use bamboo_agent_core::tools::ToolSchema;
+    let mut schema = ToolSchema::function(
+        "SubAgent",
+        dispatch_schema::description(),
+        dispatch_schema::parameters(),
+    );
     assert!(dispatch_schema::project_dispatch(parent, &mut schema));
     host_update(parent, &schema)
 }

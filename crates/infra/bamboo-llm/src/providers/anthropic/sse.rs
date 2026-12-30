@@ -344,14 +344,9 @@ fn block_start(
         log_identity(name)
     );
 
-    Some(LLMChunk::ToolCalls(vec![bamboo_domain::ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: bamboo_domain::FunctionCall {
-            name: name.to_string(),
-            arguments: String::new(),
-        },
-    }]))
+    Some(LLMChunk::ToolCalls(vec![
+        bamboo_domain::ToolCall::function(id.to_string(), name.to_string(), String::new()),
+    ]))
 }
 
 fn block_delta(
@@ -415,14 +410,9 @@ fn block_delta(
                 partial.len()
             );
 
-            Some(LLMChunk::ToolCalls(vec![bamboo_domain::ToolCall {
-                id: id.clone(),
-                tool_type: "function".to_string(),
-                function: bamboo_domain::FunctionCall {
-                    name: name.clone(),
-                    arguments: partial.to_string(),
-                },
-            }]))
+            Some(LLMChunk::ToolCalls(vec![
+                bamboo_domain::ToolCall::function(id.clone(), name.clone(), partial.to_string()),
+            ]))
         }
         "thinking_delta" => {
             let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;

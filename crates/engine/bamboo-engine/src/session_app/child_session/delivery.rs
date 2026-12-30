@@ -511,7 +511,7 @@ impl Report {
         let Some(reply) = child.messages.last() else {
             return false;
         };
-        let Some(meta) = reply.metadata.as_ref().and_then(|m| m.get("team_report")) else {
+        let Some(meta) = reply.metadata_value("team_report") else {
             return false;
         };
         meta["raw_sha256"]
@@ -999,11 +999,7 @@ impl Delivery {
     }
 
     pub(super) fn confirmed_by(&self, message: &Message) -> bool {
-        let Some(proof) = message
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("team_delivery"))
-        else {
+        let Some(proof) = message.metadata_value("team_delivery") else {
             return false;
         };
         message.role == Role::Assistant
@@ -1350,13 +1346,12 @@ mod tests {
             let calls = names
                 .iter()
                 .enumerate()
-                .map(|(i, name)| bamboo_domain::ToolCall {
-                    id: format!("{i}"),
-                    tool_type: "function".into(),
-                    function: bamboo_domain::FunctionCall {
-                        name: "Read".into(),
-                        arguments: json!({"file_path":name}).to_string(),
-                    },
+                .map(|(i, name)| {
+                    bamboo_domain::ToolCall::function(
+                        format!("{i}"),
+                        "Read",
+                        json!({"file_path":name}).to_string(),
+                    )
                 })
                 .collect::<Vec<_>>();
             redundant_reads(input, &contract, task, &calls).unwrap_or(false)

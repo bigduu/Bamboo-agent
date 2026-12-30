@@ -1,6 +1,6 @@
 use super::super::{build_responses_body, select_responses_input_messages, ResponsesInputSource};
 use crate::provider::ResponsesRequestOptions;
-use bamboo_domain::{FunctionCall, Message, ReasoningEffort, Role, ToolCall};
+use bamboo_domain::{Message, ReasoningEffort, Role, ToolCall};
 
 #[test]
 fn build_responses_body_includes_input_and_stream() {
@@ -22,20 +22,13 @@ fn build_responses_body_applies_responses_options() {
         Some(ReasoningEffort::High),
         Some(&ResponsesRequestOptions {
             instructions: Some("You are helpful".to_string()),
-            input_messages: None,
-            provider_transcript_groups: Vec::new(),
             reasoning_summary: Some("detailed".to_string()),
             include: Some(vec!["reasoning.encrypted_content".to_string()]),
             store: Some(true),
             previous_response_id: Some("resp_123".to_string()),
             truncation: Some("auto".to_string()),
             text_verbosity: Some("high".to_string()),
-            prompt_cache_key: None,
-            prompt_cache_options: None,
-            raw_input_with_cache_breakpoints: None,
-            retain_protocol_events: false,
-            prefix_epoch: None,
-            prefix_reset_reason: None,
+            ..Default::default()
         }),
         None,
         None,
@@ -179,14 +172,11 @@ fn build_responses_body_continuation_preserves_tool_loop_items_from_explicit_inp
         Message::user("Dynamic context"),
         Message::assistant(
             "calling tool",
-            Some(vec![ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"q":"zenith"}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call_1",
+                "search",
+                r#"{"q":"zenith"}"#,
+            )]),
         ),
         Message::tool_result("call_1", "tool output"),
         Message::user("Continue after tool"),

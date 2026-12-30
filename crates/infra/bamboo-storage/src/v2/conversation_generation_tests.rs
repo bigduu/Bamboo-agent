@@ -42,9 +42,7 @@ fn proposed(source: &Session) -> Session {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let mut original = Session::new("conversation-generation", "model");
         original.set_project_id_meta("synthetic-project");
         original.add_message(Message::system("retained system"));
@@ -109,9 +107,7 @@ fn assert_conflict(error: io::Error) {
 #[tokio::test]
 async fn ordinary_writers_cannot_publish_the_first_nonzero_generation() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let original = Session::new("first-generation", "model");
     store.save_session(&original).await.unwrap();
     let candidate = proposed(&original);
@@ -156,12 +152,7 @@ async fn stale_zero_and_same_revision_receipt_changes_refuse_before_writes() {
 #[tokio::test]
 async fn an_exact_generation_can_append_and_checkpoint_without_changing_its_ledger() {
     let fixture = Fixture::new().await;
-    let mut fresh = fixture
-        .store
-        .load_session(&fixture.canonical.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut fresh = fixture.store.expect_session(&fixture.canonical.id).await;
     fresh.add_message(Message::user("fresh generation conversation"));
     fixture.store.save_session(&fresh).await.unwrap();
     let before = fixture.files().await;
@@ -169,12 +160,7 @@ async fn an_exact_generation_can_append_and_checkpoint_without_changing_its_ledg
     fixture.store.save_runtime_state(&fresh).await.unwrap();
     let after = fixture.files().await;
     assert_eq!(before[0], after[0], "runtime-only save rewrote Main");
-    let loaded = fixture
-        .store
-        .load_session(&fresh.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let loaded = fixture.store.expect_session(&fresh.id).await;
     assert_eq!(
         loaded.conversation_reset,
         fixture.canonical.conversation_reset
@@ -313,11 +299,7 @@ async fn legacy_clear_cannot_bypass_the_ledger_and_copy_is_an_independent_zero_r
 #[tokio::test]
 async fn stale_merge_checkpoint_and_timestamp_newer_response_cache_do_not_publish() {
     let fixture = Fixture::new().await;
-    let store = Arc::new(
-        SessionStoreV2::new(fixture.home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(fixture.home.path()).await;
     let locked = crate::LockedSessionStore::new(store.clone());
     let mut stale = fixture.original.clone();
     stale.updated_at = fixture.canonical.updated_at + chrono::Duration::days(1);
@@ -380,15 +362,13 @@ async fn running_generation_root(fixture: &Fixture) -> bamboo_domain::ActorActiv
     let now = Utc::now();
     let activation = fixture
         .store
-        .claim_activation(&bamboo_domain::ActorActivationClaim {
-            actor_id: fixture.canonical.id.clone(),
-            run_id: "generation-run".into(),
-            lease_owner: "generation-host".into(),
-            lease_expires_at: now + chrono::Duration::minutes(5),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&bamboo_domain::ActorActivationClaim::local_for(
+            fixture.canonical.id.clone(),
+            "generation-run".into(),
+            "generation-host".into(),
             now,
-        })
+            chrono::Duration::minutes(5),
+        ))
         .await
         .unwrap();
     fixture
@@ -486,11 +466,7 @@ async fn raw_actor_append_and_model_context_reject_an_old_generation_without_wri
 async fn raw_actor_input_refuses_a_stale_observation_before_admission_or_claim_ack() {
     use bamboo_domain::{ActorDirectoryPort, SessionInboxPort};
     let fixture = Fixture::new().await;
-    let store = Arc::new(
-        SessionStoreV2::new(fixture.home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(fixture.home.path()).await;
     let inbox =
         crate::FileSessionInbox::new(store.clone(), bamboo_domain::SessionInboxLimits::default());
     let envelope = bamboo_domain::SessionMessageEnvelope::user_input(
@@ -610,9 +586,7 @@ async fn startup_does_not_reconstruct_a_nonzero_root_proof_when_both_marker_and_
         .await
         .unwrap();
     let before = fixture.files().await;
-    let reopened = SessionStoreV2::new(fixture.home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(fixture.home.path()).await;
     assert!(
         !proof.exists(),
         "startup manufactured a committed reset proof"
@@ -634,9 +608,7 @@ async fn retained_actor_projection_keeps_the_nonzero_ledger_in_its_checked_pair(
     let before = fixture.files().await;
     // The retained-FD reader requires a canonical capability root; macOS /var
     // is a symlink. Do not weaken the reader to fit the fixture path.
-    let retained = SessionStoreV2::new(fixture.home.path().canonicalize().unwrap())
-        .await
-        .unwrap();
+    let retained = SessionStoreV2::for_test(fixture.home.path().canonicalize().unwrap()).await;
     let result = retained
         .actor_subtree_snapshot(
             bamboo_domain::ActorSnapshotPrincipal::host_owner(),
@@ -743,12 +715,7 @@ async fn task_single_and_paired_cas_cannot_reinterpret_an_old_conversation_snaps
         .save_task_control_plane_if_matches(&current, &updated)
         .await
         .unwrap());
-    let confirmed = fixture
-        .store
-        .load_session(&fixture.canonical.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let confirmed = fixture.store.expect_session(&fixture.canonical.id).await;
     assert_eq!(
         confirmed.conversation_reset,
         fixture.canonical.conversation_reset
@@ -880,18 +847,12 @@ async fn a_retained_copy_rollback_marker_cannot_remove_a_reset_root() {
 #[tokio::test]
 async fn startup_cannot_reconstruct_missing_nonzero_supervisor_identity_proof() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     store
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let supervisor = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     let candidate = proposed(&supervisor);
     let directory = store
         .sessions_root_dir()
@@ -916,9 +877,7 @@ async fn startup_cannot_reconstruct_missing_nonzero_supervisor_identity_proof() 
     )
     .await
     .unwrap();
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(!directory
         .join(supervisor_proof::SUPERVISOR_PROOF_FILE)
         .exists());
@@ -946,9 +905,7 @@ async fn startup_cannot_reconstruct_missing_nonzero_supervisor_identity_proof() 
 #[tokio::test]
 async fn legacy_v1_task_recovery_preserves_its_existing_zero_generation_behavior() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let (first, first_updated, second, second_updated) =
         super::tests::seed_runtime_task_transaction_pair(&store)
             .await
@@ -1007,7 +964,7 @@ async fn legacy_v1_task_recovery_preserves_its_existing_zero_generation_behavior
     assert!(!path.exists());
     drop(guard);
     for expected in [&first, &second] {
-        let recovered = store.load_session(&expected.id).await.unwrap().unwrap();
+        let recovered = store.expect_session(&expected.id).await;
         assert!(recovered.conversation_reset.is_none());
         assert_eq!(
             recovered.task_list_version_meta(),
@@ -1077,9 +1034,7 @@ async fn copy_rollback_fixture() -> (
     PathBuf,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut source = Session::new("rollback-source", "model");
     source.add_message(Message::user("synthetic copy payload"));
     store.save_session(&source).await.unwrap();
@@ -1141,9 +1096,7 @@ async fn copy_rollback_deleting_resumes_after_partial_staging_cleanup() {
     store.flush_search_index().await;
     drop(store);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert!(!staging.exists());
     assert!(!reopened
         .sessions_root_dir()
@@ -1182,9 +1135,7 @@ async fn copy_rollback_deleting_preserves_a_recreated_target_and_wins_over_sibli
     store.flush_search_index().await;
     drop(store);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(
         copy_target_files(&reopened, &journal.target_id).await,
         before
@@ -1198,9 +1149,7 @@ async fn copy_rollback_deleting_preserves_a_recreated_target_and_wins_over_sibli
     assert!(!staging.exists());
     reopened.flush_search_index().await;
     drop(reopened);
-    let again = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let again = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(copy_target_files(&again, &journal.target_id).await, before);
     assert!(again.session_copy_journal_paths().await.unwrap().is_empty());
     again.flush_search_index().await;
@@ -1211,9 +1160,7 @@ async fn copy_rollback_deleting_preserves_a_recreated_target_and_wins_over_sibli
 #[tokio::test]
 async fn copy_rollback_prepared_staging_preserves_a_foreign_canonical() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let journal = SessionCopyTransactionJournal {
         version: SESSION_COPY_TRANSACTION_VERSION,
         transaction_id: Uuid::new_v4().to_string(),
@@ -1233,9 +1180,7 @@ async fn copy_rollback_prepared_staging_preserves_a_foreign_canonical() {
     store.flush_search_index().await;
     drop(store);
 
-    let reopened = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(
         copy_target_files(&reopened, &journal.target_id).await,
         before
@@ -1313,15 +1258,13 @@ async fn observed_root_claim_rejects_pre_reset_and_same_revision_callers_before_
     let before = fixture.files().await;
     let directory = fixture.store.sessions_root_dir().join(&fixture.original.id);
     let now = Utc::now();
-    let claim = ActorActivationClaim {
-        actor_id: fixture.original.id.clone(),
-        run_id: "observed-root".into(),
-        lease_owner: "original-caller".into(),
-        lease_expires_at: now + chrono::Duration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    let claim = ActorActivationClaim::local_for(
+        fixture.original.id.clone(),
+        "observed-root".into(),
+        "original-caller".into(),
         now,
-    };
+        chrono::Duration::minutes(5),
+    );
     let mut changed_receipt = fixture.canonical.clone();
     changed_receipt
         .conversation_reset
@@ -1367,9 +1310,7 @@ async fn observed_root_claim_rejects_pre_reset_and_same_revision_callers_before_
         before,
         "claim changed the transcript, reset ledger or index"
     );
-    let reopened = SessionStoreV2::new(fixture.home.path().to_path_buf())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(fixture.home.path()).await;
     assert_eq!(
         reopened
             .claim_root_activation_observed(&claim, &fixture.canonical)
@@ -1391,15 +1332,13 @@ async fn selector_only_claim_is_a_negative_control_for_original_root_generation(
     let now = Utc::now();
     let claimed = fixture
         .store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: fixture.original.id.clone(),
-            run_id: "old-selector-path".into(),
-            lease_owner: "old-generation".into(),
-            lease_expires_at: now + chrono::Duration::minutes(5),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            fixture.original.id.clone(),
+            "old-selector-path".into(),
+            "old-generation".into(),
             now,
-        })
+            chrono::Duration::minutes(5),
+        ))
         .await
         .unwrap();
     fixture
@@ -1426,7 +1365,7 @@ async fn observed_root_claim_accepts_one_same_project_revision_without_adopting_
     use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort};
     for revisions in [1, 2] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let original = Session::new("original-root-caller-ui", "original-model");
         store.save_session(&original).await.unwrap();
         let mut current = original.clone();
@@ -1438,15 +1377,13 @@ async fn observed_root_claim_accepts_one_same_project_revision_without_adopting_
         let now = Utc::now();
         let claimed = store
             .claim_root_activation_observed(
-                &ActorActivationClaim {
-                    actor_id: original.id.clone(),
-                    run_id: "original-ui-caller".into(),
-                    lease_owner: "original-ui-caller".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(5),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                &ActorActivationClaim::local_for(
+                    original.id.clone(),
+                    "original-ui-caller".into(),
+                    "original-ui-caller".into(),
                     now,
-                },
+                    chrono::Duration::minutes(5),
+                ),
                 &original,
             )
             .await;
@@ -1460,7 +1397,7 @@ async fn observed_root_claim_accepts_one_same_project_revision_without_adopting_
             // a new execution profile or weaken bound-startup's final CAS.
             original
                 .conversation_generation_observation()
-                .check_canonical(&store.load_session(&original.id).await.unwrap().unwrap())
+                .check_canonical(&store.expect_session(&original.id).await)
                 .unwrap();
         } else {
             assert!(claimed.is_err(), "two revisions can hide Project A→B→A");

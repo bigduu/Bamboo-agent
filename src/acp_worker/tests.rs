@@ -24,22 +24,7 @@ fn executor(binary: PathBuf) -> ClaudeProfile {
     )
 }
 fn run_spec(assignment: &str) -> RunSpec {
-    RunSpec {
-        assignment: assignment.to_string(),
-        logical_session: None,
-        project_id: None,
-        reasoning_effort: None,
-        permission_policy: None,
-        messages: Vec::new(),
-        activation_run_id: None,
-        execution_epoch: 0,
-        forwarded_idle_drafts: false,
-        forwarded_parent_work: false,
-        session_peer_discovery: false,
-        session_peer_send: false,
-        initial_session_messages: Vec::new(),
-        secrets: Default::default(),
-    }
+    RunSpec::new(assignment.to_string())
 }
 #[tokio::test]
 async fn explicit_deny_fails_before_claude_spawn_without_leaking_rule_resource() {

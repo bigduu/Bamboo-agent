@@ -1,43 +1,34 @@
-use bamboo_domain::{FunctionCall, FunctionSchema, Message, ReasoningEffort, ToolCall, ToolSchema};
+use bamboo_domain::{Message, ReasoningEffort, ToolCall, ToolSchema};
 use serde_json::json;
 
 fn sample_tools() -> Vec<ToolSchema> {
-    vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "search".to_string(),
-            description: "Search".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "q": {"type": "string"}
-                },
-                "required": ["q"]
-            }),
-        },
-    }]
+    vec![ToolSchema::function(
+        "search",
+        "Search",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q": {"type": "string"}
+            },
+            "required": ["q"]
+        }),
+    )]
 }
 
 #[test]
 fn last_tool_definition_has_cache_control() {
     let messages = vec![Message::user("Hi")];
     let tools = vec![
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "read".to_string(),
-                description: "Read a file".to_string(),
-                parameters: serde_json::json!({"type": "object", "properties": {}}),
-            },
-        },
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "write".to_string(),
-                description: "Write a file".to_string(),
-                parameters: serde_json::json!({"type": "object", "properties": {}}),
-            },
-        },
+        ToolSchema::function(
+            "read",
+            "Read a file",
+            serde_json::json!({"type": "object", "properties": {}}),
+        ),
+        ToolSchema::function(
+            "write",
+            "Write a file",
+            serde_json::json!({"type": "object", "properties": {}}),
+        ),
     ];
 
     let out =
@@ -301,22 +292,8 @@ fn breakpoint_survives_tool_result_merge_by_id() {
     let assistant = Message::assistant(
         "",
         Some(vec![
-            ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "f".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            },
-            ToolCall {
-                id: "call_2".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "g".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            },
+            ToolCall::function("call_1", "f", "{}"),
+            ToolCall::function("call_2", "g", "{}"),
         ]),
     );
     let first_result = Message::tool_result("call_1", "output one");
@@ -482,22 +459,8 @@ fn consecutive_tool_results_merge_into_single_user_tool_result_message() {
         Message::assistant(
             "calling tools",
             Some(vec![
-                ToolCall {
-                    id: "call_1".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "search".to_string(),
-                        arguments: r#"{"q":"alpha"}"#.to_string(),
-                    },
-                },
-                ToolCall {
-                    id: "call_2".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "read".to_string(),
-                        arguments: r#"{"path":"/tmp/x"}"#.to_string(),
-                    },
-                },
+                ToolCall::function("call_1", "search", r#"{"q":"alpha"}"#),
+                ToolCall::function("call_2", "read", r#"{"path":"/tmp/x"}"#),
             ]),
         ),
         Message::tool_result("call_1", "alpha"),

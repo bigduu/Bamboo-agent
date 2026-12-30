@@ -1,6 +1,6 @@
 use super::catalog;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -44,9 +44,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         } else {
             " Skills".to_string()
         },
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD),
+        crate::theme::bold(colors::brand()),
     )));
     f.render_widget(header, chunks[0]);
 
@@ -75,7 +73,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 &format!(" {} - {}", detail.name, detail.id),
                 chunks[2].width as usize,
             ),
-            Style::default().fg(colors::brand()),
+            colors::brand(),
         ))];
         if let Some(desc) = &detail.description {
             detail_lines.push(Line::from(truncate_cells(
@@ -98,15 +96,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         " {} details",
         app.key_hint(ActionContext::Skills, ActionId::Activate)
     );
-    let footer = Paragraph::new(footer_text).style(Style::default().fg(colors::inactive()));
+    let footer = Paragraph::new(footer_text).style(colors::inactive());
     f.render_widget(footer, chunks[3]);
 }
 
 fn skill_row_line(skill: &crate::api::types::Skill, selected: bool, width: u16) -> Line<'static> {
     let row_style = if selected {
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD)
+        crate::theme::bold(colors::brand())
     } else {
         Style::default().fg(colors::inactive())
     };

@@ -217,11 +217,7 @@ impl Session {
 
     /// Check the prerequisites for a delegation-only Supervisor execution.
     pub fn validate_root_orchestration_compatibility(&self) -> Result<(), RootToolAuthorityError> {
-        if self
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
-        {
+        if self.has_plan_overlay() {
             return Err(RootToolAuthorityError::LegacyPlanActive);
         }
         if self.selected_skill_ids().is_some_and(|ids| !ids.is_empty()) {

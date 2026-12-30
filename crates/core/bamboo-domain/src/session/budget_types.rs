@@ -381,17 +381,14 @@ impl TokenUsageBreakdown {
 /// cache reads and cache creation it forms the disjoint prompt total used for
 /// an exact prefix-cache hit rate.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ProviderPromptUsage {
-    #[serde(default)]
     pub input_tokens: u64,
-    #[serde(default)]
     pub cache_creation_input_tokens: u64,
-    #[serde(default)]
     pub cache_read_input_tokens: u64,
     /// True when a prompt-preparation/compression snapshot is carrying the
     /// previous completed call forward while the next provider result is not
     /// available yet.
-    #[serde(default)]
     pub retained_from_previous_call: bool,
 }
 

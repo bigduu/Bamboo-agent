@@ -296,6 +296,7 @@ pub async fn team(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
     use std::time::Duration;
 
     use actix_web::{test, web, App};
@@ -354,7 +355,7 @@ mod tests {
     async fn team_board_summary_is_owner_only_and_excludes_note_text() {
         use bamboo_storage::v2::team_board::{Action, Kind};
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_owned()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let root = Session::new("team-1", "m");
         state.storage.save_session(&root).await.unwrap();
         state
@@ -412,7 +413,7 @@ mod tests {
     #[actix_web::test]
     async fn snapshot_returns_feed_watermark_pending_approval_and_child_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
 
         let parent = Session::new("parent-1", "gpt-5");
         state.storage.save_session(&parent).await.unwrap();
@@ -444,9 +445,7 @@ mod tests {
                 .route("/api/v1/subagents/snapshot", web::get().to(handler)),
         )
         .await;
-        let request = test::TestRequest::get()
-            .uri("/api/v1/subagents/snapshot")
-            .to_request();
+        let request = crate::test_http::get("/api/v1/subagents/snapshot");
         let response: serde_json::Value = test::call_and_read_body_json(&app, request).await;
 
         assert_eq!(response["schema_version"], 1);
@@ -466,7 +465,7 @@ mod tests {
     #[actix_web::test]
     async fn snapshot_redacts_browser_approval_without_changing_registry() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let private = "private-download-url-selector";
         let mut approval = pending_approval();
         approval.tool_name = "default::browser".into();
@@ -485,13 +484,7 @@ mod tests {
                 .route("/api/v1/subagents/snapshot", web::get().to(handler)),
         )
         .await;
-        let response: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/subagents/snapshot")
-                .to_request(),
-        )
-        .await;
+        let response: serde_json::Value = app.get_json("/api/v1/subagents/snapshot").await;
         let wire = response.to_string();
         assert!(!wire.contains(private), "{wire}");
         assert_eq!(response["approvals"][0]["request_id"], "request-1");

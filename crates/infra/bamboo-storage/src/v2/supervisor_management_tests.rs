@@ -11,11 +11,7 @@ use bamboo_domain::{
 
 async fn fixture() -> (tempfile::TempDir, Arc<SessionStoreV2>, SupervisorReference) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let reference = (&store
         .get_or_create_default_supervisor("supervisor-model")
         .await
@@ -96,11 +92,7 @@ async fn supervisor_management_preserves_legacy_metadata_and_default_two_project
     let b = target(&store, "target-b", "project-b").await;
     let before_a = files(&store, &a.id).await;
     let before_b = files(&store, &b.id).await;
-    let mut supervisor = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut supervisor = store.expect_session(&reference.session_id).await;
     supervisor.set_project_id_meta("project-a");
     supervisor.metadata_version += 1;
     supervisor
@@ -154,11 +146,7 @@ async fn supervisor_management_preserves_legacy_metadata_and_default_two_project
     assert!(linked(&store, &reference, &b.id).await);
     assert_eq!(files(&store, &a.id).await, before_a);
     assert_eq!(files(&store, &b.id).await, before_b);
-    let full = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let full = store.expect_session(&reference.session_id).await;
     assert_eq!(
         full.messages.last().unwrap().content,
         "Supervisor history also survives"
@@ -178,9 +166,7 @@ async fn supervisor_management_preserves_legacy_metadata_and_default_two_project
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervisor_management_independent_store_cas_has_one_winner_and_explicit_retry() {
     let (home, first, reference) = fixture().await;
-    let second = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let second = SessionStoreV2::for_test(home.path()).await;
     let (a, b) = tokio::join!(
         change(&first, &reference, 0, scope(&["project-a"])),
         change(&second, &reference, 0, scope(&["project-b"]))
@@ -208,9 +194,7 @@ async fn supervisor_management_independent_store_cas_has_one_winner_and_explicit
     assert!(!retry.changed);
     assert_eq!(retry.state_revision, 1);
     assert_eq!(files(&first, &reference.session_id).await, before);
-    let cold = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let cold = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(
         cold.inspect_supervisor_scope(&reference)
             .await
@@ -319,10 +303,8 @@ async fn supervisor_management_rejects_forged_callers_and_stale_incarnation() {
         .await
         .unwrap();
     let state = store
-        .load_root_authority(&reference.session_id)
+        .expect_root_authority(&reference.session_id)
         .await
-        .unwrap()
-        .unwrap()
         .supervisor_management;
     for mut forged in [root.clone(), child, Session::new("forged-new", "model")] {
         forged.supervisor_management = state.clone();
@@ -376,11 +358,7 @@ async fn supervisor_management_stale_raw_saves_fail_merges_adopt_and_copies_drop
     change(&store, &reference, 1, attach("target-a"))
         .await
         .unwrap();
-    let stale = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stale = store.expect_session(&reference.session_id).await;
     change(&store, &reference, 2, detach("target-a"))
         .await
         .unwrap();
@@ -401,10 +379,8 @@ async fn supervisor_management_stale_raw_saves_fail_merges_adopt_and_copies_drop
     for runtime in [false, true] {
         let mut candidate = stale.clone();
         let expected = store
-            .load_root_authority(&reference.session_id)
+            .expect_root_authority(&reference.session_id)
             .await
-            .unwrap()
-            .unwrap()
             .supervisor_management;
         let published = std::sync::atomic::AtomicBool::new(false);
         let callback = |saved: &Session| {
@@ -525,11 +501,7 @@ async fn supervisor_management_rejects_corrupt_unsupported_regressing_and_diverg
         change(&store, &reference, 1, attach("target-a"))
             .await
             .unwrap();
-        let full = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let full = store.expect_session(&reference.session_id).await;
         store.save_session(&full).await.unwrap(); // main now holds revision 2.
         let path = store
             .sessions_root_dir()
@@ -606,11 +578,7 @@ async fn supervisor_management_capacity_and_overflow_fail_before_publication() {
     change(&store, &reference, 1, attach("new-target"))
         .await
         .unwrap();
-    let mut full = store
-        .load_root_authority(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut full = store.expect_root_authority(&reference.session_id).await;
     let mut bounded = full.supervisor_management.take().unwrap();
     let mut tombstone = bounded.links.remove("new-target").unwrap();
     tombstone.enabled = false;
@@ -783,11 +751,7 @@ async fn session_version_writer_management_compatible_legacy_scope_and_creation_
             .unwrap();
         assert!(receipt.changed);
         assert!(linked(&store, &reference, &candidate.id).await);
-        let loaded = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let loaded = store.expect_session(&reference.session_id).await;
         assert_eq!(loaded.session_version, main);
         assert!(loaded.execution_compatibility().execution_allowed);
     }

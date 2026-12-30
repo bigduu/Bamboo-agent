@@ -151,8 +151,8 @@ impl RegisteredRoute {
         if input_ceiling > selection.max_input_tokens.get()
             || output_ceiling < selection.max_output_tokens.get()
         {
-            return Err(Error::ResourceBlocked(
-                "registered patrol model exceeds the configured token ceilings".into(),
+            return Err(Error::blocked(
+                "registered patrol model exceeds the configured token ceilings",
             ));
         }
         Ok(route)
@@ -374,7 +374,7 @@ impl TicketApplication {
 }
 
 fn unavailable() -> Error {
-    Error::AuthorityUnavailable("configured patrol provider unavailable".into())
+    Error::unavailable("configured patrol provider unavailable")
 }
 
 pub(super) struct ReadyPatrolIo {

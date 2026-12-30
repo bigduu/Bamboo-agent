@@ -7,17 +7,12 @@ mod patch_message_safety;
 fn openai_config_with(model: &str, reasoning_effort: Option<ReasoningEffort>) -> OpenAIConfig {
     OpenAIConfig {
         api_key: "sk-test".to_string(),
-        api_key_from_env: false,
-        api_key_encrypted: None,
-        credential_ref: None,
-        base_url: None,
         model: Some(model.to_string()),
         fast_model: Some("gpt-fast-global".to_string()),
         vision_model: Some("gpt-vision-global".to_string()),
         reasoning_effort,
-        responses_only_models: vec![],
-        request_overrides: None,
         extra: Default::default(),
+        ..Default::default()
     }
 }
 

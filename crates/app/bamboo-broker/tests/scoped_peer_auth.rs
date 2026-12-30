@@ -101,14 +101,12 @@ async fn login(url: &str, cert: &Path, id: &str, token: &str) -> Ws {
     ws
 }
 fn message() -> InboxMessage {
-    InboxMessage {
-        id: MsgId::new(),
-        from: agent("a"),
-        kind: InboxKind::Ask,
-        body: json!({"question":"bounded ask"}),
-        created_at: Utc::now(),
-        correlation_id: None,
-    }
+    InboxMessage::new(
+        MsgId::new(),
+        agent("a"),
+        InboxKind::Ask,
+        json!({"question":"bounded ask"}),
+    )
 }
 fn delivery(to: &str, message: InboxMessage) -> ClientFrame {
     ClientFrame::Deliver {
@@ -730,14 +728,12 @@ async fn mixed_pool_discovers_only_admitted_run_destinations_in_either_order() {
         let selected = &observed[0];
         assert_eq!(selected.mailbox, "b");
         let run = FencedRunEnvelope::for_observation(bounded_run(), selected).unwrap();
-        let message = InboxMessage {
-            id: MsgId::new(),
-            from: parent("a"),
-            kind: InboxKind::FencedRun,
-            body: serde_json::to_value(run).unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        let message = InboxMessage::new(
+            MsgId::new(),
+            parent("a"),
+            InboxKind::FencedRun,
+            serde_json::to_value(run).unwrap(),
+        );
         query
             .deliver(&selected.mailbox, message.clone())
             .await
@@ -1038,16 +1034,16 @@ async fn scoped_wss_fences_canonical_run_to_one_authenticated_worker_connection(
 
     let run: RunSpec = bounded_run();
     let first_envelope = FencedRunEnvelope::for_observation(run.clone(), &first).unwrap();
-    let make_run = |kind, body| InboxMessage {
-        id: MsgId::new(),
-        from: AgentRef {
-            session_id: "a".into(),
-            role: Some("host".into()),
-        },
-        kind,
-        body,
-        created_at: Utc::now(),
-        correlation_id: None,
+    let make_run = |kind, body| {
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef {
+                session_id: "a".into(),
+                role: Some("host".into()),
+            },
+            kind,
+            body,
+        )
     };
     let old_run = make_run(
         InboxKind::FencedRun,
@@ -1286,20 +1282,10 @@ async fn strict_actor_link_fences_source_run_birth_and_order_over_real_wss() {
         .await
         .unwrap();
         let mut run = RunSpec {
-            assignment: "task".into(),
             logical_session: Some(identity.clone()),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
             activation_run_id: Some(format!("run-{case}")),
             execution_epoch: 9,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: vec![],
-            secrets: Default::default(),
+            ..RunSpec::new("task")
         };
         if case == "missing" {
             run.logical_session.as_mut().unwrap().creation = None;
@@ -1339,13 +1325,9 @@ async fn strict_actor_link_fences_source_run_birth_and_order_over_real_wss() {
             _ => {}
         }
         let body = serde_json::to_value(&batch).unwrap();
-        let msg = |body, from, correlation| InboxMessage {
-            id: MsgId::new(),
-            from,
-            kind: InboxKind::Event,
-            body,
-            created_at: Utc::now(),
-            correlation_id: Some(correlation),
+        let msg = |body, from, correlation| {
+            InboxMessage::new(MsgId::new(), from, InboxKind::Event, body)
+                .with_correlation_id(correlation)
         };
         if case == "source" {
             rogue
@@ -1386,14 +1368,13 @@ async fn strict_actor_link_fences_source_run_birth_and_order_over_real_wss() {
                 worker
                     .deliver(
                         "a",
-                        InboxMessage {
-                            id: MsgId::new(),
-                            from: agent("b"),
-                            kind: InboxKind::Outcome,
-                            body: json!({"status":"completed","result":"done","error":null}),
-                            created_at: Utc::now(),
-                            correlation_id: Some(received.id),
-                        },
+                        InboxMessage::new(
+                            MsgId::new(),
+                            agent("b"),
+                            InboxKind::Outcome,
+                            json!({"status":"completed","result":"done","error":null}),
+                        )
+                        .with_correlation_id(received.id),
                     )
                     .await
                     .unwrap();

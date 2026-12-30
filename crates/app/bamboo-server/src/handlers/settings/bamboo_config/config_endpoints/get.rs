@@ -17,7 +17,7 @@ pub async fn get_bamboo_config(
     let path = config_file_path(&app_state.app_data_dir);
     let empty = !path.exists()
         && !bamboo_config::modular_authority_boundary_present(&app_state.app_data_dir)
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error.to_string())))?;
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     let config = app_state.config.read().await.clone();
     let mut response = if empty {

@@ -1314,8 +1314,7 @@ mod tests {
     };
     use bamboo_agent_core::storage::Storage;
     use bamboo_agent_core::tools::{
-        FunctionCall, FunctionSchema, ToolCall, ToolExecutionContext, ToolExecutor, ToolOutcome,
-        ToolResult, ToolSchema,
+        ToolCall, ToolExecutionContext, ToolExecutor, ToolOutcome, ToolResult, ToolSchema,
     };
     use bamboo_agent_core::{AgentError, AgentEvent, Message, Session};
     use bamboo_domain::{
@@ -1336,14 +1335,7 @@ mod tests {
     }
 
     fn tool_call_with_args(name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("call_1", name.to_string(), args.to_string())
     }
 
     fn builtin_tools() -> Arc<dyn ToolExecutor> {
@@ -1485,14 +1477,7 @@ mod tests {
                 "vendor::write_stdin",
             ]
             .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".into(),
-                function: FunctionSchema {
-                    name: name.into(),
-                    description: "shell policy test".into(),
-                    parameters: json!({"type":"object"}),
-                },
-            })
+            .map(|name| ToolSchema::function(name, "shell policy test", json!({"type":"object"})))
             .collect()
         }
     }
@@ -1848,13 +1833,12 @@ mod tests {
                 "after_batch",
             ]
             .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: name.to_string(),
-                    description: "permission boundary probe".to_string(),
-                    parameters: json!({"type": "object", "properties": {}}),
-                },
+            .map(|name| {
+                ToolSchema::function(
+                    name.to_string(),
+                    "permission boundary probe",
+                    json!({"type": "object", "properties": {}}),
+                )
             })
             .collect()
         }
@@ -1942,14 +1926,7 @@ mod tests {
     }
 
     fn named_call(id: &str, name: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), "{}")
     }
 
     async fn run_permission_boundary_calls(
@@ -2041,11 +2018,7 @@ mod tests {
         let mut session = permission_session("suspended-batch", SessionPermissionMode::Default, 1);
         session.add_message(Message::assistant("", Some(calls.to_vec())));
         let home = tempfile::tempdir().unwrap();
-        let storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let storage = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         storage.save_session(&session).await.unwrap();
         let executor = Arc::new(PermissionBoundaryExecutor::new(
             Arc::new(BoundaryStorage::new(session.clone())),
@@ -2066,10 +2039,8 @@ mod tests {
                 .count(),
             1
         );
-        let reopened = bamboo_storage::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap();
-        let saved = reopened.load_session(&session.id).await.unwrap().unwrap();
+        let reopened = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+        let saved = reopened.expect_session(&session.id).await;
         assert_eq!(saved.messages.len(), session.messages.len());
         assert_eq!(saved.pending_question.as_ref().unwrap().tool_call_id, "ask");
         assert!(
@@ -3278,7 +3249,7 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_sets_flag_when_tool_result_exists() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::tools::FunctionCall;
+
         use bamboo_agent_core::tools::ToolCall;
         use bamboo_agent_core::{Message, Session};
 
@@ -3287,14 +3258,11 @@ mod tests {
         // Assistant message with compact_context tool call
         let mut assistant = Message::assistant("", None);
         assistant.id = "msg-1".to_string();
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "compact_context".to_string(),
-                arguments: r#"{"instructions":"keep API signatures"}"#.to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            "call-1",
+            "compact_context",
+            r#"{"instructions":"keep API signatures"}"#,
+        )]);
         session.messages.push(assistant);
 
         // Tool result message
@@ -3313,7 +3281,7 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_extracts_empty_when_no_instructions() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::tools::FunctionCall;
+
         use bamboo_agent_core::tools::ToolCall;
         use bamboo_agent_core::{Message, Session};
 
@@ -3321,14 +3289,7 @@ mod tests {
 
         let mut assistant = Message::assistant("", None);
         assistant.id = "msg-1".to_string();
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call-2".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "compact_context".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function("call-2", "compact_context", "{}")]);
         session.messages.push(assistant);
 
         let mut tool_result = Message::tool_result("call-2", "ok");
@@ -3343,7 +3304,7 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_skips_if_flag_already_set() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::tools::FunctionCall;
+
         use bamboo_agent_core::tools::ToolCall;
         use bamboo_agent_core::{Message, Session};
 
@@ -3352,14 +3313,11 @@ mod tests {
 
         let mut assistant = Message::assistant("", None);
         assistant.id = "msg-1".to_string();
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call-3".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "compact_context".to_string(),
-                arguments: r#"{"instructions":"new instructions"}"#.to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            "call-3",
+            "compact_context",
+            r#"{"instructions":"new instructions"}"#,
+        )]);
         session.messages.push(assistant);
 
         let mut tool_result = Message::tool_result("call-3", "ok");
@@ -3376,7 +3334,7 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_does_nothing_without_tool_result() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::tools::FunctionCall;
+
         use bamboo_agent_core::tools::ToolCall;
         use bamboo_agent_core::{Message, Session};
 
@@ -3385,14 +3343,7 @@ mod tests {
         // Only the assistant tool call — no tool result yet (tool is in-flight)
         let mut assistant = Message::assistant("", None);
         assistant.id = "msg-1".to_string();
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call-4".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "compact_context".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function("call-4", "compact_context", "{}")]);
         session.messages.push(assistant);
 
         detect_manual_compression_request(&mut session, "call-4");
@@ -3402,7 +3353,7 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_does_nothing_for_other_tools() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::tools::FunctionCall;
+
         use bamboo_agent_core::tools::ToolCall;
         use bamboo_agent_core::{Message, Session};
 
@@ -3410,14 +3361,11 @@ mod tests {
 
         let mut assistant = Message::assistant("", None);
         assistant.id = "msg-1".to_string();
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call-5".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Read".to_string(),
-                arguments: r#"{"file_path":"/tmp/test"}"#.to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            "call-5",
+            "Read",
+            r#"{"file_path":"/tmp/test"}"#,
+        )]);
         session.messages.push(assistant);
 
         let mut tool_result = Message::tool_result("call-5", "file contents");
@@ -3431,19 +3379,12 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_ignores_rejected_and_historical_calls() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::{tools::FunctionCall, Message};
+        use bamboo_agent_core::Message;
 
         let mut session = Session::new("compact-history", "model");
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "compact".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "compact_context".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("compact", "compact_context", "{}")]),
         ));
         session.add_message(Message::tool_result_with_status(
             "compact",
@@ -3456,14 +3397,7 @@ mod tests {
         session.messages[1] = Message::tool_result("compact", "Compression was requested");
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "read".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("read", "Read", "{}")]),
         ));
         session.add_message(Message::tool_result("read", "File contents"));
         detect_manual_compression_request(&mut session, "read");
@@ -3473,7 +3407,7 @@ mod tests {
     #[test]
     fn detect_manual_compression_request_finds_call_among_parallel_tool_calls() {
         use super::detect_manual_compression_request;
-        use bamboo_agent_core::tools::FunctionCall;
+
         use bamboo_agent_core::tools::ToolCall;
         use bamboo_agent_core::{Message, Session};
 
@@ -3483,22 +3417,12 @@ mod tests {
         let mut assistant = Message::assistant("", None);
         assistant.id = "msg-1".to_string();
         assistant.tool_calls = Some(vec![
-            ToolCall {
-                id: "call-read".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Read".to_string(),
-                    arguments: r#"{"file_path":"/tmp/a"}"#.to_string(),
-                },
-            },
-            ToolCall {
-                id: "call-compact".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "compact_context".to_string(),
-                    arguments: r#"{"instructions":"preserve error traces"}"#.to_string(),
-                },
-            },
+            ToolCall::function("call-read", "Read", r#"{"file_path":"/tmp/a"}"#),
+            ToolCall::function(
+                "call-compact",
+                "compact_context",
+                r#"{"instructions":"preserve error traces"}"#,
+            ),
         ]);
         session.messages.push(assistant);
 
@@ -3561,14 +3485,11 @@ mod tests {
             )))
         }
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".into(),
-                function: FunctionSchema {
-                    name: "cap_probe".into(),
-                    description: "output parity fixture".into(),
-                    parameters: json!({"type":"object"}),
-                },
-            }]
+            vec![ToolSchema::function(
+                "cap_probe",
+                "output parity fixture",
+                json!({"type":"object"}),
+            )]
         }
         fn call_parallel_classification(
             &self,

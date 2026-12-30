@@ -310,6 +310,7 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_infrastructure::test_support::within_secs;
 
     #[test]
     fn successful_chunks_extend_only_idle_time_and_late_io_cannot_restart_it() {
@@ -394,15 +395,9 @@ mod tests {
             let _ = finished.send(worker.check().is_err());
             Ok(())
         }));
-        tokio::time::timeout(Duration::from_secs(3), ready)
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(3, ready).await.unwrap();
         token.cancel();
-        let (report, result) = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .unwrap()
-            .unwrap();
+        let (report, result) = within_secs(2, task).await.unwrap();
         assert!(result.is_err());
         assert_eq!(report.outcome, Outcome::Cancelled);
         assert!(report.worker_pending);

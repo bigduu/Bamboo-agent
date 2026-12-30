@@ -3,8 +3,8 @@
 use super::*;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{
-    AgenticToolResult, FunctionCall, Tool, ToolClass, ToolCtx, ToolError,
-    ToolExecutionSessionFlags, ToolOutcome, ToolResult,
+    AgenticToolResult, Tool, ToolClass, ToolCtx, ToolError, ToolExecutionSessionFlags, ToolOutcome,
+    ToolResult,
 };
 use bamboo_domain::{SessionAuthorityIdentity, SessionKind, DEFAULT_SUPERVISOR_SESSION_ID};
 use bamboo_storage::SessionStoreV2;
@@ -83,24 +83,16 @@ impl Tool for Probe {
         } else {
             serde_json::json!({"allowed":allowed}).to_string()
         };
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result,
-            display_preference: None,
-            images: vec![],
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(true, result)))
     }
 }
 
 fn call(id: &str, pause: bool, queue: bool) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "work_inspect".into(),
-            arguments: serde_json::json!({"pause":pause,"queue":queue}).to_string(),
-        },
-    }
+    ToolCall::function(
+        id,
+        "work_inspect",
+        serde_json::json!({"pause":pause,"queue":queue}).to_string(),
+    )
 }
 
 async fn native_dispatch(
@@ -200,17 +192,14 @@ async fn supervisor_native_direct_files_and_processes_never_enter_executor_in_bo
     }
 
     let home = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Storage> =
-        Arc::new(SessionStoreV2::new(home.path().join("data")).await.unwrap());
+    let store: Arc<dyn Storage> = SessionStoreV2::shared_for_test(home.path().join("data")).await;
     SupervisorSessionService::new(store.clone())
         .get_or_create_default("model")
         .await
         .unwrap();
     let mut initial = store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     initial.agent_runtime_state = Some(AgentRuntimeState::new("supervisor-dispatch"));
     store.save_session(&initial).await.unwrap();
     let names = [
@@ -243,10 +232,8 @@ async fn supervisor_native_direct_files_and_processes_never_enter_executor_in_bo
     let tools: Arc<dyn ToolExecutor> = Arc::new(builder.build());
     for ultra in [false, true] {
         let before = store
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         let decision = store
             .root_mode_operation(&RootModeOperationRequest {
                 session_id: before.id.clone(),
@@ -268,22 +255,13 @@ async fn supervisor_native_direct_files_and_processes_never_enter_executor_in_bo
                 && receipt.enabled_at_completion == ultra)
         );
         let mut session = store
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         let calls = names
             .into_iter()
             .chain(["default::Read", "default::exec_command"])
             .enumerate()
-            .map(|(n, name)| ToolCall {
-                id: format!("direct-{ultra}-{n}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: "{}".into(),
-                },
-            })
+            .map(|(n, name)| ToolCall::function(format!("direct-{ultra}-{n}"), name, "{}"))
             .collect::<Vec<_>>();
         // Deliberately hand the real dispatcher a stale, fully exposed catalog.
         let events =
@@ -336,10 +314,8 @@ async fn recreate(store: &Arc<dyn Storage>, service: &SupervisorSessionService) 
         .unwrap());
     service.get_or_create_default("replacement").await.unwrap();
     let mut session = store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     session.agent_runtime_state = Some(AgentRuntimeState::new("replacement-run"));
     store.save_session(&session).await.unwrap();
     session
@@ -347,18 +323,12 @@ async fn recreate(store: &Arc<dyn Storage>, service: &SupervisorSessionService) 
 
 async fn dispatch_race(native: bool, count: usize) {
     let home = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Storage> = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store: Arc<dyn Storage> = SessionStoreV2::shared_for_test(home.path()).await;
     let service = SupervisorSessionService::new(store.clone());
     service.get_or_create_default("initial").await.unwrap();
     let mut session = store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     session.agent_runtime_state = Some(AgentRuntimeState::new("initial-run"));
     store.save_session(&session).await.unwrap();
     let original =
@@ -454,18 +424,12 @@ async fn supervisor_core_sub_actions_and_need_more_actions_keep_deleted_lifetime
 #[tokio::test]
 async fn supervisor_native_ordinary_reserved_id_and_child_cannot_acquire_identity() {
     let home = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Storage> = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store: Arc<dyn Storage> = SessionStoreV2::shared_for_test(home.path()).await;
     let service = SupervisorSessionService::new(store.clone());
     service.get_or_create_default("initial").await.unwrap();
     let supervisor = store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let (entered, _entered_rx) = mpsc::unbounded_channel();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let tools: Arc<dyn ToolExecutor> = Arc::new(

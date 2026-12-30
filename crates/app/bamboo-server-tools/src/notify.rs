@@ -122,9 +122,7 @@ impl Tool for NotifyTool {
     ) -> Result<ToolOutcome, ToolError> {
         let session_id = ctx
             .session_id()
-            .ok_or_else(|| {
-                ToolError::Execution("notify requires a session_id in tool context".to_string())
-            })?
+            .ok_or_else(|| ToolError::execution("notify requires a session_id in tool context"))?
             .to_string();
 
         let parsed: NotifyArgs = serde_json::from_value(args)
@@ -132,8 +130,8 @@ impl Tool for NotifyTool {
 
         let title = parsed.title.trim();
         if title.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "notify: `title` must not be empty".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "notify: `title` must not be empty",
             ));
         }
         if title.chars().count() > MAX_TITLE_CHARS {
@@ -145,8 +143,8 @@ impl Tool for NotifyTool {
 
         let message = parsed.message.trim();
         if message.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "notify: `message` must not be empty".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "notify: `message` must not be empty",
             ));
         }
         if message.chars().count() > MAX_MESSAGE_CHARS {
@@ -168,25 +166,16 @@ impl Tool for NotifyTool {
             }
         };
 
-        let url = parsed
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let url = parsed.url.as_deref().and_then(bamboo_domain::trim_nonempty);
 
         self.dispatcher
             .dispatch(&session_id, title, message, priority, url);
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: format!(
+        Ok(ToolOutcome::Completed(ToolResult::text(true, format!(
                 "Notification \"{title}\" (priority: {priority}) sent to every notification channel currently \
                  enabled in settings (in-app plus any configured desktop/push channels). This confirms the request \
                  was dispatched, not that it was delivered or read."
-            ),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+            )).with_display_preference("Collapsible")))
     }
 }
 

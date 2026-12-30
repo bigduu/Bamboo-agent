@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use serde_json::json;
 
@@ -6,40 +6,19 @@ use bamboo_config::{OpenAIConfig, ProviderConfigs};
 use bamboo_llm::Config;
 use bamboo_mcp::{McpServerConfig, StdioConfig, TransportConfig};
 
-macro_rules! test_config {
-    (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };
-    (@assign $config:ident, memory, $value:expr) => { *$config.memory_mut() = $value; };
-    (@assign $config:ident, subagents, $value:expr) => { *$config.subagents_mut() = $value; };
-    (@assign $config:ident, $field:ident, $value:expr) => { $config.$field = $value; };
-    ($($field:ident: $value:expr),* $(,)?) => {{
-        let mut config = Config::default();
-        $(test_config!(@assign config, $field, $value);)*
-        config
-    }};
-}
-
 use super::{redact_config_for_api, redact_providers_for_api};
 
 fn config_with_openai_key() -> Config {
-    test_config! {
-        providers: ProviderConfigs {
-            openai: Some(OpenAIConfig {
-                api_key: "fixture-runtime-key".to_string(),
-                api_key_from_env: false,
-                api_key_encrypted: Some("enc-key".to_string()),
-                credential_ref: None,
-                base_url: None,
-                model: None,
-                fast_model: None,
-                vision_model: None,
-                reasoning_effort: None,
-                responses_only_models: vec![],
-                request_overrides: None,
-                extra: BTreeMap::new(),
-            }),
-            ..ProviderConfigs::default()
-        },
-    }
+    let mut config = Config::default();
+    *config.providers_mut() = ProviderConfigs {
+        openai: Some(OpenAIConfig {
+            api_key: "fixture-runtime-key".to_string(),
+            api_key_encrypted: Some("enc-key".to_string()),
+            ..Default::default()
+        }),
+        ..ProviderConfigs::default()
+    };
+    config
 }
 
 #[test]
@@ -219,9 +198,8 @@ fn redact_config_removes_all_access_control_verifiers_but_keeps_safe_device_meta
 
 #[test]
 fn redact_providers_removes_unconfigured_api_key_fields() {
-    let config = test_config! {
-        providers: ProviderConfigs::default(),
-    };
+    let mut config = Config::default();
+    *config.providers_mut() = ProviderConfigs::default();
     let input = json!({
         "openai": {
             "api_key": "sk-test",
@@ -538,21 +516,9 @@ fn redact_config_never_leaks_notification_ciphertext_even_when_client_supplied()
 fn redact_config_reports_configured_connect_platform_token() {
     let mut config = Config::default();
     config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig {
-        id: None,
-        project_id: None,
-        platform_type: "telegram".to_string(),
-        token: None,
         token_encrypted: Some("enc-telegram".to_string()),
-        token_credential_ref: None,
-        token_configured: false,
-        app_id: None,
-        app_secret: None,
-        app_secret_encrypted: None,
-        app_secret_credential_ref: None,
-        app_secret_configured: false,
-        domain: None,
         allow_from: vec!["123".to_string()],
-        admin_from: Vec::new(),
+        ..bamboo_config::ConnectPlatformConfig::for_test("telegram".to_string())
     }];
 
     let input = json!({
@@ -577,23 +543,9 @@ fn redact_config_reports_configured_connect_platform_token() {
 #[test]
 fn redact_config_omits_unconfigured_connect_platform_token() {
     let mut config = Config::default();
-    config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig {
-        id: None,
-        project_id: None,
-        platform_type: "telegram".to_string(),
-        token: None,
-        token_encrypted: None,
-        token_credential_ref: None,
-        token_configured: false,
-        app_id: None,
-        app_secret: None,
-        app_secret_encrypted: None,
-        app_secret_credential_ref: None,
-        app_secret_configured: false,
-        domain: None,
-        allow_from: Vec::new(),
-        admin_from: Vec::new(),
-    }];
+    config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig::for_test(
+        "telegram".to_string(),
+    )];
 
     let input = json!({
         "connect": { "platforms": [ { "type": "telegram" } ] }
@@ -630,21 +582,11 @@ fn redact_config_never_leaks_connect_platform_ciphertext_even_when_client_suppli
 fn redact_config_reports_configured_connect_platform_app_secret_but_not_app_id_or_domain() {
     let mut config = Config::default();
     config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig {
-        id: None,
-        project_id: None,
-        platform_type: "feishu".to_string(),
-        token: None,
-        token_encrypted: None,
-        token_credential_ref: None,
-        token_configured: false,
         app_id: Some("cli_x".to_string()),
-        app_secret: None,
         app_secret_encrypted: Some("enc-feishu".to_string()),
-        app_secret_credential_ref: None,
-        app_secret_configured: false,
         domain: Some("lark".to_string()),
         allow_from: vec!["ou_1".to_string()],
-        admin_from: Vec::new(),
+        ..bamboo_config::ConnectPlatformConfig::for_test("feishu".to_string())
     }];
 
     let input = json!({
@@ -673,21 +615,8 @@ fn redact_config_reports_configured_connect_platform_app_secret_but_not_app_id_o
 fn redact_config_omits_unconfigured_connect_platform_app_secret() {
     let mut config = Config::default();
     config.connect.platforms = vec![bamboo_config::ConnectPlatformConfig {
-        id: None,
-        project_id: None,
-        platform_type: "feishu".to_string(),
-        token: None,
-        token_encrypted: None,
-        token_credential_ref: None,
-        token_configured: false,
         app_id: Some("cli_x".to_string()),
-        app_secret: None,
-        app_secret_encrypted: None,
-        app_secret_credential_ref: None,
-        app_secret_configured: false,
-        domain: None,
-        allow_from: Vec::new(),
-        admin_from: Vec::new(),
+        ..bamboo_config::ConnectPlatformConfig::for_test("feishu".to_string())
     }];
 
     let input = json!({

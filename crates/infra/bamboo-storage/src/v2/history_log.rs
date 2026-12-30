@@ -46,10 +46,7 @@ pub(crate) fn delete_legacy(path: &Path) -> io::Result<bool> {
 }
 
 fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid committed JSONL history",
-    )
+    crate::invalid_data("invalid committed JSONL history")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

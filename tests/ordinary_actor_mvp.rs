@@ -366,7 +366,7 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
             "chat: {}",
             response.text().await.unwrap()
         );
-        let store = SessionStoreV2::new(data.clone()).await.unwrap();
+        let store = SessionStoreV2::for_test(data.clone()).await;
         if round == 1 {
             let dispatch: Value = response.json().await.unwrap();
             assert_eq!(dispatch["status"], "started", "{dispatch}");
@@ -403,16 +403,12 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
         })
         .await;
         if held_parent.is_err() {
-            let current = std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
+            let current = SessionStoreV2::shared_for_test(data.clone()).await;
             let inbox = bamboo_storage::FileSessionInbox::new(
                 current.clone(),
                 bamboo_domain::SessionInboxLimits::default(),
             );
-            let parent = current
-                .load_session("four-child-root")
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = current.expect_session("four-child-root").await;
             let results: Vec<_> = parent.messages.iter().filter(|message| {
                 message.role == bamboo_domain::Role::Tool
                     && message.tool_call_id.as_deref().is_some_and(|id| id.starts_with(&format!("mvp-{round}-")))
@@ -420,7 +416,7 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
             let mut children = Vec::new();
             let observed_ids = probe.ids.lock().unwrap().clone();
             for id in observed_ids {
-                let child = current.load_session(&id).await.unwrap().unwrap();
+                let child = current.expect_session(&id).await;
                 let actor = current
                     .inspect_actor(&id)
                     .await
@@ -513,7 +509,7 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
             assert_eq!(ids, *probe.ids.lock().unwrap());
         }
         // The external observer's index predates first-round Child creation.
-        let store = SessionStoreV2::new(data.clone()).await.unwrap();
+        let store = SessionStoreV2::for_test(data.clone()).await;
         let runs = claimed_required_runs_up_to(&data, 4);
         assert_eq!(runs.len(), 4, "four concurrent real broker Runs");
         for id in &ids {
@@ -532,11 +528,7 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
         let completed = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
-                let parent = store
-                    .load_session("four-child-root")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let parent = store.expect_session("four-child-root").await;
                 let outcomes = four_child_outcomes(&parent);
                 if parent.last_run_status().as_deref() == Some("completed")
                     && outcomes.len() == round * 4
@@ -558,14 +550,10 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
         })
         .await;
         if completed.is_err() {
-            let parent = store
-                .load_session("four-child-root")
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = store.expect_session("four-child-root").await;
             let mut children = Vec::new();
             for id in &ids {
-                let child = store.load_session(id).await.unwrap().unwrap();
+                let child = store.expect_session(id).await;
                 children.push(json!({"id":id,"status":child.last_run_status(),"error":child.last_run_error(),
                     "tail":child.messages.iter().rev().take(2).map(|m| json!({"role":m.role,"content":bounded_diagnostic(&m.content,512)})).collect::<Vec<_>>()}));
             }
@@ -578,7 +566,7 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
         }
         let completed = completed.unwrap();
         for (slot, id) in ids.iter().enumerate() {
-            let child = store.load_session(id).await.unwrap().unwrap();
+            let child = store.expect_session(id).await;
             assert_eq!(child.last_run_status().as_deref(), Some("completed"));
             for prior in 1..=round {
                 let report = four_child_report(prior, slot);

@@ -593,11 +593,7 @@ async fn summary_deadline_resumes_a_completed_map_without_repeating_a_stalled_re
 async fn summary_deadline_reuses_verified_prefix_after_an_appended_turn() {
     use bamboo_domain::storage::Storage;
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("deadline-growth", "test-model");
     session.token_budget = Some(TokenBudget::with_safety_margin(
         50_000,

@@ -142,10 +142,7 @@ pub async fn refresh_delivery(
                 record(current, receipt).ok_or(())
             },
             |saved| {
-                repo.cache().insert(
-                    saved.id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                );
+                repo.cache().publish(saved.clone());
             },
         )
         .await
@@ -163,9 +160,7 @@ pub async fn get_task_list(
 ) -> Result<HttpResponse> {
     let session_id = session_id.into_inner();
     let Some((task_list, version)) = state.session_repo.load_task_list(&session_id).await else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found")
-        })));
+        return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
 
     Ok(HttpResponse::Ok().json(to_task_list_response(session_id, task_list, version)))
@@ -178,9 +173,7 @@ pub async fn has_task_list(
 ) -> Result<HttpResponse> {
     let session_id = session_id.into_inner();
     let Some((task_list, _)) = state.session_repo.load_task_list(&session_id).await else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found")
-        })));
+        return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
     };
 
     Ok(HttpResponse::Ok().json(serde_json::json!({
@@ -191,7 +184,8 @@ pub async fn has_task_list(
 
 #[cfg(test)]
 mod http_tests {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -206,20 +200,19 @@ mod http_tests {
 
         let home = tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
-        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut session = Session::new("cold-task", "model");
         let now = chrono::Utc::now();
-        session.set_task_list(TaskList {
-            session_id: session.id.clone(),
-            title: "Local plan".into(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        });
+        session.set_task_list(TaskList::at(
+            session.id.clone(),
+            "Local plan".into(),
+            Vec::new(),
+            now,
+        ));
         session.set_task_list_version_meta("2");
         state.session_store.save_session(&session).await.unwrap();
         assert!(!state.sessions.contains_key(&session.id));
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
         let path = home.path().to_path_buf();
         let _guards = tokio::task::spawn_blocking(move || {
             [".session-lifecycle.lock", ".runtime-task-transactions.lock"].map(|name| {
@@ -237,12 +230,7 @@ mod http_tests {
 
         let response = actix_web::rt::time::timeout(
             Duration::from_secs(3),
-            test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .uri("/api/v1/sessions/cold-task/task")
-                    .to_request(),
-            ),
+            app.get("/api/v1/sessions/cold-task/task"),
         )
         .await
         .expect("cold Task endpoint must bypass both directory guards");
@@ -259,25 +247,10 @@ mod http_tests {
     async fn get_task_list_not_found_uses_canonical_error_envelope() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let state = AppState::test_data(temp_dir.path()).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/does-not-exist/task")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/sessions/does-not-exist/task").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let body: Value = test::read_body_json(resp).await;

@@ -1,5 +1,6 @@
 //! Readback races use the original physical journal and fresh Host authority.
 use super::*;
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_orchestration::patrol::{CheckpointPort, PortError, Scope};
 use bamboo_server::app_state::ticket_application::PatrolCheckpointStore;
 use bamboo_tickets::Error;
@@ -64,10 +65,7 @@ async fn revoked_ready_ack_does_not_release_a_detached_blocking_journal_writer()
         .await
         .unwrap();
     });
-    tokio::time::timeout(WAIT, entered_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, entered_rx).await.unwrap();
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
 
@@ -88,9 +86,7 @@ async fn revoked_ready_ack_does_not_release_a_detached_blocking_journal_writer()
         .patrol_scope(fixture.project.as_str(), &work_id, &assignment_id)
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, tickets.revoke_ready_work_policy())
-        .await
-        .unwrap();
+    await_within(WAIT, tickets.revoke_ready_work_policy()).await;
     assert!(matches!(
         tickets.reconcile_ready_work().await.unwrap(),
         ReadyReconcile::Disabled
@@ -145,10 +141,7 @@ async fn revoked_ready_ack_does_not_release_a_detached_blocking_journal_writer()
             Err(oneshot::error::TryRecvError::Empty)
         ));
         release.send(()).unwrap();
-        tokio::time::timeout(WAIT, exited_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        await_within(WAIT, exited_rx).await.unwrap();
         readback.await.unwrap()
     };
     assert_eq!(journal.load(&scope).unwrap(), None);

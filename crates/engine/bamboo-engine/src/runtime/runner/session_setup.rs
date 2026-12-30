@@ -26,9 +26,7 @@ pub fn refresh_prompt_snapshot(session: &mut Session) {
     prompt_setup::refresh_prompt_snapshot_from_session(session)
 }
 
-pub(crate) fn migrate_legacy_workspace_prompt(session: &mut Session) -> bool {
-    prompt_setup::migrate_legacy_workspace_prompt(session)
-}
+pub(crate) use prompt_setup::migrate_legacy_workspace_prompt;
 
 async fn publish_pending_workflow_lifecycle_event(
     session: &mut Session,

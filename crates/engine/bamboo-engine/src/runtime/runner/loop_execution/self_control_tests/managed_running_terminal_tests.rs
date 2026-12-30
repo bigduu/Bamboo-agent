@@ -145,12 +145,7 @@ impl Tool for IgnoresSuspensionRunningTool {
         assert_eq!(ctx.tool_call_id.as_ref(), RUNNING_CALL);
         assert!(ctx.executing_supervisor.is_none());
         assert!(!ctx.plan_read_only);
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         let state = read_loop_state(&durable).unwrap();
         if self.expect_started {
             let state = state.expect("the real Start must be durable before this invocation");
@@ -286,12 +281,7 @@ impl LLMProvider for RunningProvider {
         // the old source reaches its actual receipt/cleanup RED, not a scripted
         // provider panic. A later cleanup cannot repair this earlier snapshot.
         let cleanup = self.probe.snapshot();
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         self.seen.lock().unwrap().push(RunningProviderObservation {
             round,
             cleanup,
@@ -332,25 +322,11 @@ impl LLMProvider for RunningProvider {
 }
 
 fn running_call() -> ToolCall {
-    ToolCall {
-        id: RUNNING_CALL.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: RUNNING_TOOL.into(),
-            arguments: "{}".into(),
-        },
-    }
+    ToolCall::function(RUNNING_CALL, RUNNING_TOOL, "{}")
 }
 
 fn sibling_call() -> ToolCall {
-    ToolCall {
-        id: SIBLING_CALL.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: SIBLING_TOOL.into(),
-            arguments: "{}".into(),
-        },
-    }
+    ToolCall::function(SIBLING_CALL, SIBLING_TOOL, "{}")
 }
 
 // Ordinary tool events have no owner-receipt-before-event promise. Only the
@@ -711,12 +687,7 @@ async fn assert_managed_running_fails(
                     .starts_with("Actual bounded answer after RunningHandle")),
         "the fallback provider script must never be admitted"
     );
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap().unwrap(), state);
     assert_no_running_wait(&durable);
     assert_eq!(
@@ -841,12 +812,7 @@ async fn self_control_opt_in_without_start_preserves_ordinary_detached_ack() {
             .count(),
         1
     );
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert!(read_loop_state(&durable).unwrap().is_none());
     assert_eq!(running_pair(&durable).tool_success, Some(true));
     assert_eq!(running_pair(&durable).content, RUNNING_ACK);
@@ -1005,12 +971,7 @@ async fn self_control_observed_pre_start_running_refuses_start_without_changing_
             assert_eq!(snapshot.cleanup.kills, 0);
             assert_no_running_wait(&snapshot.durable);
         }
-        let durable = fixture
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = fixture.storage.expect_session(SESSION_ID).await;
         for session in [&fixture.session, &durable] {
             assert!(read_loop_state(session).unwrap().is_none());
             assert!(admitted_objectives(&session.messages).is_empty());

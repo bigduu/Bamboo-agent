@@ -4,6 +4,7 @@
 //! deliberately object-safe so new configuration domains can be registered
 //! without adding another field to the root [`crate::Config`] DTO.
 
+use crate::config_store::invalid_config;
 use std::{any::Any, collections::HashMap, path::Path};
 
 use anyhow::{anyhow, Result};
@@ -197,9 +198,7 @@ pub(crate) fn ensure_legacy_module_layout(data_dir: &Path) -> crate::ConfigStore
     // yet. The existing transaction guard also fences that pending interval.
     crate::ensure_provider_mcp_migration_ready(data_dir)?;
     if crate::modular_authority_boundary_present(data_dir)? {
-        return Err(crate::ConfigStoreError::Validation(
-            "legacy module writes are unavailable after modular configuration activation; use the revisioned section API".to_string(),
-        ));
+        return Err(invalid_config("legacy module writes are unavailable after modular configuration activation; use the revisioned section API"));
     }
     Ok(())
 }

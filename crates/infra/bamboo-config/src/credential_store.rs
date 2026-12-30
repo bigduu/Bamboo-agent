@@ -4,6 +4,7 @@
 //! [`CredentialStore::resolve`] or [`CredentialStore::resolve_with_resolver`]
 //! wraps plaintext in a type whose `Debug` implementation is always redacted.
 
+use crate::config_store::invalid_config;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -51,9 +52,7 @@ impl CredentialRef {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
         if !valid {
-            return Err(ConfigStoreError::Validation(
-                "credential reference has an invalid format".to_string(),
-            ));
+            return Err(invalid_config("credential reference has an invalid format"));
         }
         Ok(Self(value))
     }
@@ -210,9 +209,10 @@ impl PreparedProviderCredentialUpdate {
         if self.revision != self.expected_revision {
             return Ok(());
         }
-        self.revision = self.revision.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-        })?;
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?;
         let mut envelope: Value = serde_json::from_slice(&self.bytes)?;
         envelope["revision"] = Value::from(self.revision);
         self.bytes = serde_json::to_vec_pretty(&envelope)?;
@@ -232,8 +232,8 @@ impl PreparedProviderCredentialUpdate {
         if envelope.schema_version != CREDENTIAL_SCHEMA_VERSION
             || envelope.revision != self.revision
         {
-            return Err(ConfigStoreError::Validation(
-                "prepared credential envelope metadata is invalid".to_string(),
+            return Err(invalid_config(
+                "prepared credential envelope metadata is invalid",
             ));
         }
         let lkg = CredentialDocumentLkg {
@@ -246,7 +246,7 @@ impl PreparedProviderCredentialUpdate {
                 .iter()
                 .any(|status| &status.credential_ref == *reference && status.configured)
         }) {
-            return Err(ConfigStoreError::Validation(format!(
+            return Err(invalid_config(format!(
                 "active credential '{}' is invalid; explicitly replace or clear it",
                 reference.as_str()
             )));
@@ -467,9 +467,9 @@ fn candidate_revision(current: u64, changed: bool) -> ConfigStoreResult<u64> {
     if !changed {
         return Ok(current);
     }
-    current.checked_add(1).ok_or_else(|| {
-        ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-    })
+    current
+        .checked_add(1)
+        .ok_or_else(|| invalid_config("configuration revision counter exhausted"))
 }
 
 impl CredentialStore {
@@ -494,8 +494,8 @@ impl CredentialStore {
     ) -> ConfigStoreResult<PreparedProviderCredentialUpdate> {
         let (document, health) = self.load_document_with_health()?;
         if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for provider update".to_string(),
+            return Err(invalid_config(
+                "credential document is unavailable for provider update",
             ));
         }
         let bytes = document.envelope_bytes(health.revision)?;
@@ -772,8 +772,8 @@ impl CredentialStore {
     ) -> ConfigStoreResult<CredentialMutation> {
         reject_internal_recovery_ref(&credential_ref)?;
         if secret.trim().is_empty() || crate::patch::is_masked_api_key(secret) {
-            return Err(ConfigStoreError::Validation(
-                "credential value must not be empty or a mask; use clear instead".to_string(),
+            return Err(invalid_config(
+                "credential value must not be empty or a mask; use clear instead",
             ));
         }
         let mut document = match authority.document(expected_revision)? {
@@ -858,10 +858,9 @@ impl CredentialStore {
             self.data_dir(),
         )?;
         if config_credential_ref_counts(&durable)?.contains_key(credential_ref) {
-            return Err(ConfigStoreError::Validation(
+            return Err(invalid_config(
                 "credential reference is managed by configuration and must be changed through its \
-                 owning section"
-                    .to_string(),
+                 owning section",
             ));
         }
         Ok(())
@@ -887,10 +886,7 @@ impl CredentialStore {
                 )?;
             let referenced = config_credential_ref_counts(&durable)?;
             if !referenced.is_empty() {
-                return Err(ConfigStoreError::Validation(
-                    "credentials still referenced by configuration must be reset through their owning sections"
-                        .to_string(),
-                ));
+                return Err(invalid_config("credentials still referenced by configuration must be reset through their owning sections"));
             }
             let (mut document, _) = self.load_document_with_health()?;
             document
@@ -1037,8 +1033,8 @@ impl CredentialStore {
     ) -> ConfigStoreResult<Option<PreparedProviderCredentialUpdate>> {
         if provider_intents.contains("__proxy_auth") {
             if provider_intents.len() != 1 || !provider_instance_intents.is_empty() {
-                return Err(ConfigStoreError::Validation(
-                    "proxy auth must be updated in its own credential transaction".to_string(),
+                return Err(invalid_config(
+                    "proxy auth must be updated in its own credential transaction",
                 ));
             }
             return self.prepare_proxy_auth_intent(config).map(Some);
@@ -1131,10 +1127,7 @@ impl CredentialStore {
             if let Some(secret) = update.secret.as_ref() {
                 match secrets_by_ref.get(&update.reference) {
                     Some(existing) if existing != secret => {
-                        return Err(ConfigStoreError::Validation(
-                            "provider updates assign conflicting values to one credential reference"
-                                .to_string(),
-                        ));
+                        return Err(invalid_config("provider updates assign conflicting values to one credential reference"));
                     }
                     Some(_) => {}
                     None => {
@@ -1232,10 +1225,7 @@ impl CredentialStore {
                         {
                             match secrets_by_ref.get(&reference) {
                                 Some(existing) if existing != secret => {
-                                    return Err(ConfigStoreError::Validation(
-                                        "MCP updates assign conflicting values to one credential reference"
-                                            .to_string(),
-                                    ));
+                                    return Err(invalid_config("MCP updates assign conflicting values to one credential reference"));
                                 }
                                 Some(_) => {}
                                 None => {
@@ -1260,8 +1250,8 @@ impl CredentialStore {
                 && !candidate_ref_counts.contains_key(reference)
                 && !secrets_by_ref.contains_key(reference)
             {
-                return Err(ConfigStoreError::Validation(
-                    "MCP credential intent does not belong to the MCP section".to_string(),
+                return Err(invalid_config(
+                    "MCP credential intent does not belong to the MCP section",
                 ));
             }
         }
@@ -1329,10 +1319,7 @@ impl CredentialStore {
         };
         let reference = if non_proxy_consumers(&current_reference) > 0 {
             if non_proxy_consumers(&canonical) > 0 {
-                return Err(ConfigStoreError::Validation(
-                    "proxy auth credential reference is shared and the canonical reference is occupied"
-                        .to_string(),
-                ));
+                return Err(invalid_config("proxy auth credential reference is shared and the canonical reference is occupied"));
             }
             canonical
         } else {
@@ -1373,9 +1360,7 @@ impl CredentialStore {
             .iter()
             .any(|entry| !seen.insert(entry.name.clone()))
         {
-            return Err(ConfigStoreError::Validation(
-                "environment variable names must be unique".to_string(),
-            ));
+            return Err(invalid_config("environment variable names must be unique"));
         }
         let candidate_counts = config_credential_ref_counts(config)?;
         let mut edit = self.edit("credential document is unavailable for env update")?;
@@ -1389,9 +1374,7 @@ impl CredentialStore {
                 entry_index.and_then(|index| config.env_vars[index].credential_ref.clone());
             if let Some(candidate_ref) = candidate_ref.as_ref() {
                 if Some(candidate_ref) != existing_ref.as_ref() {
-                    return Err(ConfigStoreError::Validation(
-                        "env credential reference is server-managed".to_string(),
-                    ));
+                    return Err(invalid_config("env credential reference is server-managed"));
                 }
             }
             let reference = existing_ref.clone().unwrap_or(canonical);
@@ -1412,22 +1395,18 @@ impl CredentialStore {
                 entry.secret && entry.configured && entry.value.is_empty()
             });
             if existing_ref.is_none() && (edit.contains(&reference) || retained_consumers > 0) {
-                return Err(ConfigStoreError::Validation(
-                    "canonical env credential reference is already in use".to_string(),
+                return Err(invalid_config(
+                    "canonical env credential reference is already in use",
                 ));
             }
             if keep_existing {
                 if !edit.contains(&reference) {
-                    return Err(ConfigStoreError::Validation(
-                        "configured env credential is unavailable".to_string(),
-                    ));
+                    return Err(invalid_config("configured env credential is unavailable"));
                 }
                 required_refs.insert(reference.clone());
             } else if let Some(secret) = secret.as_deref() {
                 if crate::patch::is_masked_api_key(secret) {
-                    return Err(ConfigStoreError::Validation(
-                        "env credential value must not be a mask".to_string(),
-                    ));
+                    return Err(invalid_config("env credential value must not be a mask"));
                 }
                 edit.replace(&reference, secret)?;
                 required_refs.insert(reference.clone());
@@ -1468,9 +1447,7 @@ impl CredentialStore {
             .iter()
             .all(|channel| matches!(channel.as_str(), "ntfy" | "bark"))
         {
-            return Err(ConfigStoreError::Validation(
-                "notification credential intent is invalid".to_string(),
-            ));
+            return Err(invalid_config("notification credential intent is invalid"));
         }
         let candidate_counts = config_credential_ref_counts(config)?;
         let mut edit = self.edit("credential document is unavailable for notification update")?;
@@ -1502,8 +1479,8 @@ impl CredentialStore {
             };
             if let Some(candidate_ref) = candidate_ref.as_ref() {
                 if Some(candidate_ref) != existing_ref.as_ref() {
-                    return Err(ConfigStoreError::Validation(
-                        "notification credential reference is server-managed".to_string(),
+                    return Err(invalid_config(
+                        "notification credential reference is server-managed",
                     ));
                 }
             }
@@ -1526,20 +1503,17 @@ impl CredentialStore {
                 && (edit.contains(&reference)
                     || candidate_counts.get(&reference).copied().unwrap_or(0) > 0)
             {
-                return Err(ConfigStoreError::Validation(
-                    "canonical notification credential reference is already in use".to_string(),
+                return Err(invalid_config(
+                    "canonical notification credential reference is already in use",
                 ));
             }
             if secret_intents.contains(channel) {
                 touched_refs.insert(reference.clone());
-                let value = secret
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
+                let value = secret.as_deref().and_then(bamboo_domain::trim_nonempty);
                 if let Some(value) = value {
                     if crate::patch::is_masked_api_key(value) {
-                        return Err(ConfigStoreError::Validation(
-                            "notification credential value must not be a mask".to_string(),
+                        return Err(invalid_config(
+                            "notification credential value must not be a mask",
                         ));
                     }
                     edit.replace(&reference, value)?;
@@ -1596,8 +1570,8 @@ impl CredentialStore {
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty() || !ids.insert(id.to_string()))
         }) {
-            return Err(ConfigStoreError::Validation(
-                "connect platform ids must be nonempty and unique".to_string(),
+            return Err(invalid_config(
+                "connect platform ids must be nonempty and unique",
             ));
         }
         if secret_intents
@@ -1606,9 +1580,7 @@ impl CredentialStore {
             .chain(secret_intents.app_secret.iter())
             .any(|index| *index >= config.connect.platforms.len())
         {
-            return Err(ConfigStoreError::Validation(
-                "connect credential intent is invalid".to_string(),
-            ));
+            return Err(invalid_config("connect credential intent is invalid"));
         }
 
         let candidate_counts = config_credential_ref_counts(config)?;
@@ -1649,8 +1621,8 @@ impl CredentialStore {
                 ),
             ] {
                 if candidate.is_some() && candidate != existing {
-                    return Err(ConfigStoreError::Validation(
-                        "connect credential references are server-managed".to_string(),
+                    return Err(invalid_config(
+                        "connect credential references are server-managed",
                     ));
                 }
             }
@@ -1697,21 +1669,18 @@ impl CredentialStore {
                     && intent
                     && (edit.contains(&reference) || other_consumers > 0)
                 {
-                    return Err(ConfigStoreError::Validation(
-                        "canonical connect credential reference is already in use".to_string(),
+                    return Err(invalid_config(
+                        "canonical connect credential reference is already in use",
                     ));
                 }
 
                 if intent {
                     touched_refs.insert(reference.clone());
-                    let secret = plaintext
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
+                    let secret = plaintext.as_deref().and_then(bamboo_domain::trim_nonempty);
                     if let Some(secret) = secret {
                         if crate::patch::is_masked_api_key(secret) {
-                            return Err(ConfigStoreError::Validation(
-                                "connect credential value must not be a mask".to_string(),
+                            return Err(invalid_config(
+                                "connect credential value must not be a mask",
                             ));
                         }
                         edit.replace(&reference, secret)?;
@@ -1727,8 +1696,8 @@ impl CredentialStore {
                     }
                 } else if let Some(existing_ref) = existing_ref {
                     if !edit.contains(&existing_ref) {
-                        return Err(ConfigStoreError::Validation(
-                            "configured connect credential is unavailable".to_string(),
+                        return Err(invalid_config(
+                            "configured connect credential is unavailable",
                         ));
                     }
                     *metadata_ref = Some(existing_ref.clone());
@@ -1763,16 +1732,16 @@ impl CredentialStore {
         if access.devices.iter().any(|device| {
             device.device_id.trim().is_empty() || !device_ids.insert(device.device_id.clone())
         }) {
-            return Err(ConfigStoreError::Validation(
-                "access-control device ids must be nonempty and unique".to_string(),
+            return Err(invalid_config(
+                "access-control device ids must be nonempty and unique",
             ));
         }
         if device_intents
             .iter()
             .any(|id| !device_ids.contains(id) && !persisted.devices.contains_key(id))
         {
-            return Err(ConfigStoreError::Validation(
-                "access-control credential intent is invalid".to_string(),
+            return Err(invalid_config(
+                "access-control credential intent is invalid",
             ));
         }
         let mut edit = self.edit("credential document is unavailable for access-control update")?;
@@ -1786,8 +1755,8 @@ impl CredentialStore {
         if access.password_credential_ref.is_some()
             && access.password_credential_ref.as_ref() != persisted.password.as_ref()
         {
-            return Err(ConfigStoreError::Validation(
-                "access-control password credential reference is server-managed".to_string(),
+            return Err(invalid_config(
+                "access-control password credential reference is server-managed",
             ));
         }
         let password_intent = password_intent
@@ -1820,15 +1789,15 @@ impl CredentialStore {
                     access.password_configured = false;
                 }
                 _ => {
-                    return Err(ConfigStoreError::Validation(
-                        "access-control password verifier is incomplete".to_string(),
+                    return Err(invalid_config(
+                        "access-control password verifier is incomplete",
                     ));
                 }
             }
         } else if let Some(reference) = persisted.password.as_ref() {
             if !edit.contains(reference) {
-                return Err(ConfigStoreError::Validation(
-                    "configured access-control password verifier is unavailable".to_string(),
+                return Err(invalid_config(
+                    "configured access-control password verifier is unavailable",
                 ));
             }
             access.password_credential_ref = Some(reference.clone());
@@ -1857,8 +1826,8 @@ impl CredentialStore {
             if device.token_credential_ref.is_some()
                 && device.token_credential_ref.as_ref() != existing.as_ref()
             {
-                return Err(ConfigStoreError::Validation(
-                    "access-control device credential reference is server-managed".to_string(),
+                return Err(invalid_config(
+                    "access-control device credential reference is server-managed",
                 ));
             }
             let reference =
@@ -1874,17 +1843,16 @@ impl CredentialStore {
             if verifier_intent {
                 touched_refs.insert(reference.clone());
                 if device.token_hash.is_empty() || device.token_salt.is_empty() {
-                    return Err(ConfigStoreError::Validation(
-                        "access-control device verifier is incomplete".to_string(),
+                    return Err(invalid_config(
+                        "access-control device verifier is incomplete",
                     ));
                 }
                 if existing.is_none()
                     && (edit.contains(&reference)
                         || candidate_counts.get(&reference).copied().unwrap_or(0) > 0)
                 {
-                    return Err(ConfigStoreError::Validation(
-                        "canonical access-control credential reference is already in use"
-                            .to_string(),
+                    return Err(invalid_config(
+                        "canonical access-control credential reference is already in use",
                     ));
                 }
                 let encoded = crate::config_crypto::encode_access_verifier(
@@ -1893,8 +1861,8 @@ impl CredentialStore {
                 )?;
                 edit.replace_if_different(&reference, &encoded)?;
             } else if !edit.contains(&reference) {
-                return Err(ConfigStoreError::Validation(
-                    "configured access-control device verifier is unavailable".to_string(),
+                return Err(invalid_config(
+                    "configured access-control device verifier is unavailable",
                 ));
             }
             device.token_credential_ref = Some(reference.clone());
@@ -1932,8 +1900,8 @@ impl CredentialStore {
             .iter()
             .any(|node| node.id.trim().is_empty() || !node_ids.insert(node.id.clone()))
         {
-            return Err(ConfigStoreError::Validation(
-                "cluster node ids must be nonempty and unique".to_string(),
+            return Err(invalid_config(
+                "cluster node ids must be nonempty and unique",
             ));
         }
         let mut edit = self.edit("credential document is unavailable for cluster update")?;
@@ -1957,15 +1925,15 @@ impl CredentialStore {
                 ),
             ] {
                 if actual.is_some_and(|actual| actual != canonical) {
-                    return Err(ConfigStoreError::Validation(
-                        "cluster credential reference is not canonical".to_string(),
+                    return Err(invalid_config(
+                        "cluster credential reference is not canonical",
                     ));
                 }
             }
             if let Some(candidate) = config.cluster_fabric.credential_refs.get(node_id) {
                 if candidate != &persisted {
-                    return Err(ConfigStoreError::Validation(
-                        "cluster credential references are server-managed".to_string(),
+                    return Err(invalid_config(
+                        "cluster credential references are server-managed",
                     ));
                 }
             }
@@ -1986,13 +1954,13 @@ impl CredentialStore {
                         password_encrypted,
                     } => {
                         if !password.is_empty() || password_encrypted.is_some() {
-                            return Err(ConfigStoreError::Validation(
-                                "SSH placement metadata must not contain credentials".to_string(),
+                            return Err(invalid_config(
+                                "SSH placement metadata must not contain credentials",
                             ));
                         }
                         if matches!(intents.password, crate::ClusterCredentialAction::Clear) {
-                            return Err(ConfigStoreError::Validation(
-                                "password authentication requires keep or replace".to_string(),
+                            return Err(invalid_config(
+                                "password authentication requires keep or replace",
                             ));
                         }
                         (
@@ -2014,8 +1982,8 @@ impl CredentialStore {
                             || !passphrase.is_empty()
                             || passphrase_encrypted.is_some()
                         {
-                            return Err(ConfigStoreError::Validation(
-                                "SSH placement metadata must not contain credentials".to_string(),
+                            return Err(invalid_config(
+                                "SSH placement metadata must not contain credentials",
                             ));
                         }
                         let uses_key_path = private_key_path
@@ -2024,17 +1992,13 @@ impl CredentialStore {
                         if uses_key_path
                             && !matches!(intents.private_key, crate::ClusterCredentialAction::Clear)
                         {
-                            return Err(ConfigStoreError::Validation(
-                                "private-key-path authentication requires clearing the inline private key"
-                                    .to_string(),
-                            ));
+                            return Err(invalid_config("private-key-path authentication requires clearing the inline private key"));
                         }
                         if !uses_key_path
                             && matches!(intents.private_key, crate::ClusterCredentialAction::Clear)
                         {
-                            return Err(ConfigStoreError::Validation(
-                                "private-key authentication requires an inline key or key path"
-                                    .to_string(),
+                            return Err(invalid_config(
+                                "private-key authentication requires an inline key or key path",
                             ));
                         }
                         (
@@ -2072,27 +2036,22 @@ impl CredentialStore {
                 }))
             );
             if no_password && !matches!(password, crate::ClusterCredentialAction::Clear) {
-                return Err(ConfigStoreError::Validation(
-                    "password credential must be cleared for this authentication method"
-                        .to_string(),
+                return Err(invalid_config(
+                    "password credential must be cleared for this authentication method",
                 ));
             }
             if no_private_key
                 && (!matches!(private_key, crate::ClusterCredentialAction::Clear)
                     || !matches!(passphrase, crate::ClusterCredentialAction::Clear))
             {
-                return Err(ConfigStoreError::Validation(
-                    "private-key credentials must be cleared for this authentication method"
-                        .to_string(),
+                return Err(invalid_config(
+                    "private-key credentials must be cleared for this authentication method",
                 ));
             }
             for action in [&password, &private_key, &passphrase] {
                 if let crate::ClusterCredentialAction::Replace(value) = action {
                     if value.is_empty() || crate::patch::is_masked_api_key(value) {
-                        return Err(ConfigStoreError::Validation(
-                            "credential replacement must be nonempty and must not use a mask sentinel"
-                                .to_string(),
-                        ));
+                        return Err(invalid_config("credential replacement must be nonempty and must not use a mask sentinel"));
                     }
                 }
             }
@@ -2128,8 +2087,8 @@ impl CredentialStore {
                 match action {
                     crate::ClusterCredentialAction::Keep => {
                         if !was_configured || !edit.contains(&reference) {
-                            return Err(ConfigStoreError::Validation(
-                                "configured cluster credential is unavailable".to_string(),
+                            return Err(invalid_config(
+                                "configured cluster credential is unavailable",
                             ));
                         }
                         touched_refs.insert(reference.clone());
@@ -2139,9 +2098,8 @@ impl CredentialStore {
                     }
                     crate::ClusterCredentialAction::Replace(value) => {
                         if existing.is_none() && edit.contains(&reference) {
-                            return Err(ConfigStoreError::Validation(
-                                "canonical cluster credential reference is already in use"
-                                    .to_string(),
+                            return Err(invalid_config(
+                                "canonical cluster credential reference is already in use",
                             ));
                         }
                         edit.replace_if_different(&reference, &value)?;
@@ -2262,8 +2220,8 @@ impl CredentialStore {
     ) -> ConfigStoreResult<BTreeMap<CredentialRef, CredentialSource>> {
         let (document, health) = Self::migration_document_from_snapshot(primary, backup)?;
         if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for migration".to_string(),
+            return Err(invalid_config(
+                "credential document is unavailable for migration",
             ));
         }
         Ok(document
@@ -2289,8 +2247,8 @@ impl CredentialStore {
                     if backup.is_some_and(|backup| {
                         Self::parse_transaction_document(backup, false).is_ok()
                     }) {
-                        return Err(ConfigStoreError::Validation(
-                            "credential document is unavailable for migration".to_string(),
+                        return Err(invalid_config(
+                            "credential document is unavailable for migration",
                         ));
                     }
                     return Err(primary_error);
@@ -2320,17 +2278,15 @@ impl CredentialStore {
         let mut unique_secrets = BTreeMap::<CredentialRef, (String, u64)>::new();
         for (credential_ref, secret, input_generation) in secrets {
             if secret.trim().is_empty() || crate::patch::is_masked_api_key(&secret) {
-                return Err(ConfigStoreError::Validation(
-                    "legacy credential value is invalid".to_string(),
-                ));
+                return Err(invalid_config("legacy credential value is invalid"));
             }
             match unique_secrets.get_mut(&credential_ref) {
                 Some((existing, generation)) if existing == &secret => {
                     *generation = (*generation).max(input_generation);
                 }
                 Some(_) => {
-                    return Err(ConfigStoreError::Validation(
-                        "conflicting legacy credentials share a credential reference".to_string(),
+                    return Err(invalid_config(
+                        "conflicting legacy credentials share a credential reference",
                     ));
                 }
                 None => {
@@ -2339,8 +2295,8 @@ impl CredentialStore {
             }
         }
         if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for migration".to_string(),
+            return Err(invalid_config(
+                "credential document is unavailable for migration",
             ));
         }
         let mut added = 0;
@@ -2366,9 +2322,7 @@ impl CredentialStore {
                         .unwrap_or(0)
                         .checked_add(1)
                         .ok_or_else(|| {
-                            ConfigStoreError::Validation(
-                                "credential migration generation counter exhausted".to_string(),
-                            )
+                            invalid_config("credential migration generation counter exhausted")
                         })?;
                     input_generation.max(next_generation)
                 }
@@ -2405,16 +2359,16 @@ impl CredentialStore {
     pub(crate) fn commit_migration(&self, staged: &[u8]) -> ConfigStoreResult<()> {
         let prepared: PreparedCredentialEnvelope = serde_json::from_slice(staged)?;
         if prepared.schema_version != CREDENTIAL_SCHEMA_VERSION {
-            return Err(ConfigStoreError::Validation(
-                "staged credential document has an unsupported schema".to_string(),
+            return Err(invalid_config(
+                "staged credential document has an unsupported schema",
             ));
         }
         validate_document(&prepared.data).map_err(ConfigStoreError::Validation)?;
         for _ in 0..16 {
             let (mut current, health) = self.load_document_with_health()?;
             if health.status == SectionStatus::Degraded {
-                return Err(ConfigStoreError::Validation(
-                    "credential document is unavailable for migration".to_string(),
+                return Err(invalid_config(
+                    "credential document is unavailable for migration",
                 ));
             }
             let mut changed = false;
@@ -2452,8 +2406,8 @@ impl CredentialStore {
                 Err(error) => return Err(error),
             }
         }
-        Err(ConfigStoreError::Validation(
-            "credential migration could not obtain a stable revision".to_string(),
+        Err(invalid_config(
+            "credential migration could not obtain a stable revision",
         ))
     }
 
@@ -2544,9 +2498,10 @@ impl CredentialStore {
         if !changed && !staged_revision_bump {
             return Ok((current.to_vec(), expected_revision, remaining_required));
         }
-        let revision = current_document.revision.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-        })?;
+        let revision = current_document
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?;
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": CREDENTIAL_SCHEMA_VERSION,
             "revision": revision,
@@ -2595,9 +2550,10 @@ impl CredentialStore {
         if !changed {
             return Ok((current.to_vec(), expected_revision, false));
         }
-        let revision = current_document.revision.checked_add(1).ok_or_else(|| {
-            ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-        })?;
+        let revision = current_document
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?;
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": CREDENTIAL_SCHEMA_VERSION,
             "revision": revision,
@@ -2647,20 +2603,18 @@ impl CredentialStore {
                     && (!allowed_refs.contains(reference) || is_internal_recovery_ref(reference))
             })
         {
-            return Err(ConfigStoreError::Validation(
-                "share import cannot clear or modify unrelated credentials".to_string(),
+            return Err(invalid_config(
+                "share import cannot clear or modify unrelated credentials",
             ));
         }
         let changed = original.data != candidate.data;
         let expected = original
             .revision
             .checked_add(u64::from(changed))
-            .ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".into())
-            })?;
+            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?;
         if candidate.revision != expected {
-            return Err(ConfigStoreError::Validation(
-                "share credential candidate has an invalid revision".to_string(),
+            return Err(invalid_config(
+                "share credential candidate has an invalid revision",
             ));
         }
         Ok(candidate.revision)
@@ -2677,9 +2631,7 @@ impl CredentialStore {
         if references.iter().any(|reference| {
             is_internal_recovery_ref(reference) || !document.data.entries.contains_key(reference)
         }) {
-            return Err(ConfigStoreError::Validation(
-                "share credential reference is unavailable".into(),
-            ));
+            return Err(invalid_config("share credential reference is unavailable"));
         }
         Ok(())
     }
@@ -2712,8 +2664,8 @@ impl CredentialStore {
         }
         let document: PreparedCredentialEnvelope = serde_json::from_slice(bytes)?;
         if document.schema_version != CREDENTIAL_SCHEMA_VERSION {
-            return Err(ConfigStoreError::Validation(
-                "credential document has an unsupported schema".to_string(),
+            return Err(invalid_config(
+                "credential document has an unsupported schema",
             ));
         }
         validate_document(&document.data).map_err(ConfigStoreError::Validation)?;
@@ -2785,8 +2737,8 @@ fn is_internal_recovery_ref(credential_ref: &CredentialRef) -> bool {
 
 fn reject_internal_recovery_ref(credential_ref: &CredentialRef) -> ConfigStoreResult<()> {
     if is_internal_recovery_ref(credential_ref) {
-        return Err(ConfigStoreError::Validation(
-            "credential reference is reserved for internal recovery".to_string(),
+        return Err(invalid_config(
+            "credential reference is reserved for internal recovery",
         ));
     }
     Ok(())
@@ -2915,8 +2867,8 @@ fn collect_mcp_header_secrets(
         }
         match secrets_by_ref.get(&reference) {
             Some(existing) if existing != &header.value => {
-                return Err(ConfigStoreError::Validation(
-                    "MCP updates assign conflicting values to one credential reference".to_string(),
+                return Err(invalid_config(
+                    "MCP updates assign conflicting values to one credential reference",
                 ));
             }
             Some(_) => {}
@@ -2955,11 +2907,10 @@ fn ensure_required_entries(
     required_refs: &[CredentialRef],
 ) -> ConfigStoreResult<()> {
     for reference in required_refs {
-        let entry = document.entries.get(reference).ok_or_else(|| {
-            ConfigStoreError::Validation(
-                "provider transaction credential is unavailable".to_string(),
-            )
-        })?;
+        let entry = document
+            .entries
+            .get(reference)
+            .ok_or_else(|| invalid_config("provider transaction credential is unavailable"))?;
         entry.decrypt().map_err(|error| {
             legacy_crypto_store_error(error.into_legacy_error(), || {
                 "provider transaction credential is unavailable".to_string()
@@ -3412,24 +3363,23 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let facade = crate::ConfigFacade::open_or_migrate(dir.path()).unwrap();
         let mut candidate = facade.effective_config();
-        candidate.cluster_fabric.nodes.push(crate::Node {
-            id: "durable-owner".to_string(),
-            label: "durable-owner".to_string(),
-            placement: crate::NodePlacement::Ssh(crate::SshTarget {
-                host: "durable.example.test".to_string(),
-                port: 22,
-                username: "operator".to_string(),
-                auth: crate::SshAuth::Password {
-                    password: String::new(),
-                    password_encrypted: None,
-                },
-                host_key_fingerprint: None,
-            }),
-            trust_level: crate::TrustLevel::Trusted,
-            deploy: crate::DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
+        candidate
+            .cluster_fabric
+            .nodes
+            .push(crate::Node::trusted_for_test(
+                "durable-owner".to_string(),
+                "durable-owner".to_string(),
+                crate::NodePlacement::Ssh(crate::SshTarget {
+                    host: "durable.example.test".to_string(),
+                    port: 22,
+                    username: "operator".to_string(),
+                    auth: crate::SshAuth::Password {
+                        password: String::new(),
+                        password_encrypted: None,
+                    },
+                    host_key_fingerprint: None,
+                }),
+            ));
         let password_ref = crate::cluster_password_credential_ref("durable-owner").unwrap();
         let durable_secret = uuid::Uuid::new_v4().to_string();
         assert_eq!(

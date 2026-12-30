@@ -15,10 +15,7 @@ pub(super) fn build_gemini_response(
         } else {
             Some(full_content)
         },
-        inline_data: None,
-        file_data: None,
-        function_call: None,
-        function_response: None,
+        ..Default::default()
     }];
 
     if let Some(calls) = tool_calls {
@@ -46,14 +43,11 @@ fn tool_call_part(tool_call: ToolCall) -> GeminiPart {
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
     GeminiPart {
-        text: None,
-        inline_data: None,
-        file_data: None,
         function_call: Some(GeminiFunctionCall {
             id: Some(tool_call.id),
             name: tool_call.function.name,
             args,
         }),
-        function_response: None,
+        ..Default::default()
     }
 }

@@ -451,7 +451,7 @@ pub(super) mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(checkout);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        bamboo_infrastructure::test_support::within_secs(2, async {
             loop {
                 match collector.try_lock() {
                     Ok(()) => break,
@@ -462,8 +462,7 @@ pub(super) mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
     }
 
     #[tokio::test]

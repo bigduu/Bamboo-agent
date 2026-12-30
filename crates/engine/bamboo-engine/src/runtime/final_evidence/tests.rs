@@ -2,19 +2,11 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use bamboo_agent_core::FunctionCall;
 use bamboo_llm::{LLMChunk, LLMError, LLMStream};
 use futures::stream;
 
 fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
 }
 
 fn session_with_result(result: &str, success: bool) -> Session {

@@ -33,7 +33,7 @@ impl SystemClock {
             .ok()
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .map(Self)
-            .ok_or_else(|| Error::AuthorityUnavailable("Patrol clock unavailable".into()))
+            .ok_or_else(|| Error::unavailable("Patrol clock unavailable"))
     }
 }
 
@@ -248,7 +248,7 @@ impl TicketApplication {
                 Ok((journal, demand))
             })
             .await
-            .map_err(|_| Error::AuthorityUnavailable("program patrol worker stopped".into()))??;
+            .map_err(|_| Error::unavailable("program patrol worker stopped"))??;
         if let (Some(demand), Some(selection)) = (demand, configured) {
             journal = self
                 .resume_ready_semantic(journal, demand, selection, resume_policy)
@@ -264,9 +264,7 @@ impl TicketApplication {
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()
                     .and_then(|d| u64::try_from(d.as_millis()).ok())
-                    .ok_or_else(|| {
-                        Error::AuthorityUnavailable("Patrol clock unavailable".into())
-                    })?;
+                    .ok_or_else(|| Error::unavailable("Patrol clock unavailable"))?;
                 let pending = bamboo_orchestration::patrol::delivery::prepare(
                     &scope,
                     &Policy::default(),
@@ -287,7 +285,7 @@ impl TicketApplication {
                 Ok((journal, pending, source))
             })
             .await
-            .map_err(|_| Error::AuthorityUnavailable("Patrol delivery worker stopped".into()))??;
+            .map_err(|_| Error::unavailable("Patrol delivery worker stopped"))??;
             journal = prepared.0;
             if let Some(pending) = prepared.1 {
                 journal.fence.check()?;
@@ -313,9 +311,7 @@ impl TicketApplication {
                         Ok(journal)
                     })
                     .await
-                    .map_err(|_| {
-                        Error::AuthorityUnavailable("Patrol ACK worker stopped".into())
-                    })??;
+                    .map_err(|_| Error::unavailable("Patrol ACK worker stopped"))??;
                 }
             }
         }
@@ -344,11 +340,7 @@ impl TicketApplication {
             ),
         )
         .await
-        .unwrap_or_else(|_| {
-            Err(Error::AuthorityUnavailable(
-                "patrol evidence preparation expired".into(),
-            ))
-        });
+        .unwrap_or_else(|_| Err(Error::unavailable("patrol evidence preparation expired")));
         let (input, io) = match prepared {
             Ok(prepared) => (prepared.input, Some(prepared.io)),
             Err(Error::RevisionConflict) => return Ok(journal),
@@ -425,7 +417,7 @@ impl TicketApplication {
             Ok((journal, submission, io))
         })
         .await
-        .map_err(|_| Error::AuthorityUnavailable("semantic patrol worker stopped".into()))??;
+        .map_err(|_| Error::unavailable("semantic patrol worker stopped"))??;
         if let (Some(submission), Some(io)) = (submission, io) {
             self.record_update_dispatch().await?;
             journal.fence.check()?;

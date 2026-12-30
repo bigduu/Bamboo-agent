@@ -37,12 +37,7 @@ async fn assert_admission_has_no_generation(h: &Harness) {
     assert!(counted_loop::read_loop_state(&h.session).unwrap().is_none());
     assert!(h.policy().generation().is_none());
     assert!(h.policy().active_counted().is_none());
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert!(counted_loop::read_loop_state(&durable).unwrap().is_none());
     assert!(!durable.messages.iter().any(|message| message
         .metadata
@@ -111,7 +106,7 @@ async fn self_control_start_refuses_canonical_active_children_without_spawning_w
             child.set_last_run_status(status);
         }
         h.storage.save_session(&child).await.unwrap();
-        let child_before = h.storage.load_session(&child.id).await.unwrap().unwrap();
+        let child_before = h.storage.expect_session(&child.id).await;
         let indexed = h
             .storage
             .list_child_run_statuses(&h.session.id)
@@ -124,7 +119,7 @@ async fn self_control_start_refuses_canonical_active_children_without_spawning_w
             "the real child index must expose the blocker, status={status:?}"
         );
         assert_existing_wait_refuses_start(&mut h).await;
-        let unchanged = h.storage.load_session(&child.id).await.unwrap().unwrap();
+        let unchanged = h.storage.expect_session(&child.id).await;
         assert_eq!(
             serde_json::to_value(unchanged).unwrap(),
             serde_json::to_value(child_before).unwrap()
@@ -165,12 +160,7 @@ async fn self_control_start_refuses_pending_question_and_live_guardian_configura
         serde_json::to_value(h.session.pending_question.as_ref().unwrap()).unwrap(),
         pending
     );
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert_eq!(
         serde_json::to_value(durable.pending_question.unwrap()).unwrap(),
         pending
@@ -233,12 +223,7 @@ async fn self_control_completed_child_does_not_disable_finite_start() {
     assert_eq!(state.generation, receipt.generation);
     assert_eq!(state.control.as_ref().unwrap().operations.len(), 1);
     assert!(h.policy().active_counted().is_some());
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert_eq!(
         counted_loop::read_loop_state(&durable).unwrap(),
         Some(state)
@@ -277,14 +262,8 @@ impl Storage for ChildListCancellationBarrier {
 #[tokio::test]
 async fn self_control_user_cancel_during_child_observation_precedes_start_side_effects() {
     let mut h = Harness::new().await;
-    let durable_before = serde_json::to_value(
-        h.storage
-            .load_session(&h.session.id)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let durable_before =
+        serde_json::to_value(h.storage.expect_session(&h.session.id).await).unwrap();
     let barrier = Arc::new(ChildListCancellationBarrier {
         inner: h.storage.clone(),
         entered: Notify::new(),
@@ -326,14 +305,7 @@ async fn self_control_user_cancel_during_child_observation_precedes_start_side_e
         "cancel before acceptance must not fabricate an operation receipt"
     );
     assert_eq!(
-        serde_json::to_value(
-            h.storage
-                .load_session(&h.session.id)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(h.storage.expect_session(&h.session.id).await).unwrap(),
         durable_before,
         "no checkpoint or command effect may precede this cancellation"
     );

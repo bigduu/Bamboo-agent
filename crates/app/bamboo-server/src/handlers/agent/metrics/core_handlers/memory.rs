@@ -204,9 +204,7 @@ pub(crate) async fn build_memory_summary(
     let normalized_project_key = query
         .project_key
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
+        .and_then(bamboo_domain::trim_nonempty_owned);
 
     match query.scope {
         Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(io::Error::new(
@@ -311,9 +309,7 @@ async fn collect_memory_documents(
     let normalized_project_key = query
         .project_key
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
+        .and_then(bamboo_domain::trim_nonempty_owned);
     match query.scope {
         Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -560,11 +556,7 @@ mod tests {
     async fn create_session_storage(
         dir: &std::path::Path,
     ) -> (Arc<SessionStoreV2>, Arc<dyn Storage>) {
-        let session_store = Arc::new(
-            SessionStoreV2::new(dir.to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(dir.to_path_buf()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         (session_store, storage)
     }
@@ -775,15 +767,13 @@ mod tests {
                 global_dream_fallback_status: "skipped_project_memory_or_dream_present".to_string(),
                 dream_source: "project".to_string(),
                 session_topic_count: 1,
-                truncated_session_topic_count: 0,
                 relevant_memory_count: 2,
                 session_note_section_chars: 120,
                 project_memory_index_section_chars: 300,
                 relevant_memory_section_chars: 180,
                 project_dream_section_chars: 240,
-                global_dream_fallback_section_chars: 0,
-                context_pressure_warning_chars: 0,
                 external_memory_section_chars: 900,
+                ..Default::default()
             })
             .expect("serialize observability"),
         );
@@ -801,23 +791,18 @@ mod tests {
                 relevant_recall_rerank_enabled: true,
                 project_first_dream_enabled: true,
                 latest_user_query_present: true,
-                resolved_project_key: None,
                 session_notes_status: "empty".to_string(),
                 project_memory_index_status: "no_project_key".to_string(),
                 relevant_memory_status: "rerank_fallback".to_string(),
                 project_dream_status: "no_project_key".to_string(),
                 global_dream_fallback_status: "fallback_loaded".to_string(),
                 dream_source: "global_fallback".to_string(),
-                session_topic_count: 0,
-                truncated_session_topic_count: 0,
                 relevant_memory_count: 1,
-                session_note_section_chars: 0,
-                project_memory_index_section_chars: 0,
                 relevant_memory_section_chars: 120,
-                project_dream_section_chars: 0,
                 global_dream_fallback_section_chars: 220,
                 context_pressure_warning_chars: 64,
                 external_memory_section_chars: 700,
+                ..Default::default()
             })
             .expect("serialize observability"),
         );

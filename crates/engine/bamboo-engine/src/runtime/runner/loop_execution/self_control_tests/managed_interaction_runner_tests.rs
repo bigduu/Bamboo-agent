@@ -57,12 +57,7 @@ impl Tool for ForeignInteractionTool {
         assert_eq!(ctx.tool_call_id.as_ref(), INTERACTION_CALL);
         assert!(ctx.executing_supervisor.is_none());
         assert!(!ctx.plan_read_only);
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         let state = read_loop_state(&durable).unwrap();
         if self.expect_started {
             let state =
@@ -165,14 +160,7 @@ impl InteractionProvider {
 }
 
 fn foreign_interaction_call() -> ToolCall {
-    ToolCall {
-        id: INTERACTION_CALL.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: FOREIGN_TOOL.into(),
-            arguments: "{}".into(),
-        },
-    }
+    ToolCall::function(INTERACTION_CALL, FOREIGN_TOOL, "{}")
 }
 
 #[async_trait]
@@ -198,12 +186,7 @@ impl LLMProvider for InteractionProvider {
             .iter()
             .any(|schema| schema.function.name == FOREIGN_TOOL));
         self.seen.lock().unwrap().push(messages.to_vec());
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         self.durable_seen.lock().unwrap().push(durable);
         let output = match (self.sequence, round) {
             (InteractionSequence::SameBatch, 1) => {
@@ -236,11 +219,8 @@ impl LLMProvider for InteractionProvider {
 #[tokio::test]
 async fn interaction_start_observer_pending_read_keeps_runner_polled_and_filters_foreign_events() {
     let dir = tempfile::tempdir().unwrap();
-    let inner: Arc<dyn Storage> = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let inner: Arc<dyn Storage> =
+        bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
     // Only seed the observer's immutable durable pair. This scheduling test
     // grants no managed execution or control authority.
     let result = ToolResult::text(true, json!({"loop": {"generation": null}}).to_string());
@@ -456,12 +436,7 @@ async fn assert_managed_interaction_continues(
     // Runtime exposes the last zero-based round index; the counted state
     // above separately asserts the full consumed round count.
     assert_eq!(runtime.round.current_round, expected_rounds as u32 - 1);
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap().unwrap(), state);
     assert_no_interaction_wait(&durable);
     assert_one_false_interaction_result(&durable, &events);
@@ -614,12 +589,7 @@ async fn self_control_host_opt_in_without_start_preserves_ordinary_foreign_quest
         // status is Suspended; this is not a counted iteration completion.
         1
     );
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert!(read_loop_state(&durable).unwrap().is_none());
     let durable_question = durable
         .pending_question

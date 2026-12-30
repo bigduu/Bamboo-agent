@@ -1,8 +1,9 @@
+use crate::test_http::TestApp as _;
 use std::path::Path;
 
 use super::*;
 use actix_web::http::header;
-use actix_web::{test, App};
+use actix_web::test;
 use bamboo_agent_core::AgentEvent;
 use bamboo_engine::events::journal;
 use serde_json::{json, Value};
@@ -38,12 +39,7 @@ async fn initial_category_is_committed_and_replay_returns_later_edits() {
             Vec::new(),
         )
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let payload = json!({
         "title": "Before any messages",
         "project_id": first_project.id,
@@ -62,7 +58,7 @@ async fn initial_category_is_committed_and_replay_returns_later_edits() {
     let id = first["session"]["id"].as_str().unwrap();
     assert_eq!(first["session"]["category"], "Support");
     assert_eq!(first["session"]["project_id"], first_project.id.as_str());
-    let durable = state.storage.load_session(id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(id).await;
     assert!(durable.messages.is_empty());
     assert_eq!(durable.category(), Some("Support"));
     assert_eq!(durable.workspace_path_meta(), first_project.project_path);
@@ -71,11 +67,7 @@ async fn initial_category_is_committed_and_replay_returns_later_edits() {
 
     let categories_path = format!("/api/v1/projects/{}/session-categories", first_project.id);
     let expected_categories = json!({"categories": [{"name": "Support", "session_count": 1}]});
-    let first_counts: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri(&categories_path).to_request(),
-    )
-    .await;
+    let first_counts: Value = app.get_json(&categories_path).await;
     assert_eq!(first_counts, expected_categories);
 
     for (field, changed) in [
@@ -94,32 +86,16 @@ async fn initial_category_is_committed_and_replay_returns_later_edits() {
     drop(state);
 
     let reopened = app_state(home.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(reopened.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(reopened.clone(), configure_routes).await;
     let session_path = format!("/api/v1/sessions/{id}");
-    let status_request = || {
-        test::TestRequest::get()
-            .uri("/api/v1/session-create-operations/categorized-create")
-            .to_request()
-    };
-    let detail = test::call_service(
-        &app,
-        test::TestRequest::get().uri(&session_path).to_request(),
-    )
-    .await;
+    let status_request =
+        || crate::test_http::get("/api/v1/session-create-operations/categorized-create");
+    let detail = app.get(&session_path).await;
     assert_eq!(detail.status(), StatusCode::OK);
     let mut etag = detail.headers().get(header::ETAG).unwrap().clone();
     let detail: Value = test::read_body_json(detail).await;
     assert_eq!(detail["session"]["category"], "Support");
-    let counts: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri(&categories_path).to_request(),
-    )
-    .await;
+    let counts: Value = app.get_json(&categories_path).await;
     assert_eq!(counts, expected_categories);
     let status: Value = test::call_and_read_body_json(&app, status_request()).await;
     assert_eq!(status["status"], "succeeded");
@@ -162,7 +138,7 @@ async fn initial_category_is_committed_and_replay_returns_later_edits() {
         assert_eq!(status["session"]["project_id"], project.as_str());
         assert_eq!(status["session"]["category"], category);
     }
-    let durable = reopened.storage.load_session(id).await.unwrap().unwrap();
+    let durable = reopened.storage.expect_session(id).await;
     assert_eq!(durable.category(), None);
     assert_eq!(
         durable.project_id_meta().as_deref(),
@@ -214,12 +190,7 @@ async fn omitted_and_null_category_replay_a_pre_upgrade_receipt() {
         .save(&operation)
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     for payload in [
         json!({"title": "Legacy create"}),
         json!({"title": "Legacy create", "category": null}),
@@ -252,12 +223,7 @@ async fn omitted_and_null_category_replay_a_pre_upgrade_receipt() {
 async fn invalid_initial_category_or_assignment_creates_no_session_or_event() {
     let home = tempdir().unwrap();
     let state = app_state(home.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let invalid = [
         (json!({"category": "  "}), StatusCode::BAD_REQUEST),
         (
@@ -278,14 +244,7 @@ async fn invalid_initial_category_or_assignment_creates_no_session_or_event() {
         ),
     ];
     for (body, status) in invalid {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/api/v1/sessions", body).await;
         assert_eq!(response.status(), status);
     }
     assert!(state.session_store.list_index_entries().await.is_empty());

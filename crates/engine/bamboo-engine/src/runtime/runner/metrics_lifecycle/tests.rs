@@ -121,11 +121,7 @@ async fn record_round_and_session_error_marks_round_and_session_as_error() {
         "metrics-s2",
         5,
         RoundStatus::Error,
-        TokenUsage {
-            prompt_tokens: 21,
-            completion_tokens: 8,
-            total_tokens: 29,
-        },
+        TokenUsage::from_counts(21, 8),
         Some("boom".to_string()),
         SessionStatus::Error,
     );
@@ -140,11 +136,7 @@ async fn record_round_and_session_error_marks_round_and_session_as_error() {
     assert_eq!(detail.rounds.len(), 1);
     assert_eq!(detail.rounds[0].status, RoundStatus::Error);
     assert_eq!(detail.rounds[0].error.as_deref(), Some("boom"));
-    let expected_usage = TokenUsage {
-        prompt_tokens: 21,
-        completion_tokens: 8,
-        total_tokens: 29,
-    };
+    let expected_usage = TokenUsage::from_counts(21, 8);
     assert_eq!(detail.rounds[0].token_usage, expected_usage);
     assert_eq!(
         detail.session.total_token_usage, expected_usage,

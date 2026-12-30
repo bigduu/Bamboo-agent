@@ -55,7 +55,7 @@ async fn immutable_cache_headers_follow_the_asset_path_prefix() {
         ("/index.html", None),
         ("/api/v1/assets/icon.svg", None),
     ] {
-        let req = test::TestRequest::get().uri(path).to_request();
+        let req = crate::test_http::get(path);
         let res = test::call_service(&app, req).await;
         assert_eq!(
             res.headers()
@@ -164,17 +164,13 @@ async fn cors_exposes_session_etag_for_every_bind_mode() {
     use crate::routes::configure_routes;
     use crate::AppState;
     use actix_web::http::{header, Method, StatusCode};
-    use actix_web::{test, web, App};
+    use actix_web::{test, App};
     use bamboo_agent_core::Session;
     use tempfile::tempdir;
 
     let temp_dir = tempdir().expect("tempdir");
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = web::Data::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = AppState::test_data(temp_dir.path()).await;
     const CHAT_HEADERS: &str = concat!(
         "content-type, idempotency-key, bamboo-input-id, ",
         "bamboo-ingress-seq, bamboo-session-created-at"

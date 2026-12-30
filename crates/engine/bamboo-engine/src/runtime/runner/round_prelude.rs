@@ -744,16 +744,8 @@ mod project_prompt_tests {
             project_path: Some(first.clone()),
             home: directory.path().join("projects/project-1"),
             workspace_bindings: vec![
-                WorkspaceBinding {
-                    path: first.to_string_lossy().to_string(),
-                    label: None,
-                    git_common_dir: None,
-                },
-                WorkspaceBinding {
-                    path: second.to_string_lossy().to_string(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(first.to_string_lossy().to_string()),
+                WorkspaceBinding::path_only(second.to_string_lossy().to_string()),
             ],
             resources: ProjectResourceSummary {
                 project_id: project_id.clone(),
@@ -790,13 +782,7 @@ mod project_prompt_tests {
         session.set_workspace_path_meta(second.to_string_lossy().to_string());
         super::refresh_round_prompt_context(
             &mut session,
-            crate::runtime::config::PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            crate::runtime::config::PromptMemoryFlags::default(),
             Some(&resolver),
             Some(directory.path()),
             None,

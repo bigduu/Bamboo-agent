@@ -62,15 +62,15 @@ async fn messages_stream_forwards_late_cache_usage_and_records_metrics() {
             .route("/anthropic/v1/messages", web::post().to(super::messages)),
     )
     .await;
-    let request = test::TestRequest::post()
-        .uri("/anthropic/v1/messages")
-        .set_json(json!({
+    let request = crate::test_http::post_json(
+        "/anthropic/v1/messages",
+        json!({
             "model":"claude-sonnet-fixture",
             "messages":[{"role":"user","content":"hi"}],
             "max_tokens":128,
             "stream":true
-        }))
-        .to_request();
+        }),
+    );
     let response = test::call_service(&app, request).await;
     let status = response.status();
     let bytes = test::read_body(response).await;

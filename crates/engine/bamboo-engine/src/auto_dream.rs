@@ -88,11 +88,7 @@ fn restore_provider_session_alias(
     session_id: &mut Option<String>,
     provider_aliases: &HashMap<String, String>,
 ) -> bool {
-    let Some(alias) = session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(alias) = session_id.as_deref().and_then(bamboo_domain::trim_nonempty) else {
         return true;
     };
     let Some(authoritative) = provider_aliases.get(alias) else {
@@ -950,18 +946,6 @@ async fn collect_candidate_sessions(
         }
     }
     out
-}
-
-async fn resolve_session_project_id(
-    ctx: &AutoDreamContext,
-    session_id: &str,
-) -> Option<bamboo_domain::ProjectId> {
-    ctx.storage
-        .load_session(session_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|session| ProjectContextResolver::memory_read_identity_for_session(&session))
 }
 
 async fn collect_candidate_session_contexts_from_sessions(
@@ -2743,8 +2727,7 @@ async fn persist_durable_candidate_batch_with_project_resolver(
         let Some(session_id) = candidate
             .session_id
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         else {
             continue;
         };
@@ -2966,8 +2949,7 @@ fn ledger_candidate_session_id(candidate: &LedgerExtractionCandidate) -> Option<
     candidate
         .session_id
         .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
 }
 
 async fn verify_ledger_source_scopes(
@@ -3016,8 +2998,7 @@ async fn verify_ledger_source_scopes(
 
 fn parse_candidate_timestamp(value: Option<&str>) -> Option<DateTime<Utc>> {
     value
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         .map(|timestamp| timestamp.with_timezone(&Utc))
 }
@@ -3097,9 +3078,7 @@ async fn persist_ledger_candidates(
         record.source.excerpt = candidate
             .excerpt
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
+            .and_then(bamboo_domain::trim_nonempty_owned);
         record.tags = vec!["suggested".to_string()];
         let title_for_error = record.title.clone();
         let inserted = ledger
@@ -3124,11 +3103,8 @@ async fn collect_complete_stream_text(
     let options = LLMRequestOptions {
         session_id: Some(DREAM_RUNTIME_SESSION_ID.to_string()),
         reasoning_effort: Some(ReasoningEffort::High),
-        parallel_tool_calls: None,
-        required_tool: None,
-        responses: None,
         request_purpose: Some("auto_dream".to_string()),
-        cache: None,
+        ..Default::default()
     };
 
     let mut stream = provider
@@ -3326,8 +3302,7 @@ async fn run_auto_dream_once_for_scope(
         }
         MemoryScope::Project => {
             let project_key = project_key
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
                 .ok_or_else(|| "project Dream generation requires a project_key".to_string())?;
             collect_candidate_sessions(
                 ctx,
@@ -3773,7 +3748,7 @@ mod tests {
 
     use bamboo_agent_core::storage::Storage;
     use bamboo_agent_core::{
-        CompressionEvent, CompressionTriggerType, FunctionCall, ImageUrlRef, MessagePart, ToolCall,
+        CompressionEvent, CompressionTriggerType, ImageUrlRef, MessagePart, ToolCall,
     };
     use bamboo_domain::{ProjectId, ProjectResourceSummary, WorkspaceBinding};
     use bamboo_llm::{LLMError, LLMStream};
@@ -3871,7 +3846,7 @@ mod tests {
     #[tokio::test]
     async fn memory_workers_release_their_real_session_store_while_startup_config_is_held() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().to_owned()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let observed_store = Arc::downgrade(&store);
         let config = Arc::new(RwLock::new(Config::default()));
         let held_config = config.write().await;
@@ -4027,7 +4002,7 @@ mod tests {
         use bamboo_domain::ledger::RecordStatus;
 
         let temp = tempfile::tempdir().unwrap();
-        let session_store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let memory = MemoryStore::new(temp.path().join("jiandu"));
         let mut config = config_with_memory(bamboo_config::MemoryConfig {
@@ -4229,7 +4204,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let session_store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let direct = SequenceProvider::new(vec![]);
         let ctx = AutoDreamContext {
             storage: session_store.clone(),
@@ -4314,7 +4289,7 @@ mod tests {
         use crate::app_context::model_routing_test_support::RoutingContext;
 
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let mut session = Session::new("scope-reassignment-fixture", "model");
         session.set_project_id_meta("project-a".to_owned());
         session.title = "Project A title".to_owned();
@@ -4404,7 +4379,7 @@ mod tests {
         use crate::app_context::model_routing_test_support::{Failure, RoutingContext};
 
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let session = RoutingContext::session();
         store.save_session(&session).await.unwrap();
         let paused = Arc::new(PausedCandidateStorage {
@@ -4473,7 +4448,7 @@ mod tests {
             .get_or_insert_with(Default::default)
             .auto_dream_enabled = true;
         *state.providers["memory-c"].failure.lock().unwrap() = Some(Failure::Auth);
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let session = RoutingContext::session();
         store.save_session(&session).await.unwrap();
         let paused = Arc::new(PausedCandidateStorage {
@@ -4532,11 +4507,7 @@ mod tests {
             for provider in state.providers.values() {
                 *provider.failure.lock().unwrap() = Some(Failure::Auth);
             }
-            let session_store = Arc::new(
-                SessionStoreV2::new(directory.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let session_store = SessionStoreV2::shared_for_test(directory.path()).await;
             let storage: Arc<dyn Storage> = session_store.clone();
             let session = RoutingContext::session();
             storage.save_session(&session).await.unwrap();
@@ -4860,13 +4831,12 @@ mod tests {
         };
         item.notes = format!("{}{}", "ordinary ".repeat(16), secret);
         let now = Utc::now();
-        session.task_list = Some(bamboo_domain::TaskList {
-            session_id: session.id.clone(),
-            title: "Safe task list".to_string(),
-            items: vec![item],
-            created_at: now,
-            updated_at: now,
-        });
+        session.task_list = Some(bamboo_domain::TaskList::at(
+            session.id.clone(),
+            "Safe task list".to_string(),
+            vec![item],
+            now,
+        ));
 
         let outline = derive_sanitized_session_outline(&session).expect("sanitized outline");
         assert!(
@@ -4889,13 +4859,12 @@ mod tests {
             ..bamboo_domain::TaskItem::default()
         };
         let now = Utc::now();
-        session.task_list = Some(bamboo_domain::TaskList {
-            session_id: session.id.clone(),
-            title: "Safe task list".to_string(),
-            items: vec![item],
-            created_at: now,
-            updated_at: now,
-        });
+        session.task_list = Some(bamboo_domain::TaskList::at(
+            session.id.clone(),
+            "Safe task list".to_string(),
+            vec![item],
+            now,
+        ));
 
         assert!(
             derive_sanitized_session_outline(&session).as_deref()
@@ -4917,13 +4886,12 @@ mod tests {
             })
             .collect();
         let now = Utc::now();
-        session.task_list = Some(bamboo_domain::TaskList {
-            session_id: session.id.clone(),
-            title: "Safe task list".to_string(),
+        session.task_list = Some(bamboo_domain::TaskList::at(
+            session.id.clone(),
+            "Safe task list".to_string(),
             items,
-            created_at: now,
-            updated_at: now,
-        });
+            now,
+        ));
 
         let outline = derive_sanitized_session_outline(&session).expect("safe task outline");
         assert_ne!(outline, REDACTED_EXTRACTION_SOURCE);
@@ -5085,18 +5053,15 @@ mod tests {
         session.messages.push(message_at(
             Message::assistant(
                 "SEARCH_QUERY_SECRET",
-                Some(vec![ToolCall {
-                    id: history_call_id.to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "session_history_current".to_string(),
-                        arguments: serde_json::json!({
-                            "action": "search_current",
-                            "query": "SEARCH_QUERY_ARGUMENT_SECRET"
-                        })
-                        .to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    history_call_id.to_string(),
+                    "session_history_current",
+                    serde_json::json!({
+                        "action": "search_current",
+                        "query": "SEARCH_QUERY_ARGUMENT_SECRET"
+                    })
+                    .to_string(),
+                )]),
             ),
             "history-call-message",
             test_time(14),
@@ -5111,14 +5076,11 @@ mod tests {
         session.messages.push(message_at(
             Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: note_call_id.to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "session_note".to_string(),
-                        arguments: serde_json::json!({"action": "read"}).to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    note_call_id.to_string(),
+                    "session_note",
+                    serde_json::json!({"action": "read"}).to_string(),
+                )]),
             ),
             "session-note-call-message",
             test_time(16),
@@ -5317,14 +5279,11 @@ mod tests {
                 session.messages.push(message_at(
                     Message::assistant(
                         "",
-                        Some(vec![ToolCall {
-                            id: "note-call".to_string(),
-                            tool_type: "function".to_string(),
-                            function: FunctionCall {
-                                name: "session_note".to_string(),
-                                arguments: serde_json::json!({"action":"read"}).to_string(),
-                            },
-                        }]),
+                        Some(vec![ToolCall::function(
+                            "note-call",
+                            "session_note",
+                            serde_json::json!({"action":"read"}).to_string(),
+                        )]),
                     ),
                     "note-call-message",
                     test_time(11),
@@ -5446,11 +5405,7 @@ mod tests {
     async fn candidate_collection_keeps_retrieval_delta_and_topics_separate() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let now = Utc::now();
         let watermark = now - chrono::Duration::seconds(20);
@@ -5543,11 +5498,7 @@ mod tests {
     async fn legacy_retrieval_watermark_requires_one_explicit_source_migration() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let now = Utc::now();
         let mut session = Session::new("retrieval-marker-migration", "model");
@@ -5705,11 +5656,7 @@ mod tests {
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
 
         let mut summarized = bamboo_agent_core::Session::new("session-summary-private", "model");
@@ -6000,11 +5947,7 @@ mod tests {
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let mut session = bamboo_agent_core::Session::new("session-batched-retry", "model");
         session.title = "Batched extraction".to_string();
@@ -6208,11 +6151,7 @@ mod tests {
     async fn edited_in_flight_source_cannot_persist_an_old_content_range() {
         let temp = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let mut session = Session::new("in-flight-edit", "model");
         session
@@ -6288,11 +6227,7 @@ mod tests {
     async fn assert_persisted_unknown_range_after_source_change(edit_content: bool) {
         let temp = tempfile::tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(temp.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let mut session = Session::new("persisted-source-change", "model");
         session
@@ -6483,11 +6418,7 @@ mod tests {
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let mut session = bamboo_agent_core::Session::new("session-sink-retry", "model");
         session.title = "Sink retry".to_string();
@@ -6621,7 +6552,7 @@ mod tests {
             (Some("project-replay-original"), true),
         ] {
             let home = tempfile::tempdir().unwrap();
-            let session_store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let session_store = SessionStoreV2::shared_for_test(home.path()).await;
             let storage: Arc<dyn Storage> = session_store.clone();
             let mut session = Session::new("scope-replay", "model");
             session.set_project_id_meta("project-replay-original");
@@ -6742,11 +6673,7 @@ mod tests {
     async fn assert_changed_checkpoint_recovery(edit_content: bool) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let mut session = Session::new("changed-checkpoint", "model");
         session.title = "Changed checkpoint".to_string();
@@ -7116,11 +7043,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let extraction_response = serde_json::json!({
             "candidates": [
@@ -7356,11 +7279,7 @@ mod tests {
                 },
             },
         )));
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let sequence = Arc::new(SequenceProvider::new(Vec::new()));
         let provider: Arc<dyn LLMProvider> = sequence.clone();
@@ -7443,16 +7362,8 @@ mod tests {
                 project_path: Some(workspace_one.clone()),
                 home: project_home.clone(),
                 workspace_bindings: vec![
-                    WorkspaceBinding {
-                        path: workspace_one.to_string_lossy().into_owned(),
-                        label: None,
-                        git_common_dir: None,
-                    },
-                    WorkspaceBinding {
-                        path: workspace_two.to_string_lossy().into_owned(),
-                        label: None,
-                        git_common_dir: None,
-                    },
+                    WorkspaceBinding::path_only(workspace_one.to_string_lossy().into_owned()),
+                    WorkspaceBinding::path_only(workspace_two.to_string_lossy().into_owned()),
                 ],
                 resources: ProjectResourceSummary {
                     project_id: project_id.clone(),
@@ -7461,11 +7372,7 @@ mod tests {
                 },
             },
         )));
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let sequence = Arc::new(SequenceProvider::new(vec![
             "{\"candidates\":[{\"title\":\"First Project fact\",\"type\":\"project\",\"scope\":\"project\",\"content\":\"The first stable Project fact.\",\"tags\":[\"project\"],\"session_id\":\"source-session-0001\"}]}".to_string(),
@@ -7563,11 +7470,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![
             "{\"candidates\":[]}".to_string(),
@@ -7646,11 +7549,7 @@ mod tests {
     async fn assert_rejected_extraction_source(responses: Vec<String>, message: &str) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let expected_calls = responses.len();
         let sequence = Arc::new(SequenceProvider::new(responses));
@@ -7724,11 +7623,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider = SequenceProvider::new(vec![
             "{\"candidates\":[{\"title\":\"User prefers concise answers\",\"type\":\"feedback\",\"scope\":\"global\",\"content\":\"The user prefers concise answers and minimal recap.\",\"tags\":[\"preference\"],\"session_id\":\"source-session-0001\"}],\"ledger_candidates\":[{\"title\":\"Renew passport\",\"kind\":\"todo\",\"due_at\":\"2026-08-01T00:00:00Z\",\"starts_at\":null,\"excerpt\":\"I need to renew my passport before August\",\"session_id\":\"source-session-0001\",\"confidence\":\"high\"}]}".to_string(),
@@ -7878,11 +7773,7 @@ mod tests {
         use bamboo_domain::ledger::RecordStatus;
 
         let home = tempfile::tempdir().unwrap();
-        let session_store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut session = Session::new("ledger-terminal-replay", "fixture-model");
         session.add_message(Message::user("Please check the shared schedule."));
         session_store.save_session(&session).await.unwrap();
@@ -7988,11 +7879,7 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].record, terminal.record);
 
-        let mut current = session_store
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut current = session_store.expect_session(&session.id).await;
         current.add_message(Message::user(
             "Please check the new copy of the shared schedule.",
         ));
@@ -8306,11 +8193,7 @@ mod tests {
         let project_id_a = ProjectId::parse("project-auto-dream-a").expect("project id");
         let project_key_a = project_id_a.to_string();
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![
             serde_json::json!({
@@ -8481,11 +8364,7 @@ mod tests {
         let target_project_id = ProjectId::parse("project-auto-dream-target").expect("project id");
         let target_project_key = target_project_id.to_string();
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![]));
         let config = Arc::new(RwLock::new(config_with_memory(
@@ -8552,11 +8431,7 @@ mod tests {
         let project_id = ProjectId::parse("project-manual-dream").expect("project id");
         let project_key = project_id.to_string();
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![
             "{\"candidates\":[]}".to_string(),
@@ -8626,11 +8501,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider = SequenceProvider::new(vec![
             "{\"candidates\":[]}".to_string(),
@@ -8736,11 +8607,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider = SequenceProvider::new(vec![
             "{\"candidates\":[]}".to_string(),
@@ -8869,11 +8736,7 @@ Model: gpt-5-mini
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider = SequenceProvider::new(vec![
             "{\"candidates\":[]}".to_string(),
@@ -8950,11 +8813,7 @@ Model: gpt-5-mini
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let memory = MemoryStore::new(temp_dir.path());
         let old_content = "# Bamboo Dream Notebook\n\nLast consolidated at: 2026-04-02T16:00:00Z\n\n## Current durable context\n- Complete old orientation";
@@ -9069,7 +8928,7 @@ Model: gpt-5-mini
     #[tokio::test]
     async fn startup_only_catches_up_existing_roots_and_leaves_new_work_pending() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(dir.path()).await;
         let empty = r#"{"candidates":[],"ledger_candidates":[],"source_exhausted":true}"#;
         let notebook = "## Current durable context\n- Fixture orientation";
         let provider = Arc::new(SequenceProvider::new(
@@ -9166,7 +9025,7 @@ Model: gpt-5-mini
     #[tokio::test]
     async fn global_dream_synthesis_uses_only_verified_unbound_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let session_store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let session_store = SessionStoreV2::shared_for_test(dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let memory = MemoryStore::new(dir.path());
         let no_candidates = serde_json::json!({
@@ -9234,11 +9093,7 @@ Model: gpt-5-mini
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp_dir.path()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         let provider = SequenceProvider::new(vec![]);
         let config = Arc::new(RwLock::new(config_with_memory(

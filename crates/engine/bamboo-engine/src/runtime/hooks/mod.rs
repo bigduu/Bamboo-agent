@@ -857,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_builtin_aliases_keep_native_legacy_shell_policy() {
-        use bamboo_agent_core::{FunctionCall, ToolCall};
+        use bamboo_agent_core::ToolCall;
         use serde_json::json;
 
         for (alias, resolved, legacy, input) in [
@@ -877,14 +877,11 @@ mod tests {
             let mut session = test_session();
             session.messages.push(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "alias-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: alias.into(),
-                        arguments: input.to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "alias-call",
+                    alias,
+                    input.to_string(),
+                )]),
             ));
             for (point, payload) in [
                 (

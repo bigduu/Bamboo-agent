@@ -2,7 +2,7 @@ use super::{
     counted_task_list_stop_tests::{sdk_builder, seed_task},
     *,
 };
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_engine::runtime::counted_loop::{read_loop_state, LoopStatus};
 use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
 use futures::stream;
@@ -36,17 +36,14 @@ impl LLMProvider for FileProvider {
         if self.finish_task_in_first_round && call == 1 {
             assert!(tools.iter().any(|tool| tool.function.name == "Task"));
             return Ok(Box::pin(stream::iter([
-                Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                    id: "complete-task-before-file".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Task".into(),
-                        arguments: serde_json::json!({
-                            "updates": [{"id": "verify", "status": "completed"}]
-                        })
-                        .to_string(),
-                    },
-                }])),
+                Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                    "complete-task-before-file",
+                    "Task",
+                    serde_json::json!({
+                        "updates": [{"id": "verify", "status": "completed"}]
+                    })
+                    .to_string(),
+                )])),
                 Ok(LLMChunk::Done),
             ])));
         }

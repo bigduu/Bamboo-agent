@@ -1,7 +1,7 @@
 //! Exercise the owner route against the real session and project stores.
 use super::super::tests::{exchange, fixture};
 use super::*;
-use actix_web::{test, App};
+use actix_web::test;
 use bamboo_domain::Session;
 use bamboo_memory::memory_store::MemoryStore;
 use serde_json::{json, Value};
@@ -40,12 +40,7 @@ fn post(body: Value) -> test::TestRequest {
 async fn compares_independent_attempts_and_never_returns_transcript_content() {
     let root = tempfile::tempdir().unwrap();
     let (state, session) = fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let get = || {
         test::TestRequest::get()
             .uri("/api/v1/sessions/format-review/correction-shadow")
@@ -111,12 +106,7 @@ async fn rejects_non_owner_stale_foreign_or_duplicated_selections() {
     let root = tempfile::tempdir().unwrap();
     let (state, mut session) =
         fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let revision = saved_preview(&resolve(&state, &session.id).await.unwrap())
         .unwrap()
         .revision;
@@ -186,12 +176,7 @@ async fn preview_expires_on_a_registered_workspace_switch_in_the_same_project() 
     let root = tempfile::tempdir().unwrap();
     let (state, mut session) =
         fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let workspace = root.path().join("second");
     std::fs::create_dir(&workspace).unwrap();
     let id = session.project_id_meta().unwrap().parse().unwrap();
@@ -201,11 +186,7 @@ async fn preview_expires_on_a_registered_workspace_switch_in_the_same_project() 
         .bind_workspace(
             &id,
             project.revision,
-            bamboo_domain::WorkspaceBinding {
-                path: workspace.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            },
+            bamboo_domain::WorkspaceBinding::path_only(workspace.to_string_lossy().into_owned()),
         )
         .unwrap();
     let old = saved_preview(&resolve(&state, &session.id).await.unwrap())

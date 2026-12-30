@@ -16,7 +16,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+        let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
         let config: Config = serde_json::from_value(
             json!({"provider":"openai","features":{"ticket_mutation":true,"ticket_dispatch":true},
             "providers":{"openai":{"api_key":"fixture","model":"fixture-model"}}}),
@@ -27,10 +27,8 @@ impl Fixture {
                 .await,
         );
         let session = storage
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         Self {
             _root: root,
             app,
@@ -693,13 +691,7 @@ async fn verified_typed_user_can_explicitly_choose_supervisor_acceptance() {
         .prepare_command(
             &authority,
             "typed-false-create",
-            vec![Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract.clone(),
-                depends_on: Default::default(),
-            }],
+            vec![Operation::create_work("work".into(), contract.clone())],
         )
         .unwrap();
     let receipt = f
@@ -780,14 +772,7 @@ async fn execute_overlay(
     name: &str,
     session: Option<&Session>,
 ) -> (bool, Value) {
-    let call = bamboo_agent_core::tools::ToolCall {
-        id: format!("call_{name}"),
-        tool_type: "function".into(),
-        function: bamboo_agent_core::tools::FunctionCall {
-            name: name.into(),
-            arguments: "{}".into(),
-        },
-    };
+    let call = bamboo_agent_core::tools::ToolCall::function(format!("call_{name}"), name, "{}");
     let mut ctx = bamboo_agent_core::tools::ToolExecutionContext::none(&call.id);
     if let Some(session) = session {
         ctx.session_id = Some(&session.id);
@@ -804,16 +789,12 @@ async fn execute_overlay(
 #[tokio::test]
 async fn ticket_tools_hot_after_scope_initialization_preserve_ordinary_root_denial() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     storage
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let mut session = storage
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = storage.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     session.set_root_orchestration_only(true).unwrap();
     storage.save_session(&session).await.unwrap();
     let config: Config =

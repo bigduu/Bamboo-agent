@@ -4,6 +4,7 @@ use actix_web::{
     http::{Method, StatusCode},
     test, web, App,
 };
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_tickets::{Authority, WorkTokenLimits};
 use serde_json::Value;
 
@@ -593,9 +594,8 @@ async fn cached_expiry_behind_real_queue_preserves_unknown_then_known_inactive()
     let scheduler = fixture.state.spawn_scheduler.clone();
     let mut held = Vec::new();
     for _ in 0..128 {
-        match tokio::time::timeout(WAIT, scheduler.reserve_queue_capacity(None))
+        match await_within(WAIT, scheduler.reserve_queue_capacity(None))
             .await
-            .unwrap()
             .unwrap()
         {
             AdmissionCommit::Committed(permit) => held.push(permit),
@@ -655,9 +655,8 @@ async fn owner_status_and_revoke_do_not_wait_for_a_full_real_native_queue() {
     let scheduler = fixture.state.spawn_scheduler.clone();
     let mut held = Vec::new();
     for _ in 0..128 {
-        match tokio::time::timeout(WAIT, scheduler.reserve_queue_capacity(None))
+        match await_within(WAIT, scheduler.reserve_queue_capacity(None))
             .await
-            .unwrap()
             .unwrap()
         {
             AdmissionCommit::Committed(permit) => held.push(permit),
@@ -744,13 +743,7 @@ async fn owner_status_and_revoke_do_not_wait_for_a_full_real_native_queue() {
         serde_json::to_value(fixture.snapshot()).unwrap(),
         serde_json::to_value(before).unwrap()
     );
-    let child = fixture
-        .state
-        .storage
-        .load_session(&prepared.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = fixture.state.storage.expect_session(&prepared.id).await;
     assert_eq!(child.last_run_status().as_deref(), Some("pending"));
     assert_eq!(
         child.child_launch_generation(),

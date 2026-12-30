@@ -149,13 +149,7 @@ impl Fixture {
         f
     }
     fn work(&self, title: &str, project: Option<ProjectId>) -> String {
-        let mut ops = vec![Operation::Create {
-            temp_id: "w".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract(title),
-            depends_on: BTreeSet::new(),
-        }];
+        let mut ops = vec![Operation::create_work("w".into(), contract(title))];
         if let Some(project_id) = project {
             ops.push(Operation::AssociateProject {
                 ticket_id: "w".into(),
@@ -216,11 +210,7 @@ impl Fixture {
                         project_id: project(),
                         project_revision: 1,
                         resource_revision: 1,
-                        workspace_binding: WorkspaceBinding {
-                            path: repo.clone(),
-                            label: None,
-                            git_common_dir: None,
-                        },
+                        workspace_binding: WorkspaceBinding::path_only(repo.clone()),
                         contract_revision: s.tickets[work].contract_revision,
                         contract: s.tickets[work].contract.clone(),
                         sources: BTreeMap::new(),

@@ -110,12 +110,10 @@ impl Tool for ExitPlanModeTool {
             "exit_mode": parsed.exit_mode,
         });
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: payload.to_string(),
-            display_preference: Some("conclusion_with_options".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, payload.to_string())
+                .with_display_preference("conclusion_with_options"),
+        ))
     }
 }
 

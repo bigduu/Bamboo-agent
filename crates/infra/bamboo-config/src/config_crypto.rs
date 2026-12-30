@@ -4,6 +4,7 @@
 //! (API keys, proxy auth, MCP secrets, env vars) and their re-encryption
 //! before persisting to disk.
 
+use crate::config_store::invalid_config;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -125,9 +126,7 @@ fn validate_access_verifier(hash: &str, salt: &str) -> crate::ConfigStoreResult<
         || !salt.len().is_multiple_of(2)
         || !salt.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return Err(crate::ConfigStoreError::Validation(
-            "access-control verifier is invalid".to_string(),
-        ));
+        return Err(invalid_config("access-control verifier is invalid"));
     }
     Ok(())
 }
@@ -135,11 +134,8 @@ fn validate_access_verifier(hash: &str, salt: &str) -> crate::ConfigStoreResult<
 pub(crate) fn decode_access_verifier(
     secret: &str,
 ) -> crate::ConfigStoreResult<AccessVerifierRecord> {
-    let record: AccessVerifierRecord = serde_json::from_str(secret).map_err(|_| {
-        crate::ConfigStoreError::Validation(
-            "access-control verifier credential is invalid".to_string(),
-        )
-    })?;
+    let record: AccessVerifierRecord = serde_json::from_str(secret)
+        .map_err(|_| invalid_config("access-control verifier credential is invalid"))?;
     validate_access_verifier(&record.hash, &record.salt)?;
     Ok(record)
 }
@@ -158,11 +154,7 @@ fn hydrate_header_credentials(
         let reference = crate::CredentialRef::parse(raw_reference.clone())?;
         header.value = resolver
             .resolve(&reference)?
-            .ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "referenced MCP credential is unavailable".to_string(),
-                )
-            })?
+            .ok_or_else(|| invalid_config("referenced MCP credential is unavailable"))?
             .expose()
             .to_string();
     }
@@ -180,8 +172,8 @@ impl crate::BrokerClientConfig {
         self.token_encrypted = None;
         let Some(reference) = self.credential_ref.as_ref() else {
             if self.configured {
-                return Err(crate::ConfigStoreError::Validation(
-                    "configured broker credential reference is missing".to_string(),
+                return Err(invalid_config(
+                    "configured broker credential reference is missing",
                 ));
             }
             self.token.clear();
@@ -193,8 +185,8 @@ impl crate::BrokerClientConfig {
                 self.configured = true;
                 Ok(())
             }
-            None => Err(crate::ConfigStoreError::Validation(
-                "referenced broker credential is unavailable".to_string(),
+            None => Err(invalid_config(
+                "referenced broker credential is unavailable",
             )),
         }
     }
@@ -301,9 +293,10 @@ impl Config {
             self.proxy_auth = None;
             return Ok(());
         };
-        self.proxy_auth = Some(serde_json::from_str(value.expose()).map_err(|_| {
-            crate::ConfigStoreError::Validation("proxy auth credential is invalid".to_string())
-        })?);
+        self.proxy_auth = Some(
+            serde_json::from_str(value.expose())
+                .map_err(|_| invalid_config("proxy auth credential is invalid"))?,
+        );
         self.proxy_auth_encrypted = None;
         Ok(())
     }
@@ -405,9 +398,7 @@ impl Config {
                     instance.api_key = resolver
                         .resolve(reference)?
                         .ok_or_else(|| {
-                            crate::ConfigStoreError::Validation(
-                                "referenced provider credential is unavailable".to_string(),
-                            )
+                            invalid_config("referenced provider credential is unavailable")
                         })?
                         .expose()
                         .to_string();
@@ -639,9 +630,7 @@ impl Config {
                         }
                         let reference = crate::CredentialRef::parse(raw_reference.clone())?;
                         let secret = resolver.resolve(&reference)?.ok_or_else(|| {
-                            crate::ConfigStoreError::Validation(
-                                "referenced MCP credential is unavailable".to_string(),
-                            )
+                            invalid_config("referenced MCP credential is unavailable")
                         })?;
                         stdio.env.insert(name.clone(), secret.expose().to_string());
                     }
@@ -777,9 +766,7 @@ impl Config {
                     entry.configured = true;
                 }
                 None if entry.configured => {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "referenced env credential is unavailable".to_string(),
-                    ));
+                    return Err(invalid_config("referenced env credential is unavailable"));
                 }
                 None => {
                     entry.value.clear();
@@ -930,9 +917,8 @@ impl Config {
         .flatten()
         {
             if reference_counts.get(reference).copied() != Some(1) {
-                return Err(crate::ConfigStoreError::Validation(
-                    "notification credential reference is shared by another config consumer"
-                        .to_string(),
+                return Err(invalid_config(
+                    "notification credential reference is shared by another config consumer",
                 ));
             }
         }
@@ -944,15 +930,13 @@ impl Config {
                     ntfy.configured = true;
                 }
                 None if ntfy.configured => {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "referenced ntfy credential is unavailable".to_string(),
-                    ));
+                    return Err(invalid_config("referenced ntfy credential is unavailable"));
                 }
                 None => ntfy.token = None,
             }
         } else if ntfy.configured {
-            return Err(crate::ConfigStoreError::Validation(
-                "configured ntfy credential reference is missing".to_string(),
+            return Err(invalid_config(
+                "configured ntfy credential reference is missing",
             ));
         }
 
@@ -964,15 +948,13 @@ impl Config {
                     bark.configured = true;
                 }
                 None if bark.configured => {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "referenced Bark credential is unavailable".to_string(),
-                    ));
+                    return Err(invalid_config("referenced Bark credential is unavailable"));
                 }
                 None => bark.device_key = None,
             }
         } else if bark.configured {
-            return Err(crate::ConfigStoreError::Validation(
-                "configured Bark credential reference is missing".to_string(),
+            return Err(invalid_config(
+                "configured Bark credential reference is missing",
             ));
         }
         Ok(())
@@ -1153,22 +1135,20 @@ impl Config {
         match access.password_credential_ref.as_ref() {
             Some(reference) => {
                 if reference != &access_password_credential_ref()? || !access.password_configured {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "access-control password credential metadata is invalid".to_string(),
+                    return Err(invalid_config(
+                        "access-control password credential metadata is invalid",
                     ));
                 }
                 let secret = resolver.resolve(reference)?.ok_or_else(|| {
-                    crate::ConfigStoreError::Validation(
-                        "access-control password verifier is unavailable".to_string(),
-                    )
+                    invalid_config("access-control password verifier is unavailable")
                 })?;
                 let record = decode_access_verifier(secret.expose())?;
                 access.password_hash = Some(record.hash);
                 access.password_salt = Some(record.salt);
             }
             None if access.password_configured || access.password_enabled => {
-                return Err(crate::ConfigStoreError::Validation(
-                    "access-control password verifier metadata is incomplete".to_string(),
+                return Err(invalid_config(
+                    "access-control password verifier metadata is incomplete",
                 ));
             }
             None => {
@@ -1178,22 +1158,18 @@ impl Config {
         }
         for device in &mut access.devices {
             let reference = device.token_credential_ref.as_ref().ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "access-control device verifier metadata is incomplete".to_string(),
-                )
+                invalid_config("access-control device verifier metadata is incomplete")
             })?;
             if reference != &access_device_credential_ref(&device.device_id)?
                 || !device.token_configured
             {
-                return Err(crate::ConfigStoreError::Validation(
-                    "access-control device credential metadata is invalid".to_string(),
+                return Err(invalid_config(
+                    "access-control device credential metadata is invalid",
                 ));
             }
-            let secret = resolver.resolve(reference)?.ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "access-control device verifier is unavailable".to_string(),
-                )
-            })?;
+            let secret = resolver
+                .resolve(reference)?
+                .ok_or_else(|| invalid_config("access-control device verifier is unavailable"))?;
             let record = decode_access_verifier(secret.expose())?;
             device.token_hash = record.hash;
             device.token_salt = record.salt;
@@ -1365,15 +1341,15 @@ fn hydrate_optional_connect_secret(
         Some(reference) => match resolver.resolve(reference)? {
             Some(secret) => *target = Some(secret.expose().to_string()),
             None if configured => {
-                return Err(crate::ConfigStoreError::Validation(
-                    "referenced connect credential is unavailable".to_string(),
+                return Err(invalid_config(
+                    "referenced connect credential is unavailable",
                 ));
             }
             None => *target = None,
         },
         None if configured => {
-            return Err(crate::ConfigStoreError::Validation(
-                "connect credential metadata is inconsistent".to_string(),
+            return Err(invalid_config(
+                "connect credential metadata is inconsistent",
             ));
         }
         None if allow_legacy_runtime_value && target.is_some() => {}

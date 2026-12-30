@@ -1,6 +1,7 @@
+use super::super::per_call::ToolExecutionOutcome;
 use super::*;
 use bamboo_agent_core::tools::{
-    scope_tool_output_cap, with_executing_session_caller, FunctionCall, ToolExecutionSessionFlags,
+    scope_tool_output_cap, with_executing_session_caller, ToolExecutionSessionFlags,
 };
 use bamboo_domain::AgentRuntimeState;
 use bamboo_mcp::{CompositeToolExecutor, McpServerConfig, StreamableHttpConfig, TransportConfig};
@@ -113,7 +114,7 @@ impl Fixture {
             .await
             .unwrap();
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().to_owned()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut session = Session::new("projection-root", "model");
         session.agent_runtime_state = Some(AgentRuntimeState::new("run"));
         store.save_session(&session).await.unwrap();
@@ -150,14 +151,11 @@ impl Fixture {
     }
 
     fn call(&self) -> ToolCall {
-        ToolCall {
-            id: "fixture-read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: self.projection.reviewed.canonical_name().into(),
-                arguments: "{}".into(),
-            },
-        }
+        ToolCall::function(
+            "fixture-read",
+            self.projection.reviewed.canonical_name(),
+            "{}",
+        )
     }
 
     async fn send(
@@ -227,16 +225,10 @@ impl Fixture {
             scope_tool_output_cap(&self.session.id, &call.id, Some(cap), dispatch),
         )
         .await?;
-        let outcome = super::super::per_call::ToolExecutionOutcome {
+        let outcome = ToolExecutionOutcome {
             output_cap: Some(Some(cap)),
-            portable_tool: None,
-            permission_replay_origin: None,
-            result: Ok(result),
-            needs_human: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
             tool_duration: Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(result))
         };
         super::super::output_compressor::maybe_compress(
             &call.function.name,

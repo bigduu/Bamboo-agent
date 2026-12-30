@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use bamboo_domain::ScheduleRunConfig;
 
 async fn context(state: &crate::AppState) -> ScheduleContext {
@@ -98,12 +99,7 @@ async fn routing_contract_schedule_dispatches_the_fast_pair_without_using_the_st
     assert!(providers["chat-b"].models.lock().unwrap().is_empty());
     let mut scheduled = None;
     for entry in state.session_store.list_index_entries().await {
-        let session = state
-            .storage
-            .load_session(&entry.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let session = state.storage.expect_session(&entry.id).await;
         if session
             .metadata
             .get("created_by_schedule_id")
@@ -380,7 +376,7 @@ fn schedule_missing_target_retains_legacy_reasoning_default() {
 
 #[tokio::test]
 async fn manual_scheduled_session_executes_its_bound_pair_and_rechecks_live_config() {
-    use actix_web::{test, web, App};
+    use actix_web::web;
     for scenario in ["allowed", "disabled", "unadmitted", "managed-stale"] {
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let state = web::Data::new(state);
@@ -437,12 +433,7 @@ async fn manual_scheduled_session_executes_its_bound_pair_and_rechecks_live_conf
                 entry.created_by_schedule_id.as_deref() == Some("synthetic-model-schedule")
             })
             .expect("scheduled session");
-        let saved = state
-            .storage
-            .load_session(&entry.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&entry.id).await;
         assert_eq!(
             saved.model_ref,
             Some(bamboo_domain::ProviderModelRef::new(
@@ -464,22 +455,13 @@ async fn manual_scheduled_session_executes_its_bound_pair_and_rechecks_live_conf
                 fast.api_key = "changed-synthetic-key".into();
             }
         }
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(
-                    serde_json::json!({"action":"resume","session_id":entry.id,"execution":{}}),
-                )
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":entry.id,"execution":{}}),
+            )
+            .await;
         let status = response.status();
         if scenario == "allowed" {
             assert_eq!(status, actix_web::http::StatusCode::ACCEPTED);
@@ -526,7 +508,7 @@ async fn manual_schedule_rejects_explicit_unavailable_configured_target() {
 
 #[tokio::test]
 async fn legacy_scheduled_session_rechecks_binding_after_model_only_change() {
-    use actix_web::{test, web, App};
+    use actix_web::web;
     for scenario in ["legacy-b", "removed-model", "invalid-binding"] {
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let state = web::Data::new(state);
@@ -565,22 +547,13 @@ async fn legacy_scheduled_session_rechecks_binding_after_model_only_change() {
                 .enabled = false;
         }
         state.storage.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(
-                    serde_json::json!({"action":"resume","session_id":session.id,"execution":{}}),
-                )
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":session.id,"execution":{}}),
+            )
+            .await;
         if scenario == "legacy-b" {
             assert_eq!(response.status(), actix_web::http::StatusCode::ACCEPTED);
             await_request(&providers["fast-c"]).await;
@@ -599,7 +572,7 @@ async fn legacy_scheduled_session_rechecks_binding_after_model_only_change() {
 
 #[tokio::test]
 async fn scheduled_startup_rejects_concurrent_model_patch_before_provider_call() {
-    use actix_web::{test, web, App};
+    use actix_web::{test, web};
     let (_dir, state, providers) = crate::model_routing_test_support::state().await;
     let state = web::Data::new(state);
     state.config.write().await.features.provider_model_ref = false;
@@ -616,27 +589,16 @@ async fn scheduled_startup_rejects_concurrent_model_patch_before_provider_call()
         .find(|entry| entry.created_by_schedule_id.as_deref() == Some("synthetic-model-schedule"))
         .expect("scheduled session");
     let hook = crate::handlers::agent::execute::scheduled_startup_test_hooks::install(&entry.id);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
-    let execute = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":entry.id,"execution":{}}))
-            .to_request(),
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+    let execute = app.post_json(
+        "/api/v1/chat",
+        serde_json::json!({"action":"resume","session_id":entry.id,"execution":{}}),
     );
     let patch = async {
         tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
             .await
             .expect("execute must reach the startup gate");
-        let response = test::call_service(&app, test::TestRequest::patch()
-            .uri(&format!("/api/v1/sessions/{}", entry.id))
-            .set_json(serde_json::json!({"model_ref": {"provider": "startup-a", "model": "startup-model"}}))
-            .to_request()).await;
+        let response = app.patch_json(&format!("/api/v1/sessions/{}", entry.id), serde_json::json!({"model_ref": {"provider": "startup-a", "model": "startup-model"}})).await;
         hook.resume.notify_one();
         response
     };
@@ -649,12 +611,7 @@ async fn scheduled_startup_rejects_concurrent_model_patch_before_provider_call()
     assert_eq!(execute.status(), actix_web::http::StatusCode::CONFLICT);
     let body = test::read_body(execute).await;
     assert!(String::from_utf8_lossy(&body).contains("bound startup execution profile changed"));
-    let durable = state
-        .storage
-        .load_session(&entry.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = state.storage.expect_session(&entry.id).await;
     assert_eq!(
         durable.model_ref,
         Some(bamboo_domain::ProviderModelRef::new(
@@ -670,29 +627,21 @@ async fn scheduled_startup_rejects_concurrent_model_patch_before_provider_call()
 
 #[tokio::test]
 async fn scheduled_startup_automatic_rejects_concurrent_model_patch_before_provider_call() {
-    use actix_web::{test, web, App};
+    use actix_web::web;
     let (_dir, state, providers) = crate::model_routing_test_support::state().await;
     let state = web::Data::new(state);
     let mut request = job();
     request.run_id = "auto-scheduled-patch-race".into();
     let hook = startup_test_hooks::install(&request.run_id);
     let context = context(&state).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let run = run_schedule_job(context, request, None);
     let patch = async {
         tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
             .await
             .expect("schedule must reach the startup gate");
         let session_id = hook.session_id.lock().unwrap().clone().unwrap();
-        let response = test::call_service(&app, test::TestRequest::patch()
-            .uri(&format!("/api/v1/sessions/{session_id}"))
-            .set_json(serde_json::json!({"model_ref": {"provider": "startup-a", "model": "startup-model"}}))
-            .to_request()).await;
+        let response = app.patch_json(&format!("/api/v1/sessions/{session_id}"), serde_json::json!({"model_ref": {"provider": "startup-a", "model": "startup-model"}})).await;
         hook.resume.notify_one();
         (session_id, response)
     };
@@ -707,12 +656,7 @@ async fn scheduled_startup_automatic_rejects_concurrent_model_patch_before_provi
         error.contains("bound startup execution profile changed"),
         "{error}"
     );
-    let durable = state
-        .storage
-        .load_session(&session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = state.storage.expect_session(&session_id).await;
     assert_eq!(
         durable.model_ref,
         Some(bamboo_domain::ProviderModelRef::new(

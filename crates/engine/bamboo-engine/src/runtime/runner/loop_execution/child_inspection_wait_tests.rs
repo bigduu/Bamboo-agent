@@ -114,13 +114,7 @@ async fn supervisor_child_inspection_wait_fixture() {
             let mut config = config_with_storage(storage.clone());
             config.model_name = Some("model".into());
             config.system_prompt = Some("Coordinate this bounded child.".into());
-            config.prompt_memory_flags = crate::runtime::config::PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            };
+            config.prompt_memory_flags = crate::runtime::config::PromptMemoryFlags::default();
             assert!(config.run_budget.max_rounds.is_none());
             let mut state = e2e_loop_state(&session.id);
             let provider = Arc::new(RepeatedChildInspector {
@@ -154,7 +148,7 @@ async fn supervisor_child_inspection_wait_fixture() {
                 !cancel.is_cancelled(),
                 "a quiet long-running child must not be cancelled"
             );
-            let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+            let durable = storage.expect_session(&session.id).await;
             let wait = durable
                 .agent_runtime_state
                 .unwrap()
@@ -216,10 +210,8 @@ async fn child_inspection_wait_preserves_unrelated_planner_policy_and_original_l
         assert_eq!(runtime.waiting_for_children, Some(wait.clone()));
         assert_eq!(
             storage
-                .load_session(&session.id)
+                .expect_session(&session.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .agent_runtime_state
                 .unwrap()
                 .waiting_for_children,
@@ -282,13 +274,12 @@ async fn child_inspection_wait_failed_checkpoint_is_a_real_blocker_without_phant
         Some(&["inspected-child".into()]),
     )
     .await
-    .err()
-    .expect("failed persistence must not claim a durable wait");
+    .expect_err("failed persistence must not claim a durable wait");
     assert!(error.to_string().contains("wait could not be persisted"));
     assert!(runtime.waiting_for_children.is_none());
     assert_eq!(serde_json::to_value(&session).unwrap(), before);
     assert_eq!(
-        serde_json::to_value(storage.load_session(&session.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(storage.expect_session(&session.id).await).unwrap(),
         before
     );
 }

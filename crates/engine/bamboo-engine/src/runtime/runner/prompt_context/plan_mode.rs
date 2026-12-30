@@ -43,7 +43,7 @@ Include affected files and functions, implementation steps, tests, and risks. Ca
 /// transition never rewrites the cached system prefix.
 ///
 /// [`ContextBlockType::PlanModeState`]: bamboo_agent_core::ContextBlockType::PlanModeState
-pub(super) fn render_plan_mode_section(session: &Session) -> Option<String> {
+pub(crate) fn render_plan_mode_section(session: &Session) -> Option<String> {
     let plan_mode = session
         .agent_runtime_state
         .as_ref()
@@ -52,7 +52,7 @@ pub(super) fn render_plan_mode_section(session: &Session) -> Option<String> {
 }
 
 /// Strip existing plan mode instructions from a prompt.
-pub(super) fn strip_existing_plan_mode_instructions(prompt: &str) -> String {
+pub(in crate::runtime::runner) fn strip_existing_plan_mode_instructions(prompt: &str) -> String {
     crate::runtime::context::strip_wrapped_sections(
         prompt,
         PLAN_MODE_START_MARKER,

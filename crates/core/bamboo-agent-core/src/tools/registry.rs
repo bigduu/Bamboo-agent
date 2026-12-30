@@ -47,7 +47,7 @@ use thiserror::Error;
 use crate::tools::tool_runtime::{ToolClass, ToolCtx, ToolOutcome};
 #[cfg(test)]
 use crate::tools::ToolResult;
-use crate::tools::{FunctionSchema, ToolError, ToolSchema};
+use crate::tools::{ToolError, ToolSchema};
 
 /// Trait for implementing executable tools.
 ///
@@ -141,14 +141,11 @@ pub trait Tool: Send + Sync {
     ///
     /// Creates a [`ToolSchema`] suitable for LLM function calling.
     fn to_schema(&self) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: self.name().to_string(),
-                description: self.description().to_string(),
-                parameters: self.parameters_schema(),
-            },
-        }
+        ToolSchema::function(
+            self.name().to_string(),
+            self.description().to_string(),
+            self.parameters_schema(),
+        )
     }
 }
 
@@ -404,12 +401,7 @@ mod tests {
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, "ok")))
         }
     }
 

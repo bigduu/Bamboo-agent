@@ -178,12 +178,7 @@ async fn assert_execution_completed(state: &web::Data<AppState>, chat: &Value) {
     })
     .await
     .expect("synthetic native execution completes promptly");
-    let session = state
-        .storage
-        .load_session(session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let session = state.storage.expect_session(session_id).await;
     assert!(session
         .messages
         .iter()

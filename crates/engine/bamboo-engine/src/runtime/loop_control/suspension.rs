@@ -47,10 +47,9 @@ pub(crate) async fn start_refusal(
             Err(_) => return Some("cannot_observe_existing_children"),
         };
         if children.iter().any(|(_, status)| {
-            !matches!(
-                status.as_deref(),
-                Some("completed" | "error" | "timeout" | "cancelled" | "skipped")
-            )
+            !status
+                .as_deref()
+                .is_some_and(bamboo_domain::is_terminal_child_status)
         }) {
             return Some("active_children_incompatible");
         }

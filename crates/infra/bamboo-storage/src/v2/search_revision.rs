@@ -65,10 +65,7 @@ impl Append {
             || self.file.read_at(&mut current, 0)? != old_len
             || current[..old_len] != self.expected.as_bytes()[..old_len]
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "search revision changed during save",
-            ));
+            return Err(crate::invalid_data("search revision changed during save"));
         }
         // Only this guarded writer can update the marker. Never retry a
         // short append. The next save will replace the incomplete marker.

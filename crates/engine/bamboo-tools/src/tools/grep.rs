@@ -402,8 +402,8 @@ impl GrepTool {
 
     fn validate_arguments(args: &GrepArgs) -> Result<(), ToolError> {
         if args.include_ignored && args.path.is_none() {
-            return Err(ToolError::InvalidArguments(
-                "include_ignored requires an explicit path.".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "include_ignored requires an explicit path.",
             ));
         }
         if matches!(args.output_mode, Some(OutputMode::Content))
@@ -581,7 +581,7 @@ impl GrepTool {
 
         while let Some(file) = files.next() {
             if cancel.is_cancelled() {
-                return Err(ToolError::Execution("Grep cancelled".to_owned()));
+                return Err(ToolError::execution("Grep cancelled"));
             }
             if let Some(filter) = glob_filter {
                 let relative = file.strip_prefix(root).unwrap_or(&file);
@@ -724,12 +724,9 @@ impl GrepTool {
             return Err(ToolError::Execution(RESULT_TOO_LARGE_ERROR.to_string()));
         }
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result,
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, result).with_display_preference("Collapsible"),
+        ))
     }
 }
 

@@ -150,7 +150,7 @@ struct WorkerSummary {
 
 impl WorkerSummary {
     fn parse(text: &str, format: ManagedRootHandoffFormat) -> Result<Self, &'static str> {
-        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let mut lines = text.lines().filter_map(bamboo_domain::trim_nonempty);
         lines
             .by_ref()
             .find(|line| *line == SUMMARY_START)
@@ -410,7 +410,7 @@ mod tests {
     use super::*;
     use bamboo_domain::{
         Message, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
-        SessionMessageId, SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
+        SessionMessageId, SessionRuntimeInstruction,
     };
 
     fn completed() -> (ObserverSupervisedRootOutcome, RootFinalMessageReference) {
@@ -696,25 +696,18 @@ mod tests {
     fn visibility_requires_a_runtime_envelope_and_keeps_human_quotes_visible() {
         let now = Session::new("supervisor", "test").created_at;
         for instruction in ["supervised_root_outcome_v1", "managed_root_blocker_v1"] {
-            let envelope = SessionMessageEnvelope {
-                id: SessionMessageId::stable("handoff-test", &json!(instruction)),
-                source: SessionMessageSource::Runtime {
-                    subsystem: "supervised_root_outcome".into(),
-                },
-                target_session_id: "supervisor".into(),
-                kind: SessionMessageKind::RuntimeInstruction,
-                body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                    instruction: instruction.into(),
-                    content: Some(SessionMessageContent::text("# Managed Session handoff")),
-                    data: None,
-                    provider_message: None,
-                }),
-                created_at: now,
-                thread_id: None,
-                in_reply_to: None,
-                attempt: None,
-                correlation_id: None,
-            };
+            let envelope = SessionMessageEnvelope::runtime_instruction(
+                SessionMessageId::stable("handoff-test", &json!(instruction)),
+                "supervised_root_outcome".into(),
+                "supervisor".into(),
+                SessionRuntimeInstruction::with_content(
+                    instruction.into(),
+                    SessionMessageContent::text("# Managed Session handoff"),
+                    None,
+                ),
+                now,
+                None,
+            );
             let committed = envelope.to_provider_message().unwrap();
             assert!(is_internal_handoff(&committed));
             assert!(!is_internal_handoff(&Message::user(committed.content)));
@@ -724,26 +717,21 @@ mod tests {
     #[test]
     fn completed_delivery_update_reads_the_retained_summary_or_excerpt() {
         let (outcome, reference) = completed();
-        let envelope = |text: String, status: &str| SessionMessageEnvelope {
-            id: SessionMessageId::stable("handoff-update", &json!(status)),
-            source: SessionMessageSource::Runtime {
-                subsystem: "supervised_root_outcome".into(),
-            },
-            target_session_id: "supervisor".into(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "supervised_root_outcome_v1".into(),
-                content: Some(SessionMessageContent::text(text)),
-                data: Some(
-                    json!({ "status": status, "target_session_id": "worker", "run_id": "run" }),
+        let envelope = |text: String, status: &str| {
+            SessionMessageEnvelope::runtime_instruction(
+                SessionMessageId::stable("handoff-update", &json!(status)),
+                "supervised_root_outcome".into(),
+                "supervisor".into(),
+                SessionRuntimeInstruction::with_content(
+                    "supervised_root_outcome_v1".into(),
+                    SessionMessageContent::text(text),
+                    Some(
+                        json!({ "status": status, "target_session_id": "worker", "run_id": "run" }),
+                    ),
                 ),
-                provider_message: None,
-            }),
-            created_at: outcome.target_created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
+                outcome.target_created_at,
+                None,
+            )
         };
         let summary = project_handoff_notice(
             &outcome,

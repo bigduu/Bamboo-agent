@@ -253,6 +253,8 @@ otel-otlp = ["bamboo-infrastructure/otel-otlp"]
 ticket-runtime-fixtures = ["bamboo-server/ticket-runtime-fixtures"]
 
 [dev-dependencies]
+bamboo-storage = { path = "crates/infra/bamboo-storage", features = ["test-utils"] }
+bamboo-domain = { path = "crates/core/bamboo-domain", features = ["test-utils"] }
 async-trait = "0.1"
 wiremock = "0.6"
 tokio-test = "0.4"

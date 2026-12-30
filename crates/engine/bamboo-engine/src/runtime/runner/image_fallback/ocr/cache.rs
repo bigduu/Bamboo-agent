@@ -1,7 +1,7 @@
 use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_agent_core::{ImageOcrResult, Session};
 
-pub(super) async fn ensure_session_image_ocr_cached(
+pub(in crate::runtime::runner::image_fallback) async fn ensure_session_image_ocr_cached(
     session: &mut Session,
     attachment_reader: Option<&dyn AttachmentReader>,
 ) -> bool {

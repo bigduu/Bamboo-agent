@@ -32,8 +32,8 @@ impl RetainedToolExecution {
             || execution_contract.is_some_and(|id| !valid_execution_contract(id))
             || (!contract_known && execution_contract.is_some())
         {
-            return Err(ToolError::Execution(
-                "retained tool execution provenance is malformed".into(),
+            return Err(ToolError::execution(
+                "retained tool execution provenance is malformed",
             ));
         }
         Ok(Self {
@@ -119,8 +119,8 @@ pub fn retained_tool_execution_for(
         .as_ref()
         .is_some_and(|retained| retained.execution_name != execution_name)
     {
-        return Err(ToolError::Execution(
-            "retained tool call or exact owner changed before dispatch".into(),
+        return Err(ToolError::execution(
+            "retained tool call or exact owner changed before dispatch",
         ));
     }
     Ok(retained)
@@ -138,8 +138,8 @@ pub fn retained_tool_execution_for_call(
     match retained {
         Some(retained) if retained.tool_call.id == call.id => {
             if retained.tool_call != *call {
-                return Err(ToolError::Execution(
-                    "retained tool call or exact owner changed before dispatch".into(),
+                return Err(ToolError::execution(
+                    "retained tool call or exact owner changed before dispatch",
                 ));
             }
             Ok(Some(retained))
@@ -160,7 +160,7 @@ pub fn retained_tool_owner_lookup(name: &str) -> Option<RetainedToolExecution> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{FunctionCall, ToolResult, ToolSchema};
+    use crate::tools::{ToolResult, ToolSchema};
 
     struct Owner;
     #[async_trait::async_trait]
@@ -196,14 +196,11 @@ mod tests {
         }
     }
     fn call() -> ToolCall {
-        ToolCall {
-            id: "parked".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "default::spawnSession".into(),
-                arguments: "{ \"instruction\": \"same bytes\" }".into(),
-            },
-        }
+        ToolCall::function(
+            "parked",
+            "default::spawnSession",
+            "{ \"instruction\": \"same bytes\" }",
+        )
     }
 
     #[test]

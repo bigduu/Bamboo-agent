@@ -5,8 +5,8 @@ use super::{
     ADAPTIVE_SYSTEM_GUIDANCE, RETRY_DELAY, SYSTEM_GUIDANCE,
 };
 use crate::app_state::{AgentStatus, AppState};
-use actix_web::{test, web, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use actix_web::{test, web};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_domain::session::inbox::{PACED_LOOP_INSTRUCTION, PACED_LOOP_SUBSYSTEM};
 use bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
@@ -91,14 +91,11 @@ impl LLMProvider for Probe {
                 self.release_first.notified().await;
                 if paced {
                     return Ok(Box::pin(futures::stream::iter([
-                        Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                            id: "fixed-loop-read".into(),
-                            tool_type: "function".into(),
-                            function: FunctionCall {
-                                name: "Read".into(),
-                                arguments: json!({"file_path": "build.txt"}).to_string(),
-                            },
-                        }])),
+                        Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                            "fixed-loop-read",
+                            "Read",
+                            json!({"file_path": "build.txt"}).to_string(),
+                        )])),
                         Ok(LLMChunk::Done),
                     ])));
                 }
@@ -135,18 +132,15 @@ impl LLMProvider for Probe {
                         );
                     } else {
                         return Ok(Box::pin(futures::stream::iter([
-                            Ok(LLMChunk::ToolCalls(vec![ToolCall {
+                            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
                                 id,
-                                tool_type: "function".into(),
-                                function: FunctionCall {
-                                    name: PACED_LOOP_WAKEUP_TOOL_NAME.into(),
-                                    arguments: json!({
-                                        "delay_seconds": delay,
-                                        "reason": "Synthetic build state"
-                                    })
-                                    .to_string(),
-                                },
-                            }])),
+                                PACED_LOOP_WAKEUP_TOOL_NAME,
+                                json!({
+                                    "delay_seconds": delay,
+                                    "reason": "Synthetic build state"
+                                })
+                                .to_string(),
+                            )])),
                             Ok(LLMChunk::Done),
                         ])));
                     }
@@ -199,14 +193,11 @@ impl LLMProvider for Probe {
                     .all(|message| message.tool_call_id.as_deref() != Some(id))
                 {
                     return Ok(Box::pin(futures::stream::iter([
-                        Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                            id: id.into(),
-                            tool_type: "function".into(),
-                            function: FunctionCall {
-                                name: "session_loop".into(),
-                                arguments: args.to_string(),
-                            },
-                        }])),
+                        Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                            id,
+                            "session_loop",
+                            args.to_string(),
+                        )])),
                         Ok(LLMChunk::Done),
                     ])));
                 }
@@ -269,12 +260,7 @@ async fn assert_loop_interjections(adaptive: bool, ultra: bool) {
     .await
     .expect("scheduled provider call");
 
-    let app = test::init_service(
-        App::new()
-            .app_data(fixture.state.clone())
-            .configure(crate::routes::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(fixture.state.clone(), crate::routes::agent_routes).await;
     for (id, mode) in [
         ("deferred-message", "after_run"),
         ("first-interjection", "after_round"),
@@ -475,12 +461,7 @@ impl Fixture {
     }
 
     async fn session(&self) -> Session {
-        self.state
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap()
+        self.state.storage.expect_session(SESSION_ID).await
     }
 
     async fn start(&self) -> PacedLoopState {
@@ -541,12 +522,7 @@ impl Fixture {
     }
 
     async fn human_turn(&self, message: &str) {
-        let app = test::init_service(
-            App::new()
-                .app_data(self.state.clone())
-                .configure(crate::routes::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(self.state.clone(), crate::routes::agent_routes).await;
         let chat = test::TestRequest::post()
             .peer_addr("127.0.0.1:5700".parse().unwrap())
             .uri("/api/v1/chat")
@@ -998,16 +974,9 @@ async fn stopped_loop_reports_only_blocked_pending_inbox_work() {
         .apply_paced_loop(SESSION_ID, PacedLoopCommand::Stop)
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
     let status = || async {
-        let request = test::TestRequest::get()
-            .uri(&format!("/api/v1/sessions/{SESSION_ID}/loop"))
-            .to_request();
+        let request = crate::test_http::get(&format!("/api/v1/sessions/{SESSION_ID}/loop"));
         let body: Value = test::call_and_read_body_json(&app, request).await;
         assert_eq!(body["loop"]["state"], "stopped");
         assert!(body["loop"]["next_fire_at"].is_null());
@@ -1020,15 +989,13 @@ async fn stopped_loop_reports_only_blocked_pending_inbox_work() {
     let lease = state
         .session_store
         .claim_root_activation_observed(
-            &ActorActivationClaim {
-                actor_id: SESSION_ID.into(),
-                run_id: "interrupted-loop-run".into(),
-                lease_owner: "fixture".into(),
-                lease_expires_at: now + TimeDelta::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            &ActorActivationClaim::local_for(
+                SESSION_ID.into(),
+                "interrupted-loop-run".into(),
+                "fixture".into(),
                 now,
-            },
+                TimeDelta::minutes(1),
+            ),
             &session,
         )
         .await

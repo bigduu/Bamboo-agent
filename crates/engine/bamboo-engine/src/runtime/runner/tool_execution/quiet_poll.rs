@@ -244,17 +244,9 @@ impl QuietPollGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
 
     fn call(name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "probe".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("probe", name, args.to_string())
     }
 
     #[test]
@@ -313,25 +305,15 @@ mod tests {
     }
 
     fn outcome(tick: u64, output: &str) -> ToolExecutionOutcome {
-        ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            portable_tool: None,
-            post_tool_hook_eligible: true,
-            needs_human: None,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-            result: Ok(ToolResult::text(
-                true,
-                serde_json::json!({
-                    "session_id":"handle", "status":"running", "output":output,
-                    "polling":{"elapsed_ms":tick, "output_idle_ms":90_000+tick,
-                        "consecutive_empty_readouts":3+tick, "exit_observed":false},
-                })
-                .to_string(),
-            )),
-        }
+        ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(
+            true,
+            serde_json::json!({
+                "session_id":"handle", "status":"running", "output":output,
+                "polling":{"elapsed_ms":tick, "output_idle_ms":90_000+tick,
+                    "consecutive_empty_readouts":3+tick, "exit_observed":false},
+            })
+            .to_string(),
+        )))
     }
 
     #[test]

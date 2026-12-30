@@ -98,9 +98,7 @@ pub(crate) async fn arm(session: &mut Session, config: &AgentLoopConfig) {
 fn is_continuation(message: &Message) -> bool {
     message.role == Role::User
         && message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("runtime_kind"))
+            .metadata_value("runtime_kind")
             .and_then(serde_json::Value::as_str)
             == Some("goal_continue")
 }

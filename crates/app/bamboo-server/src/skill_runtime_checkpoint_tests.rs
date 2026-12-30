@@ -46,15 +46,11 @@ impl LLMProvider for CheckpointProvider {
             assert_eq!(result.tool_success, Some(true), "{}", result.content);
             LLMChunk::Token("Created the file.".into())
         } else {
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: "write-checkpoint".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Write".into(),
-                    arguments: json!({"file_path":self.0,"content":"native checkpoint"})
-                        .to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                "write-checkpoint",
+                "Write",
+                json!({"file_path":self.0,"content":"native checkpoint"}).to_string(),
+            )])
         };
         Ok(Box::pin(futures::stream::iter([
             Ok(chunk),
@@ -94,15 +90,14 @@ async fn native_checkpoint_reverts_an_actual_completed_write() {
     let terminal = done(&state, id).await;
     assert!(matches!(terminal, AgentStatus::Completed), "{terminal:?}");
     let router = state.agent.activation_router().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    bamboo_infrastructure::test_support::within_secs(10, async {
         while router.current_run_id(id).await.is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(std::fs::read(&path).unwrap(), b"native checkpoint");
-    let before = state.storage.load_session(id).await.unwrap().unwrap();
+    let before = state.storage.expect_session(id).await;
     assert!(before
         .messages
         .iter()
@@ -129,7 +124,7 @@ async fn native_checkpoint_reverts_an_actual_completed_write() {
     assert_eq!(status, StatusCode::OK, "{ack}");
     assert_eq!(ack["restore_files"], true);
     assert!(!path.exists());
-    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(id).await;
     assert_eq!(saved.messages.last().unwrap().id, target);
     let observation = bamboo_domain::ROOT_RUNTIME_OBSERVATION_KEY;
     assert!(before.metadata.contains_key(observation));

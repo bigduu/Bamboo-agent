@@ -1,11 +1,12 @@
 mod checkpoint;
 mod workspace;
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 pub use checkpoint::{confirm_checkpoint, preview_checkpoint, ConfirmRequest, PreviewRequest};
 
 use super::shared::{editable_session, save_and_cache_session};
 use super::types::RestoreSessionRequest;
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 mod files;
 mod models;
@@ -47,11 +48,10 @@ pub async fn restore_session_state(
         .metadata
         .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
     {
-        return Ok(HttpResponse::Conflict().json(serde_json::json!({
-            "error": crate::error::error_value(
-                "Retry the committed permission decision before restoring history"
-            ),
-        })));
+        return Ok(json_error(
+            StatusCode::CONFLICT,
+            "Retry the committed permission decision before restoring history",
+        ));
     }
 
     let Some(target_index) = find_target_message_index(&session.messages, &target_message_id)

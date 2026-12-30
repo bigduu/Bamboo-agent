@@ -20,7 +20,7 @@
 use crate::provider::{LLMError, Result};
 use crate::providers::common::sse::sse_error_is_present;
 use crate::types::{LLMChunk, ProviderUsageInvalidFields, ProviderUsageReplacement};
-use bamboo_domain::{FunctionCall, ToolCall};
+use bamboo_domain::ToolCall;
 use serde_json::Value;
 
 use crate::provider::CompletionDiagnostics;
@@ -612,14 +612,7 @@ fn parse_gemini_frame(
                 }
                 _ => state.generate_tool_id(),
             };
-            tool_calls.push(ToolCall {
-                id,
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: args_str,
-                },
-            });
+            tool_calls.push(ToolCall::function(id, name.to_string(), args_str));
             continue;
         }
 

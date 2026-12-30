@@ -5,7 +5,7 @@ use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -114,7 +114,7 @@ async fn follow_up(client: &reqwest::Client, base: &str, message: &str, response
 }
 
 async fn wait_for_root_release(data: &Path) {
-    let store = Arc::new(SessionStoreV2::new(data.to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(data.to_path_buf()).await;
     let inbox = FileSessionInbox::new(store, Default::default());
     let authority_path = data
         .join("sessions")

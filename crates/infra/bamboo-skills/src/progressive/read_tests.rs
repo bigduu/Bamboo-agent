@@ -21,10 +21,7 @@ impl Fixture {
         std::fs::write(bundle.join("SKILL.md"), RAW).unwrap();
         std::fs::write(bundle.join("references/plain.txt"), "Exact\r\naux 界\0").unwrap();
         std::fs::write(bundle.join("references/empty.txt"), "").unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: base.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(base.clone()));
         store.initialize().await.unwrap();
         Self {
             _directory: directory,
@@ -122,10 +119,7 @@ async fn full_bad_utf8_suffix_and_error_paths_rollback_owned_and_inflight_charge
 #[tokio::test]
 async fn shared_manager_scopes_and_teardown_do_not_make_ledger_owner_cycle() {
     let fixture = Fixture::new().await;
-    let manager = SkillManager::with_config(SkillStoreConfig {
-        skills_dir: fixture.base.clone(),
-        ..Default::default()
-    });
+    let manager = SkillManager::with_config(SkillStoreConfig::for_directory(fixture.base.clone()));
     let ledger = manager.selected_budget();
     let weak = ledger.weak_state();
     let workspace = fixture._directory.path().join("workspace");
@@ -183,10 +177,7 @@ async fn warm_probe_needs_bounded_scratch_not_a_second_complete_chosen_buffer() 
     let large = format!("{RAW}{}", "x".repeat(128 * 1024));
     std::fs::write(fixture.bundle.join("SKILL.md"), &large).unwrap();
     let store = SkillStore::new_with_selected_limits(
-        SkillStoreConfig {
-            skills_dir: fixture.base.clone(),
-            ..Default::default()
-        },
+        SkillStoreConfig::for_directory(fixture.base.clone()),
         SelectedLimits {
             bytes: large.len() + 1 + 4096,
             owners: 1,
@@ -350,10 +341,7 @@ async fn pending_materialization_cancellation_and_tiny_owner_capacity_release() 
     assert_eq!(fixture.store.selected_budget().usage(), (0, 0, 0));
     drop(guard);
     let deny = SkillStore::new_with_selected_limits(
-        SkillStoreConfig {
-            skills_dir: fixture.base.clone(),
-            ..Default::default()
-        },
+        SkillStoreConfig::for_directory(fixture.base.clone()),
         SelectedLimits {
             bytes: 4096,
             owners: 0,

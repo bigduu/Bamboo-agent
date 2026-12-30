@@ -1,3 +1,4 @@
+use crate::test_http::TestApp as _;
 use std::{collections::BTreeMap, path::Path};
 
 use actix_web::{http::StatusCode, test, web, App};
@@ -24,7 +25,7 @@ fn isolate_provider_env() -> Vec<bamboo_config::test_support::RuntimeEnvOverride
 }
 
 async fn isolated_state(path: &Path) -> AppState {
-    let mut state = AppState::new(path.to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(path.to_path_buf()).await;
     state.stop_config_watcher_for_test();
     state
 }
@@ -73,13 +74,7 @@ async fn complete_and_reset_through_http(state: web::Data<AppState>) {
         assert_eq!(response.status(), StatusCode::OK, "{uri}");
         let result: Value = test::read_body_json(response).await;
         assert_eq!(result, json!({"success": true}));
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/bamboo/setup/status")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/api/v1/bamboo/setup/status").await;
         assert_eq!(response.status(), StatusCode::OK);
         let status: Value = test::read_body_json(response).await;
         assert_eq!(status["is_complete"], complete);

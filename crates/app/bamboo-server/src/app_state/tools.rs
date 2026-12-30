@@ -764,23 +764,16 @@ mod native_ceiling_tests {
 #[cfg(test)]
 mod session_message_assembly_tests {
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, Tool, ToolMutability};
+    use bamboo_agent_core::tools::{Tool, ToolMutability};
     use bamboo_agent_core::{Session, ToolCall, ToolExecutionContext};
     use serde_json::json;
 
     fn call(action: &str) -> ToolCall {
-        ToolCall {
-            id: format!("installed-peer-{action}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_message".into(),
-                arguments: match action {
+        ToolCall::function(format!("installed-peer-{action}"), "session_message", match action {
                     "send" => json!({"action": action, "target_session_id": "peer-child", "operation_id": "blocked-send", "message": "must not enqueue"}),
                     "reply" => json!({"action": action, "reply_to": "unreceived", "operation_id": "blocked-reply", "message": "must not enqueue"}),
                     _ => json!({"action": action}),
-                }.to_string(),
-            },
-        }
+                }.to_string())
     }
 
     #[tokio::test]
@@ -927,13 +920,10 @@ mod session_message_assembly_tests {
             &legacy_resource,
             false,
         ));
-        let call = ToolCall {
-            id: "installed-original-send".into(), tool_type: "function".into(),
-            function: FunctionCall { name: "session_message".into(), arguments: json!({
+        let call = ToolCall::function("installed-original-send", "session_message", json!({
                 "action":"send", "target_session_id":target.id, "operation_id":"installed-operation",
                 "message":"bounded assembly input", "delivery_intent":"queue_only",
-            }).to_string() },
-        };
+            }).to_string());
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&source.id);
         let error = with_executing_session_caller(
@@ -983,10 +973,8 @@ mod session_message_assembly_tests {
         );
         assert!(state
             .storage
-            .load_session(&target.id)
+            .expect_session(&target.id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .is_empty());
         // The actual Base has one message overlay, so native Ask reaches the
@@ -1079,14 +1067,11 @@ mod session_message_assembly_tests {
             original: bool,
             args: serde_json::Value,
         ) -> Result<serde_json::Value, ToolError> {
-            let call = ToolCall {
-                id: "current-user-peer-history".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "session_history".into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                "current-user-peer-history",
+                "session_history",
+                args.to_string(),
+            );
             let bound = tools.for_session(caller).unwrap();
             let mut ctx = ToolExecutionContext::none(&call.id);
             ctx.session_id = Some(&caller.id);
@@ -1264,14 +1249,11 @@ mod session_message_assembly_tests {
                 } else {
                     json!({"action":action,"session_id":target.id})
                 };
-                let call = ToolCall {
-                    id: format!("installed-host-{action}"),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "session_history".into(),
-                        arguments: args.to_string(),
-                    },
-                };
+                let call = ToolCall::function(
+                    format!("installed-host-{action}"),
+                    "session_history",
+                    args.to_string(),
+                );
                 let mut ctx = ToolExecutionContext::none(&call.id);
                 ctx.session_id = Some(&caller.id);
                 ctx.plan_read_only = true;
@@ -1347,12 +1329,10 @@ mod session_message_assembly_tests {
                 tools.execution_contract_for_exact("spawn_session"),
                 Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
             );
-            let call = ToolCall { id:format!("blocked-base-spawn-{surface:?}"), tool_type:"function".into(), function:FunctionCall {
-                name:"spawnSession".into(), arguments:json!({
+            let call = ToolCall::function(format!("blocked-base-spawn-{surface:?}"), "spawnSession", json!({
                     "operation_id":uuid::Uuid::new_v4(), "expected_state_revision":0,
                     "project_id":"ungranted-project", "workspace_path":"/ungranted/workspace", "message":"must remain blocked"
-                }).to_string(),
-            }};
+                }).to_string());
             let mut ctx = ToolExecutionContext::none(&call.id);
             ctx.session_id = Some(&caller.id);
             let bound = tools.for_session(&caller).expect("actual Session binding");
@@ -1377,20 +1357,16 @@ mod session_message_assembly_tests {
 #[cfg(test)]
 mod legacy_skill_assembly_tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
+
     use bamboo_agent_core::{Message, Session, Tool, ToolCall, ToolExecutionContext};
     use serde_json::json;
 
     fn call(name: &str, skill: &str) -> ToolCall {
-        ToolCall {
-            id: format!("assembly-{name}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({"skill_id": skill, "resource_path": "references/proof.txt"})
-                    .to_string(),
-            },
-        }
+        ToolCall::function(
+            format!("assembly-{name}"),
+            name,
+            json!({"skill_id": skill, "resource_path": "references/proof.txt"}).to_string(),
+        )
     }
 
     #[tokio::test]
@@ -1488,12 +1464,7 @@ mod legacy_skill_assembly_tests {
             let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
             // Non-stopping degraded context retains the original active receipt.
             assert_eq!(receipt["activation_status"], "active");
-            let saved = state
-                .storage
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.storage.expect_session(&session.id).await;
             let active: bamboo_skills::ActiveWorkflow =
                 serde_json::from_str(&saved.metadata[bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY])
                     .unwrap();
@@ -1523,12 +1494,7 @@ mod legacy_skill_assembly_tests {
             ctx.session_id = Some(&session.id);
             let read_result = tools.execute_with_context(&read, ctx).await.unwrap();
             assert!(read_result.success && read_result.result.contains("PROJECT_RESOURCE"));
-            let saved = state
-                .storage
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.storage.expect_session(&session.id).await;
             assert!(saved.metadata
                 [bamboo_skills::runtime_metadata::LAST_RESOURCE_READ_SUMMARY_METADATA_KEY]
                 .contains("references/proof.txt"));

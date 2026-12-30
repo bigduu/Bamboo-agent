@@ -1,5 +1,6 @@
 //! One real-store scenario shared by the fast unit owner and native TTL witness.
 use super::*;
+use bamboo_infrastructure::test_support::await_within;
 
 pub(super) const ROOT: &str = "named-parent-outcome-root";
 pub(super) const WAIT: Duration = Duration::from_secs(10);
@@ -22,11 +23,11 @@ impl Fixture {
         make: impl Fn(Arc<SessionStoreV2>) -> SessionRepository,
     ) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let a = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let a = SessionStoreV2::shared_for_test(temp.path()).await;
         let mut root = Session::new(ROOT, "controlled-parent-model");
         root.add_message(Message::user("original parent transcript"));
         a.save_session(&root).await.unwrap();
-        let b = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let b = SessionStoreV2::shared_for_test(temp.path()).await;
         let host_a = make(a.clone()).with_root_actor_directory(a.clone());
         let host_b = make(b.clone()).with_root_actor_directory(b.clone());
         Self {
@@ -72,7 +73,7 @@ impl Fixture {
     }
 
     pub(super) async fn assert_marker(&self, host: &SessionRepository, marker: &str) {
-        let canonical = self.a.load_session(ROOT).await.unwrap().unwrap();
+        let canonical = self.a.expect_session(ROOT).await;
         let cached = read_cached_session(host.cache(), ROOT).expect("actual Host cache published");
         assert_eq!(count(&canonical, marker), 1);
         assert_eq!(count(&cached, marker), 1);
@@ -116,10 +117,7 @@ pub(super) async fn commit(host: &SessionRepository, marker: &str) -> io::Result
                 Ok::<_, ()>(())
             },
             move |saved| {
-                cache.insert(
-                    saved.id.clone(),
-                    Arc::new(SessionSnapshot::new(saved.clone())),
-                );
+                cache.publish(saved.clone());
             },
         )
         .await?;
@@ -209,7 +207,7 @@ pub(super) async fn assert_stale_runtime_is_fenced(f: Fixture, expected_lease: D
             captured.finish().await.unwrap(); // borrowed finish cannot finish B
         },
     ));
-    tokio::time::timeout(WAIT, ready_rx).await.unwrap().unwrap();
+    await_within(WAIT, ready_rx).await.unwrap();
 
     // Observe actual durable directory expiry; A and its original task survive.
     // Neither a mock clock nor a forged successor replaces this boundary.
@@ -250,7 +248,7 @@ pub(super) async fn assert_stale_runtime_is_fenced(f: Fixture, expected_lease: D
     let cache_a_before = cache_value(&f.host_a);
     let cache_b_before = cache_value(&host_b);
     release_tx.send(()).unwrap();
-    tokio::time::timeout(WAIT, old).await.unwrap().unwrap();
+    await_within(WAIT, old).await.unwrap();
     assert_eq!(f.main_bytes(), main_before);
     assert_eq!(cache_value(&f.host_a), cache_a_before);
     assert_eq!(cache_value(&host_b), cache_b_before);

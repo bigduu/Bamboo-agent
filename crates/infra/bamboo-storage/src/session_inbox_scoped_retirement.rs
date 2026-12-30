@@ -44,11 +44,7 @@ impl FileSessionInbox {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
             };
-            while let Some(entry) = reader
-                .next_entry()
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            {
+            while let Some(entry) = reader.next_entry().await? {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.ends_with(".json") || Self::claim_generation(&name).is_err() {
                     continue;
@@ -119,17 +115,13 @@ impl FileSessionInbox {
                 _guard: self
                     .sessions
                     .scoped_transport_delivery_guards(_guard, target)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?,
+                    .await?,
             },
             existing => existing,
         };
         // Existing Supervisor/Peer/Actor/Root authorities already retain their
         // complete canonical lock set. Never re-enter public lock acquisition.
-        let census = self
-            .sessions
-            .scoped_transport_census_locked(target)
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        let census = self.sessions.scoped_transport_census_locked(target)?;
         let (dir, filesystem) = self.filesystem_with_authority(target, authority).await?;
         let Some(census) = census else {
             return Ok((dir, filesystem));
@@ -318,22 +310,14 @@ impl FileSessionInbox {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
             };
-            while let Some(entry) = reader
-                .next_entry()
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            {
+            while let Some(entry) = reader.next_entry().await? {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Ok(generation) = Self::claim_generation(&name) else {
                     continue;
                 };
                 if !name.ends_with(".json")
                     || name.starts_with('.')
-                    || !entry
-                        .file_type()
-                        .await
-                        .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-                        .is_file()
+                    || !entry.file_type().await?.is_file()
                 {
                     continue;
                 }
@@ -374,10 +358,7 @@ impl FileSessionInbox {
             let Some(candidate) = scoped_transport_binding(body) else {
                 continue;
             };
-            let Some(filesystem) = select(candidate.clone())
-                .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()))?
-            else {
+            let Some(filesystem) = select(candidate.clone()).await? else {
                 continue;
             };
             let (wrapper, lease) = Self::decode_owned_wrapper(&bytes)?;
@@ -452,10 +433,7 @@ impl FileSessionInbox {
                 }
                 // The permanent exact ACK is already true: only remove the
                 // redundant transport; do not rewrite its immutable evidence.
-                filesystem
-                    .remove(&path)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                filesystem.remove(&path).await?;
             } else if record.is_some() != cursor_exact {
                 // A half-checkpoint is positive partial evidence, not proof
                 // of disposal safety. Preserve it for strict reconciliation.
@@ -490,10 +468,7 @@ impl FileSessionInbox {
                 // Missing/evicted consumption is UNKNOWN application history,
                 // not evidence that the command never executed. Retire only
                 // its now-inert transport, without creating an Applied record.
-                filesystem
-                    .cancel_if_absent(dir, &path, &name)
-                    .await
-                    .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+                filesystem.cancel_if_absent(dir, &path, &name).await?;
             }
         }
         Ok(())

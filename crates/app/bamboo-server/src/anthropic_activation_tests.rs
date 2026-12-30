@@ -218,12 +218,7 @@ async fn anthropic_activation_native_request_body_headers_and_owner_ceiling_fail
             "missing{missing}"
         );
     }
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     for duplicate in [
         "Bamboo-Activation",
         "Bamboo-Session-Id",
@@ -321,12 +316,7 @@ async fn anthropic_activation_plain_messages_sse_remains_stateless_and_activatio
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     provider.release.notify_one();
     let req=test::TestRequest::post().uri(MESSAGES).peer_addr("127.0.0.1:5700".parse().unwrap()).insert_header(("Idempotency-Key","ordinary-anthropic-only")).set_json(json!({"model":"claude-sonnet","messages":[{"role":"user","content":"ordinary Anthropic SSE"}],"max_tokens":16,"stream":true})).to_request();
     let response = test::call_service(&app, req).await;

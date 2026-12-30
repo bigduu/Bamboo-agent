@@ -57,6 +57,18 @@ pub enum Role {
     Tool,
 }
 
+impl Role {
+    /// Lowercase domain label. Protocols with different roles map them explicitly.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
 /// Assistant message phase used by Responses-style models.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -182,6 +194,35 @@ fn is_zero_usize(value: &usize) -> bool {
 }
 
 impl Message {
+    /// Read one field of the optional raw JSON metadata, including explicit nulls.
+    pub fn metadata_value(&self, key: &str) -> Option<&serde_json::Value> {
+        self.metadata.as_ref()?.get(key)
+    }
+
+    /// Plain content with caller-supplied identity and time. Protocol adapters
+    /// can leave the ID empty for later assignment, without inventing a phase.
+    pub fn plain(id: String, role: Role, content: String, created_at: DateTime<Utc>) -> Self {
+        Self {
+            id,
+            role,
+            content,
+            reasoning: None,
+            reasoning_signature: None,
+            content_parts: None,
+            image_ocr: None,
+            phase: None,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_success: None,
+            compressed: false,
+            compressed_by_event_id: None,
+            never_compress: false,
+            compression_level: 0,
+            created_at,
+            metadata: None,
+        }
+    }
+
     /// Validates the one metadata entry accepted on a Worker final reply.
     pub fn has_only_final_reply_turn_stats(&self) -> bool {
         self.role == Role::Assistant
@@ -197,46 +238,13 @@ impl Message {
     }
 
     pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            role: Role::User,
-            content: content.into(),
-            reasoning: None,
-            reasoning_signature: None,
-            content_parts: None,
-            image_ocr: None,
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: Utc::now(),
-            metadata: None,
-        }
+        Self::plain(generate_id(), Role::User, content.into(), Utc::now())
     }
 
     pub fn user_with_parts(content: impl Into<String>, parts: Vec<MessagePart>) -> Self {
         Self {
-            id: Uuid::new_v4().to_string(),
-            role: Role::User,
-            content: content.into(),
-            reasoning: None,
-            reasoning_signature: None,
             content_parts: Some(parts),
-            image_ocr: None,
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: Utc::now(),
-            metadata: None,
+            ..Self::user(content)
         }
     }
 
@@ -255,23 +263,10 @@ impl Message {
             Some(MessagePhase::FinalAnswer)
         };
         Self {
-            id: Uuid::new_v4().to_string(),
-            role: Role::Assistant,
-            content: content.into(),
             reasoning,
-            reasoning_signature: None,
-            content_parts: None,
-            image_ocr: None,
             phase,
             tool_calls,
-            tool_call_id: None,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: Utc::now(),
-            metadata: None,
+            ..Self::plain(generate_id(), Role::Assistant, content.into(), Utc::now())
         }
     }
 
@@ -292,24 +287,12 @@ impl Message {
         content: impl Into<String>,
         success: bool,
     ) -> Self {
+        let id = generate_id();
+        let content = content.into();
         Self {
-            id: Uuid::new_v4().to_string(),
-            role: Role::Tool,
-            content: content.into(),
-            reasoning: None,
-            reasoning_signature: None,
-            content_parts: None,
-            image_ocr: None,
-            phase: None,
-            tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             tool_success: Some(success),
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: Utc::now(),
-            metadata: None,
+            ..Self::plain(id, Role::Tool, content, Utc::now())
         }
     }
 
@@ -334,46 +317,13 @@ impl Message {
             .collect();
         let content_parts = (!parts.is_empty()).then_some(parts);
         Self {
-            id: Uuid::new_v4().to_string(),
-            role: Role::Tool,
-            content: content.into(),
-            reasoning: None,
-            reasoning_signature: None,
             content_parts,
-            image_ocr: None,
-            phase: None,
-            tool_calls: None,
-            tool_call_id: Some(tool_call_id.into()),
-            tool_success: Some(success),
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: Utc::now(),
-            metadata: None,
+            ..Self::tool_result_with_status(tool_call_id, content, success)
         }
     }
 
     pub fn system(content: impl Into<String>) -> Self {
-        Self {
-            id: Uuid::new_v4().to_string(),
-            role: Role::System,
-            content: content.into(),
-            reasoning: None,
-            reasoning_signature: None,
-            content_parts: None,
-            image_ocr: None,
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: Utc::now(),
-            metadata: None,
-        }
+        Self::plain(generate_id(), Role::System, content.into(), Utc::now())
     }
 }
 
@@ -422,9 +372,7 @@ pub fn is_new_user_request(message: &Message) -> bool {
         && !is_system_resume_message(message)
         && !matches!(
             message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("runtime_kind"))
+                .metadata_value("runtime_kind")
                 .and_then(serde_json::Value::as_str),
             Some(
                 "stop_hook_continuation"
@@ -1091,6 +1039,29 @@ pub enum SessionKind {
 }
 
 impl Session {
+    /// Resolve the stored permission mode, including legacy bypass state.
+    /// Configured policy and the plan overlay are applied separately.
+    pub fn runtime_permission_mode(&self) -> super::runtime_state::SessionPermissionMode {
+        self.agent_runtime_state
+            .as_ref()
+            .map(|state| state.effective_permission_mode())
+            .unwrap_or_default()
+    }
+
+    /// Whether the runtime currently carries a plan-mode overlay.
+    pub fn has_plan_overlay(&self) -> bool {
+        self.agent_runtime_state
+            .as_ref()
+            .is_some_and(|state| state.plan_mode.is_some())
+    }
+
+    /// The original suspension marker, without trimming or rewriting it.
+    pub fn suspend_reason(&self) -> Option<&str> {
+        self.metadata
+            .get("runtime.suspend_reason")
+            .map(String::as_str)
+    }
+
     /// Copy the control state without allocating copies of either transcript.
     pub fn clone_without_transcript(&self) -> Self {
         self.clone_with_transcript(Vec::new(), Default::default())
@@ -1856,7 +1827,6 @@ mod tests {
             prompt_memory_observability: Some(PromptMemoryObservability {
                 project_prompt_injection_enabled: true,
                 relevant_recall_enabled: true,
-                relevant_recall_rerank_enabled: false,
                 project_first_dream_enabled: true,
                 latest_user_query_present: true,
                 resolved_project_key: Some("project-key".to_string()),
@@ -1867,15 +1837,13 @@ mod tests {
                 global_dream_fallback_status: "skipped_project_memory_or_dream_present".to_string(),
                 dream_source: "project".to_string(),
                 session_topic_count: 1,
-                truncated_session_topic_count: 0,
                 relevant_memory_count: 2,
                 session_note_section_chars: 42,
                 project_memory_index_section_chars: 84,
                 relevant_memory_section_chars: 126,
                 project_dream_section_chars: 64,
-                global_dream_fallback_section_chars: 0,
-                context_pressure_warning_chars: 0,
                 external_memory_section_chars: 320,
+                ..Default::default()
             }),
             external_memory: Some("Memory block".to_string()),
             task_list: Some("Task block".to_string()),
@@ -1910,14 +1878,7 @@ mod tests {
             total_tokens: 350,
             max_context_tokens: 1000,
             budget_limit: 800,
-            truncation_occurred: false,
-            segments_removed: 0,
-            context_pressure: None,
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-            thinking_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_prompt_usage: None,
+            ..Default::default()
         });
         session.conversation_summary = Some(ConversationSummary::new("summary", 5, 100));
         session.compression_events = vec![CompressionEvent::new(

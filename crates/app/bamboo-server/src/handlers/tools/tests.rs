@@ -252,12 +252,7 @@ fn build_tool_call_serializes_arguments() {
 
 #[test]
 fn build_execution_response_defaults_display_preference() {
-    let result = ToolResult {
-        success: true,
-        result: "{\"ok\":true}".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "{\"ok\":true}");
 
     let response =
         build_execution_response("get_current_dir".to_string(), result).expect("response builds");
@@ -270,12 +265,8 @@ fn build_execution_response_defaults_display_preference() {
 
 #[test]
 fn build_execution_response_uses_custom_display_preference() {
-    let result = ToolResult {
-        success: true,
-        result: "{\"data\":\"test\"}".to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    };
+    let result =
+        ToolResult::text(true, "{\"data\":\"test\"}").with_display_preference("Collapsible");
 
     let response =
         build_execution_response("read_file".to_string(), result).expect("response builds");
@@ -297,12 +288,8 @@ fn build_execution_response_preserves_result_content() {
         }
     });
 
-    let result = ToolResult {
-        success: true,
-        result: complex_result.to_string(),
-        display_preference: Some("Hidden".to_string()),
-        images: Vec::new(),
-    };
+    let result =
+        ToolResult::text(true, complex_result.to_string()).with_display_preference("Hidden");
 
     let response =
         build_execution_response("list_files".to_string(), result).expect("response builds");
@@ -323,12 +310,7 @@ fn build_execution_response_preserves_result_content() {
 
 #[test]
 fn build_execution_response_handles_failed_tool_result() {
-    let result = ToolResult {
-        success: false,
-        result: "Error: File not found".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(false, "Error: File not found");
 
     let response =
         build_execution_response("read_file".to_string(), result).expect("response builds");
@@ -343,12 +325,7 @@ fn build_execution_response_handles_failed_tool_result() {
 
 #[test]
 fn build_execution_response_handles_empty_result() {
-    let result = ToolResult {
-        success: true,
-        result: "".to_string(),
-        display_preference: Some("Default".to_string()),
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "").with_display_preference("Default");
 
     let response =
         build_execution_response("empty_tool".to_string(), result).expect("response builds");
@@ -361,12 +338,7 @@ fn build_execution_response_handles_empty_result() {
 
 #[test]
 fn build_execution_response_handles_special_characters_in_result() {
-    let result = ToolResult {
-        success: true,
-        result: "Result with special chars: <>&\"'\\n\\t".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "Result with special chars: <>&\"'\\n\\t");
 
     let response = build_execution_response("special_chars_tool".to_string(), result)
         .expect("response builds");
@@ -379,12 +351,7 @@ fn build_execution_response_handles_special_characters_in_result() {
 
 #[test]
 fn build_execution_response_handles_unicode_in_result() {
-    let result = ToolResult {
-        success: true,
-        result: "Unicode: 你好世界 🌍".to_string(),
-        display_preference: Some("Default".to_string()),
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, "Unicode: 你好世界 🌍").with_display_preference("Default");
 
     let response =
         build_execution_response("unicode_tool".to_string(), result).expect("response builds");
@@ -398,12 +365,7 @@ fn build_execution_response_handles_unicode_in_result() {
 #[test]
 fn build_execution_response_handles_large_result() {
     let large_data = "x".repeat(10000);
-    let result = ToolResult {
-        success: true,
-        result: large_data.clone(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let result = ToolResult::text(true, large_data.clone());
 
     let response =
         build_execution_response("large_tool".to_string(), result).expect("response builds");

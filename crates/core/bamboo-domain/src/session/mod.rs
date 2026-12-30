@@ -56,6 +56,7 @@ pub mod supervisor_management;
 pub mod task;
 mod task_graph;
 pub use task_graph::*;
+pub use terminal_runtime::is_terminal_child_status;
 mod terminal_runtime;
 pub mod tool_authority;
 pub mod tool_types;

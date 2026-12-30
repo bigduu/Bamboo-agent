@@ -1,5 +1,5 @@
 use bamboo_domain::session::history::RECENT_HISTORY_MESSAGE_LIMIT as LIMIT;
-use bamboo_domain::{FunctionCall, Message, Session, Storage, ToolCall};
+use bamboo_domain::{Message, Session, Storage, ToolCall};
 use bamboo_storage::SessionStoreV2;
 use std::io;
 
@@ -12,14 +12,7 @@ async fn reopened_index_and_visible_history_keep_distinct_counts() -> io::Result
     session.add_message(Message::user("older"));
     session.add_message(Message::assistant(
         "inspect",
-        Some(vec![ToolCall {
-            id: "read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("read", "Read", "{}")]),
     ));
     let mut hidden = Message::user("internal");
     hidden.metadata = Some(serde_json::json!({"hidden_from_ui": true}));

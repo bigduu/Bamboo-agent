@@ -542,8 +542,8 @@ mod input_request_batch_tests {
 mod input_request_scope_tests {
     use super::*;
     use bamboo_agent_core::tools::{
-        observed_tool_output_cap, scope_tool_output_cap, FunctionCall, ToolCall, ToolCtx,
-        ToolError, ToolResult, ToolSchema,
+        observed_tool_output_cap, scope_tool_output_cap, ToolCall, ToolCtx, ToolError, ToolResult,
+        ToolSchema,
     };
     use futures::{future::join_all, FutureExt};
     use std::sync::{
@@ -666,14 +666,7 @@ mod input_request_scope_tests {
             "mcp__test__session_loop",
         ]
         .into_iter()
-        .map(|name| ToolSchema {
-            schema_type: "function".into(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: name.into(),
-                description: "Custom tool".into(),
-                parameters: serde_json::json!({"type":"object"}),
-            },
-        })
+        .map(|name| ToolSchema::function(name, "Custom tool", serde_json::json!({"type":"object"})))
         .collect();
         let tools = DataExecutor {
             entered: tokio::sync::Barrier::new(1),
@@ -703,9 +696,8 @@ mod input_request_scope_tests {
         };
         use bamboo_domain::session::inbox::{PACED_LOOP_INSTRUCTION, PACED_LOOP_SUBSYSTEM};
         use bamboo_domain::{
-            PermissionMode, SessionInboxReceipt, SessionMessageBody, SessionMessageContent,
-            SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
-            SessionRuntimeInstruction,
+            PermissionMode, SessionInboxReceipt, SessionMessageContent, SessionMessageEnvelope,
+            SessionMessageId, SessionRuntimeInstruction,
         };
 
         let mut session = Session::new("root", "model");
@@ -714,29 +706,22 @@ mod input_request_scope_tests {
             generation: 1,
         };
         let writer = test_root_writer(&session);
-        let envelope = SessionMessageEnvelope {
-            id: receipt.id.clone(),
-            source: SessionMessageSource::Runtime {
-                subsystem: PACED_LOOP_SUBSYSTEM.into(),
-            },
-            target_session_id: session.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: PACED_LOOP_INSTRUCTION.into(),
-                content: Some(SessionMessageContent::text("check job")),
-                data: Some(serde_json::json!({
+        let envelope = SessionMessageEnvelope::runtime_instruction(
+            receipt.id.clone(),
+            PACED_LOOP_SUBSYSTEM.into(),
+            session.id.clone(),
+            SessionRuntimeInstruction::with_content(
+                PACED_LOOP_INSTRUCTION.into(),
+                SessionMessageContent::text("check job"),
+                Some(serde_json::json!({
                     "generation": uuid::Uuid::nil(),
                     "occurrence": 1,
                     "run_id": writer.fence.run_id,
                 })),
-                provider_message: None,
-            }),
-            created_at: chrono::Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            ),
+            chrono::Utc::now(),
+            None,
+        );
         let mut config = AgentLoopConfig {
             persistence: Some(Arc::new(RootInputPersistence {
                 writer: writer.clone(),
@@ -928,14 +913,7 @@ mod input_request_scope_tests {
         };
         let original = batch("s", "e", "N");
         let records = original.records().as_ptr() as usize;
-        let calls = [7u32, 19].map(|cap| ToolCall {
-            id: cap.to_string(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "data-probe".into(),
-                arguments: "{}".into(),
-            },
-        });
+        let calls = [7u32, 19].map(|cap| ToolCall::function(cap.to_string(), "data-probe", "{}"));
         let (results, returned) = scope_input_request_data(Some(original), async {
             join_all(calls.iter().zip([7, 19]).map(|(call, cap)| {
                 scope_tool_output_cap("s", &call.id, Some(cap), executor.execute(call))

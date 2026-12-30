@@ -194,10 +194,7 @@ impl SessionAccess for SessionRepository {
                 move || crate::read_cached_session(&cache_for_load, &session_id),
                 move |session| mutate(session),
                 move |saved| {
-                    publish_cache.insert(
-                        saved.id.clone(),
-                        std::sync::Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    publish_cache.publish(saved.clone());
                 },
             )
             .await

@@ -1018,29 +1018,23 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 mod tests {
     use super::*;
     use bamboo_subagent::{ActorEventQos, AskBody, AskMode, InboxKind};
-    use chrono::Utc;
     use tokio_tungstenite::accept_async;
 
     fn test_agent(id: &str) -> AgentRef {
-        AgentRef {
-            session_id: id.into(),
-            role: None,
-        }
+        AgentRef::session(id)
     }
 
     fn test_ask(from: &str) -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: test_agent(from),
-            kind: InboxKind::Ask,
-            body: serde_json::to_value(AskBody {
+        InboxMessage::new(
+            MsgId::new(),
+            test_agent(from),
+            InboxKind::Ask,
+            serde_json::to_value(AskBody {
                 question: "ping".into(),
                 mode: AskMode::Query,
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+        )
     }
 
     #[tokio::test]
@@ -1091,14 +1085,8 @@ mod tests {
                 ),
                 (InboxKind::Outcome, serde_json::json!({})),
             ] {
-                let message = InboxMessage {
-                    id: MsgId::new(),
-                    from: test_agent("worker"),
-                    kind,
-                    body,
-                    created_at: Utc::now(),
-                    correlation_id: Some(server_run_id.clone()),
-                };
+                let message = InboxMessage::new(MsgId::new(), test_agent("worker"), kind, body)
+                    .with_correlation_id(server_run_id.clone());
                 ws.send(Message::text(BrokerFrame::Message { message }.to_text()))
                     .await
                     .unwrap();

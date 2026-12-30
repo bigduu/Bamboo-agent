@@ -7,6 +7,7 @@
 
 use super::team_check::TeamCheck;
 use bamboo_domain::future::boxed_for_debug;
+use bamboo_domain::is_terminal_child_status;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use crate::runtime::guardian_state::{
     write_guardian_state, GuardianPhase, GUARDIAN_REVIEW_RUBRIC,
 };
 use crate::runtime::runner::loop_execution::startup::{
-    resolve_auxiliary_models, InFlightTaskEvaluation, LoopRunState, QueuedEvaluation,
+    InFlightTaskEvaluation, LoopRunState, QueuedEvaluation,
 };
 use crate::runtime::runner::observation::{Observation, ObservationReceipt};
 use crate::runtime::runner::round_lifecycle::{
@@ -1055,6 +1056,24 @@ async fn ensure_discovery_allowed(
     Ok(())
 }
 
+async fn persist_discovery_checkpoint(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    stage: &str,
+) -> Result<(), AgentError> {
+    if let Some(persistence) = &config.persistence {
+        persistence
+            .save_runtime_session(session)
+            .await
+            .map_err(|error| {
+                AgentError::Tool(format!(
+                    "{stage} checkpoint could not be persisted: {error}"
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 async fn commit_sticky_fallback_discovery_round(
     stream_output: StreamHandlingOutput,
     session: &mut Session,
@@ -1085,16 +1104,7 @@ async fn commit_sticky_fallback_discovery_round(
     let mut native_items = Some(stream_output.provider_transcript_items);
     commit_assistant_message(session, assistant, &mut native_items)?;
 
-    if let Some(persistence) = config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "sticky discovery assistant checkpoint could not be persisted: {error}"
-                ))
-            })?;
-    }
+    persist_discovery_checkpoint(session, config, "sticky discovery assistant").await?;
 
     let discovery_is_alone = tool_calls.len() == 1
         && tool_calls[0].function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
@@ -1206,16 +1216,7 @@ async fn commit_sticky_fallback_discovery_round(
         session.add_message(result);
     }
 
-    if let Some(persistence) = config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "sticky discovery result checkpoint could not be persisted: {error}"
-                ))
-            })?;
-    }
+    persist_discovery_checkpoint(session, config, "sticky discovery result").await?;
     Ok(fingerprint)
 }
 
@@ -1310,16 +1311,7 @@ async fn commit_openai_client_tool_search_round(
             })?;
         fingerprints.push(fingerprint);
     }
-    if let Some(persistence) = config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "OpenAI client tool-search checkpoint could not be persisted: {error}"
-                ))
-            })?;
-    }
+    persist_discovery_checkpoint(session, config, "OpenAI client tool-search").await?;
     Ok((message, fingerprints))
 }
 
@@ -1357,9 +1349,22 @@ fn is_overflow_recoverable(error: &AgentError) -> bool {
 
 // ---- Turn outcome (replaces RoundFlowOutcome) ----
 
-struct TurnOutcome {
-    should_break: bool,
-    sent_complete: bool,
+/// Continuing after emitting Complete is not a valid transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOutcome {
+    Continue,
+    Stop,
+    CompleteSent,
+}
+
+impl TurnOutcome {
+    fn should_break(self) -> bool {
+        self != Self::Continue
+    }
+
+    fn sent_complete(self) -> bool {
+        self == Self::CompleteSent
+    }
 }
 
 // ---- Per-run resource guardrails (issue #221) ----
@@ -1558,14 +1563,6 @@ fn check_run_budget_exceeded(
     None
 }
 
-/// Terminal child run statuses, as mirrored into the session index.
-fn is_terminal_child_status(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "error" | "timeout" | "cancelled" | "skipped"
-    )
-}
-
 /// The tool result may request suspension after a very fast child has already
 /// finished. The completion coordinator clears the durable wait and admits a
 /// resume while this parent runner is still finishing its round. In that case
@@ -1633,10 +1630,7 @@ async fn suspend_to_wait_for_children(
         }
     }
 
-    TurnOutcome {
-        should_break: true,
-        sent_complete: false,
-    }
+    TurnOutcome::Stop
 }
 
 /// End-of-turn safety net for the spawn/wait model.
@@ -1769,10 +1763,7 @@ async fn maybe_suspend_for_children(
             );
             // No intermediate save: the existing suspend-stage re-observation
             // and finalized merge must still let a concurrent completion win.
-            return Ok(Some(TurnOutcome {
-                should_break: true,
-                sent_complete: false,
-            }));
+            return Ok(Some(TurnOutcome::Stop));
         }
     }
 
@@ -1780,12 +1771,7 @@ async fn maybe_suspend_for_children(
         // A completed Any/FirstError wait can leave another child active.
         // Its clear is final: do not grant that child a new six-hour wait.
         runtime_state.waiting_for_children = None;
-        if session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            == Some("waiting_for_children")
-        {
+        if session.suspend_reason() == Some("waiting_for_children") {
             session.metadata.remove("runtime.suspend_reason");
         }
         if runtime_state
@@ -1883,10 +1869,7 @@ async fn suspend_to_wait_for_bash(
         }
     }
 
-    TurnOutcome {
-        should_break: true,
-        sent_complete: false,
-    }
+    TurnOutcome::Stop
 }
 
 /// End-of-turn safety net for background Bash shells (issue #84 Phase 2b).
@@ -2666,11 +2649,7 @@ fn start_queued_task_evaluation_if_idle(
         .fast_model_provider
         .clone()
         .unwrap_or(main_provider);
-    let model_name = state
-        .auxiliary_models
-        .fast_model_name
-        .as_deref()
-        .unwrap_or(state.model_name.as_str());
+    let model_name = state.evaluation_model();
     if queued.current_provider(eval_provider, model_name).is_some() {
         spawn_task_evaluation_request(
             state,
@@ -2702,30 +2681,15 @@ fn spawn_task_evaluation_if_needed(
     // once per Task-tool write rather than every round of tool activity (which
     // bumps `TaskLoopContext::version` without changing the plan). A task list
     // that never went through the Task tool is never auto-evaluated.
-    if config.ticket_worker_plan.is_some() {
-        // The legacy evaluator writes Session/root control planes. New Ticket
-        // plans change only through their authority-bound Task port.
-        if let Some(ctx) = state.task_context.as_mut() {
-            ctx.task_list_dirty = false;
-        }
+    let Some(ctx) = state.task_context.as_mut() else {
         return Ok(());
-    }
-    let task_list_dirty = state
-        .task_context
-        .as_ref()
-        .is_some_and(|ctx| ctx.task_list_dirty);
-    if !task_list_dirty {
+    };
+    // Consume the write even for a Ticket plan, which only its Task port may change.
+    if !std::mem::take(&mut ctx.task_list_dirty) || config.ticket_worker_plan.is_some() {
         return Ok(());
-    }
-    if let Some(ctx) = state.task_context.as_mut() {
-        ctx.task_list_dirty = false;
     }
 
-    let eval_model = state
-        .auxiliary_models
-        .fast_model_name
-        .as_deref()
-        .or(Some(state.model_name.as_str()));
+    let eval_model = Some(state.evaluation_model());
     let request = crate::runtime::runner::task_lifecycle::build_async_task_evaluation_request(
         &state.task_context,
         session,
@@ -2746,18 +2710,11 @@ fn spawn_task_evaluation_if_needed(
     if state.task_evaluation.in_flight.is_some() {
         let model_name = request.model_name.clone();
         state.task_evaluation.queued_request = QueuedEvaluation::new(request, llm, model_name);
-        if state.task_evaluation.queued_request.is_some() {
-            tracing::debug!(
-                "[{}] Queued latest async task evaluation for round {}",
-                state.session_id,
-                turn + 1
-            );
-        } else {
-            tracing::warn!(
-                "[{}] Could not bind the queued task evaluation to a stable provider",
-                state.session_id
-            );
-        }
+        state.log_evaluation_queue(
+            "task",
+            turn + 1,
+            state.task_evaluation.queued_request.is_some(),
+        );
         return Ok(());
     }
 
@@ -2776,7 +2733,7 @@ pub(super) fn refresh_auxiliary_models_for_round(
     state: &mut LoopRunState,
     config: &AgentLoopConfig,
 ) {
-    state.auxiliary_models = resolve_auxiliary_models(config);
+    state.auxiliary_models = config.resolve_auxiliary_models();
     state.runtime_state.llm.fast_model_name = state.auxiliary_models.fast_model_name.clone();
     state.runtime_state.llm.background_model_name =
         state.auxiliary_models.background_model_name.clone();
@@ -2963,6 +2920,15 @@ async fn handle_no_tool_calls_with_native(
     deferred_usage: Option<&mut Option<TokenUsage>>,
     final_reply_id: &mut Option<String>,
 ) -> Result<TurnOutcome, AgentError> {
+    let record_completed = |session: &Session| {
+        record_no_tool_calls_round_completed(
+            metrics_collector,
+            round_id,
+            session_id,
+            session,
+            round_usage,
+        );
+    };
     // The Gold judge reads the recent transcript, so when the goal loop is active
     // the assistant's final turn must be in the session BEFORE the gate runs
     // (matching the pre-#343 add-before-gold order). When no goal loop is active
@@ -3009,17 +2975,8 @@ async fn handle_no_tool_calls_with_native(
             if let Some(message) = buffered_candidate.as_ref() {
                 publish_buffered_message(event_tx, message).await;
             }
-            record_no_tool_calls_round_completed(
-                metrics_collector,
-                round_id,
-                session_id,
-                session,
-                round_usage,
-            );
-            return Ok(TurnOutcome {
-                should_break: false,
-                sent_complete: false,
-            });
+            record_completed(session);
+            return Ok(TurnOutcome::Continue);
         }
         crate::runtime::counted_loop::TerminalDecision::Stop => {
             if let Some(message) = buffered_candidate.as_ref() {
@@ -3028,17 +2985,8 @@ async fn handle_no_tool_calls_with_native(
             if !private_delivery {
                 *final_reply_id = Some(answer_id);
             }
-            record_no_tool_calls_round_completed(
-                metrics_collector,
-                round_id,
-                session_id,
-                session,
-                round_usage,
-            );
-            return Ok(TurnOutcome {
-                should_break: true,
-                sent_complete: false,
-            });
+            record_completed(session);
+            return Ok(TurnOutcome::Stop);
         }
         crate::runtime::counted_loop::TerminalDecision::Finalize => {}
     }
@@ -3076,17 +3024,8 @@ async fn handle_no_tool_calls_with_native(
             session_id,
             continuation_count
         );
-        record_no_tool_calls_round_completed(
-            metrics_collector,
-            round_id,
-            session_id,
-            session,
-            round_usage,
-        );
-        return Ok(TurnOutcome {
-            should_break: false,
-            sent_complete: false,
-        });
+        record_completed(session);
+        return Ok(TurnOutcome::Continue);
     }
 
     // Only a natural, unowned idle transition can be reconsidered. Never
@@ -3141,16 +3080,11 @@ async fn handle_no_tool_calls_with_native(
                     }
                     Decision::Stop => unreachable!(),
                 };
-                record_no_tool_calls_round_completed(
-                    metrics_collector,
-                    round_id,
-                    session_id,
-                    session,
-                    round_usage,
-                );
-                return Ok(TurnOutcome {
-                    should_break: waiting,
-                    sent_complete: false,
+                record_completed(session);
+                return Ok(if waiting {
+                    TurnOutcome::Stop
+                } else {
+                    TurnOutcome::Continue
                 });
             }
         }
@@ -3247,17 +3181,8 @@ async fn handle_no_tool_calls_with_native(
                 }));
                 session.add_message(continuation);
                 state_bridge::write_runtime_state(session, runtime_state);
-                record_no_tool_calls_round_completed(
-                    metrics_collector,
-                    round_id,
-                    session_id,
-                    session,
-                    round_usage,
-                );
-                return Ok(TurnOutcome {
-                    should_break: false,
-                    sent_complete: false,
-                });
+                record_completed(session);
+                return Ok(TurnOutcome::Continue);
             }
             tracing::warn!(
                 "[{}] Stop hook continuation cap ({}) reached; ignoring further block",
@@ -3366,17 +3291,8 @@ async fn handle_no_tool_calls_with_native(
             };
             if ready {
                 *available = false;
-                record_no_tool_calls_round_completed(
-                    metrics_collector,
-                    round_id,
-                    session_id,
-                    session,
-                    round_usage,
-                );
-                return Ok(TurnOutcome {
-                    should_break: false,
-                    sent_complete: false,
-                });
+                record_completed(session);
+                return Ok(TurnOutcome::Continue);
             }
         }
     }
@@ -3398,16 +3314,11 @@ async fn handle_no_tool_calls_with_native(
             let _ = event_tx.send(AgentEvent::Complete { usage }).await;
         }
     }
-    record_no_tool_calls_round_completed(
-        metrics_collector,
-        round_id,
-        session_id,
-        session,
-        round_usage,
-    );
-    Ok(TurnOutcome {
-        should_break: true,
-        sent_complete: !defer_complete,
+    record_completed(session);
+    Ok(if !defer_complete {
+        TurnOutcome::CompleteSent
+    } else {
+        TurnOutcome::Stop
     })
 }
 
@@ -3671,7 +3582,6 @@ async fn handle_tool_calls_path(
     session: &mut Session,
     runtime_state: &mut AgentRuntimeState,
     policy_guard: &mut crate::runtime::runner::tool_execution::ToolPolicyGuard,
-    auxiliary_models: &crate::runtime::config::AuxiliaryModelConfig,
     model_name: &str,
     task_context: &mut Option<TaskLoopContext>,
     cancel_token: &CancellationToken,
@@ -3979,10 +3889,10 @@ async fn handle_tool_calls_path(
             }
         }
         return Ok(ToolTurn {
-            outcome: TurnOutcome {
-                should_break: true,
-                sent_complete: ticket_question_yield
-                    && !super::defers_terminal_complete(frame.config),
+            outcome: if ticket_question_yield && !super::defers_terminal_complete(frame.config) {
+                TurnOutcome::CompleteSent
+            } else {
+                TurnOutcome::Stop
             },
             observation: recoverable,
             unloaded: None,
@@ -4005,45 +3915,20 @@ async fn handle_tool_calls_path(
         suspend_for_conditions(session, frame.config, runtime_state, plan).await?;
     }
 
-    // ---- Dynamic model routing: classify task complexity ----
-    // When features.dynamic_model_routing is enabled, evaluate task complexity
-    // at the end of each round using the fast model. Store the result in session
-    // metadata for downstream consumers (subagents, scheduling, etc.).
-    let _complexity = if frame.config.features_dynamic_model_routing {
-        // Collect tool call names from this round for classification.
-        let round_tool_calls = &stream_output.tool_calls;
-
-        // Use the fast model for classification.
-        let classifier_model = auxiliary_models
-            .fast_model_name
-            .as_deref()
-            .or(Some(model_name));
-        let _classifier_provider = auxiliary_models
-            .fast_model_provider
-            .clone()
-            .unwrap_or_else(|| frame.llm.clone());
-
-        if let Some(_model) = classifier_model {
-            // Heuristic-based classification. For full LLM-backed classification,
-            // wire MiniLoopExecutor through the runner (see ComplexityClassifier).
-            let complexity = heuristic_complexity(round_tool_calls);
-            tracing::info!(
-                "[{}] Dynamic model routing: round {} complexity={:?}",
-                frame.session_id,
-                frame.turn + 1,
-                complexity
-            );
-            session.metadata.insert(
-                "last_round_complexity".to_string(),
-                format!("{:?}", complexity),
-            );
-            Some(complexity)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // The round classifier is purely local and reads only the executed tool calls.
+    if frame.config.features_dynamic_model_routing {
+        let complexity = heuristic_complexity(&stream_output.tool_calls);
+        tracing::info!(
+            "[{}] Dynamic model routing: round {} complexity={:?}",
+            frame.session_id,
+            frame.turn + 1,
+            complexity
+        );
+        session.metadata.insert(
+            "last_round_complexity".to_string(),
+            format!("{:?}", complexity),
+        );
+    }
     round_usage.recompute_total();
 
     crate::runtime::runner::metrics_lifecycle::record_round_completed(
@@ -4074,9 +3959,10 @@ async fn handle_tool_calls_path(
             None
         };
     Ok(ToolTurn {
-        outcome: TurnOutcome {
-            should_break: waiting_for_conditions,
-            sent_complete: false,
+        outcome: if waiting_for_conditions {
+            TurnOutcome::Stop
+        } else {
+            TurnOutcome::Continue
         },
         observation: recoverable,
         unloaded,
@@ -5412,6 +5298,15 @@ async fn run_pipeline_inner(
             // Every successful provider call is billed, including an explicit
             // activation attempt that the fail-closed guard rejects below.
             round_activity.absorb_attempt(&stream_output, llm_output.attempt_usage);
+            let record_completed = |session: &Session| {
+                record_no_tool_calls_round_completed(
+                    state.metrics_collector.as_ref(),
+                    &round_id,
+                    &state.session_id,
+                    session,
+                    round_activity.token_usage(),
+                );
+            };
             // Never dispatch or persist a tool action from a reporting-only review,
             // even if a provider ignores the empty catalog.
             if reporting_only {
@@ -5470,11 +5365,8 @@ async fn run_pipeline_inner(
                     record_root_final_message_candidate(session, config, &answer_id);
                     state.final_reply_id = Some(answer_id);
                 }
-                record_no_tool_calls_round_completed(
-                    state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                    session, round_activity.token_usage(),
-                );
-                turn_outcome = Some(TurnOutcome { should_break: true, sent_complete: false });
+                record_completed(session);
+                turn_outcome = Some(TurnOutcome::Stop);
                 break;
             }
             if let Some(split) = split_recovery.as_mut() {
@@ -5527,7 +5419,7 @@ async fn run_pipeline_inner(
                         Some(error.to_string()),
                     );
                     tracing::info!(session_id = %state.session_id, "Continuing with one action after the recovery plan was interrupted");
-                    turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    turn_outcome = Some(TurnOutcome::Continue);
                     break;
                 }
                 if response_rejected && split_request.is_none() && disconnect.get().is_none() {
@@ -5562,7 +5454,7 @@ async fn run_pipeline_inner(
                             );
                             abort_in_flight_evaluations(state, event_tx, "output_limit_task_split").await;
                             tracing::info!(session_id = %state.session_id, "Splitting unfinished work after an interrupted response");
-                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                            turn_outcome = Some(TurnOutcome::Continue);
                             break;
                         }
                     }
@@ -5633,11 +5525,8 @@ async fn run_pipeline_inner(
                         terminal_error = Some(error);
                         break;
                     }
-                    record_no_tool_calls_round_completed(
-                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                        session, round_activity.token_usage(),
-                    );
-                    turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    record_completed(session);
+                    turn_outcome = Some(TurnOutcome::Continue);
                     break;
                 }
 
@@ -5660,11 +5549,8 @@ async fn run_pipeline_inner(
                         break;
                     }
                     split.finish_step(confirmed_checkpoint);
-                    record_no_tool_calls_round_completed(
-                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                        session, round_activity.token_usage(),
-                    );
-                    turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    record_completed(session);
+                    turn_outcome = Some(TurnOutcome::Continue);
                     break;
                 }
             }
@@ -5698,17 +5584,14 @@ async fn run_pipeline_inner(
                             message_id: visible.message_id,
                         }).await;
                     }
-                    record_no_tool_calls_round_completed(
-                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                        session, round_activity.token_usage(),
-                    );
+                    record_completed(session);
                     let room = config.run_budget.max_rounds
                         .is_none_or(|max| turn_counter.saturating_add(1) < max);
                     if cancel_token.is_cancelled() {
                         terminal_error = Some(AgentError::Cancelled);
                     } else if !retry_read_pair && room {
                         retry_read_pair = true;
-                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        turn_outcome = Some(TurnOutcome::Continue);
                     } else {
                         terminal_error = Some(AgentError::Tool("Both distinct read assignments are required before dispatch".into()));
                     }
@@ -5735,17 +5618,14 @@ async fn run_pipeline_inner(
                                 message_id: visible.message_id,
                             }).await;
                         }
-                        record_no_tool_calls_round_completed(
-                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                            session, round_activity.token_usage(),
-                        );
+                        record_completed(session);
                         let room = config.run_budget.max_rounds
                             .is_none_or(|max| turn_counter.saturating_add(1) < max);
                         if cancel_token.is_cancelled() {
                             terminal_error = Some(AgentError::Cancelled);
                         } else if room && (check.reconsider_path(session, config, &stream_output.tool_calls, &mut repeated_read_receipt)
                             || check.retry(session, config, "", &mut report_retry, false).await.is_some()) {
-                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                            turn_outcome = Some(TurnOutcome::Continue);
                         } else {
                             terminal_error = Some(AgentError::Tool(check.rejection("").into()));
                         }
@@ -5790,17 +5670,8 @@ async fn run_pipeline_inner(
                             if config.features_final_evidence_check || buffer_acceptance {
                                 publish_buffered_message(event_tx, &message).await;
                             }
-                            record_no_tool_calls_round_completed(
-                                state.metrics_collector.as_ref(),
-                                &round_id,
-                                &state.session_id,
-                                session,
-                                round_activity.token_usage(),
-                            );
-                            turn_outcome = Some(TurnOutcome {
-                                should_break: false,
-                                sent_complete: false,
-                            });
+                            record_completed(session);
+                            turn_outcome = Some(TurnOutcome::Continue);
                         }
                         Err(error) => terminal_error = Some(error),
                     }
@@ -5859,13 +5730,7 @@ async fn run_pipeline_inner(
                             if let Some(message) = buffered_message.as_ref() {
                                 publish_buffered_message(event_tx, message).await;
                             }
-                            record_no_tool_calls_round_completed(
-                                state.metrics_collector.as_ref(),
-                                &round_id,
-                                &state.session_id,
-                                session,
-                                round_activity.token_usage(),
-                            );
+                            record_completed(session);
                         }
                         turn_outcome = Some(suspend);
                         break;
@@ -5901,15 +5766,12 @@ async fn run_pipeline_inner(
                     break;
                 }
                 if let Some(review) = &pending_review {
-                    record_no_tool_calls_round_completed(
-                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                        session, round_activity.token_usage(),
-                    );
+                    record_completed(session);
                     if !review_retried && config.run_budget.max_total_tokens.is_none()
                         && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1)
                     {
                         review_retried = true;
-                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        turn_outcome = Some(TurnOutcome::Continue);
                     } else {
                         terminal_error = Some(AgentError::Tool(format!("team_review: incomplete. {}", review.hint())));
                     }
@@ -5920,17 +5782,8 @@ async fn run_pipeline_inner(
                 {
                     // Account for the draft, but do not publish, commit, run
                     // completion hooks or carry native items into the review.
-                    record_no_tool_calls_round_completed(
-                        state.metrics_collector.as_ref(),
-                        &round_id,
-                        &state.session_id,
-                        session,
-                        round_activity.token_usage(),
-                    );
-                    turn_outcome = Some(TurnOutcome {
-                        should_break: false,
-                        sent_complete: false,
-                    });
+                    record_completed(session);
+                    turn_outcome = Some(TurnOutcome::Continue);
                     break;
                 }
                 // Account for a rejected draft once. A complete ACK only
@@ -5939,10 +5792,7 @@ async fn run_pipeline_inner(
                 if let Some(check) = &team_check {
                     let draft = &stream_output.content;
                     let Some((reply, proof)) = check.validate(draft, llm_output.output_truncated, report_retry.is_some()) else {
-                        record_no_tool_calls_round_completed(
-                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
-                            session, round_activity.token_usage(),
-                        );
+                        record_completed(session);
                         let room = config.run_budget.max_rounds
                             .is_none_or(|max| turn_counter.saturating_add(1) < max);
                         let extend = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1);
@@ -5950,7 +5800,7 @@ async fn run_pipeline_inner(
                             terminal_error = Some(AgentError::Cancelled);
                         } else if room && (report_retry.is_none() || !llm_output.output_truncated)
                             && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
-                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                            turn_outcome = Some(TurnOutcome::Continue);
                         } else {
                             terminal_error = Some(AgentError::Tool(check.rejection(draft).into()));
                         }
@@ -5989,11 +5839,7 @@ async fn run_pipeline_inner(
                 let reasoning_signature = reasoning
                     .as_ref()
                     .and_then(|_| stream_output.reasoning_signature.clone());
-                let eval_model = state
-                    .auxiliary_models
-                    .fast_model_name
-                    .clone()
-                    .unwrap_or_else(|| state.model_name.clone());
+                let eval_model = state.evaluation_model().to_owned();
                 let gold_provider = select_gold_evaluation_provider(
                     config,
                     &llm,
@@ -6056,13 +5902,7 @@ async fn run_pipeline_inner(
                         // outer loop finalizer. The provider round itself
                         // completed successfully, so retain its usage without
                         // misclassifying the intentional suspension as Error.
-                        record_no_tool_calls_round_completed(
-                            state.metrics_collector.as_ref(),
-                            &round_id,
-                            &state.session_id,
-                            session,
-                            round_activity.token_usage(),
-                        );
+                        record_completed(session);
                         hook_suspension = Some(error);
                     }
                     Err(error) => terminal_error = Some(error),
@@ -6123,17 +5963,8 @@ async fn run_pipeline_inner(
                             bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
                             fingerprint,
                         );
-                        record_no_tool_calls_round_completed(
-                            state.metrics_collector.as_ref(),
-                            &round_id,
-                            &state.session_id,
-                            session,
-                            round_activity.token_usage(),
-                        );
-                        turn_outcome = Some(TurnOutcome {
-                            should_break: false,
-                            sent_complete: false,
-                        });
+                        record_completed(session);
+                        turn_outcome = Some(TurnOutcome::Continue);
                     }
                     Err(error) => terminal_error = Some(error),
                 }
@@ -6172,7 +6003,6 @@ async fn run_pipeline_inner(
                         session,
                         &mut state.runtime_state,
                         &mut tool_policy_guard,
-                        &state.auxiliary_models,
                         &state.model_name,
                         &mut state.task_context,
                         cancel_token,
@@ -6192,7 +6022,7 @@ async fn run_pipeline_inner(
             match handler_result {
                 Ok(ToolTurn { outcome, observation, unloaded }) => {
                     pending_observation = observation;
-                    if !outcome.should_break && split_request.is_none()
+                    if !outcome.should_break() && split_request.is_none()
                         && !max_rounds_summary_used && !budget_summary_used
                     {
                         if let Some(name) = unloaded {
@@ -6204,7 +6034,7 @@ async fn run_pipeline_inner(
                         }
                     }
                     if let Some(attempt) = activation_attempt.as_ref() {
-                        if !outcome.should_break {
+                        if !outcome.should_break() {
                             if let Err(error) =
                                 apply_successful_explicit_activation(session, attempt)
                             {
@@ -6214,7 +6044,7 @@ async fn run_pipeline_inner(
                         }
                     }
                     if let (Some(split), Some((name, id))) = (split_recovery.as_mut(), split_tool) {
-                        if !outcome.should_break {
+                        if !outcome.should_break() {
                             let confirmed = session.messages.iter().skip(before_tool).any(|message| {
                                 super::output_limit_split::confirms_tool_result(
                                     &name, &id, message,
@@ -6344,11 +6174,7 @@ async fn run_pipeline_inner(
         state.runtime_state.memory.overflow_recovery_consecutive =
             state.overflow_recovery.consecutive_recoveries as u32;
 
-        match session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-        {
+        match session.suspend_reason() {
             Some("awaiting_clarification") => {
                 state.runtime_state.status = AgentStatusState::Suspended;
                 state.runtime_state.suspension = Some(SuspensionState {
@@ -6406,9 +6232,7 @@ async fn run_pipeline_inner(
                         let mut appended = 0usize;
                         for message in persisted.messages {
                             let hidden_runtime_resume = message
-                                .metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.get("runtime_kind"))
+                                .metadata_value("runtime_kind")
                                 .and_then(|value| value.as_str())
                                 // Preserve BOTH the generic child-completion resume
                                 // and the guardian review resume: a fast guardian
@@ -6479,9 +6303,7 @@ async fn run_pipeline_inner(
                         let mut appended = 0usize;
                         for message in persisted.messages {
                             let hidden_runtime_resume = message
-                                .metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.get("runtime_kind"))
+                                .metadata_value("runtime_kind")
                                 .and_then(|value| value.as_str())
                                 .is_some_and(|kind| {
                                     kind == crate::runtime::config::BASH_COMPLETION_RESUME_KIND
@@ -6537,8 +6359,8 @@ async fn run_pipeline_inner(
 
         state_bridge::write_runtime_state(session, &state.runtime_state);
 
-        sent_complete = sent_complete || outcome.sent_complete;
-        if outcome.should_break {
+        sent_complete = sent_complete || outcome.sent_complete();
+        if outcome.should_break() {
             break;
         }
         if split_recovery.is_some() {
@@ -6875,13 +6697,12 @@ async fn orchestration_only_discovery_is_readonly_and_role_scoped() {
         "vendor::Read",
     ]
     .into_iter()
-    .map(|name| bamboo_agent_core::tools::ToolSchema {
-        schema_type: "function".into(),
-        function: bamboo_agent_core::tools::FunctionSchema {
-            name: name.into(),
-            description: name.into(),
-            parameters: serde_json::json!({"type":"object"}),
-        },
+    .map(|name| {
+        bamboo_agent_core::tools::ToolSchema::function(
+            name,
+            name,
+            serde_json::json!({"type":"object"}),
+        )
     })
     .collect::<Vec<_>>();
     let config = AgentLoopConfig::default();
@@ -6971,15 +6792,12 @@ async fn orchestration_only_discovery_is_readonly_and_role_scoped() {
 
 #[cfg(test)]
 mod tests {
+    use bamboo_infrastructure::test_support::within_secs;
     #[tokio::test]
     async fn ql_main_pipeline_observes_real_new_then_terminal_or_cancel_drops_owner() {
         for cancelled in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let storage: Arc<dyn Storage> = store.clone();
             let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
                 Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -7168,14 +6986,7 @@ mod tests {
     }
 
     fn activation_call(id: &str, name: &str, arguments: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
     }
 
     fn native_client_search_item_with_arguments(
@@ -7215,35 +7026,30 @@ mod tests {
         name: &str,
         description: &str,
     ) -> bamboo_agent_core::tools::ToolSchema {
-        bamboo_agent_core::tools::ToolSchema {
-            schema_type: "function".to_string(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: name.to_string(),
-                description: description.to_string(),
-                parameters: serde_json::json!({"type":"object"}),
-            },
-        }
+        bamboo_agent_core::tools::ToolSchema::function(
+            name.to_string(),
+            description.to_string(),
+            serde_json::json!({"type":"object"}),
+        )
     }
 
     #[test]
     fn discovered_catalog_gateways_are_scoped_to_matching_ids_and_metadata() {
-        let skill_gateway =
-            bamboo_domain::ClassifiedToolSchema::new(bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: "load_skill".to_string(),
-                    description: "Load one instruction Skill".to_string(),
-                    parameters: serde_json::json!({
-                        "type":"object",
-                        "properties":{
-                            "skill_id":{"type":"string"},
-                            "detail":{"type":"string"}
-                        },
-                        "required":["skill_id"]
-                    }),
-                },
-            })
-            .unwrap();
+        let skill_gateway = bamboo_domain::ClassifiedToolSchema::new(
+            bamboo_agent_core::tools::ToolSchema::function(
+                "load_skill",
+                "Load one instruction Skill",
+                serde_json::json!({
+                    "type":"object",
+                    "properties":{
+                        "skill_id":{"type":"string"},
+                        "detail":{"type":"string"}
+                    },
+                    "required":["skill_id"]
+                }),
+            ),
+        )
+        .unwrap();
         let skill_match = bamboo_domain::CapabilityMatch {
             capability_ref: "skill:review-helper".to_string(),
             kind: bamboo_domain::CapabilityKind::Skill,
@@ -7315,25 +7121,23 @@ mod tests {
             "discovery relevance order is kept"
         );
 
-        let workflow_gateway =
-            bamboo_domain::ClassifiedToolSchema::new(bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: "workflow_run".to_string(),
-                    description: "Run a catalog Workflow".to_string(),
-                    parameters: serde_json::json!({
-                        "type":"object",
-                        "properties":{
-                            "action":{"type":"string","enum":["start","list"]},
-                            "workflow_id":{"type":"string"},
-                            "revision":{"type":"integer","minimum":1}
-                        },
-                        "required":["action"],
-                        "additionalProperties":false
-                    }),
-                },
-            })
-            .unwrap();
+        let workflow_gateway = bamboo_domain::ClassifiedToolSchema::new(
+            bamboo_agent_core::tools::ToolSchema::function(
+                "workflow_run",
+                "Run a catalog Workflow",
+                serde_json::json!({
+                    "type":"object",
+                    "properties":{
+                        "action":{"type":"string","enum":["start","list"]},
+                        "workflow_id":{"type":"string"},
+                        "revision":{"type":"integer","minimum":1}
+                    },
+                    "required":["action"],
+                    "additionalProperties":false
+                }),
+            ),
+        )
+        .unwrap();
         let workflow_match = bamboo_domain::CapabilityMatch {
             capability_ref: "workflow:review-pipeline".to_string(),
             kind: bamboo_domain::CapabilityKind::Workflow,
@@ -7444,24 +7248,22 @@ mod tests {
             revision: u64,
             source: bamboo_domain::CapabilitySource,
         ) -> bamboo_agent_core::tools::ToolSchema {
-            let gateway =
-                bamboo_domain::ClassifiedToolSchema::new(bamboo_agent_core::tools::ToolSchema {
-                    schema_type: "function".to_string(),
-                    function: bamboo_agent_core::tools::FunctionSchema {
-                        name: "load_skill".to_string(),
-                        description: "Load one instruction Skill".to_string(),
-                        parameters: serde_json::json!({
-                            "type":"object",
-                            "properties":{
-                                "skill_id":{"type":"string"},
-                                "detail":{"type":"string"}
-                            },
-                            "required":["skill_id"],
-                            "additionalProperties":false
-                        }),
-                    },
-                })
-                .unwrap();
+            let gateway = bamboo_domain::ClassifiedToolSchema::new(
+                bamboo_agent_core::tools::ToolSchema::function(
+                    "load_skill",
+                    "Load one instruction Skill",
+                    serde_json::json!({
+                        "type":"object",
+                        "properties":{
+                            "skill_id":{"type":"string"},
+                            "detail":{"type":"string"}
+                        },
+                        "required":["skill_id"],
+                        "additionalProperties":false
+                    }),
+                ),
+            )
+            .unwrap();
             let matched = bamboo_domain::CapabilityMatch {
                 capability_ref: format!("skill:{skill_id}"),
                 kind: bamboo_domain::CapabilityKind::Skill,
@@ -7799,10 +7601,9 @@ mod tests {
             lookups: AtomicUsize::new(0),
         });
         let config = AgentLoopConfig {
-            skill_manager: Some(Arc::new(SkillManager::with_config(SkillStoreConfig {
-                skills_dir: directory.path().join("skills"),
-                ..Default::default()
-            }))),
+            skill_manager: Some(Arc::new(SkillManager::with_config(
+                SkillStoreConfig::for_directory(directory.path().join("skills")),
+            ))),
             project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
             ..AgentLoopConfig::default()
         };
@@ -7847,10 +7648,9 @@ mod tests {
             lookups: AtomicUsize::new(0),
         });
         let config = AgentLoopConfig {
-            skill_manager: Some(Arc::new(SkillManager::with_config(SkillStoreConfig {
-                skills_dir: directory.path().join("skills"),
-                ..Default::default()
-            }))),
+            skill_manager: Some(Arc::new(SkillManager::with_config(
+                SkillStoreConfig::for_directory(directory.path().join("skills")),
+            ))),
             project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
             ..Default::default()
         };
@@ -9295,9 +9095,7 @@ mod tests {
         use crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode;
 
         let home = tempfile::tempdir().unwrap();
-        let storage = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let storage = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
         let mut session = Session::new("schema-drift-fixture", "fixture-model");
         let config = AgentLoopConfig::default();
         let tool_name = "ReadArchive";
@@ -9333,10 +9131,8 @@ mod tests {
         storage.save_session(&session).await.unwrap();
         drop(storage);
 
-        let storage = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
-        let mut restored = storage.load_session(&session.id).await.unwrap().unwrap();
+        let storage = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+        let mut restored = storage.expect_session(&session.id).await;
         let mode = CapabilityLoadingMode::StickyFallback;
         let old_catalog = std::slice::from_ref(&old_schema);
         let unchanged = request_tool_schemas_for_loading_mode(&restored, old_catalog, mode, true);
@@ -9401,10 +9197,8 @@ mod tests {
         storage.save_session(&restored).await.unwrap();
         drop(storage);
 
-        let storage = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
-        let mut restored = storage.load_session(&restored.id).await.unwrap().unwrap();
+        let storage = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+        let mut restored = storage.expect_session(&restored.id).await;
         assert!(
             effective_callable_set_for_round(&restored, changed_catalog, mode)
                 .contains_execution_name(tool_name)
@@ -9898,19 +9692,8 @@ mod tests {
 
         let stream_output = crate::runtime::stream::handler::StreamHandlingOutput {
             response_id: Some("resp_client_search".to_string()),
-            visible_message: None,
-            content: String::new(),
-            reasoning_content: String::new(),
-            reasoning_signature: None,
-            token_count: 0,
-            tool_calls: Vec::new(),
-            output_tokens: 0,
-            thinking_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_usage: None,
-            input_tokens: 0,
             provider_transcript_items: vec![call],
+            ..Default::default()
         };
         commit_openai_client_tool_search_round(stream_output, &mut session, &config, &tools)
             .await
@@ -10031,14 +9814,7 @@ mod tests {
 
     #[test]
     fn invalid_tool_notice_survives_native_replay_and_rolls_back_with_a_rejected_group() {
-        let failed = bamboo_domain::ToolCall {
-            id: "broken".into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "Read".into(),
-                arguments: "{".into(),
-            },
-        };
+        let failed = bamboo_domain::ToolCall::function("broken", "Read", "{");
         let mut session = Session::new("native-with-failed-call", "model");
         session.metadata.insert(
             "responses.previous_response_id".into(),
@@ -10295,7 +10071,7 @@ mod tests {
                 .await
                 .expect("guardian should engage a review and suspend");
 
-        assert!(outcome.should_break && !outcome.sent_complete);
+        assert!(outcome.should_break() && !outcome.sent_complete());
         assert!(runtime_state.waiting_for_children.is_some());
         let guardian_state = read_guardian_state(&session).expect("guardian state persisted");
         assert_eq!(guardian_state.phase, GuardianPhase::Pending);
@@ -10400,7 +10176,7 @@ mod tests {
             maybe_spawn_guardian_review(&mut session, &config, &None, &mut runtime_state, 2, None)
                 .await
                 .expect("rejected within budget → re-review (suspend)");
-        assert!(outcome.should_break && !outcome.sent_complete);
+        assert!(outcome.should_break() && !outcome.sent_complete());
         let after = read_guardian_state(&session).expect("state persisted");
         assert_eq!(after.review_count, 2, "second review spawned");
         assert_eq!(after.phase, GuardianPhase::Pending);
@@ -10497,14 +10273,11 @@ mod tests {
                 r#"{{"decision":"{}","confidence":"{}","reasoning":"gate test"}}"#,
                 self.decision, self.confidence
             );
-            let call = bamboo_agent_core::tools::ToolCall {
-                id: "gold-call-1".to_string(),
-                tool_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "report_gold_evaluation".to_string(),
-                    arguments,
-                },
-            };
+            let call = bamboo_agent_core::tools::ToolCall::function(
+                "gold-call-1",
+                "report_gold_evaluation",
+                arguments,
+            );
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![call])),
                 Ok(LLMChunk::Done),
@@ -10621,8 +10394,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!first.should_break);
-        assert!(!first.sent_complete);
+        assert!(!first.should_break());
+        assert!(!first.sent_complete());
         assert_eq!(runtime_state.stop_hook_forced_continuations, 1);
         assert!(session.messages.last().is_some_and(|message| {
             message.content.contains("verify the result")
@@ -10656,8 +10429,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(second.should_break);
-        assert!(second.sent_complete);
+        assert!(second.should_break());
+        assert!(second.sent_complete());
         let mut saw_complete = false;
         while let Ok(event) = rx.try_recv() {
             saw_complete |= matches!(event, AgentEvent::Complete { .. });
@@ -10694,8 +10467,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(outcome.should_break);
-        assert!(outcome.sent_complete);
+        assert!(outcome.should_break());
+        assert!(outcome.sent_complete());
         assert_eq!(
             session
                 .metadata
@@ -10741,8 +10514,8 @@ mod tests {
         .unwrap();
 
         // The run keeps going: no break, no terminal Complete.
-        assert!(!outcome.should_break);
-        assert!(!outcome.sent_complete);
+        assert!(!outcome.should_break());
+        assert!(!outcome.sent_complete());
 
         // Assistant message + hidden gold continuation message were appended.
         assert_eq!(session.messages.len(), 2);
@@ -10801,8 +10574,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(outcome.should_break);
-        assert!(outcome.sent_complete);
+        assert!(outcome.should_break());
+        assert!(outcome.sent_complete());
         // Only the assistant message — no hidden continuation injected.
         assert_eq!(session.messages.len(), 1);
 
@@ -10861,8 +10634,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!r1.should_break, "undeclared + continue → keep working");
-        assert!(!r1.sent_complete);
+        assert!(!r1.should_break(), "undeclared + continue → keep working");
+        assert!(!r1.sent_complete());
 
         let st = read_goal_state(&session).expect("goal state persisted after round 1");
         assert_eq!(st.continuation_count, 1);
@@ -10905,8 +10678,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(r2.should_break, "declared complete + achieved → stop");
-        assert!(r2.sent_complete);
+        assert!(r2.should_break(), "declared complete + achieved → stop");
+        assert!(r2.sent_complete());
 
         let st = read_goal_state(&session).expect("goal state persisted after round 2");
         assert_eq!(st.status, GoalRuntimeStatus::Complete);
@@ -10965,8 +10738,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(!outcome.should_break, "premature completion vetoed");
-        assert!(!outcome.sent_complete);
+        assert!(!outcome.should_break(), "premature completion vetoed");
+        assert!(!outcome.sent_complete());
         let st = read_goal_state(&session).expect("goal state persisted");
         assert_eq!(st.status, GoalRuntimeStatus::Active);
         assert_eq!(
@@ -11045,8 +10818,8 @@ mod tests {
         .unwrap();
 
         // The run keeps working: no break, no terminal Complete.
-        assert!(!outcome.should_break);
-        assert!(!outcome.sent_complete);
+        assert!(!outcome.should_break());
+        assert!(!outcome.sent_complete());
 
         // The guardian was NOT engaged: no suspend and no review budget charged.
         assert!(
@@ -11113,9 +10886,9 @@ mod tests {
 
         // The guardian engaged: the run suspended on the reviewer verdict instead
         // of emitting a terminal Complete.
-        assert!(outcome.should_break);
+        assert!(outcome.should_break());
         assert!(
-            !outcome.sent_complete,
+            !outcome.sent_complete(),
             "Gold STOP must reach the guardian and suspend, not complete outright",
         );
         assert!(
@@ -11165,14 +10938,11 @@ mod tests {
 
             if purpose == "gold_evaluation" {
                 // The double-check confirms the goal is achieved.
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "gold-1".to_string(),
-                    tool_type: "function".to_string(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "report_gold_evaluation".to_string(),
-                        arguments: r#"{"decision":"achieved","confidence":"high","reasoning":"objective verified"}"#.to_string(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function(
+                    "gold-1",
+                    "report_gold_evaluation",
+                    r#"{"decision":"achieved","confidence":"high","reasoning":"objective verified"}"#,
+                );
                 return Ok(Box::pin(stream::iter(vec![
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -11185,14 +10955,11 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 // Round 1: declare completion via the update_goal tool.
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "ug-1".to_string(),
-                    tool_type: "function".to_string(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "update_goal".to_string(),
-                        arguments: r#"{"status":"complete"}"#.to_string(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function(
+                    "ug-1",
+                    "update_goal",
+                    r#"{"status":"complete"}"#,
+                );
                 Ok(Box::pin(stream::iter(vec![
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -11258,13 +11025,7 @@ mod tests {
             }),
             // Disable memory/recall injection so the loop makes no auxiliary LLM
             // calls beyond the scripted main + gold ones.
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(5),
@@ -11372,14 +11133,13 @@ mod tests {
             // the next response, so a stray PostRound request is observable.
             tokio::task::yield_now().await;
             let chunk = match round {
-                0 | 1 | 3 => LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall {
-                    id: format!("work-{round}"),
-                    tool_type: "function".to_string(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "tool_b".to_string(),
-                        arguments: "{}".to_string(),
-                    },
-                }]),
+                0 | 1 | 3 => {
+                    LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall::function(
+                        format!("work-{round}"),
+                        "tool_b",
+                        "{}",
+                    )])
+                }
                 2 | 4 => LLMChunk::Token("I am ready to finish.".to_string()),
                 _ => panic!("unexpected main round {round}"),
             };
@@ -11420,13 +11180,7 @@ mod tests {
             .unwrap()
             .post_round_evaluation_enabled = post_round_evaluation_enabled;
         config.model_name = Some("model".to_string());
-        config.prompt_memory_flags = PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        };
+        config.prompt_memory_flags = PromptMemoryFlags::default();
         config.run_budget.max_rounds = Some(10);
         let (tx, mut rx) = mpsc::channel(128);
         let provider = Arc::new(GoalCheckpointProbe::default());
@@ -11500,14 +11254,7 @@ mod tests {
                 ])));
             }
             Ok(Box::pin(stream::iter(vec![
-                Ok(LLMChunk::ToolCalls((0..self.calls_per_round).map(|offset| bamboo_agent_core::tools::ToolCall {
-                    id: format!("delegation-{}", round * self.calls_per_round + offset),
-                    tool_type: "function".into(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "SubAgent".into(),
-                        arguments: r#"{"intent":"chat","role":"explorer","target":"","reply_to":"","message":"Audit worktrees"}"#.into(),
-                    },
-                }).collect())),
+                Ok(LLMChunk::ToolCalls((0..self.calls_per_round).map(|offset| bamboo_agent_core::tools::ToolCall::function(format!("delegation-{}", round * self.calls_per_round + offset), "SubAgent", r#"{"intent":"chat","role":"explorer","target":"","reply_to":"","message":"Audit worktrees"}"#)).collect())),
                 Ok(LLMChunk::Done),
             ])))
         }
@@ -11543,26 +11290,17 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
-            vec![bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".into(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: "SubAgent".into(),
-                    description: "Delegate a task".into(),
-                    parameters: serde_json::json!({"type":"object", "properties":{}}),
-                },
-            }]
+            vec![bamboo_agent_core::tools::ToolSchema::function(
+                "SubAgent",
+                "Delegate a task",
+                serde_json::json!({"type":"object", "properties":{}}),
+            )]
         }
     }
 
     fn delegation_loop_config() -> AgentLoopConfig {
         AgentLoopConfig {
-            prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: crate::runtime::config::PromptMemoryFlags::default(),
             model_name: Some("model".into()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(10),
@@ -11741,14 +11479,11 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
-            vec![bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".into(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: "SubAgent".into(),
-                    description: "Delegate a task".into(),
-                    parameters: serde_json::json!({"type":"object", "properties":{}}),
-                },
-            }]
+            vec![bamboo_agent_core::tools::ToolSchema::function(
+                "SubAgent",
+                "Delegate a task",
+                serde_json::json!({"type":"object", "properties":{}}),
+            )]
         }
     }
 
@@ -11839,15 +11574,11 @@ mod tests {
             }
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![
-                    bamboo_agent_core::tools::ToolCall {
-                        id: "oversized-subagent-page".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: "SubAgent".into(),
-                            arguments:
-                                r#"{"intent":"inspect","target":"child","message":"result"}"#.into(),
-                        },
-                    },
+                    bamboo_agent_core::tools::ToolCall::function(
+                        "oversized-subagent-page",
+                        "SubAgent",
+                        r#"{"intent":"inspect","target":"child","message":"result"}"#,
+                    ),
                 ])),
                 Ok(LLMChunk::Done),
             ])))
@@ -11938,14 +11669,11 @@ mod tests {
             };
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![
-                    bamboo_agent_core::tools::ToolCall {
-                        id: format!("mixed-subagent-{round}"),
-                        tool_type: "function".into(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: "SubAgent".into(),
-                            arguments: arguments.into(),
-                        },
-                    },
+                    bamboo_agent_core::tools::ToolCall::function(
+                        format!("mixed-subagent-{round}"),
+                        "SubAgent",
+                        arguments,
+                    ),
                 ])),
                 Ok(LLMChunk::Done),
             ])))
@@ -12217,14 +11945,8 @@ mod tests {
             let n = self
                 .main_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let call = bamboo_agent_core::tools::ToolCall {
-                id: format!("tool-{n}"),
-                tool_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "noop".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            };
+            let call =
+                bamboo_agent_core::tools::ToolCall::function(format!("tool-{n}"), "noop", "{}");
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![call])),
                 Ok(LLMChunk::Done),
@@ -12244,12 +11966,7 @@ mod tests {
             bamboo_agent_core::tools::ToolResult,
             bamboo_agent_core::tools::ToolError,
         > {
-            Ok(bamboo_agent_core::tools::ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(bamboo_agent_core::tools::ToolResult::text(true, "ok"))
         }
 
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
@@ -12280,13 +11997,7 @@ mod tests {
         let llm: Arc<dyn LLMProvider> = provider.clone();
         let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(AlwaysOkExecutor);
         let mut config = AgentLoopConfig {
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(MAX_ROUNDS as u32),
@@ -12407,11 +12118,8 @@ mod tests {
             } else {
                 ("noop".to_string(), "{}".to_string())
             };
-            let call = bamboo_agent_core::tools::ToolCall {
-                id: format!("tool-{n}"),
-                tool_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionCall { name, arguments },
-            };
+            let call =
+                bamboo_agent_core::tools::ToolCall::function(format!("tool-{n}"), name, arguments);
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::CacheUsage {
                     cache_creation_input_tokens: 0,
@@ -12471,26 +12179,20 @@ mod tests {
     #[tokio::test]
     async fn ordinary_root_publishes_committed_task_events_before_stream_completion() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let root = "ordinary-task-terminal";
         let mut session = Session::new(root, "model");
         let now = chrono::Utc::now();
-        session.set_task_list(bamboo_domain::TaskList {
-            session_id: root.into(),
-            title: "Verify".into(),
-            items: vec![bamboo_domain::TaskItem {
-                id: "step".into(),
-                description: "Read the result".into(),
-                status: bamboo_domain::TaskItemStatus::Completed,
-                ..Default::default()
-            }],
-            created_at: now,
-            updated_at: now,
-        });
+        session.set_task_list(bamboo_domain::TaskList::at(
+            root.into(),
+            "Verify".into(),
+            vec![bamboo_domain::TaskItem::new(
+                "step".into(),
+                "Read the result".into(),
+                bamboo_domain::TaskItemStatus::Completed,
+            )],
+            now,
+        ));
         session.set_todo_list_version_meta("1");
         store.save_session(&session).await.unwrap();
 
@@ -12527,7 +12229,7 @@ mod tests {
                 )
             })
             .collect();
-        let durable = store.load_session(root).await.unwrap().unwrap();
+        let durable = store.expect_session(root).await;
         let version = durable
             .task_list_version_meta()
             .unwrap()
@@ -12631,14 +12333,11 @@ mod tests {
             let mut chunks = vec![Ok(usage)];
             if attempt == 0 {
                 chunks.push(Ok(LLMChunk::ToolCalls(vec![
-                    bamboo_agent_core::tools::ToolCall {
-                        id: "retry-tool-attempt-1".to_string(),
-                        tool_type: "function".to_string(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: "noop".to_string(),
-                            arguments: "{}".to_string(),
-                        },
-                    },
+                    bamboo_agent_core::tools::ToolCall::function(
+                        "retry-tool-attempt-1",
+                        "noop",
+                        "{}",
+                    ),
                 ])));
             } else {
                 chunks.push(Ok(LLMChunk::Token(
@@ -12811,18 +12510,16 @@ mod tests {
         collector.session_started(session_id, "model", base);
 
         let mut session = Session::new(session_id, "model");
-        session.set_task_list(bamboo_domain::TaskList {
-            session_id: session_id.to_string(),
-            title: "Metrics task".to_string(),
-            items: vec![bamboo_domain::TaskItem {
-                id: "task-1".to_string(),
-                description: "measure evaluator".to_string(),
-                status: bamboo_domain::TaskItemStatus::InProgress,
-                ..bamboo_domain::TaskItem::default()
-            }],
-            created_at: base,
-            updated_at: base,
-        });
+        session.set_task_list(bamboo_domain::TaskList::at(
+            session_id.to_string(),
+            "Metrics task".to_string(),
+            vec![bamboo_domain::TaskItem::new(
+                "task-1".to_string(),
+                "measure evaluator".to_string(),
+                bamboo_domain::TaskItemStatus::InProgress,
+            )],
+            base,
+        ));
         session.set_task_list_version_meta("1");
         let task_context = crate::runtime::task_context::TaskLoopContext::from_session(&session);
         let timeout_context = crate::runtime::stream::handler::StreamTimeoutContext::new(
@@ -12972,13 +12669,7 @@ mod tests {
 
         AgentLoopConfig {
             model_name: Some("model".to_string()),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             ..AgentLoopConfig::default()
         }
     }
@@ -12986,9 +12677,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_persists_completed_turn_stats_for_each_execution() {
         let directory = tempfile::tempdir().unwrap();
-        let storage = bamboo_storage::SessionStoreV2::new(directory.path().into())
-            .await
-            .unwrap();
+        let storage = bamboo_storage::SessionStoreV2::for_test(directory.path()).await;
         let session_id = "completed-turn-stats";
         let mut session = Session::new(session_id, "model");
         let tool_run: Arc<dyn LLMProvider> = Arc::new(BilledRetryProvider {
@@ -13018,7 +12707,7 @@ mod tests {
         }
 
         storage.save_session(&session).await.unwrap();
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert!(saved
             .messages
             .iter()
@@ -13171,11 +12860,9 @@ mod tests {
             "retry-backoff-billed"
         };
         let (directory, collector, metrics) = start_pipeline_metrics(session_id).await;
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let storage: Arc<dyn Storage> =
+            bamboo_storage::SessionStoreV2::shared_for_test(directory.path().join("sessions"))
+                .await;
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
         let mut session = Session::new(session_id, "model");
@@ -13266,7 +12953,7 @@ mod tests {
             .checkpoint_runtime_session(&mut session)
             .await
             .unwrap();
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         let round = saved.agent_runtime_state.unwrap().round;
         assert_eq!(round.total_prompt_tokens, 10);
         assert_eq!(round.total_completion_tokens, 3);
@@ -13633,14 +13320,11 @@ mod tests {
         }
 
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
-            vec![bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".into(),
-                function: bamboo_domain::FunctionSchema {
-                    name: "fixture_tool".into(),
-                    description: "Tool for the output limit fixture".into(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
-            }]
+            vec![bamboo_agent_core::tools::ToolSchema::function(
+                "fixture_tool",
+                "Tool for the output limit fixture",
+                serde_json::json!({"type":"object"}),
+            )]
         }
     }
 
@@ -13940,14 +13624,11 @@ mod tests {
             session.add_message(
                 Message::assistant_with_reasoning(
                     "",
-                    Some(vec![bamboo_domain::ToolCall {
-                        id: "call_prior".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_domain::FunctionCall {
-                            name: "fixture_tool".into(),
-                            arguments: "{}".into(),
-                        },
-                    }]),
+                    Some(vec![bamboo_domain::ToolCall::function(
+                        "call_prior",
+                        "fixture_tool",
+                        "{}",
+                    )]),
                     Some("Earlier accepted reasoning.".into()),
                 )
                 .with_reasoning_signature(Some("prior_signature".into())),
@@ -14304,9 +13985,8 @@ mod tests {
             provider.clone(),
             bamboo_config::RunBudgetConfig {
                 max_total_tokens: Some(20),
-                max_tool_calls: None,
-                max_subagents: None,
                 max_rounds: Some(50),
+                ..Default::default()
             },
         )
         .await;
@@ -14377,10 +14057,9 @@ mod tests {
             "session-tool-call-budget",
             provider.clone(),
             bamboo_config::RunBudgetConfig {
-                max_total_tokens: None,
                 max_tool_calls: Some(2),
-                max_subagents: None,
                 max_rounds: Some(50),
+                ..Default::default()
             },
         )
         .await;
@@ -14410,10 +14089,9 @@ mod tests {
             "session-subagent-budget",
             provider.clone(),
             bamboo_config::RunBudgetConfig {
-                max_total_tokens: None,
-                max_tool_calls: None,
                 max_subagents: Some(1),
                 max_rounds: Some(50),
+                ..Default::default()
             },
         )
         .await;
@@ -14486,31 +14164,21 @@ mod tests {
 
         fn attempt(input: u64, output: u64, tool_calls: Vec<&str>) -> StreamHandlingOutput {
             StreamHandlingOutput {
-                response_id: None,
-                visible_message: None,
                 content: "x".to_string(),
-                reasoning_content: String::new(),
-                reasoning_signature: None,
-                token_count: 0,
                 tool_calls: tool_calls
                     .into_iter()
                     .enumerate()
-                    .map(|(i, name)| bamboo_agent_core::tools::ToolCall {
-                        id: format!("t{i}"),
-                        tool_type: "function".to_string(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: name.to_string(),
-                            arguments: "{}".to_string(),
-                        },
+                    .map(|(i, name)| {
+                        bamboo_agent_core::tools::ToolCall::function(
+                            format!("t{i}"),
+                            name.to_string(),
+                            "{}",
+                        )
                     })
                     .collect(),
                 output_tokens: output,
-                thinking_tokens: 0,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                provider_usage: None,
                 input_tokens: input,
-                provider_transcript_items: Vec::new(),
+                ..Default::default()
             }
         }
 
@@ -14590,9 +14258,8 @@ mod tests {
                 output_tokens: Some(120),
                 total_tokens: Some(1120),
                 reasoning_tokens: Some(20),
-                cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(768),
-                cache_write_input_tokens: None,
+                ..Default::default()
             }),
             input_tokens: 232,
             provider_transcript_items: Vec::new(),
@@ -14628,28 +14295,14 @@ mod tests {
         use crate::runtime::stream::handler::{ProviderUsageSnapshot, StreamHandlingOutput};
 
         let output = StreamHandlingOutput {
-            response_id: None,
-            visible_message: None,
             content: "answer".to_string(),
-            reasoning_content: String::new(),
-            reasoning_signature: None,
             token_count: 6,
-            tool_calls: Vec::new(),
-            output_tokens: 0,
-            thinking_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
             provider_usage: Some(ProviderUsageSnapshot {
                 input_tokens: Some(41),
-                output_tokens: None,
                 total_tokens: Some(999),
-                reasoning_tokens: None,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: None,
-                cache_write_input_tokens: None,
+                ..Default::default()
             }),
-            input_tokens: 0,
-            provider_transcript_items: Vec::new(),
+            ..Default::default()
         };
 
         assert_eq!(
@@ -14671,13 +14324,7 @@ mod tests {
     async fn budget_exceeded_kind_metadata_is_cleared_on_the_next_run() {
         use crate::runtime::config::PromptMemoryFlags;
 
-        let flags = PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        };
+        let flags = PromptMemoryFlags::default();
 
         // Run 1: trips the tool-call budget immediately.
         let mut session = Session::new("session-budget-metadata-hygiene", "model");
@@ -14694,10 +14341,9 @@ mod tests {
             prompt_memory_flags: flags,
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
-                max_total_tokens: None,
                 max_tool_calls: Some(1),
-                max_subagents: None,
                 max_rounds: Some(50),
+                ..Default::default()
             },
             ..AgentLoopConfig::default()
         };
@@ -14774,13 +14420,12 @@ mod tests {
 
     #[test]
     fn is_child_spawn_call_counts_subagent_creates_only() {
-        let call = |name: &str, arguments: &str| bamboo_agent_core::tools::ToolCall {
-            id: "id".to_string(),
-            tool_type: "function".to_string(),
-            function: bamboo_agent_core::tools::FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
+        let call = |name: &str, arguments: &str| {
+            bamboo_agent_core::tools::ToolCall::function(
+                "id",
+                name.to_string(),
+                arguments.to_string(),
+            )
         };
         assert!(
             !is_child_spawn_call(&call("Plan", r#"{"task":"design it"}"#)),
@@ -14853,10 +14498,8 @@ mod tests {
 
         // Only tool_calls exceeded.
         let tool_calls_only = bamboo_config::RunBudgetConfig {
-            max_total_tokens: None,
             max_tool_calls: Some(3),
-            max_subagents: None,
-            max_rounds: None,
+            ..Default::default()
         };
         let exceeded =
             check_run_budget_exceeded(&round, &tool_calls_only).expect("tool-call guardrail trips");
@@ -14997,11 +14640,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_admits_inbox_input_without_passive_memory_recall() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -15038,11 +14677,8 @@ mod tests {
             session_inbox: Some(inbox),
             app_data_dir: Some(directory.path().join("bamboo")),
             prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-                project_prompt_injection: false,
                 relevant_recall: true,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
+                ..Default::default()
             },
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
@@ -15135,13 +14771,7 @@ mod tests {
         let mut config = AgentLoopConfig {
             project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
             app_data_dir: Some(directory.path().to_path_buf()),
-            prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: crate::runtime::config::PromptMemoryFlags::default(),
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(1),
@@ -15418,8 +15048,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(outcome.should_break);
-        assert!(outcome.sent_complete);
+        assert!(outcome.should_break());
+        assert!(outcome.sent_complete());
         assert_eq!(session.messages.len(), 1);
         assert!(matches!(
             session.messages[0].role,
@@ -15447,18 +15077,15 @@ mod tests {
         let persistence = Arc::new(EvaluationCasPersistence::default());
         let mut session =
             Session::new_child("session-task-eval", "task-eval-root", "model", "Worker");
-        session.set_task_list(bamboo_domain::TaskList {
-            session_id: "session-task-eval".to_string(),
-            title: "Eval Tasks".to_string(),
-            items: vec![bamboo_domain::TaskItem {
-                id: "task-1".to_string(),
-                description: "Do work".to_string(),
-                status: bamboo_domain::TaskItemStatus::InProgress,
-                ..bamboo_domain::TaskItem::default()
-            }],
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        });
+        session.set_task_list(bamboo_domain::TaskList::for_test(
+            "session-task-eval".to_string(),
+            "Eval Tasks".to_string(),
+            vec![bamboo_domain::TaskItem::new(
+                "task-1".to_string(),
+                "Do work".to_string(),
+                bamboo_domain::TaskItemStatus::InProgress,
+            )],
+        ));
         session
             .metadata
             .insert("task_list_version".to_string(), "1".to_string());
@@ -15705,7 +15332,7 @@ mod tests {
             bamboo_agent_core::tools::ToolResult,
             bamboo_agent_core::tools::ToolError,
         > {
-            let mut durable = self.0.load_session("fast-parent").await.unwrap().unwrap();
+            let mut durable = self.0.expect_session("fast-parent").await;
             let mut runtime = AgentRuntimeState::new("fast-parent");
             runtime.waiting_for_children = Some(WaitingForChildrenState::for_children(
                 vec!["fast-child".to_string()],
@@ -15734,15 +15361,14 @@ mod tests {
             durable.add_message(resume);
             self.0.save_session(&durable).await.unwrap();
 
-            Ok(bamboo_agent_core::tools::ToolResult {
-                success: true,
-                result: serde_json::json!({
+            Ok(bamboo_agent_core::tools::ToolResult::text(
+                true,
+                serde_json::json!({
                     "runtime_control": "waiting_for_children"
                 })
                 .to_string(),
-                display_preference: Some("runtime_control:waiting_for_children".to_string()),
-                images: Vec::new(),
-            })
+            )
+            .with_display_preference("runtime_control:waiting_for_children"))
         }
 
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
@@ -15884,7 +15510,7 @@ mod tests {
                 .await
                 .expect("parent wait observation succeeds")
                 .expect("must suspend when active children remain");
-        assert!(outcome.should_break && !outcome.sent_complete);
+        assert!(outcome.should_break() && !outcome.sent_complete());
 
         let wait = runtime_state
             .waiting_for_children
@@ -15902,11 +15528,7 @@ mod tests {
             Some("waiting_for_children")
         );
         // Persisted so the coordinator can resume it.
-        let persisted = storage
-            .load_session("parent-orphan")
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = storage.expect_session("parent-orphan").await;
         assert!(persisted
             .agent_runtime_state
             .and_then(|s| s.waiting_for_children)
@@ -16040,7 +15662,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("remaining inherited child wait suspends the reasoning turn");
-        assert!(outcome.should_break && !outcome.sent_complete);
+        assert!(outcome.should_break() && !outcome.sent_complete());
         assert_eq!(runtime_state.waiting_for_children.as_ref(), Some(&wait));
         assert_eq!(
             session
@@ -16477,7 +16099,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(outcome.should_break && !outcome.sent_complete);
+            assert!(outcome.should_break() && !outcome.sent_complete());
             assert_eq!(
                 runtime.waiting_for_children.as_ref(),
                 Some(&wait),
@@ -16498,11 +16120,11 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
-                    .should_break
+                    .should_break()
             );
             assert_eq!(runtime.waiting_for_children.as_ref(), Some(&wait));
             assert_eq!(storage.saves.load(Ordering::SeqCst), 0);
-            let mut durable = inner.load_session(&parent.id).await.unwrap().unwrap();
+            let mut durable = inner.expect_session(&parent.id).await;
             assert_eq!(
                 durable
                     .agent_runtime_state
@@ -16521,7 +16143,7 @@ mod tests {
                 .unwrap()
                 .waiting_for_children = None;
             inner.save_session(&durable).await.unwrap();
-            let cleared = storage.load_session(&parent.id).await.unwrap().unwrap();
+            let cleared = storage.expect_session(&parent.id).await;
             runtime.status = AgentStatusState::Suspended;
             super::reconcile_child_wait_at_suspend(
                 &mut parent,
@@ -16570,9 +16192,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(outcome.should_break && !outcome.sent_complete);
+            assert!(outcome.should_break() && !outcome.sent_complete());
             assert_eq!(storage.saves.load(Ordering::SeqCst), 1);
-            let persisted = inner.load_session(&parent.id).await.unwrap().unwrap();
+            let persisted = inner.expect_session(&parent.id).await;
             let wait = persisted
                 .agent_runtime_state
                 .unwrap()
@@ -16608,8 +16230,7 @@ mod tests {
             let original_runtime = runtime.clone();
             let error = maybe_suspend_for_orphaned_children(&mut parent, &config, &mut runtime)
                 .await
-                .err()
-                .expect("observation must not renew on uncertainty");
+                .expect_err("observation must not renew on uncertainty");
             assert!(matches!(error, AgentError::Tool(_)));
             assert!(!error.to_string().contains("private fixture source failure"));
             assert_eq!(serde_json::to_value(&parent).unwrap(), original);
@@ -16628,8 +16249,7 @@ mod tests {
                 runtime.waiting_for_children = Some(live_wait.clone());
                 let error = maybe_suspend_for_orphaned_children(&mut parent, &config, &mut runtime)
                     .await
-                    .err()
-                    .expect("inherited wait observation must fail closed");
+                    .expect_err("inherited wait observation must fail closed");
                 assert!(matches!(error, AgentError::Tool(_)));
                 assert_eq!(runtime.waiting_for_children.as_ref(), Some(&live_wait));
                 assert_eq!(storage.saves.load(Ordering::SeqCst), 0);
@@ -16654,8 +16274,8 @@ mod tests {
         )
         .await;
 
-        assert!(outcome.should_break, "must break the turn");
-        assert!(!outcome.sent_complete, "must not send complete");
+        assert!(outcome.should_break(), "must break the turn");
+        assert!(!outcome.sent_complete(), "must not send complete");
 
         let wait = runtime_state
             .waiting_for_bash
@@ -16873,9 +16493,7 @@ mod tests {
     use crate::runtime::runner::tool_execution::execute_round_tool_calls;
     use crate::runtime::stream::handler::StreamHandlingOutput;
     use crate::runtime::task_context::TaskLoopContext;
-    use bamboo_agent_core::tools::{
-        FunctionCall, FunctionSchema, ToolCall, ToolExecutor, ToolResult, ToolSchema,
-    };
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutor, ToolResult, ToolSchema};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -16903,53 +16521,26 @@ mod tests {
                 // the sleep is cancelled cooperatively.
                 tokio::time::sleep(Duration::from_secs(120)).await;
             }
-            Ok(ToolResult {
-                success: true,
-                result: "tool-result-123".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(true, "tool-result-123"))
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "Read".to_string(),
-                    description: "read tool".to_string(),
-                    parameters: serde_json::json!({ "type": "object", "properties": {} }),
-                },
-            }]
+            vec![ToolSchema::function(
+                "Read",
+                "read tool",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            )]
         }
     }
 
     fn single_read_call() -> ToolCall {
-        ToolCall {
-            id: "call-read".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Read".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function("call-read", "Read", "{}")
     }
 
     fn stream_output_with_tool_call(call: ToolCall) -> StreamHandlingOutput {
         StreamHandlingOutput {
-            response_id: None,
-            visible_message: None,
-            content: String::new(),
-            reasoning_content: String::new(),
-            reasoning_signature: None,
-            token_count: 0,
             tool_calls: vec![call],
-            output_tokens: 0,
-            thinking_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_usage: None,
-            input_tokens: 0,
-            provider_transcript_items: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -17144,7 +16735,6 @@ mod tests {
             &mut session,
             &mut state,
             &mut crate::runtime::runner::tool_execution::ToolPolicyGuard::default(),
-            &crate::runtime::config::AuxiliaryModelConfig::default(),
             "model",
             &mut None,
             &CancellationToken::new(),
@@ -17208,7 +16798,6 @@ mod tests {
         let mut session = Session::new("cancel-rejected", "model");
         let mut state = AgentRuntimeState::new(&session.id);
         let mut policy = crate::runtime::runner::tool_execution::ToolPolicyGuard::default();
-        let auxiliary = crate::runtime::config::AuxiliaryModelConfig::default();
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
@@ -17232,7 +16821,6 @@ mod tests {
                 &mut session,
                 &mut state,
                 &mut policy,
-                &auxiliary,
                 "model",
                 &mut task,
                 &cancel,
@@ -17243,9 +16831,7 @@ mod tests {
             tokio::pin!(pending);
             assert!(futures::poll!(&mut pending).is_pending());
             cancel.cancel();
-            let result = tokio::time::timeout(Duration::from_secs(2), pending)
-                .await
-                .unwrap();
+            let result = within_secs(2, pending).await;
             assert!(matches!(result, Err(AgentError::Cancelled)));
         }
         assert_eq!(
@@ -17282,7 +16868,6 @@ mod tests {
             llm: &llm,
             tools: &tools,
         };
-        let auxiliary_models = crate::runtime::config::AuxiliaryModelConfig::default();
         let mut runtime_state = AgentRuntimeState::new("s-cancel");
         let mut task_context: Option<TaskLoopContext> = None;
         let cancel_token = CancellationToken::new();
@@ -17320,7 +16905,6 @@ mod tests {
                 &mut session,
                 &mut runtime_state,
                 &mut crate::runtime::runner::tool_execution::ToolPolicyGuard::default(),
-                &auxiliary_models,
                 "model",
                 &mut task_context,
                 &cancel_token,
@@ -17462,24 +17046,21 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(call.function.name.clone());
-            Ok(ToolResult {
-                success: true,
-                result: format!("result-of-{}", call.function.name),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(
+                true,
+                format!("result-of-{}", call.function.name),
+            ))
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
             ["compact_context", "tool_b", "tool_c"]
                 .iter()
-                .map(|name| ToolSchema {
-                    schema_type: "function".to_string(),
-                    function: FunctionSchema {
-                        name: name.to_string(),
-                        description: "test tool".to_string(),
-                        parameters: serde_json::json!({ "type": "object", "properties": {} }),
-                    },
+                .map(|name| {
+                    ToolSchema::function(
+                        name.to_string(),
+                        "test tool",
+                        serde_json::json!({ "type": "object", "properties": {} }),
+                    )
                 })
                 .collect()
         }
@@ -17542,14 +17123,7 @@ mod tests {
     }
 
     fn tool_call(id: &str, name: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), "{}")
     }
 
     #[tokio::test]
@@ -17598,7 +17172,6 @@ mod tests {
             llm: &llm,
             tools: &tools,
         };
-        let auxiliary_models = crate::runtime::config::AuxiliaryModelConfig::default();
         let mut runtime_state = AgentRuntimeState::new("s-compress-fail");
         let mut task_context: Option<TaskLoopContext> = None;
         let cancel_token = CancellationToken::new();
@@ -17607,24 +17180,12 @@ mod tests {
         // whose post-execution result trips the manual-compression flag so the
         // mid-turn summarization fires right after it — and fails transiently.
         let stream_output = StreamHandlingOutput {
-            response_id: None,
-            visible_message: None,
-            content: String::new(),
-            reasoning_content: String::new(),
-            reasoning_signature: None,
-            token_count: 0,
             tool_calls: vec![
                 tool_call("call-compact", "compact_context"),
                 tool_call("call-b", "tool_b"),
                 tool_call("call-c", "tool_c"),
             ],
-            output_tokens: 0,
-            thinking_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_usage: None,
-            input_tokens: 0,
-            provider_transcript_items: Vec::new(),
+            ..Default::default()
         };
 
         let result = tokio::time::timeout(
@@ -17640,7 +17201,6 @@ mod tests {
                 &mut session,
                 &mut runtime_state,
                 &mut crate::runtime::runner::tool_execution::ToolPolicyGuard::default(),
-                &auxiliary_models,
                 "model",
                 &mut task_context,
                 &cancel_token,
@@ -17769,18 +17329,16 @@ mod tests {
         state: &mut super::super::startup::LoopRunState,
     ) -> Arc<AtomicBool> {
         let now = chrono::Utc::now();
-        session.set_task_list(bamboo_domain::TaskList {
-            session_id: session.id.clone(),
-            title: "Pending evaluator".to_string(),
-            items: vec![bamboo_domain::TaskItem {
-                id: "pending".to_string(),
-                description: "wait".to_string(),
-                status: bamboo_domain::TaskItemStatus::InProgress,
-                ..bamboo_domain::TaskItem::default()
-            }],
-            created_at: now,
-            updated_at: now,
-        });
+        session.set_task_list(bamboo_domain::TaskList::at(
+            session.id.clone(),
+            "Pending evaluator".to_string(),
+            vec![bamboo_domain::TaskItem::new(
+                "pending".to_string(),
+                "wait".to_string(),
+                bamboo_domain::TaskItemStatus::InProgress,
+            )],
+            now,
+        ));
         session.set_task_list_version_meta("1");
         state.task_context = crate::runtime::task_context::TaskLoopContext::from_session(session);
         let request = crate::runtime::runner::task_lifecycle::build_async_task_evaluation_request(
@@ -18101,13 +17659,7 @@ mod tests {
                 auxiliary_model_resolver: Some(Arc::new(move || {
                     current_for_resolver.lock().unwrap().clone()
                 })),
-                prompt_memory_flags: PromptMemoryFlags {
-                    project_prompt_injection: false,
-                    relevant_recall: false,
-                    relevant_recall_rerank: false,
-                    project_first_dream: false,
-                    ledger_agenda: false,
-                },
+                prompt_memory_flags: PromptMemoryFlags::default(),
                 ..Default::default()
             };
             let initial_gold_provider = super::select_gold_evaluation_provider(
@@ -18530,15 +18082,11 @@ mod tests {
             _max_output_tokens: Option<u32>,
             _model: &str,
         ) -> Result<LLMStream, LLMError> {
-            let call = bamboo_agent_core::tools::ToolCall {
-                id: "completed-unharvested-evaluation".to_string(),
-                tool_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionCall {
-                    name: "update_task_item".to_string(),
-                    arguments: r#"{"item_id":"pending","status":"completed","notes":"verified"}"#
-                        .to_string(),
-                },
-            };
+            let call = bamboo_agent_core::tools::ToolCall::function(
+                "completed-unharvested-evaluation",
+                "update_task_item",
+                r#"{"item_id":"pending","status":"completed","notes":"verified"}"#,
+            );
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![call])),
                 Ok(LLMChunk::Done),
@@ -18556,7 +18104,7 @@ mod tests {
 
         let id = "task-eval-prerequisite";
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let mut session = Session::new(id, "model");
         let plan = bamboo_tools::TaskTool::task_list_from_args(
             &json!({"tasks":[
@@ -18624,13 +18172,10 @@ mod tests {
         super::apply_completed_task_evaluation(&mut session, &tx, &config, &mut state).await;
 
         let reopen = || async {
-            SessionStoreV2::new(directory.path().into())
+            SessionStoreV2::for_test(directory.path())
                 .await
-                .unwrap()
-                .load_session(id)
+                .expect_session(id)
                 .await
-                .unwrap()
-                .unwrap()
         };
         let saved = reopen().await;
         let plan = saved.task_list.as_ref().unwrap();
@@ -18867,16 +18412,11 @@ mod tests {
                 self.release.notified().await;
                 self.gold_completed.store(true, Ordering::SeqCst);
                 self.finished.notify_one();
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "gold-eval-async".to_string(),
-                    tool_type: "function".to_string(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "report_gold_evaluation".to_string(),
-                        arguments:
-                            r#"{"decision":"achieved","confidence":"high","reasoning":"done"}"#
-                                .to_string(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function(
+                    "gold-eval-async",
+                    "report_gold_evaluation",
+                    r#"{"decision":"achieved","confidence":"high","reasoning":"done"}"#,
+                );
                 return Ok(Box::pin(stream::iter(vec![
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -18888,14 +18428,7 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 // Round 1: a tool call → a tool round → PostRound Gold eval spawns.
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "noop-1".to_string(),
-                    tool_type: "function".to_string(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "noop".to_string(),
-                        arguments: "{}".to_string(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function("noop-1", "noop", "{}");
                 return Ok(Box::pin(stream::iter(vec![
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -18930,13 +18463,7 @@ mod tests {
                 max_auto_continuations: 3,
                 ..crate::runtime::config::GoldConfig::default()
             }),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             model_name: Some("model".to_string()),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(5),
@@ -19107,10 +18634,7 @@ mod tests {
             .await;
         let mut state = e2e_loop_state(session_id);
         state.gold_evaluation.in_flight = Some(in_flight);
-        let started = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let started = within_secs(5, rx.recv()).await.unwrap();
         assert!(matches!(started, AgentEvent::GoldEvaluationStarted { .. }));
         live.write()
             .await
@@ -19120,10 +18644,7 @@ mod tests {
             .extra
             .insert("runtime_models".into(), serde_json::json!(["main-model"]));
         drop(held);
-        let refused = tokio::time::timeout(Duration::from_secs(5), returned_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        let refused = within_secs(5, returned_rx).await.unwrap();
         assert!(refused && guard.local_dispatch_refused());
         assert!(!state
             .gold_evaluation
@@ -19653,8 +19174,8 @@ mod tests {
 
         // The guardian engaged: suspended on the reviewer verdict rather than
         // completing outright.
-        assert!(outcome.should_break);
-        assert!(!outcome.sent_complete);
+        assert!(outcome.should_break());
+        assert!(!outcome.sent_complete());
         assert!(runtime_state.waiting_for_children.is_some());
 
         // Invariant preserved: with no goal loop active, the final assistant
@@ -19726,8 +19247,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(outcome.should_break);
-        assert!(!outcome.sent_complete);
+        assert!(outcome.should_break());
+        assert!(!outcome.sent_complete());
         assert!(runtime_state.waiting_for_children.is_some());
 
         // The goal-loop path adds the assistant message BEFORE the gate, so it
@@ -19783,8 +19304,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(outcome.should_break);
-        assert!(!outcome.sent_complete);
+        assert!(outcome.should_break());
+        assert!(!outcome.sent_complete());
         assert!(session.messages.is_empty());
 
         let recorded = prompts.lock().unwrap();
@@ -20032,11 +19553,7 @@ mod tests {
 
         for (inline, followup) in [(false, false), (false, true), (true, false), (true, true)] {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let mut session = Session::new("vision-reference-loop", "stale-session-model");
             store.save_session(&session).await.unwrap();
             let png = b"\x89PNG\r\n\x1a\nvision-test";
@@ -20078,15 +19595,8 @@ mod tests {
                 .join(&session.id)
                 .join("session.json");
             let original_record_bytes = tokio::fs::read(&session_file).await.unwrap();
-            let disk_before = serde_json::to_vec(
-                &store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .messages,
-            )
-            .unwrap();
+            let disk_before =
+                serde_json::to_vec(&store.expect_session(&session.id).await.messages).unwrap();
             let provider = Arc::new(VisionLoopProvider {
                 support: Some(false),
                 path: reference,
@@ -20161,15 +19671,7 @@ mod tests {
                 original
             );
             assert_eq!(
-                serde_json::to_vec(
-                    &store
-                        .load_session(&session.id)
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .messages,
-                )
-                .unwrap(),
+                serde_json::to_vec(&store.expect_session(&session.id).await.messages,).unwrap(),
                 disk_before
             );
             assert_eq!(
@@ -20408,13 +19910,7 @@ mod tests {
                     ..Default::default()
                 }),
                 auxiliary_model_resolver: Some(resolver),
-                prompt_memory_flags: PromptMemoryFlags {
-                    project_prompt_injection: false,
-                    relevant_recall: false,
-                    relevant_recall_rerank: false,
-                    project_first_dream: false,
-                    ledger_agenda: false,
-                },
+                prompt_memory_flags: PromptMemoryFlags::default(),
                 ..Default::default()
             };
             let mut session = Session::new("managed-queue", "main-model");
@@ -20477,7 +19973,7 @@ mod tests {
             .unwrap();
             assert!(state.task_evaluation.queued_request.is_some());
             assert!(state.gold_evaluation.queued_request.is_some());
-            tokio::time::timeout(Duration::from_secs(1), async {
+            within_secs(1, async {
                 while !state
                     .task_evaluation
                     .in_flight
@@ -20496,8 +19992,7 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
             {
                 let mut cfg = current.lock().unwrap();
                 match scenario {
@@ -20725,13 +20220,7 @@ mod tests {
                 ..Default::default()
             }),
             gold_target_resolver: Some(resolver),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             ..Default::default()
         };
         let main: Arc<dyn LLMProvider> = Arc::new(Main {
@@ -20774,7 +20263,7 @@ mod tests {
         )
         .unwrap();
         assert!(state.gold_evaluation.queued_request.is_some());
-        tokio::time::timeout(Duration::from_secs(1), async {
+        within_secs(1, async {
             while !state
                 .gold_evaluation
                 .in_flight
@@ -20786,8 +20275,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         super::run_pipeline(
             &mut session,
             &tx,

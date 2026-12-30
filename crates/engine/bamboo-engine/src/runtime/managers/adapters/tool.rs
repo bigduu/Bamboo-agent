@@ -115,7 +115,7 @@ impl ToolManager for DefaultToolManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolError, ToolExecutionContext, ToolResult};
+    use bamboo_agent_core::tools::{ToolError, ToolResult};
     use bamboo_agent_core::Message;
     use bamboo_llm::provider::LLMStream;
 
@@ -141,13 +141,6 @@ mod tests {
         async fn execute(&self, _call: &ToolCall) -> Result<ToolResult, ToolError> {
             panic!("tools must not run when the run is already cancelled");
         }
-        async fn execute_with_context(
-            &self,
-            call: &ToolCall,
-            _ctx: ToolExecutionContext<'_>,
-        ) -> Result<ToolResult, ToolError> {
-            self.execute(call).await
-        }
         fn list_tools(&self) -> Vec<ToolSchema> {
             Vec::new()
         }
@@ -162,14 +155,7 @@ mod tests {
         let mut task_context = None;
         // A non-empty tool call: without the cancel short-circuit, execute_round
         // would route it to PanicExecutor and the test would panic.
-        let tool_calls = vec![ToolCall {
-            id: "c1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "anything".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }];
+        let tool_calls = vec![ToolCall::function("c1", "anything", "{}")];
 
         let cancel = CancellationToken::new();
         cancel.cancel(); // already cancelled before the call

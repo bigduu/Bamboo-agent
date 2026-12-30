@@ -66,8 +66,8 @@ impl Tool for WriteStdinTool {
         let owner = owner_session(&ctx)?;
         if let Some(offset) = parsed.output_offset {
             if !parsed.chars.is_empty() || parsed.eof || parsed.yield_time_ms.is_some() {
-                return Err(ToolError::InvalidArguments(
-                    "output_offset cannot be combined with chars, eof, or yield_time_ms".into(),
+                return Err(ToolError::invalid_arguments(
+                    "output_offset cannot be combined with chars, eof, or yield_time_ms",
                 ));
             }
             return read_retained_output(
@@ -81,12 +81,10 @@ impl Tool for WriteStdinTool {
         }
         let shell = owned_exec(owner, &parsed.session_id)
             .ok_or_else(|| {
-                ToolError::Execution("Exec session not found or not owned by this session (unread completed results expire after five minutes; handles do not survive Host restart)".into())
+                ToolError::execution("Exec session not found or not owned by this session (unread completed results expire after five minutes; handles do not survive Host restart)")
             })?;
         if parsed.chars.len() > MAX_INPUT_BYTES {
-            return Err(ToolError::InvalidArguments(
-                "chars exceeds 65536 bytes".into(),
-            ));
+            return Err(ToolError::invalid_arguments("chars exceeds 65536 bytes"));
         }
         let state = shell.polled.as_ref().expect("validated exec session");
         // Serialize writes and the implicit output cursor, including callers
@@ -101,9 +99,7 @@ impl Tool for WriteStdinTool {
         if parsed.chars == "\u{3}" {
             if state.is_headless() {
                 if !shell.request_owned_exec_stop() {
-                    return Err(ToolError::Execution(
-                        "Could not confirm stop of this command group. Poll its exact handle to check the terminal result.".into(),
-                    ));
+                    return Err(ToolError::execution("Could not confirm stop of this command group. Poll its exact handle to check the terminal result."));
                 }
             } else {
                 shell.kill().await.map_err(ToolError::Execution)?;

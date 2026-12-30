@@ -327,12 +327,7 @@ fn permits_unfenced_context(
 }
 
 fn context_conflict() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        SessionAuthorityConflict(
-            "Unfenced Actor context mutation is unsupported after activation or when authority is unknown".into(),
-        ),
-    )
+    SessionAuthorityConflict::unsupported("Unfenced Actor context mutation is unsupported after activation or when authority is unknown")
 }
 
 async fn observe_file(path: &Path) -> ObservedFile {
@@ -583,11 +578,8 @@ impl SessionStoreV2 {
             && !self.root_has_birth_files(&session.id).await?
             && (!full || !guards.retains_exclusive_lifecycle())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                SessionAuthorityConflict(
-                    "new Root birth requires exclusive lifecycle ownership".into(),
-                ),
+            return Err(SessionAuthorityConflict::would_block(
+                "new Root birth requires exclusive lifecycle ownership",
             ));
         }
         Ok(())

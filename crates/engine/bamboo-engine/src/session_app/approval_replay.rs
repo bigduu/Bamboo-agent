@@ -302,9 +302,7 @@ fn retained_request(
             .map_err(|_| AgentError::Tool("permission replay request is malformed".into()))
     };
     let durable = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("permission_request"))
+        .metadata_value("permission_request")
         .map(decode)
         .transpose()?;
     let displayed = payload
@@ -746,9 +744,7 @@ fn validated_replay_approvals(
         .filter(|message| message.id == target.result_message_id)
         .ok_or_else(|| AgentError::Tool("permission replay result occurrence changed".into()))?;
     let mut approvals = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get(PERMISSION_REPLAY_APPROVALS_METADATA_KEY))
+        .metadata_value(PERMISSION_REPLAY_APPROVALS_METADATA_KEY)
         .cloned()
         .map(serde_json::from_value::<Vec<PermissionReplayApproval>>)
         .transpose()
@@ -785,8 +781,7 @@ fn validated_replay_approvals(
                 let workspace = session
                     .workspace
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|workspace| !workspace.is_empty());
+                    .and_then(bamboo_domain::trim_nonempty);
                 if workspace != approval.request.workspace_path.as_deref() {
                     return Err(AgentError::Tool(
                         "workspace permission replay does not match the durable session workspace"
@@ -828,9 +823,7 @@ pub fn restore_permission_replay_authorization(
         session
             .workspace
             .as_deref()
-            .map(str::trim)
-            .filter(|workspace| !workspace.is_empty())
-            .map(ToOwned::to_owned),
+            .and_then(bamboo_domain::trim_nonempty_owned),
     );
     // Every record and matcher was validated before the first installation.
     for approval in &approvals {
@@ -1237,7 +1230,7 @@ mod tests {
     use std::sync::Arc;
 
     use bamboo_agent_core::storage::Storage;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+    use bamboo_agent_core::tools::{ToolCall, ToolResult};
     use bamboo_agent_core::{Message, Session};
     use bamboo_domain::{
         record_permission_audit, resolve_permission_mode, AgentRuntimeState, PermissionAuditSeed,
@@ -1380,14 +1373,11 @@ mod tests {
         session.workspace = Some("/workspace/a".to_string());
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "call-1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: tool_name.to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call-1",
+                tool_name.to_string(),
+                "{}",
+            )]),
         ));
         let mut request = permission_request(
             &session.id,
@@ -1458,14 +1448,7 @@ mod tests {
                     session: RwLock::new(Some(latest)),
                     fail_load: false,
                 };
-                let call = ToolCall {
-                    id: "retained-custom".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "spawn_session".into(),
-                        arguments: "{}".into(),
-                    },
-                };
+                let call = ToolCall::function("retained-custom", "spawn_session", "{}");
                 let execution =
                     RetainedToolExecution::new(&call, "spawn_session", true, contract).unwrap();
                 let decision = refresh_retained_approval_replay_posture(
@@ -1781,9 +1764,7 @@ mod tests {
     async fn real_v2_missing_or_corrupt_root_proof_keeps_replay_marker() {
         for corrupt in [false, true] {
             let directory = tempfile::tempdir().unwrap();
-            let store = bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap();
+            let store = bamboo_storage::SessionStoreV2::for_test(directory.path()).await;
             let mut owned = session_with_mode("v2-root-replay", SessionPermissionMode::Auto);
             owned.metadata.insert(
                 crate::session_app::respond::PERMISSION_REEXECUTE_METADATA_KEY.into(),
@@ -2011,9 +1992,9 @@ mod tests {
                 PermissionDecisionKind::DenyOnce,
             ],
         );
-        let next_result = ToolResult {
-            success: true,
-            result: serde_json::json!({
+        let next_result = ToolResult::text(
+            true,
+            serde_json::json!({
                 "status": "awaiting_permission_approval",
                 "question": "Approve context two?",
                 "options": ["Approve", "Deny"],
@@ -2021,9 +2002,8 @@ mod tests {
                 "permission_request": next_request,
             })
             .to_string(),
-            display_preference: Some("request_permissions".to_string()),
-            images: Vec::new(),
-        };
+        )
+        .with_display_preference("request_permissions");
 
         let reparked =
             repark_permission_replay(&mut session, &target, &next_result, "multi_context")
@@ -2132,14 +2112,7 @@ mod tests {
         let contract =
             bamboo_tools::scoped_session_send_permission::SESSION_COORDINATION_EXECUTION_CONTRACT;
         let host = FixtureTools::new(&[name]);
-        let call = ToolCall {
-            id: "parked-coordination".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: r#"{"action":"send"}"#.into(),
-            },
-        };
+        let call = ToolCall::function("parked-coordination", name, r#"{"action":"send"}"#);
         let mut unknown = Session::new("unknown-coordination-contract", "model");
         let target = park(&mut unknown, &call, name, false, None);
         assert!(
@@ -2172,14 +2145,11 @@ mod tests {
         for version in [None, Some(1), Some(2)] {
             let mut session = Session::new("proof-replay", "model");
             session.session_version = version;
-            let call = ToolCall {
-                id: "parked-root".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "default::spawnSession".into(),
-                    arguments: "{ \"message\":\"retained original bytes\" }".into(),
-                },
-            };
+            let call = ToolCall::function(
+                "parked-root",
+                "default::spawnSession",
+                "{ \"message\":\"retained original bytes\" }",
+            );
             let host = FixtureTools::new(&["spawn_session"]);
             let target = park(
                 &mut session,
@@ -2428,14 +2398,11 @@ mod tests {
     #[test]
     fn initial_permission_park_binds_ordinary_call_and_rejects_payload_authority_before_answer() {
         let mut session = Session::new("ordinary", "model");
-        let call = ToolCall {
-            id: "call-1".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "default::spawnSession".into(),
-                arguments: "{ \"prompt\": \"bounded\" }".into(),
-            },
-        };
+        let call = ToolCall::function(
+            "call-1",
+            "default::spawnSession",
+            "{ \"prompt\": \"bounded\" }",
+        );
         session.add_message(Message::assistant("", Some(vec![call.clone()])));
         let mut request = permission_request(
             &session.id,
@@ -2498,12 +2465,8 @@ mod tests {
             .as_mut()
             .unwrap()[PENDING_TOOL_OPERATION_METADATA_KEY] = original.metadata_value();
         let started = chrono::Utc::now();
-        let next = ToolResult {
-            success: true,
-            result: serde_json::json!({"status":"awaiting_permission_approval", "approval_started_at":started, "question":"second context", "options":["Approve","Deny"],
-                "permission_request":permission_request(&session.id, "generation-2", "context-two", vec![PermissionDecisionKind::AllowOnce])}).to_string(),
-            display_preference: Some("request_permissions".into()), images: Vec::new(),
-        };
+        let next = ToolResult::text(true, serde_json::json!({"status":"awaiting_permission_approval", "approval_started_at":started, "question":"second context", "options":["Approve","Deny"],
+                "permission_request":permission_request(&session.id, "generation-2", "context-two", vec![PermissionDecisionKind::AllowOnce])}).to_string()).with_display_preference("request_permissions");
         assert!(
             repark_permission_replay(&mut session, &target, &next, "multi_context")
                 .unwrap()

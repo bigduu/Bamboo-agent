@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 async fn fixture() -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
     let temp = TempDir::new().unwrap();
-    let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(temp.path()).await;
     store
         .save_session(&Session::new("target", "model"))
         .await
@@ -18,12 +18,12 @@ async fn fixture() -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
 }
 async fn reopen(temp: &TempDir) -> FileSessionInbox {
     FileSessionInbox::new(
-        Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap()),
+        SessionStoreV2::shared_for_test(temp.path()).await,
         SessionInboxLimits::default(),
     )
 }
 async fn principal(store: &Arc<SessionStoreV2>) -> SessionInboxAdministrationPrincipal {
-    let session = store.load_session("target").await.unwrap().unwrap();
+    let session = store.expect_session("target").await;
     SessionInboxAdministrationPrincipal::authenticated_host_owner_for(&session)
 }
 fn request(now: DateTime<Utc>) -> SessionInboxLeaseRequest {
@@ -399,7 +399,7 @@ async fn explicit_failures_back_off_dead_letter_and_manual_retry_keep_exact_iden
     assert_eq!(dead[0].generation, first.claim.generation);
     assert_eq!(dead[0].failure_count, 3);
     assert_eq!(dead[0].last_error_code, "consumer_rejected");
-    let mut wrong_birth = store.load_session("target").await.unwrap().unwrap();
+    let mut wrong_birth = store.expect_session("target").await;
     wrong_birth.created_at += Duration::seconds(1);
     let stale_principal =
         SessionInboxAdministrationPrincipal::authenticated_host_owner_for(&wrong_birth);
@@ -413,7 +413,7 @@ async fn explicit_failures_back_off_dead_letter_and_manual_retry_keep_exact_iden
         )
         .await
         .is_err());
-    let mut wrong_target = store.load_session("target").await.unwrap().unwrap();
+    let mut wrong_target = store.expect_session("target").await;
     wrong_target.id = "other-target".into();
     let wrong_principal =
         SessionInboxAdministrationPrincipal::authenticated_host_owner_for(&wrong_target);
@@ -663,7 +663,7 @@ async fn checkpoint_then_ack_barrier_wins_expiry_and_exact_terminal_retry_surviv
         .unwrap()
         .remove(0);
     // The caller contract remains explicit: checkpoint before invoking ACK.
-    let mut session = store.load_session("target").await.unwrap().unwrap();
+    let mut session = store.expect_session("target").await;
     session.add_message(envelope.to_provider_message().unwrap());
     session
         .session_inbox_admission_mut()
@@ -702,7 +702,7 @@ async fn checkpoint_then_ack_barrier_wins_expiry_and_exact_terminal_retry_surviv
             .generation,
         claim.claim.generation
     );
-    let durable = store.load_session("target").await.unwrap().unwrap();
+    let durable = store.expect_session("target").await;
     assert_eq!(
         durable
             .messages

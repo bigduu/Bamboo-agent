@@ -1,6 +1,7 @@
 //! In-memory selection precedes the migration lock. Read section authority
 //! and retained references only after recovery and before any staged writes.
 use super::*;
+use crate::config_store::invalid_config;
 use crate::credential_store::PreparedProviderCredentialUpdate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,29 @@ pub(super) struct Domains {
     pub(super) connect_only: bool,
     pub(super) access_only: bool,
     pub(super) mcp_only: bool,
+}
+
+impl Domains {
+    pub(super) fn config_changed(
+        self,
+        current: &[u8],
+        candidate: &[u8],
+    ) -> ConfigStoreResult<bool> {
+        use ExactTransactionScope::*;
+        let mut changed = false;
+        for (enabled, scope) in [
+            (self.env_only, EnvVars),
+            (self.notification_only, Notifications),
+            (self.cluster_only, ClusterFabric),
+            (self.connect_only, Connect),
+            (self.access_only, AccessControl),
+        ] {
+            if enabled {
+                changed |= scope.legacy_data_changed(current, candidate)?;
+            }
+        }
+        Ok(changed)
+    }
 }
 
 pub(super) struct SectionPreflight {
@@ -66,28 +90,28 @@ impl ExactChanges<'_> {
         let access_only = exclusive(access, ExactTransactionScope::AccessControl);
         let mcp_only = standalone && mcp_transaction.is_some() && selected == 0;
         if !env_intents.is_empty() && !env_only {
-            return Err(ConfigStoreError::Validation(
-                "env credentials must be updated in their own transaction".to_string(),
+            return Err(invalid_config(
+                "env credentials must be updated in their own transaction",
             ));
         }
         if !notification_intents.is_empty() && !notification_only {
-            return Err(ConfigStoreError::Validation(
-                "notification credentials must be updated in their own transaction".to_string(),
+            return Err(invalid_config(
+                "notification credentials must be updated in their own transaction",
             ));
         }
         if cluster_transaction.is_some() && !cluster_only {
-            return Err(ConfigStoreError::Validation(
-                "cluster credentials must be updated in their own transaction".to_string(),
+            return Err(invalid_config(
+                "cluster credentials must be updated in their own transaction",
             ));
         }
         if connect_transaction.is_some() && !connect_only {
-            return Err(ConfigStoreError::Validation(
-                "connect credentials must be updated in their own transaction".to_string(),
+            return Err(invalid_config(
+                "connect credentials must be updated in their own transaction",
             ));
         }
         if access_transaction.is_some() && !access_only {
-            return Err(ConfigStoreError::Validation(
-                "access-control credentials must be updated in their own transaction".to_string(),
+            return Err(invalid_config(
+                "access-control credentials must be updated in their own transaction",
             ));
         }
 
@@ -126,16 +150,10 @@ impl ExactChanges<'_> {
         } = self;
         if crate::modular_authority_boundary_present(data_dir)? {
             if !crate::has_completed_section_layout_marker(data_dir)? {
-                return Err(ConfigStoreError::Validation(
-                "modular configuration authority evidence is incomplete; credential mutation is forbidden"
-                    .to_string(),
-            ));
+                return Err(invalid_config("modular configuration authority evidence is incomplete; credential mutation is forbidden"));
             }
             if !crate::section_layout_is_active(data_dir)? {
-                return Err(ConfigStoreError::Validation(
-                "completed modular configuration requires legacy-root reconciliation before credential mutation"
-                    .to_string(),
-            ));
+                return Err(invalid_config("completed modular configuration requires legacy-root reconciliation before credential mutation"));
             }
         }
 
@@ -179,8 +197,8 @@ impl ExactChanges<'_> {
                         .is_some_and(|old| old != kind)
                         || !crate::same_provider_origin(before["base_url"].as_str(), url))
                 {
-                    return Err(ConfigStoreError::Validation(
-                        "Changing provider origin requires a new API key".into(),
+                    return Err(invalid_config(
+                        "Changing provider origin requires a new API key",
                     ));
                 }
                 Ok(())
@@ -208,11 +226,7 @@ impl ExactChanges<'_> {
             let section = active_section
                 .as_ref()
                 .filter(|_| exact_scope == Some(ExactTransactionScope::Providers))
-                .ok_or_else(|| {
-                    ConfigStoreError::Validation(
-                        "durable Providers section is unavailable".to_string(),
-                    )
-                })?;
+                .ok_or_else(|| invalid_config("durable Providers section is unavailable"))?;
             if section.original != base.original {
                 return Err(ConfigStoreError::Conflict {
                     expected: base.revision,
@@ -225,8 +239,8 @@ impl ExactChanges<'_> {
                 .contains_key(&base.instance_id)
                 || config.provider_instances.contains_key(&base.instance_id)
             {
-                return Err(ConfigStoreError::Validation(
-                    "provider deletion candidate must remove the selected instance".to_string(),
+                return Err(invalid_config(
+                    "provider deletion candidate must remove the selected instance",
                 ));
             }
             if base.providers.defaults != config.defaults
@@ -235,9 +249,7 @@ impl ExactChanges<'_> {
                     !crate::model_default_reference_paths(defaults, &base.instance_id).is_empty()
                 })
             {
-                return Err(ConfigStoreError::Validation(
-                "provider deletion must preserve model defaults and remove the instance from routing".to_string(),
-            ));
+                return Err(invalid_config("provider deletion must preserve model defaults and remove the instance from routing"));
             }
             Some(base.instance_id.clone())
         } else {
@@ -254,8 +266,8 @@ impl ExactChanges<'_> {
                     });
                 }
             } else if !matches!(exact_scope, Some(ExactTransactionScope::Providers)) {
-                return Err(ConfigStoreError::Validation(
-                    "owned section revision precondition is required".to_string(),
+                return Err(invalid_config(
+                    "owned section revision precondition is required",
                 ));
             }
         }
@@ -344,9 +356,8 @@ impl ExactChanges<'_> {
                 .as_ref()
                 .is_some_and(|access| access.repair_required)
         {
-            return Err(ConfigStoreError::Validation(
-                "access-control repair state is server-owned and requires an explicit reset"
-                    .to_string(),
+            return Err(invalid_config(
+                "access-control repair state is server-owned and requires an explicit reset",
             ));
         }
 

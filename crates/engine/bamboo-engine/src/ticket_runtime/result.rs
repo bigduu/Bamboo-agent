@@ -21,14 +21,14 @@ pub fn question_terminal_call_id(
     let a = snapshot
         .assignments
         .get(&dispatch.assignment_id)
-        .ok_or_else(|| Error::ScopeDenied("yield Assignment missing".into()))?;
+        .ok_or_else(|| Error::denied("yield Assignment missing"))?;
     let Some(request_id) = &a.awaiting_request else {
         return Ok(None);
     };
     let receipt = a
         .runtime
         .as_ref()
-        .ok_or_else(|| Error::ScopeDenied("yield admission missing".into()))?;
+        .ok_or_else(|| Error::denied("yield admission missing"))?;
     if session.kind != SessionKind::Child
         || snapshot.binding != dispatch.binding
         || dispatch.receipt.as_ref() != Some(receipt)
@@ -38,24 +38,22 @@ pub fn question_terminal_call_id(
         || session.parent_session_id.as_deref()
             != Some(snapshot.binding.supervisor_session_id.as_str())
     {
-        return Err(Error::ScopeDenied(
-            "yield execution identity changed".into(),
-        ));
+        return Err(Error::denied("yield execution identity changed"));
     }
     let last = session
         .messages
         .last()
         .filter(|m| m.role == Role::Tool && m.tool_success == Some(true))
-        .ok_or_else(|| Error::ScopeDenied("yield Tool result missing".into()))?;
+        .ok_or_else(|| Error::denied("yield Tool result missing"))?;
     let call_id = last
         .tool_call_id
         .as_ref()
-        .ok_or_else(|| Error::ScopeDenied("yield call missing".into()))?;
+        .ok_or_else(|| Error::denied("yield call missing"))?;
     let q = &snapshot.requests[request_id];
     let raw = session
         .metadata
         .get(crate::ticket_worker_plan::TICKET_QUESTION_YIELD_KEY)
-        .ok_or_else(|| Error::ScopeDenied("Host yield question missing".into()))?;
+        .ok_or_else(|| Error::denied("Host yield question missing"))?;
     let original: bamboo_tickets::PendingRequest = serde_json::from_str(raw)?;
     if original.id != q.id
         || original.work_id != a.work_id
@@ -69,7 +67,7 @@ pub fn question_terminal_call_id(
         || serde_json::from_str::<serde_json::Value>(&last.content)?
             != serde_json::json!({"status":"waiting_for_answer", "request":original})
     {
-        return Err(Error::ScopeDenied("yield question result changed".into()));
+        return Err(Error::denied("yield question result changed"));
     }
     let calls: Vec<_> = session
         .messages
@@ -78,7 +76,7 @@ pub fn question_terminal_call_id(
         .filter(|call| &call.id == call_id)
         .collect();
     if calls.len() != 1 || calls[0].function.name != "Task" {
-        return Err(Error::ScopeDenied("yield Task pair missing".into()));
+        return Err(Error::denied("yield Task pair missing"));
     }
     let authority = Authority::from_verified_host(
         snapshot.binding,
@@ -100,9 +98,7 @@ pub fn question_terminal_call_id(
         )?
         .is_none()
     {
-        return Err(Error::ScopeDenied(
-            "yield Task source receipt missing".into(),
-        ));
+        return Err(Error::denied("yield Task source receipt missing"));
     }
     Ok(Some(call_id.clone()))
 }
@@ -156,9 +152,7 @@ pub async fn checkpoint_owned_task_stop(
         || proof.child_birth() != session.created_at
         || proof.run_id() != run_id
     {
-        return Err(Error::ScopeDenied(
-            "task stop execution identity changed".into(),
-        ));
+        return Err(Error::denied("task stop execution identity changed"));
     }
     checkpoint_owned_stop(
         service,
@@ -181,16 +175,15 @@ async fn checkpoint_owned_stop(
     task_instance: Option<uuid::Uuid>,
     completed: bool,
 ) -> Result<()> {
-    let dispatch = read_dispatch(session)?
-        .ok_or_else(|| Error::ScopeDenied("stop dispatch missing".into()))?;
+    let dispatch = read_dispatch(session)?.ok_or_else(|| Error::denied("stop dispatch missing"))?;
     let receipt = dispatch
         .receipt
-        .ok_or_else(|| Error::ScopeDenied("stop Runtime receipt missing".into()))?;
+        .ok_or_else(|| Error::denied("stop Runtime receipt missing"))?;
     if receipt.session_id != session.id
         || receipt.run_id != run_id
         || dispatch.receipt_created_at != Some(session.created_at)
     {
-        return Err(Error::ScopeDenied("stop execution identity changed".into()));
+        return Err(Error::denied("stop execution identity changed"));
     }
     let checkpoint = OwnedStopCheckpoint {
         receipt: receipt.clone(),
@@ -202,9 +195,10 @@ async fn checkpoint_owned_stop(
     let raw = serde_json::to_string(&checkpoint)?;
     let expected_birth = session.created_at;
     let expected_receipt = receipt.clone();
-    let store = runtime.parent_question_lock.as_ref().ok_or_else(|| {
-        Error::AuthorityUnavailable("canonical stop write coordinator unavailable".into())
-    })?;
+    let store = runtime
+        .parent_question_lock
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("canonical stop write coordinator unavailable"))?;
     let saved = store
         .mutate_runtime_session_and_publish(
             &session.id,
@@ -215,34 +209,32 @@ async fn checkpoint_owned_stop(
                         && d.receipt_created_at == Some(expected_birth)
                 });
                 if current.created_at != expected_birth || !exact {
-                    return Err(Error::ScopeDenied(
-                        "stop Child birth or receipt changed".into(),
-                    ));
+                    return Err(Error::denied("stop Child birth or receipt changed"));
                 }
                 if current
                     .metadata
                     .get(TICKET_OWNED_STOP_KEY)
                     .is_some_and(|previous| previous != &raw)
                 {
-                    return Err(Error::ScopeDenied("stop checkpoint already differs".into()));
+                    return Err(Error::denied("stop checkpoint already differs"));
                 }
                 if !current.metadata.contains_key(TICKET_OWNED_STOP_KEY) {
                     current
                         .metadata
                         .insert(TICKET_OWNED_STOP_KEY.into(), raw.clone());
-                    current.metadata_version =
-                        current.metadata_version.checked_add(1).ok_or_else(|| {
-                            Error::AuthorityUnavailable("stop metadata revision overflow".into())
-                        })?;
+                    current.metadata_version = current
+                        .metadata_version
+                        .checked_add(1)
+                        .ok_or_else(|| Error::unavailable("stop metadata revision overflow"))?;
                 }
                 Ok::<_, Error>(())
             },
             |_| {},
         )
         .await??
-        .ok_or_else(|| Error::AuthorityUnavailable("stop Child disappeared".into()))?;
+        .ok_or_else(|| Error::unavailable("stop Child disappeared"))?;
     if saved.metadata.get(TICKET_OWNED_STOP_KEY) != Some(&raw) {
-        return Err(Error::ScopeDenied("stop Child checkpoint rejected".into()));
+        return Err(Error::denied("stop Child checkpoint rejected"));
     }
     session.metadata.insert(TICKET_OWNED_STOP_KEY.into(), raw);
     session.metadata_version = saved.metadata_version;
@@ -293,13 +285,13 @@ pub async fn checkpoint_ticket_result(
     let canonical = storage
         .load_session(&expected.id)
         .await?
-        .ok_or_else(|| Error::AuthorityUnavailable("canonical Child checkpoint missing".into()))?;
+        .ok_or_else(|| Error::unavailable("canonical Child checkpoint missing"))?;
     let dispatch = read_dispatch(&canonical)?
-        .ok_or_else(|| Error::ScopeDenied("canonical dispatch receipt missing".into()))?;
+        .ok_or_else(|| Error::denied("canonical dispatch receipt missing"))?;
     let receipt = dispatch
         .receipt
         .as_ref()
-        .ok_or_else(|| Error::ScopeDenied("Runtime receipt missing".into()))?;
+        .ok_or_else(|| Error::denied("Runtime receipt missing"))?;
     if canonical.kind != SessionKind::Child
         || canonical.created_at != expected.created_at
         || canonical.parent_session_id != expected.parent_session_id
@@ -310,15 +302,13 @@ pub async fn checkpoint_ticket_result(
         || receipt.dispatch_key != dispatch.dispatch_key
         || receipt.spec_hash != dispatch.spec_hash
     {
-        return Err(Error::ScopeDenied(
-            "completed Child execution identity changed".into(),
-        ));
+        return Err(Error::denied("completed Child execution identity changed"));
     }
     let terminal_status = canonical.last_run_status();
-    if !matches!(
-        terminal_status.as_deref(),
-        Some("completed" | "error" | "timeout" | "cancelled" | "skipped")
-    ) {
+    if !terminal_status
+        .as_deref()
+        .is_some_and(bamboo_domain::is_terminal_child_status)
+    {
         return Ok(None);
     }
     let (binding, _) = verified_scope_binding_for_service(
@@ -331,7 +321,7 @@ pub async fn checkpoint_ticket_result(
     let assignment = snapshot
         .assignments
         .get(&dispatch.assignment_id)
-        .ok_or_else(|| Error::ScopeDenied("Assignment missing".into()))?;
+        .ok_or_else(|| Error::denied("Assignment missing"))?;
     if snapshot.binding != binding
         || dispatch.binding != binding
         || snapshot
@@ -340,8 +330,8 @@ pub async fn checkpoint_ticket_result(
             .is_none_or(|i| i.spec_hash != dispatch.spec_hash)
         || assignment.runtime.as_ref() != Some(receipt)
     {
-        return Err(Error::ScopeDenied(
-            "completed Child differs from immutable Assignment".into(),
+        return Err(Error::denied(
+            "completed Child differs from immutable Assignment",
         ));
     }
     // Only Host-owned reaping writes this reserved canonical checkpoint. Its
@@ -351,7 +341,7 @@ pub async fn checkpoint_ticket_result(
         .get(TICKET_OWNED_STOP_KEY)
         .map(|raw| -> Result<OwnedStopCheckpoint> {
             if raw.len() > 4096 {
-                return Err(Error::ScopeDenied("stop checkpoint exceeds limit".into()));
+                return Err(Error::denied("stop checkpoint exceeds limit"));
             }
             let checkpoint: OwnedStopCheckpoint = serde_json::from_str(raw)?;
             if checkpoint.receipt != *receipt
@@ -374,17 +364,15 @@ pub async fn checkpoint_ticket_result(
                     && !checkpoint.completed
                     && assignment.awaiting_request.is_none()
             {
-                return Err(Error::ScopeDenied(
-                    "canonical stop checkpoint mismatch".into(),
-                ));
+                return Err(Error::denied("canonical stop checkpoint mismatch"));
             }
             checkpoint_stop_operation(service, &snapshot.binding, &assignment.id, &checkpoint)?;
             Ok(checkpoint)
         })
         .transpose()?;
     if checkpoint.is_none() {
-        return Err(Error::AuthorityUnavailable(
-            "canonical owned-stop checkpoint missing; retain broker receipt".into(),
+        return Err(Error::unavailable(
+            "canonical owned-stop checkpoint missing; retain broker receipt",
         ));
     }
     if terminal_status.as_deref() != Some("completed") {
@@ -394,13 +382,13 @@ pub async fn checkpoint_ticket_result(
         let question = snapshot
             .requests
             .get(request_id)
-            .ok_or_else(|| Error::ScopeDenied("yield question missing".into()))?;
+            .ok_or_else(|| Error::denied("yield question missing"))?;
         if question.assignment_id.as_deref() != Some(assignment.id.as_str())
             || question.work_id != assignment.work_id
             || question.generation != assignment.generation
             || question.contract_revision != assignment.contract_revision
         {
-            return Err(Error::ScopeDenied("yield question binding changed".into()));
+            return Err(Error::denied("yield question binding changed"));
         }
         // Ending a one-shot question run is a capacity release, not a delivery.
         // Its durable request/stop survives replay without a fake Submission.
@@ -415,9 +403,7 @@ pub async fn checkpoint_ticket_result(
                 && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
                 && !m.content.trim().is_empty()
         })
-        .ok_or_else(|| {
-            Error::InvalidTransition("completed Child has no final output checkpoint".into())
-        })?;
+        .ok_or_else(|| Error::invalid("completed Child has no final output checkpoint"))?;
     let runtime = Authority::from_verified_host(binding.clone(), Principal::Runtime);
     // A prior Host saved this fact only after reaping its owned process.
     // Recover Ticket publication before any broker ACK, without launching a

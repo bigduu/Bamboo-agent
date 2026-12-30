@@ -1201,10 +1201,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(skills_dir));
         manager.initialize().await.unwrap();
         let disabled = BTreeSet::from(["portable-b".to_string()]);
         for (request, tokens, expected, ids) in [
@@ -1393,10 +1390,9 @@ mod tests {
     #[tokio::test]
     async fn automatic_selection_honors_builtin_invocation_policy() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(
+            directory.path().join("skills"),
+        ));
         manager.initialize().await.expect("initialize manager");
 
         let selected = manager
@@ -1459,10 +1455,7 @@ mod tests {
         )
         .await
         .expect("skill metadata");
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(skills_dir));
         manager.initialize().await.expect("initialize manager");
 
         let activation = manager
@@ -1514,10 +1507,9 @@ mod tests {
     #[tokio::test]
     async fn explicit_selection_can_load_manual_only_builtin() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(
+            directory.path().join("skills"),
+        ));
         manager.initialize().await.expect("initialize manager");
         let selected_ids = vec!["plan".to_string()];
 
@@ -1570,10 +1562,8 @@ mod tests {
         .await
         .expect("legacy workflow");
 
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let manager =
+            SkillManager::with_config(SkillStoreConfig::for_directory(data.join("skills")));
         manager.initialize().await.expect("initialize manager");
 
         let automatic = manager
@@ -1633,10 +1623,8 @@ mod tests {
         )
         .await
         .expect("explicit migration");
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir: data.join("skills"),
-            ..Default::default()
-        });
+        let manager =
+            SkillManager::with_config(SkillStoreConfig::for_directory(data.join("skills")));
         manager.initialize().await.expect("initialize manager");
 
         let ids = vec!["migrated-review".to_string()];
@@ -1700,10 +1688,7 @@ mod tests {
         .await
         .expect("skill metadata");
 
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(skills_dir));
         manager.initialize().await.expect("initialize manager");
         let resolve = || async {
             manager
@@ -1822,10 +1807,9 @@ mod tests {
             .await
             .expect("skill");
         }
-        let manager = std::sync::Arc::new(SkillManager::with_config(SkillStoreConfig {
-            skills_dir: directory.path().join("data/skills"),
-            ..Default::default()
-        }));
+        let manager = std::sync::Arc::new(SkillManager::with_config(
+            SkillStoreConfig::for_directory(directory.path().join("data/skills")),
+        ));
         manager.initialize().await.expect("initialize");
         let ids = vec!["scope-demo".to_string()];
         for (workspace, expected) in [
@@ -1921,10 +1905,7 @@ mod tests {
         .await
         .expect("workspace skill");
 
-        let manager = SkillManager::with_config(SkillStoreConfig {
-            skills_dir: data_skills,
-            ..Default::default()
-        });
+        let manager = SkillManager::with_config(SkillStoreConfig::for_directory(data_skills));
         manager.initialize().await.expect("initialize");
         let project_id = bamboo_domain::ProjectId::parse("project-1").expect("project id");
         let project_only = manager

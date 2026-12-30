@@ -561,17 +561,10 @@ mod tests {
         sub_agent: Option<(&str, &str)>,
     ) -> bamboo_config::DefaultsConfig {
         bamboo_config::DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new(chat.0, chat.1),
-            fast: None,
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
             sub_agent: sub_agent.map(|(p, m)| bamboo_domain::ProviderModelRef::new(p, m)),
-            subagent_models: std::collections::HashMap::new(),
+            ..bamboo_config::DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new(
+                chat.0, chat.1,
+            ))
         }
     }
 

@@ -213,13 +213,7 @@ async fn changed_resource_during_queue_wait(change: ChangedResource) {
     // real local-provider calls. No panic leaves a deliberately gated runner.
     let after = fixture.snapshot();
     let retry_after = store.load(&key).await.unwrap().unwrap();
-    let child = fixture
-        .state
-        .storage
-        .load_session(&prepared.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = fixture.state.storage.expect_session(&prepared.id).await;
     let calls = fixture.provider.calls.load(Ordering::SeqCst);
     let mut starts = 0;
     loop {

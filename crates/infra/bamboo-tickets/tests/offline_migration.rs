@@ -292,13 +292,7 @@ fn unconfirmed_execution_and_unknown_effects_reject_transfer_before_retirement()
         &user("owner"),
         "work",
         vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(),
-                depends_on: BTreeSet::new(),
-            },
+            Operation::create_work("work".into(), contract()),
             Operation::Ready {
                 work_id: "work".into(),
             },

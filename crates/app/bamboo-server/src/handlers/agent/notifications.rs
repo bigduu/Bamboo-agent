@@ -4,9 +4,10 @@
 //! endpoints expose the user's notification preferences so the frontend can read
 //! and update them instead of keeping them in browser-local storage.
 
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 use bamboo_notification::NotificationPreferences;
 
 /// `GET /api/v1/notifications/preferences` — current notification preferences.
@@ -22,11 +23,10 @@ pub async fn update_preferences(
     let prefs = body.into_inner();
     match state.notification_service.set_preferences(prefs.clone()) {
         Ok(()) => HttpResponse::Ok().json(prefs),
-        Err(error) => HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": crate::error::error_value(format!(
-                "Failed to persist notification preferences: {error}"
-            ))
-        })),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to persist notification preferences: {error}"),
+        ),
     }
 }
 
@@ -74,7 +74,9 @@ pub async fn send_test_notification(state: web::Data<AppState>) -> impl Responde
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, web, App};
+    use bamboo_infrastructure::test_support::within_secs;
     use tempfile::tempdir;
 
     use crate::routes::configure_routes;
@@ -84,11 +86,7 @@ mod tests {
     async fn new_state() -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        )
+        AppState::test_data(temp_dir.path()).await
     }
 
     #[cfg(unix)]
@@ -150,7 +148,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["attempted"], serde_json::json!(["command"]));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        within_secs(10, async {
             loop {
                 if std::fs::read_to_string(&marker)
                     .is_ok_and(|content| content == "notification hook ran")
@@ -160,8 +158,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
 
         state
             .update_config(
@@ -175,7 +172,7 @@ mod tests {
             .unwrap();
         assert!(!state.config.read().await.lifecycle_hooks.enabled);
         let mut preparation = state.begin_planned_update().await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(10), async {
+        let error = within_secs(10, async {
             loop {
                 match preparation.observe().await {
                     Err(error) => break error,
@@ -188,8 +185,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("dispatched a lifecycle hook"));
         drop(preparation);
@@ -199,12 +195,7 @@ mod tests {
     #[actix_web::test]
     async fn preferences_round_trip_via_http_includes_run_fields() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let updated = NotificationPreferences {
             enabled: true,
@@ -216,23 +207,12 @@ mod tests {
             on_run_complete: false,
             on_run_failed: true,
         };
-        let put_resp = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/api/v1/notifications/preferences")
-                .set_json(&updated)
-                .to_request(),
-        )
-        .await;
+        let put_resp = app
+            .put_json("/api/v1/notifications/preferences", &updated)
+            .await;
         assert_eq!(put_resp.status(), StatusCode::OK);
 
-        let get_resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/notifications/preferences")
-                .to_request(),
-        )
-        .await;
+        let get_resp = app.get("/api/v1/notifications/preferences").await;
         assert_eq!(get_resp.status(), StatusCode::OK);
         let fetched: NotificationPreferences = test::read_body_json(get_resp).await;
         assert_eq!(fetched, updated);
@@ -253,12 +233,7 @@ mod tests {
             config.notifications.ntfy.topic = "t".to_string();
             config.notifications.bark.enabled = false;
         }
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let resp = test::call_service(
             &app,
@@ -287,12 +262,7 @@ mod tests {
             config.notifications.ntfy.enabled = false;
             config.notifications.bark.enabled = false;
         }
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let resp = test::call_service(
             &app,

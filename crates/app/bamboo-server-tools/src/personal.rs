@@ -15,8 +15,8 @@ pub async fn current_supervisor(
         .executing_supervisor_for(DEFAULT_SUPERVISOR_SESSION_ID)
         .is_none()
     {
-        return Err(ToolError::Execution(
-            "Personal tools require the current Supervisor".into(),
+        return Err(ToolError::execution(
+            "Personal tools require the current Supervisor",
         ));
     }
     crate::session_inspector::host_discovery::require_current_user_supervisor(storage, ctx).await
@@ -36,7 +36,7 @@ pub fn request_id(ctx: &ToolCtx, name: &str) -> Result<String, ToolError> {
         let (message_id, _) =
             assistant_tool_call_for_dispatch(DEFAULT_SUPERVISOR_SESSION_ID, call_id, name)
                 .ok_or_else(|| {
-                    ToolError::Execution("Cannot identify the original personal request".into())
+                    ToolError::execution("Cannot identify the original personal request")
                 })?;
         json!(["assistant", message_id.as_ref(), call_id])
     };

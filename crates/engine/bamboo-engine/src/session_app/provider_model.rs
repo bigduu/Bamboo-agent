@@ -19,9 +19,7 @@ pub(crate) fn normalize_model_name(raw: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn normalize_provider_name(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+    raw.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 pub(crate) fn normalize_model_ref(raw: Option<&ProviderModelRef>) -> Option<ProviderModelRef> {

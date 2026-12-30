@@ -106,11 +106,8 @@ where
     let request_options = LLMRequestOptions {
         session_id: Some(session_id.to_string()),
         reasoning_effort,
-        parallel_tool_calls: None,
-        required_tool: None,
-        responses: None,
         request_purpose: Some("task_evaluation".to_string()),
-        cache: None,
+        ..Default::default()
     };
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let _dispatch_guard = acquire_dispatch_guard.await;

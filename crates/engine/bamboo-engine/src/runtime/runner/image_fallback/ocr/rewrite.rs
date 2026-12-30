@@ -2,7 +2,7 @@ use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_agent_core::ImageOcrResult;
 use bamboo_agent_core::MessagePart;
 
-pub(super) async fn rewrite_parts_to_ocr_text(
+pub(in crate::runtime::runner::image_fallback) async fn rewrite_parts_to_ocr_text(
     attachment_reader: Option<&dyn AttachmentReader>,
     parts: &[MessagePart],
     cached: Option<&[ImageOcrResult]>,

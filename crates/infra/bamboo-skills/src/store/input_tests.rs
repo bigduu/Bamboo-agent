@@ -51,10 +51,7 @@ async fn codex_input_optional_sidecars_and_frontmatter_precedence() {
         "metadata:\n  short-description: Front   summary\n  custom: preserved\n",
     )
     .await;
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: temp.path().to_path_buf(),
-        ..Default::default()
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(temp.path().to_path_buf()));
     store.initialize().await.unwrap();
     let (initial, entry) = input(&store, "portable", None).await;
     assert_eq!(initial.name, "Display 初始");
@@ -130,10 +127,7 @@ async fn codex_input_host_denies_legacy_manual_only_and_invalid_policy_lkg() {
     .await
     .unwrap();
     openai(&root, "N summary", true).await;
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: temp.path().to_path_buf(),
-        ..Default::default()
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(temp.path().to_path_buf()));
     store.initialize().await.unwrap();
     let (before, before_entry) = input(&store, "portable", None).await;
     assert_eq!(before.short_description.as_deref(), Some("N summary"));
@@ -209,10 +203,7 @@ async fn codex_input_orchestration_keeps_classification_and_intersects_host_poli
         metadata.invocation_policy,
         serde_json::json!({"explicit": false, "automatic": false})
     );
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: temp.path().to_path_buf(),
-        ..Default::default()
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(temp.path().to_path_buf()));
     store.initialize().await.unwrap();
     let original = store.workflow_catalog_snapshot().await;
     let original = original
@@ -258,10 +249,7 @@ async fn codex_input_source_mode_refresh_is_one_publication() {
     fs::create_dir_all(&project).await.unwrap();
     fs::create_dir_all(&workspace).await.unwrap();
     let store = SkillStore::new_with_resource_scope(
-        SkillStoreConfig {
-            skills_dir: global.clone(),
-            ..Default::default()
-        },
+        SkillStoreConfig::for_directory(global.clone()),
         Arc::new(RetainedResourceBudget::default()),
         SkillSnapshotLimits::default(),
         Some(project.clone()),
@@ -356,10 +344,7 @@ async fn codex_input_linked_sidecars_cannot_publish_instruction_authority() {
     )
     .await
     .is_none());
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: temp.path().join("skills"),
-        ..Default::default()
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(temp.path().join("skills")));
     store.initialize().await.unwrap();
     // The compatibility reader still ignores external optional metadata. The
     // source-bound Instruction publication must reject its read/link error.
@@ -433,10 +418,7 @@ async fn codex_input_quoted_malformed_host_controls_preserve_restrictive_lkg() {
     )
     .await
     .unwrap();
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: temp.path().to_path_buf(),
-        ..Default::default()
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(temp.path().to_path_buf()));
     store.initialize().await.unwrap();
     let (original, original_entry) = input(&store, "restricted", None).await;
     assert_eq!(

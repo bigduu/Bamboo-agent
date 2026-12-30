@@ -19,14 +19,11 @@ pub(super) mod read_adoption {
         child.set_host_run_id("current-run");
         child.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: json!({"file_path":"private-path"}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call",
+                "Read",
+                json!({"file_path":"private-path"}).to_string(),
+            )]),
         ));
         let mut receipt = Message::tool_result("call", "private-data");
         receipt.metadata =
@@ -83,14 +80,11 @@ pub(super) mod read_adoption {
         let id = format!("earlier-{number}");
         let mut request = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: id.clone(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: json!({"file_path":format!("private-{number}")}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                id.clone(),
+                "Read",
+                json!({"file_path":format!("private-{number}")}).to_string(),
+            )]),
         );
         let mut receipt = Message::tool_result(&id, "private-data");
         request.created_at = child.messages[i].created_at;
@@ -225,7 +219,7 @@ pub(super) mod read_adoption {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session("parent").await.unwrap().unwrap();
+        let mut parent = store.expect_session("parent").await;
         parent.add_message(Message::user("Compare two independent totals"));
         store.save_session(&parent).await.unwrap();
         let mut completions = Vec::new();
@@ -493,13 +487,12 @@ pub(super) mod read_adoption {
             } else {
                 "bounded task"
             };
-            let call = |id: &str| ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"role":kind,"message":task}).to_string(),
-                },
+            let call = |id: &str| {
+                ToolCall::function(
+                    id,
+                    "SubAgent",
+                    json!({"role":kind,"message":task}).to_string(),
+                )
             };
             parent.add_message(Message::assistant(
                 "",
@@ -563,14 +556,11 @@ pub(super) mod read_adoption {
         parent.add_message(Message::user("compare independent findings"));
         parent.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "start".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"message":task}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "start",
+                "SubAgent",
+                json!({"message":task}).to_string(),
+            )]),
         ));
         let mut child = read_child(&parent, "worker");
         child
@@ -771,14 +761,11 @@ pub(super) mod read_adoption {
         parent.add_message(Message::user("compare independent findings"));
         parent.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "launch".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"role":"explorer","message":task}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "launch",
+                "SubAgent",
+                json!({"role":"explorer","message":task}).to_string(),
+            )]),
         ));
         let mut child =
             crate::session_app::child_session::named_profile::test_explorer(&parent, task);
@@ -842,13 +829,12 @@ pub(super) mod read_adoption {
             parent.add_message(Message::user("compare totals"));
             let mut child = read_child(&parent, kind);
             let task = "Read only `private-path` and total it";
-            let call = |id: &str, target: &str| ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"target":target,"message":task}).to_string(),
-                },
+            let call = |id: &str, target: &str| {
+                ToolCall::function(
+                    id,
+                    "SubAgent",
+                    json!({"target":target,"message":task}).to_string(),
+                )
             };
             parent.add_message(Message::assistant(
                 "",

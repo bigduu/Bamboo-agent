@@ -197,13 +197,13 @@ pub async fn put_connect_config(
             .as_deref()
             .is_some_and(|id| id.trim().is_empty() || !ids.insert(id.to_string()))
         {
-            return Err(AppError::BadRequest(
-                "connect platform ids must be nonempty and unique".to_string(),
+            return Err(AppError::bad_request(
+                "connect platform ids must be nonempty and unique",
             ));
         }
         if platform.platform_type.trim().is_empty() {
-            return Err(AppError::BadRequest(
-                "connect platform type must be nonempty".to_string(),
+            return Err(AppError::bad_request(
+                "connect platform type must be nonempty",
             ));
         }
         for (label, action, target) in [
@@ -270,9 +270,7 @@ pub async fn put_connect_config(
         })
         .await?;
     let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "connect mutation completed without a typed section envelope"
-        ))
+        anyhow::anyhow!("connect mutation completed without a typed section envelope")
     })?;
     Ok(HttpResponse::Ok().json(connect_response(
         &app_state.connect_manager,
@@ -286,6 +284,7 @@ pub async fn put_connect_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, App};
 
     #[actix_web::test]
@@ -322,7 +321,7 @@ mod tests {
             .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state)
@@ -330,11 +329,7 @@ mod tests {
         )
         .await;
         for _ in 0..2 {
-            let response: serde_json::Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get().uri("/connect").to_request(),
-            )
-            .await;
+            let response: serde_json::Value = app.get_json("/connect").await;
             let status = &response["deprecation"];
             assert_eq!(status["configured_at_startup"], true);
             assert_eq!(status["configured"], true);
@@ -353,7 +348,7 @@ mod tests {
     async fn dedicated_connect_mutation_uses_section_cas_and_explicit_actions() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xc5; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let mut events = state.account_sink.subscribe();
         let app = test::init_service(
             App::new()
@@ -363,21 +358,16 @@ mod tests {
         )
         .await;
 
-        let empty: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/connect").to_request(),
-        )
-        .await;
+        let empty: serde_json::Value = app.get_json("/connect").await;
         assert_eq!(empty["deprecation"]["deprecated"], true);
         assert_eq!(empty["deprecation"]["configured"], false);
         assert_eq!(empty["deprecation"]["configured_at_startup"], false);
         assert!(empty["deprecation"]["warning"].is_null());
 
-        let replace = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/connect")
-                .set_json(serde_json::json!({
+        let replace = app
+            .put_json(
+                "/connect",
+                serde_json::json!({
                     "expected_revision": 0,
                     "data": {
                         "platforms": [{
@@ -389,10 +379,9 @@ mod tests {
                             }
                         }]
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(replace.status(), StatusCode::OK);
         let replace: serde_json::Value = test::read_body_json(replace).await;
         assert_eq!(replace["revision"], 1);
@@ -407,15 +396,11 @@ mod tests {
         );
         assert_eq!(replace["deprecation"]["migration_url"], "https://github.com/bigduu/Bamboo-agent/blob/dev/docs/guides/CONNECT.md#migrate-to-magpie");
         assert!(!replace["deprecation"].to_string().contains("owner"));
-        let current: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/connect").to_request(),
-        )
-        .await;
+        let current: serde_json::Value = app.get_json("/connect").await;
         assert_eq!(current["deprecation"], replace["deprecation"]);
         assert!(current["section"]["data"].get("deprecation").is_none());
         assert!(!replace.to_string().contains("telegram-token-secret"));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let event = bamboo_infrastructure::test_support::within_secs(2, async {
             loop {
                 let event = events.recv().await.unwrap();
                 if matches!(
@@ -427,8 +412,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged { ref section, revision: 1 }
@@ -439,11 +423,10 @@ mod tests {
             .unwrap()
             .to_string();
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/connect")
-                .set_json(serde_json::json!({
+        let stale = app
+            .put_json(
+                "/connect",
+                serde_json::json!({
                     "expected_revision": 0,
                     "data": {
                         "platforms": [{
@@ -456,20 +439,18 @@ mod tests {
                             }
                         }]
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         assert!(!String::from_utf8(test::read_body(stale).await.to_vec())
             .unwrap()
             .contains("stale-telegram-secret"));
 
-        let keep = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/connect")
-                .set_json(serde_json::json!({
+        let keep = app
+            .put_json(
+                "/connect",
+                serde_json::json!({
                     "expected_revision": 1,
                     "data": {
                         "platforms": [{
@@ -479,10 +460,9 @@ mod tests {
                             "token_change": {"action": "keep"}
                         }]
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(keep.status(), StatusCode::OK);
         let keep: serde_json::Value = test::read_body_json(keep).await;
         assert_eq!(keep["section"]["revision"], 2);
@@ -493,11 +473,10 @@ mod tests {
             Some("telegram-token-secret")
         );
 
-        let clear = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/connect")
-                .set_json(serde_json::json!({
+        let clear = app
+            .put_json(
+                "/connect",
+                serde_json::json!({
                     "expected_revision": 2,
                     "data": {
                         "platforms": [{
@@ -507,10 +486,9 @@ mod tests {
                             "token_change": {"action": "clear"}
                         }]
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(clear.status(), StatusCode::OK);
         let clear: serde_json::Value = test::read_body_json(clear).await;
         assert_eq!(clear["section"]["revision"], 3);
@@ -523,11 +501,10 @@ mod tests {
             .token
             .is_none());
 
-        let masked = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/connect")
-                .set_json(serde_json::json!({
+        let masked = app
+            .put_json(
+                "/connect",
+                serde_json::json!({
                     "expected_revision": 3,
                     "data": {
                         "platforms": [{
@@ -539,10 +516,9 @@ mod tests {
                             }
                         }]
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(masked.status(), StatusCode::BAD_REQUEST);
 
         let connect_file = std::fs::read_to_string(dir.path().join("connect.json")).unwrap();

@@ -1,10 +1,11 @@
 //! Actual root tools, FileInbox, activation spawner and human-response transport.
 use super::AppState;
+use crate::test_http::TestApp as _;
 use crate::tools::ToolSurface;
 use actix_web::{test, web, App};
 use bamboo_agent_core::tools::{
-    ExecutingSupervisorObservation, FunctionCall, Tool, ToolCall, ToolCtx, ToolError, ToolExecutor,
-    ToolOutcome, ToolSchema,
+    ExecutingSupervisorObservation, Tool, ToolCall, ToolCtx, ToolError, ToolExecutor, ToolOutcome,
+    ToolSchema,
 };
 use bamboo_agent_core::{
     Message, PendingQuestion, PendingQuestionSource, Session, ToolExecutionContext, ToolResult,
@@ -114,18 +115,16 @@ impl Tool for FixtureClarification {
                 allow_custom: true,
                 source: PendingQuestionSource::PauseTool,
             },
-            result: ToolResult {
-                success: true,
-                result: json!({
+            result: ToolResult::text(
+                true,
+                json!({
                     "status": "awaiting_user_input",
                     "question": question,
                     "options": options,
                     "allow_custom": true
                 })
                 .to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            ),
         })
     }
 }
@@ -304,24 +303,20 @@ impl Fixture {
     }
 
     fn arm_question(&self, permission: bool, block: bool) {
-        *self.probe.next.lock().unwrap() = Some(ToolCall {
-            id: CALL.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: if permission {
-                    "exec_command"
-                } else {
-                    "fixture_clarification"
-                }
-                .into(),
-                arguments: if permission {
-                    json!({"cmd":"echo followup-permission-probe"})
-                } else {
-                    json!({"question":"Which original option?", "options":["A","B"]})
-                }
-                .to_string(),
+        *self.probe.next.lock().unwrap() = Some(ToolCall::function(
+            CALL,
+            if permission {
+                "exec_command"
+            } else {
+                "fixture_clarification"
             },
-        });
+            if permission {
+                json!({"cmd":"echo followup-permission-probe"})
+            } else {
+                json!({"question":"Which original option?", "options":["A","B"]})
+            }
+            .to_string(),
+        ));
         self.probe
             .blocked
             .store(block, std::sync::atomic::Ordering::SeqCst);
@@ -381,14 +376,7 @@ impl Fixture {
             .followup_arguments(operation, message)
             .await
             .to_string();
-        let call = ToolCall {
-            id: format!("call-{operation}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_control".into(),
-                arguments,
-            },
-        };
+        let call = ToolCall::function(format!("call-{operation}"), "session_control", arguments);
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&supervisor.id);
         ctx.root_session_id = Some(&supervisor.id);
@@ -412,24 +400,16 @@ impl Fixture {
         let mut supervisor = self
             .state
             .storage
-            .load_session(&self.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&self.reference.session_id)
+            .await;
         supervisor.set_root_orchestration_only(ultra).unwrap();
         let workspace = self._home.path().join("supervisor-workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         supervisor.set_workspace_path_meta(workspace.to_string_lossy());
         self.state.storage.save_session(&supervisor).await.unwrap();
         let arguments = self.followup_arguments(operation, STEER).await.to_string();
-        *self.probe.next.lock().unwrap() = Some(ToolCall {
-            id: operation.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_control".into(),
-                arguments,
-            },
-        });
+        *self.probe.next.lock().unwrap() =
+            Some(ToolCall::function(operation, "session_control", arguments));
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         self.state
@@ -452,10 +432,8 @@ impl Fixture {
         let durable = self
             .state
             .storage
-            .load_session(&self.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&self.reference.session_id)
+            .await;
         durable
             .messages
             .iter()
@@ -474,12 +452,7 @@ impl Fixture {
     }
 
     async fn reload(&self) -> Session {
-        self.state
-            .storage
-            .load_session(TARGET)
-            .await
-            .unwrap()
-            .unwrap()
+        self.state.storage.expect_session(TARGET).await
     }
 
     async fn settled(&self, calls: usize) {
@@ -535,13 +508,9 @@ impl Fixture {
                 ),
         )
         .await;
-        let pending_response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/sessions/{TARGET}/respond/pending"))
-                .to_request(),
-        )
-        .await;
+        let pending_response = app
+            .get(&format!("/sessions/{TARGET}/respond/pending"))
+            .await;
         assert!(pending_response.status().is_success());
         let pending: Value = test::read_body_json(pending_response).await;
         assert_eq!(

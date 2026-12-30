@@ -14,9 +14,7 @@ use super::super::types::{CleanupRequest, SessionSummary};
 
 fn clear_authority_conflict(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported
-        && error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
+        && bamboo_domain::SessionAuthorityConflict::is_cause_of(error)
 }
 
 fn clear_blocked_response(session_id: &str, error: &std::io::Error) -> HttpResponse {
@@ -412,7 +410,7 @@ async fn finish_cleanup(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use actix_web::{http::StatusCode, test, web, App};
+    use actix_web::{http::StatusCode, test, web};
     use async_trait::async_trait;
     use futures::stream;
     use serde_json::Value;
@@ -428,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_cleanup_retires_a_legacy_root_with_empty_root_session_id() {
         let home = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut root = Session::new("legacy-profile-root", "model");
         root.root_session_id.clear();
         state.session_store.save_session(&root).await.unwrap();
@@ -439,10 +437,7 @@ mod tests {
             .unwrap()
             .root_session_id
             .is_empty());
-        state.sessions.insert(
-            root.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(root.clone())),
-        );
+        state.sessions.publish(root.clone());
         let profile =
             crate::browser::test_profile_directory(&home.path().join("browser-profiles"), &root.id);
         std::fs::write(profile.join("Cookies"), b"synthetic legacy state").unwrap();
@@ -466,16 +461,13 @@ mod tests {
     async fn successful_legacy_child_cleanup_does_not_purge_a_surviving_canonical_directory() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let root = Session::new("canonical-kept-root", "model");
         let child = Session::new_child_of("canonical-kept-child", &root, "model", "child");
         state.session_store.save_session(&root).await.unwrap();
         state.session_store.save_session(&child).await.unwrap();
         state.session_store.flush_search_index().await;
-        state.sessions.insert(
-            child.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-        );
+        state.sessions.publish(child.clone());
         let directory = home
             .path()
             .join("sessions")
@@ -507,7 +499,7 @@ mod tests {
     #[tokio::test]
     async fn partial_storage_cleanup_still_purges_canonically_deleted_profiles_only() {
         let directory = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let deleted = Session::new("partial-browser-deleted", "model");
         let kept = Session::new("partial-browser-kept", "model");
         let profile_root = directory.path().join("browser-profiles");
@@ -551,7 +543,7 @@ mod tests {
     async fn bulk_cleanup_reports_failed_profiles_continues_other_ids_and_allows_retry() {
         use std::os::unix::fs::OpenOptionsExt;
         let directory = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         let blocked = Session::new("cleanup-browser-blocked", "model");
         let other = Session::new("cleanup-browser-other", "model");
         let profile_root = directory.path().join("browser-profiles");
@@ -674,11 +666,9 @@ mod tests {
             .create_with_bindings(
                 "HTTP Project Dream",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.to_string_lossy().into_owned(),
+                )],
             )
             .expect("create Project");
 
@@ -698,12 +688,7 @@ mod tests {
             .await
             .expect("save session");
 
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::clone(app_state))
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(web::Data::clone(app_state), configure_routes).await;
         let req = test::TestRequest::post()
             .uri("/api/v1/sessions/session-http-project-dream/project-dream/run")
             .to_request();
@@ -827,18 +812,13 @@ mod tests {
         let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![]));
         let app_state = build_test_app_state(temp_dir.path().to_path_buf(), provider).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(app_state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(app_state.clone(), configure_routes).await;
 
         // Create a session via the route.
-        let create = test::TestRequest::post()
-            .uri("/api/v1/sessions")
-            .set_json(serde_json::json!({ "title": "Feed test" }))
-            .to_request();
+        let create = crate::test_http::post_json(
+            "/api/v1/sessions",
+            serde_json::json!({ "title": "Feed test" }),
+        );
         let resp = test::call_service(&app, create).await;
         // POST /sessions now returns 201 Created (#251 finding 3).
         assert_eq!(resp.status(), StatusCode::CREATED);
@@ -920,12 +900,7 @@ mod tests {
             .await
             .expect("save session");
 
-        let app = test::init_service(
-            App::new()
-                .app_data(app_state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(app_state.clone(), configure_routes).await;
         let req = test::TestRequest::post()
             .uri("/api/v1/sessions/session-no-project-scope/project-dream/run")
             .to_request();

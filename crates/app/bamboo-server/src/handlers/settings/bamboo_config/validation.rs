@@ -27,9 +27,8 @@ pub async fn validate_bamboo_config_patch(
 ) -> Result<HttpResponse, AppError> {
     let mut patch_obj = config_manager::root_config_patch(payload.into_inner())?;
     if patch_obj.contains_key("cluster_fabric") {
-        return Err(AppError::BadRequest(
-            "cluster_fabric must be changed through the dedicated revisioned cluster API"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "cluster_fabric must be changed through the dedicated revisioned cluster API",
         ));
     }
     let current = app_state.config.read().await.clone();
@@ -567,13 +566,14 @@ fn provider_issue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
 
     #[actix_web::test]
     async fn lifecycle_usage_event_validation_accepts_valid_and_rejects_invalid_handlers() {
         use actix_web::{http::StatusCode, test, App};
 
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(App::new().app_data(state).route(
             "/config/validate",
             web::post().to(validate_bamboo_config_patch),
@@ -581,21 +581,19 @@ mod tests {
         .await;
 
         for (command, expected_valid) in [("true", true), ("", false)] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/config/validate")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/config/validate",
+                    serde_json::json!({
                         "lifecycle_hooks": {
                             "enabled": true,
                             "BambooModelCallUsage": [{
                                 "hooks": [{"type": "command", "command": command}]
                             }]
                         }
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["valid"], expected_valid, "{body}");
@@ -607,16 +605,14 @@ mod tests {
             }
         }
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/config/validate")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/config/validate",
+                serde_json::json!({
                     "lifecycle_hooks": {"UnrecognizedUsage": []}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["valid"], false, "{body}");

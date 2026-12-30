@@ -3,6 +3,7 @@
 //! A Session is the source of actor identity and history. This record only
 //! stores the activation state needed to fence replaceable execution owners.
 
+use crate::is_lowercase_hex_64;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -59,22 +60,16 @@ fn root_planned_update_lease_digests(owner: &str) -> Option<(&str, Option<&str>)
         .strip_prefix(ROOT_PLANNED_UPDATE_LEASE_OWNER_PREFIX)?
         .split_once('-')?;
     let (nonce, projection) = match nonce.split_once(':') {
-        Some((nonce, digest)) if is_fence_sha256(digest) => (nonce, Some(digest)),
+        Some((nonce, digest)) if is_lowercase_hex_64(digest) => (nonce, Some(digest)),
         Some(_) => return None,
         None => (nonce, None),
     };
-    if !is_fence_sha256(digest) || !uuid::Uuid::parse_str(nonce).is_ok_and(|nonce| !nonce.is_nil())
+    if !is_lowercase_hex_64(digest)
+        || !uuid::Uuid::parse_str(nonce).is_ok_and(|nonce| !nonce.is_nil())
     {
         return None;
     }
     Some((digest, projection))
-}
-
-fn is_fence_sha256(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn planned_update_fence_sha256(predecessor: &ActorActivationFence) -> String {
@@ -477,6 +472,28 @@ pub struct ActorActivationClaim {
     pub inbox_generation: u64,
     pub placement_ref: Option<ActorPlacementRef>,
     pub now: DateTime<Utc>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl ActorActivationClaim {
+    /// A local test lease with no placement and an empty initial inbox.
+    pub fn local_for(
+        actor_id: ActorId,
+        run_id: String,
+        lease_owner: String,
+        now: DateTime<Utc>,
+        duration: chrono::Duration,
+    ) -> Self {
+        Self {
+            actor_id,
+            run_id,
+            lease_owner,
+            lease_expires_at: now + duration,
+            inbox_generation: 0,
+            placement_ref: None,
+            now,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

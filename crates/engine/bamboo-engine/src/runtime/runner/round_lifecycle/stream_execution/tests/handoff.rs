@@ -120,14 +120,11 @@ async fn dispatch_and_admitted_report_reach_the_next_provider_request() {
                 .tool_calls
                 .as_mut()
                 .unwrap()
-                .push(ToolCall {
-                    id: "local".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: json!({"file_path":"/private-entry.py"}).to_string(),
-                    },
-                });
+                .push(ToolCall::function(
+                    "local",
+                    "Read",
+                    json!({"file_path":"/private-entry.py"}).to_string(),
+                ));
             let mut read = Message::tool_result("local", "from private-dependency import value");
             read.metadata = Some(json!({"tool_name":"Read","success":true}));
             root.messages.insert(3, read);
@@ -296,13 +293,8 @@ fn simultaneous_local_read_then_wait_resume_preserves_only_current_ownership() {
     *root.session_inbox_admission_mut() = Default::default();
     root.session_inbox_admission_mut()
         .record(serde_json::from_value(input).unwrap(), 1);
-    let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
+    let call = |id: &str, name: &str, args: serde_json::Value| {
+        ToolCall::function(id, name, args.to_string())
     };
     let receipt = |id: &str, name: &str| {
         let mut row = Message::tool_result(id, "{}");

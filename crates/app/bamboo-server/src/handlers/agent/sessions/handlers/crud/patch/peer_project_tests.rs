@@ -1,7 +1,7 @@
 //! Project moves change a Root's authority without rewriting existing Children.
 use actix_web::{
     http::{header, StatusCode},
-    test, web, App,
+    test, web,
 };
 use bamboo_domain::{
     ActorSession, Session, SessionMessageDeliveryIntent::QueueOnly, SessionMessageEnvelope,
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::{routes::configure_routes, AppState};
 
 async fn load(state: &AppState, id: &str) -> Session {
-    state.storage.load_session(id).await.unwrap().unwrap()
+    state.storage.expect_session(id).await
 }
 
 async fn create_child(state: &AppState, parent: &Session) -> Session {
@@ -101,25 +101,20 @@ async fn peer_authority_tracks_project_reassignment_without_rebinding_children()
     );
     let a = state.project_store.create("Alpha", None).unwrap().id;
     let b = state.project_store.create("Beta", None).unwrap().id;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let peers = &state.session_messenger;
     let inbox = &state.session_inbox;
     for (initial, destination) in [(None, Some(&a)), (Some(&a), None), (Some(&a), Some(&b))] {
         let body: Value = test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(json!({
+            crate::test_http::post_json(
+                "/api/v1/sessions",
+                json!({
                     "title": "Peer source",
                     "project_id": initial,
                     "workspace_path": workspace.path()
-                }))
-                .to_request(),
+                }),
+            ),
         )
         .await;
         let id = body["session"]["id"].as_str().expect("created Root");

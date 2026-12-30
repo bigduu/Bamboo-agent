@@ -267,6 +267,16 @@ pub struct TaskItem {
 }
 
 impl TaskItem {
+    /// Create an item without dependencies, evidence, or transition history.
+    pub fn new(id: String, description: String, status: TaskItemStatus) -> Self {
+        Self {
+            id,
+            description,
+            status,
+            ..Self::default()
+        }
+    }
+
     /// Append notes while preserving previous content.
     pub fn append_notes(&mut self, note: &str) {
         let note = note.trim();
@@ -321,7 +331,7 @@ impl TaskItem {
         reason: Option<&str>,
         round: Option<u32>,
     ) -> bool {
-        let reason = reason.map(str::trim).filter(|value| !value.is_empty());
+        let reason = reason.and_then(crate::trim_nonempty);
 
         if self.status == status {
             if let Some(reason) = reason {
@@ -463,6 +473,29 @@ pub fn task_blocker_kind_label(kind: &TaskBlockerKind) -> &'static str {
 }
 
 impl TaskList {
+    /// Construct a test list with independent creation and update timestamps.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(session_id: String, title: String, items: Vec<TaskItem>) -> Self {
+        Self {
+            session_id,
+            title,
+            items,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// An initial task list starts with a single creation and update timestamp.
+    pub fn at(session_id: String, title: String, items: Vec<TaskItem>, now: DateTime<Utc>) -> Self {
+        Self {
+            session_id,
+            title,
+            items,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
     /// Returns true if any task is currently in-progress at the Execution or
     /// Verification phase — a signal that compression should be deferred when
     /// context pressure is moderate.

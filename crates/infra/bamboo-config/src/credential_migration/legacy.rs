@@ -2,6 +2,7 @@
 //! must stay self-contained even if a concurrent writer changes the live store.
 
 use super::*;
+use crate::config_store::invalid_config;
 use crate::CredentialSource;
 
 #[derive(Clone, Copy)]
@@ -62,8 +63,8 @@ impl ExistingCredentials<'_> {
                 )?;
             }
             if self.user_managed(reference)? {
-                return Err(ConfigStoreError::Validation(
-                    "legacy proxy auth target credential is already user-managed".to_string(),
+                return Err(invalid_config(
+                    "legacy proxy auth target credential is already user-managed",
                 ));
             }
         }
@@ -135,12 +136,10 @@ impl LegacySecret {
         match (plaintext, ciphertext) {
             (Some(plain), Some(encrypted)) => {
                 let decrypted = crate::encryption::decrypt(&encrypted).map_err(|_| {
-                    ConfigStoreError::Validation(format!(
-                        "legacy {owner} credential could not be decrypted"
-                    ))
+                    invalid_config(format!("legacy {owner} credential could not be decrypted"))
                 })?;
                 if plain != decrypted {
-                    return Err(ConfigStoreError::Validation(format!(
+                    return Err(invalid_config(format!(
                         "legacy {owner} credential fields contain conflicting values"
                     )));
                 }
@@ -212,8 +211,8 @@ fn insert_precedence_secret(
             *generation = (*generation).max(secret.migration_generation);
         }
         Some(_) => {
-            return Err(ConfigStoreError::Validation(
-                "conflicting legacy credentials share a credential reference".to_string(),
+            return Err(invalid_config(
+                "conflicting legacy credentials share a credential reference",
             ));
         }
         None => {

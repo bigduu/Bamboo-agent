@@ -3070,9 +3070,7 @@ async fn server_upgrade_fixture(
     PathBuf,
 ) {
     let data_dir = root.join("bamboo-home");
-    let state = AppState::new(data_dir.clone())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(data_dir.clone()).await;
     state.wait_for_boot_reconcile_services().await;
     let state = web::Data::new(state);
     let installer = ServerPluginInstaller::new(state.clone());
@@ -3127,9 +3125,7 @@ async fn server_final_commit_upgrade_fixture(
     InstalledPlugin,
 ) {
     let data_dir = root.join("bamboo-home");
-    let state = AppState::new(data_dir.clone())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(data_dir.clone()).await;
     state.wait_for_boot_reconcile_services().await;
     let state = web::Data::new(state);
     let installer = ServerPluginInstaller::new(state.clone());
@@ -4052,9 +4048,7 @@ printf '%s\n' '{{"lockfileVersion":3,"packages":{{"node_modules/@scope/fake-plug
 async fn npm_source_installs_and_upgrades_a_package() {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("bamboo-home");
-    let state = AppState::new(data_dir.clone())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(data_dir.clone()).await;
     state.wait_for_boot_reconcile_services().await;
     let state = web::Data::new(state);
     let installer = ServerPluginInstaller::new(state.clone());
@@ -4131,7 +4125,7 @@ async fn npm_uninstall_survives_another_install_and_restart() {
     let root_path = root.path().canonicalize().unwrap();
     let data_dir = root_path.join("bamboo-home");
     let plugins = data_dir.join("plugins");
-    let state = web::Data::new(AppState::new(data_dir.clone()).await.unwrap());
+    let state = AppState::test_data(data_dir.clone()).await;
     state.wait_for_boot_reconcile_services().await;
     let installer = ServerPluginInstaller::new(state.clone());
 
@@ -4259,7 +4253,7 @@ exec npm --offline --cache "$dir/cache" "$@"
     drop(installer);
     drop(state);
 
-    let restarted = web::Data::new(AppState::new(data_dir).await.unwrap());
+    let restarted = AppState::test_data(data_dir).await;
     restarted.wait_for_boot_reconcile_services().await;
     let entries = ServerPluginInstaller::new(restarted.clone())
         .list()

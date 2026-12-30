@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::runtime::planned_update::StreamUpdateControl;
 use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::{AgentError, AgentEvent, StreamTimeoutError, StreamTimeoutPhase};
 use bamboo_config::StreamTimeoutConfig;
@@ -497,26 +496,7 @@ pub async fn consume_llm_stream_with_context(
     .await
 }
 
-pub(crate) async fn consume_llm_stream_for_round(
-    stream: LLMStream,
-    event_tx: Option<&mpsc::Sender<AgentEvent>>,
-    cancel_token: &CancellationToken,
-    session_id: &str,
-    timeout_context: &StreamTimeoutContext,
-    update: Option<&StreamUpdateControl>,
-    reads: Option<&mut crate::runtime::runner::streamed_reads::StreamReads<'_>>,
-) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
-    consume::consume_llm_stream_internal_with_partial(
-        stream,
-        event_tx,
-        cancel_token,
-        session_id,
-        timeout_context,
-        update,
-        reads,
-    )
-    .await
-}
+pub(crate) use consume::consume_llm_stream_internal_with_partial as consume_llm_stream_for_round;
 
 pub async fn consume_llm_stream_silent(
     stream: LLMStream,

@@ -62,9 +62,7 @@ fn child_completed(session_id: &str) -> AgentEvent {
 #[tokio::test]
 async fn caches_before_broadcasting_for_title_event() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state init");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     let session_id = "publish-order";
     install_runner(&state, session_id).await;
@@ -101,9 +99,7 @@ async fn caches_before_broadcasting_for_title_event() {
 #[tokio::test]
 async fn caches_before_broadcasting_for_pinned_event() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state init");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     let session_id = "publish-pinned";
     install_runner(&state, session_id).await;
@@ -135,9 +131,7 @@ async fn caches_before_broadcasting_for_pinned_event() {
 #[tokio::test]
 async fn child_lifecycle_cache_coalesces_without_dropping_live_transitions() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state init");
+    let state = AppState::for_test(temp_dir.path()).await;
     let session_id = "resident-generations";
     install_runner(&state, session_id).await;
 
@@ -184,11 +178,7 @@ async fn child_lifecycle_cache_coalesces_without_dropping_live_transitions() {
 #[tokio::test]
 async fn subscription_boundary_delivers_each_replayable_event_once() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = Arc::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state init"),
-    );
+    let state = Arc::new(AppState::for_test(temp_dir.path()).await);
     let session_id = "atomic-subscription";
     install_runner(state.as_ref(), session_id).await;
     let sender = state.get_session_event_sender(session_id).await;
@@ -247,9 +237,7 @@ async fn subscription_boundary_delivers_each_replayable_event_once() {
 #[tokio::test]
 async fn skips_cache_when_runner_absent_but_still_broadcasts() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state init");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     let session_id = "no-runner";
     // No runner installed.

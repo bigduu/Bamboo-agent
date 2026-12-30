@@ -1,6 +1,6 @@
 use super::*;
 use crate::types::LLMChunk;
-use bamboo_domain::FunctionSchema;
+
 use futures::StreamExt;
 use serde_json::json;
 use serde_json::Value;
@@ -25,14 +25,11 @@ impl Respond for ThinkingToolChoiceResponder {
 }
 
 fn load_skill_tool() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "load_skill".to_string(),
-            description: "Load one skill".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-        },
-    }
+    ToolSchema::function(
+        "load_skill",
+        "Load one skill",
+        serde_json::json!({"type": "object"}),
+    )
 }
 
 #[tokio::test]
@@ -87,14 +84,11 @@ fn unsigned_tool_loop_messages() -> Vec<Message> {
         Message::user("run a tool"),
         Message::assistant_with_reasoning(
             "",
-            Some(vec![bamboo_domain::ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: bamboo_domain::FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"q":"test"}"#.to_string(),
-                },
-            }]),
+            Some(vec![bamboo_domain::ToolCall::function(
+                "call_1",
+                "search",
+                r#"{"q":"test"}"#,
+            )]),
             Some("Foreign unsigned reasoning.".to_string()),
         ),
         Message::tool_result("call_1", r#"{"ok":true}"#),

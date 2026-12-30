@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
-    FunctionCall, ToolCall, ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor,
-    ToolOutcome, ToolResult,
+    ToolCall, ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor, ToolOutcome,
+    ToolResult,
 };
 use bamboo_domain::workflow::schema::schema_at_pointer;
 use bamboo_domain::{
@@ -1185,17 +1185,7 @@ impl WorkflowRunEngine {
                 WorkflowRunStatus::Queued | WorkflowRunStatus::Running
             ) {
                 let reason = "process restarted; explicit safe restart is required".to_string();
-                let active_steps = snapshot
-                    .steps
-                    .iter()
-                    .filter(|(_, step)| {
-                        matches!(
-                            step.status,
-                            WorkflowStepStatus::Queued | WorkflowStepStatus::Running
-                        )
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect::<Vec<_>>();
+                let active_steps = active_step_ids(&snapshot);
                 for step_id in active_steps {
                     let state_id = step_id.clone();
                     let step_reason = reason.clone();
@@ -1590,17 +1580,7 @@ impl WorkflowRunEngine {
         if snapshot.status == WorkflowRunStatus::Cancelled {
             return Ok(());
         }
-        let active_steps = snapshot
-            .steps
-            .iter()
-            .filter(|(_, step)| {
-                matches!(
-                    step.status,
-                    WorkflowStepStatus::Queued | WorkflowStepStatus::Running
-                )
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
+        let active_steps = active_step_ids(snapshot);
         for step_id in active_steps {
             let state_id = step_id.clone();
             self.transition(
@@ -1660,17 +1640,7 @@ impl WorkflowRunEngine {
         snapshot: &mut WorkflowRunSnapshot,
         error: WorkflowFailure,
     ) -> Result<(), WorkflowRunError> {
-        let active_steps = snapshot
-            .steps
-            .iter()
-            .filter(|(_, step)| {
-                matches!(
-                    step.status,
-                    WorkflowStepStatus::Queued | WorkflowStepStatus::Running
-                )
-            })
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
+        let active_steps = active_step_ids(snapshot);
         for step_id in active_steps {
             let state_id = step_id.clone();
             let copy = error.clone();
@@ -2200,14 +2170,11 @@ impl RunContext {
                 let arguments = serde_json::to_string(&resolved_input).map_err(|error| {
                     failure(WorkflowFailureCode::InvalidInput, error.to_string(), false)
                 })?;
-                let call = ToolCall {
-                    id: format!("workflow-{}", Uuid::new_v4()),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: tool.clone(),
-                        arguments,
-                    },
-                };
+                let call = ToolCall::function(
+                    format!("workflow-{}", Uuid::new_v4()),
+                    tool.clone(),
+                    arguments,
+                );
                 let permission_port = self
                     .engine
                     .session_permissions
@@ -3295,6 +3262,20 @@ fn plan_leaf_count(plan: &WorkflowPlan) -> usize {
             plan_leaf_count(body)
         }
     }
+}
+
+fn active_step_ids(snapshot: &WorkflowRunSnapshot) -> Vec<String> {
+    snapshot
+        .steps
+        .iter()
+        .filter(|(_, step)| {
+            matches!(
+                step.status,
+                WorkflowStepStatus::Queued | WorkflowStepStatus::Running
+            )
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 fn plan_step_ids(plan: &WorkflowPlan) -> Vec<String> {

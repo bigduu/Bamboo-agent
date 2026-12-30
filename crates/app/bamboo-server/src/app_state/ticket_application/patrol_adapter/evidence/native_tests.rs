@@ -4,13 +4,13 @@ use super::tests::{files, write};
 use super::*;
 use crate::app_state::AppState;
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::Message;
 use bamboo_domain::WorkspaceBinding;
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use bamboo_memory::memory_store::{MemoryRetrievalInput, MemoryStore};
 use bamboo_orchestration::patrol::ObservationPort;
-use bamboo_tickets::{Contract, ExecutionWorkspace, Operation, TicketKind, WorkState};
+use bamboo_tickets::{Contract, ExecutionWorkspace, Operation, WorkState};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -44,7 +44,7 @@ impl LLMProvider for Provider {
         );
         let chunk = if call == 0 {
             self.gate.acquire().await.unwrap().forget();
-            LLMChunk::ToolCalls(vec![ToolCall{id:"bounded-evidence-task".into(),tool_type:"function".into(),function:FunctionCall{name:"Task".into(),arguments:json!({"tasks":[{"id":"result","content":"Produce a bounded result","status":"completed"}]}).to_string()}}])
+            LLMChunk::ToolCalls(vec![ToolCall::function("bounded-evidence-task", "Task", json!({"tasks":[{"id":"result","content":"Produce a bounded result","status":"completed"}]}).to_string())])
         } else {
             LLMChunk::Token("A bounded result for owner review.".into())
         };
@@ -170,11 +170,7 @@ async fn seed(root: &Path) {
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: execution.repo.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(execution.repo.clone()),
         )
         .unwrap();
     let foreign = state.project_store.create("Foreign", None).unwrap();
@@ -199,13 +195,7 @@ async fn seed(root: &Path) {
             &authority,
             "create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -578,13 +568,7 @@ async fn interleaving_and_source_negatives(
             .prepare_command(
                 &authority,
                 key,
-                vec![Operation::Create {
-                    temp_id: "other".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                }],
+                vec![Operation::create_work("other".into(), contract())],
             )
             .unwrap()
     };

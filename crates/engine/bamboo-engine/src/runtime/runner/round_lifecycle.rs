@@ -1048,7 +1048,7 @@ mod tests {
         select_request_tool_schemas, RequestToolSelection,
     };
     use async_trait::async_trait;
-    use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+    use bamboo_agent_core::tools::{ToolCall, ToolSchema};
     use bamboo_agent_core::{AgentEvent, Message, Session};
     use bamboo_domain::{
         CapabilityLoadingMode, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor,
@@ -1228,14 +1228,11 @@ mod tests {
     }
 
     fn schema(name: &str) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: name.to_string(),
-                description: format!("{name} description"),
-                parameters: json!({"type":"object","properties":{}}),
-            },
-        }
+        ToolSchema::function(
+            name.to_string(),
+            format!("{name} description"),
+            json!({"type":"object","properties":{}}),
+        )
     }
 
     #[test]
@@ -1666,14 +1663,11 @@ mod tests {
         .unwrap();
         let mut discovery_call = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "sticky-loaded-read-archive".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
-                    arguments: r#"{"query":"archive","kinds":["tool"],"limit":1}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "sticky-loaded-read-archive",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
+                r#"{"query":"archive","kinds":["tool"],"limit":1}"#,
+            )]),
         );
         discovery_call.never_compress = true;
         discovery_call.metadata = Some(json!({

@@ -148,7 +148,7 @@ async fn root_control_retains_original_authority_and_never_borrows_finite_scope(
 
     // Installed finite scope has no cancel right. Never silently borrow a
     // metadata-only right, and never treat a revoked slot as an absent scope.
-    let latest = store.load_session(&target.id).await.unwrap().unwrap();
+    let latest = store.expect_session(&target.id).await;
     let fresh = store
         .inspect_supervisor_current_user_target(&reference, &target.id)
         .await
@@ -464,10 +464,8 @@ async fn legacy_scope_and_detached_link_are_preserved_without_restricting_defaul
     assert_default_read(&store, &reference, &a).await;
     assert_default_read(&store, &reference, &b).await;
     let historical = store
-        .load_root_authority(&reference.session_id)
+        .expect_root_authority(&reference.session_id)
         .await
-        .unwrap()
-        .unwrap()
         .supervisor_management
         .unwrap();
     assert_eq!(historical.revision, 4);
@@ -487,10 +485,8 @@ async fn current_user_no_project_root_and_child_history_need_no_fabricated_proje
     assert_default_read(&store, &reference, &parent).await;
     assert_default_read(&store, &reference, &child).await;
     assert!(store
-        .load_session(&child.id)
+        .expect_session(&child.id)
         .await
-        .unwrap()
-        .unwrap()
         .project_id_meta()
         .is_none());
 }
@@ -529,11 +525,7 @@ async fn canonical_supervisor_publication_works_in_both_modes_without_changing_w
     let before = canonical_bytes(&store, &worker.id).await;
     let effects = Arc::new(AtomicUsize::new(0));
     for ultra in [false, true, false, true] {
-        let mut supervisor = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut supervisor = store.expect_session(&reference.session_id).await;
         supervisor.set_root_orchestration_only(ultra).unwrap();
         store.save_session(&supervisor).await.unwrap();
         let effect = effects.clone();
@@ -562,11 +554,7 @@ async fn current_user_observer_keeps_only_selected_targets_and_explicit_revocati
     let a = root(&store, "observer-a", Some("project-a")).await;
     let b = root(&store, "observer-b", Some("project-b")).await;
     let unrelated = root(&store, "observer-unselected", Some("project-c")).await;
-    let parent = store
-        .load_session(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.expect_session(&reference.session_id).await;
     let mut child = Session::new_child_of("finite-observer", &parent, "model", "observe");
     child
         .agent_runtime_state
@@ -591,8 +579,7 @@ async fn current_user_observer_keeps_only_selected_targets_and_explicit_revocati
         .await
         .unwrap();
     assert!(!replay.changed);
-    let caller =
-        SessionCallerReference::from(&store.load_session(&child.id).await.unwrap().unwrap());
+    let caller = SessionCallerReference::from(&store.expect_session(&child.id).await);
     for target in [&a, &b] {
         assert!(store
             .load_supervisor_observer_context_target(&caller, &target.id)
@@ -604,10 +591,8 @@ async fn current_user_observer_keeps_only_selected_targets_and_explicit_revocati
         .await
         .is_err());
     let state = store
-        .load_root_authority(&parent.id)
+        .expect_root_authority(&parent.id)
         .await
-        .unwrap()
-        .unwrap()
         .supervisor_management
         .unwrap();
     assert_eq!(state.schema_version, 4);
@@ -636,13 +621,7 @@ async fn current_user_followup_replays_after_restart_and_rejects_stale_target_li
         .inspect_supervisor_current_user_target(&reference, &target.id)
         .await
         .unwrap();
-    let caller = SessionCallerReference::from(
-        &store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap(),
-    );
+    let caller = SessionCallerReference::from(&store.expect_session(&reference.session_id).await);
     let operation = uuid::Uuid::new_v4().to_string();
     let mut envelope = SessionMessageEnvelope::user_input(&target.id, "synthetic bounded followup");
     envelope.id =
@@ -669,7 +648,7 @@ async fn current_user_followup_replays_after_restart_and_rejects_stale_target_li
         .unwrap();
     assert_eq!(first.generation, replay.generation);
     assert_eq!(first.id, replay.id);
-    let mut changed = restarted.load_session(&target.id).await.unwrap().unwrap();
+    let mut changed = restarted.expect_session(&target.id).await;
     changed.set_project_id_meta("project-b");
     changed.metadata_version += 1;
     restarted.save_session(&changed).await.unwrap();

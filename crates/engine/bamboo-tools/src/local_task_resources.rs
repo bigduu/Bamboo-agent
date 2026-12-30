@@ -1001,6 +1001,7 @@ fn group_has_running_members(pid: u32) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_infrastructure::test_support::within_secs;
     use std::time::Duration;
 
     fn resources(run: &str) -> LocalTaskResources {
@@ -1310,10 +1311,7 @@ mod tests {
         }
         assert!(pid_file.exists());
         drop(child);
-        tokio::time::timeout(Duration::from_secs(6), scope.close_and_drain())
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(6, scope.close_and_drain()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert!(!marker.exists());
     }
@@ -1345,20 +1343,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(6), a.close_and_drain())
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(6, a.close_and_drain()).await.unwrap();
         assert_eq!(first.status(), "completed");
         assert_eq!(
             second.status(),
             "running",
             "predecessor cleanup must not touch successor's shell"
         );
-        tokio::time::timeout(Duration::from_secs(6), b.close_and_drain())
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(6, b.close_and_drain()).await.unwrap();
         assert_eq!(second.status(), "completed");
     }
 
@@ -1374,10 +1366,7 @@ mod tests {
         let child = command.spawn().unwrap();
         let pid = child.id().unwrap();
         let mut leader = GroupLeader { child, pid };
-        tokio::time::timeout(Duration::from_secs(5), wait_without_reaping(pid))
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(5, wait_without_reaping(pid)).await.unwrap();
         // The owned, unreaped leader pins this exact PGID. Darwin excludes
         // zombies from killpg permission checks, even for their real parent.
         let raw_result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
@@ -1469,10 +1458,7 @@ mod tests {
             .await
             .expect("owned large-group kill did not finalize")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(6), scope.close_and_drain())
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(6, scope.close_and_drain()).await.unwrap();
         assert!(!group_has_running_members(pid).unwrap());
         for child_pid in recorded {
             let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };

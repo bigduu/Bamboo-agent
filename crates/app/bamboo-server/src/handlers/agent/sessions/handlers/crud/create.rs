@@ -110,8 +110,7 @@ fn sync_runtime_workspace(
     redact_paths: bool,
 ) {
     if let Some(workspace) = workspace_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .map(std::path::PathBuf::from)
         .and_then(|path| std::fs::canonicalize(&path).ok().or(Some(path)))
     {
@@ -226,6 +225,13 @@ async fn create_session_idempotent_core(
         crate::error::json_internal_server_error("Failed to load session-create operation")
     })?;
 
+    let save_operation = async |record: &SessionCreateOperationRecord, failure: &'static str| {
+        store
+            .save(record)
+            .await
+            .map_err(|_| crate::error::json_internal_server_error(failure))
+    };
+
     let (mut operation, is_new) = match existing {
         Some(operation) => {
             if operation.payload_fingerprint != fingerprint {
@@ -247,11 +253,7 @@ async fn create_session_idempotent_core(
                 fingerprint,
                 Uuid::new_v4().to_string(),
             );
-            store.save(&operation).await.map_err(|_| {
-                crate::error::json_internal_server_error(
-                    "Failed to reserve session-create operation",
-                )
-            })?;
+            save_operation(&operation, "Failed to reserve session-create operation").await?;
             tracing::info!(
                 target: "bamboo.session_create",
                 correlation_id,
@@ -299,11 +301,11 @@ async fn create_session_idempotent_core(
             return Ok(HttpResponse::Ok().json(CreateSessionResponse { session }));
         }
         operation.mark_failed(result_gone_error());
-        store.save(&operation).await.map_err(|_| {
-            crate::error::json_internal_server_error(
-                "Failed to finalize missing session-create result",
-            )
-        })?;
+        save_operation(
+            &operation,
+            "Failed to finalize missing session-create result",
+        )
+        .await?;
         tracing::info!(
             target: "bamboo.session_create",
             correlation_id,
@@ -321,11 +323,7 @@ async fn create_session_idempotent_core(
     match recover_pending_committed_session(state.get_ref(), &operation.session_id).await {
         Ok(Some(session)) => {
             operation.mark_succeeded();
-            store.save(&operation).await.map_err(|_| {
-                crate::error::json_internal_server_error(
-                    "Failed to finalize session-create operation",
-                )
-            })?;
+            save_operation(&operation, "Failed to finalize session-create operation").await?;
             tracing::info!(
                 target: "bamboo.session_create",
                 correlation_id,
@@ -358,11 +356,7 @@ async fn create_session_idempotent_core(
     match attempt {
         Ok(response) if response.status().is_success() => {
             operation.mark_succeeded();
-            store.save(&operation).await.map_err(|_| {
-                crate::error::json_internal_server_error(
-                    "Failed to finalize session-create operation",
-                )
-            })?;
+            save_operation(&operation, "Failed to finalize session-create operation").await?;
             tracing::info!(
                 target: "bamboo.session_create",
                 correlation_id,
@@ -373,66 +367,51 @@ async fn create_session_idempotent_core(
             );
             Ok(response)
         }
-        Ok(response) => {
+        // Either failure can arrive after the durable write. Reconcile while
+        // the same idempotency claim is held, and keep the original response
+        // or error when no session was committed.
+        failed => {
             match recover_pending_committed_session(state.get_ref(), &operation.session_id).await {
                 Ok(Some(session)) => {
                     operation.mark_succeeded();
-                    store.save(&operation).await.map_err(|_| {
-                        crate::error::json_internal_server_error(
-                            "Failed to finalize recovered session-create operation",
+                    save_operation(
+                        &operation,
+                        "Failed to finalize recovered session-create operation",
+                    )
+                    .await?;
+                    let (outcome, message) = if failed.is_ok() {
+                        (
+                            "succeeded_after_ambiguous_commit",
+                            "ambiguous session create recovered after durable commit",
                         )
-                    })?;
+                    } else {
+                        (
+                            "succeeded_after_error",
+                            "session create recovered after post-commit error",
+                        )
+                    };
                     tracing::info!(
                         target: "bamboo.session_create",
                         correlation_id,
                         phase = "recovered",
                         elapsed_ms = started.elapsed().as_millis() as u64,
-                        outcome = "succeeded_after_ambiguous_commit",
-                        "ambiguous session create recovered after durable commit"
+                        outcome,
+                        "{message}"
                     );
                     Ok(HttpResponse::Created().json(CreateSessionResponse { session }))
                 }
                 Ok(None) => {
-                    operation.mark_failed(safe_error_for_status(response.status()));
-                    store.save(&operation).await.map_err(|_| {
-                        crate::error::json_internal_server_error(
-                            "Failed to finalize failed session-create operation",
-                        )
-                    })?;
-                    Ok(response)
-                }
-                Err(_) => Err(crate::error::json_internal_server_error(
-                    "Failed to reconcile ambiguous session-create operation",
-                )),
-            }
-        }
-        Err(error) => {
-            match recover_pending_committed_session(state.get_ref(), &operation.session_id).await {
-                Ok(Some(session)) => {
-                    operation.mark_succeeded();
-                    store.save(&operation).await.map_err(|_| {
-                        crate::error::json_internal_server_error(
-                            "Failed to finalize recovered session-create operation",
-                        )
-                    })?;
-                    tracing::info!(
-                        target: "bamboo.session_create",
-                        correlation_id,
-                        phase = "recovered",
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        outcome = "succeeded_after_error",
-                        "session create recovered after post-commit error"
-                    );
-                    Ok(HttpResponse::Created().json(CreateSessionResponse { session }))
-                }
-                Ok(None) => {
-                    operation.mark_failed(safe_error_for_status(StatusCode::INTERNAL_SERVER_ERROR));
-                    store.save(&operation).await.map_err(|_| {
-                        crate::error::json_internal_server_error(
-                            "Failed to finalize failed session-create operation",
-                        )
-                    })?;
-                    Err(error)
+                    let status = failed
+                        .as_ref()
+                        .map(HttpResponse::status)
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    operation.mark_failed(safe_error_for_status(status));
+                    save_operation(
+                        &operation,
+                        "Failed to finalize failed session-create operation",
+                    )
+                    .await?;
+                    failed
                 }
                 Err(_) => Err(crate::error::json_internal_server_error(
                     "Failed to reconcile ambiguous session-create operation",
@@ -1298,7 +1277,8 @@ mod initial_category_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::{http::header, http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::header, http::StatusCode, test, web};
     use bamboo_config::AccessControlConfig;
     use chrono::{Duration, Utc};
     use serde_json::Value;
@@ -1310,27 +1290,20 @@ mod tests {
     async fn new_state() -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir").keep();
         bamboo_config::paths::init_bamboo_dir(temp_dir.clone());
-        web::Data::new(AppState::new(temp_dir).await.expect("app state"))
+        AppState::test_data(temp_dir).await
     }
 
     #[actix_web::test]
     async fn create_session_returns_201_created() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({ "title": "New session" }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({ "title": "New session" }),
+            )
+            .await;
 
         // 201 Created — aligns with the other create endpoints. #251 (finding 3).
         assert_eq!(resp.status(), StatusCode::CREATED);
@@ -1348,12 +1321,7 @@ mod tests {
     #[actix_web::test]
     async fn create_session_waits_for_retained_root_writer_then_progresses() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let paused = Session::new("paused-unrelated-save", "test-model");
         state
@@ -1370,12 +1338,9 @@ mod tests {
         reached.wait().await;
 
         let request_started = Instant::now();
-        let request = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({ "title": "Independent create" }))
-                .to_request(),
+        let request = app.post_json(
+            "/api/v1/sessions",
+            serde_json::json!({ "title": "Independent create" }),
         );
         tokio::pin!(request);
         let deadline =
@@ -1428,12 +1393,7 @@ mod tests {
     #[actix_web::test]
     async fn concurrent_creates_keep_latency_budget_across_retained_root_writer() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let paused = Session::new("paused-during-create-workload", "test-model");
         state
@@ -1450,14 +1410,11 @@ mod tests {
         reached.wait().await;
 
         let requests = (0..8).map(|index| {
-            test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/sessions")
-                    .set_json(serde_json::json!({
-                        "title": format!("Concurrent create {index}")
-                    }))
-                    .to_request(),
+            app.post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
+                    "title": format!("Concurrent create {index}")
+                }),
             )
         });
         let started = Instant::now();
@@ -1522,12 +1479,7 @@ mod tests {
     #[actix_web::test]
     async fn same_key_replays_the_same_session_and_status_lookup_recovers_it() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let key = "same-key-replay";
         let payload = serde_json::json!({"title": "One logical create"});
 
@@ -1557,13 +1509,9 @@ mod tests {
         let replay: Value = test::read_body_json(replay).await;
         assert_eq!(replay["session"]["id"], session_id);
 
-        let status = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let status = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         assert_eq!(status.status(), StatusCode::OK);
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "succeeded");
@@ -1583,12 +1531,7 @@ mod tests {
     #[actix_web::test]
     async fn discarded_success_response_is_recovered_by_same_key_retry() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let key = "lost-response-retry";
         let payload =
             serde_json::json!({"title": "Response will be discarded", "category": "Planning"});
@@ -1649,10 +1592,10 @@ mod tests {
     }
 
     async fn assert_indexed_after_reopen(state: &AppState, id: &str) {
-        let reopened =
-            bamboo_storage::SessionStoreV2::new(state.session_store.bamboo_home_dir().to_owned())
-                .await
-                .unwrap();
+        let reopened = bamboo_storage::SessionStoreV2::for_test(
+            state.session_store.bamboo_home_dir().to_owned(),
+        )
+        .await;
         let entry = reopened
             .get_index_entry(id)
             .await
@@ -1664,18 +1607,13 @@ mod tests {
     #[actix_web::test]
     async fn identical_unkeyed_posts_still_create_independent_sessions() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let mut ids = Vec::new();
         for _ in 0..2 {
-            let request = test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({"title": "Identical"}))
-                .to_request();
+            let request = crate::test_http::post_json(
+                "/api/v1/sessions",
+                serde_json::json!({"title": "Identical"}),
+            );
             let response = test::call_service(&app, request).await;
             assert_eq!(response.status(), StatusCode::CREATED);
             let body: Value = test::read_body_json(response).await;
@@ -1846,12 +1784,7 @@ mod tests {
         .expect("detached core must finish after the outer handler is gone");
         let session_id = committed.session_id;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let retry = test::call_service(
             &app,
             test::TestRequest::post()
@@ -1879,12 +1812,7 @@ mod tests {
     #[actix_web::test]
     async fn concurrent_same_key_requests_create_at_most_one_session() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let requests = (0..8).map(|_| {
             test::TestRequest::post()
                 .uri("/api/v1/sessions")
@@ -1925,12 +1853,7 @@ mod tests {
     #[actix_web::test]
     async fn same_key_with_different_payload_returns_conflict() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let first = test::call_service(
             &app,
             test::TestRequest::post()
@@ -1982,19 +1905,10 @@ mod tests {
         }
 
         let state = web::Data::new(AppState::new(data_dir).await.expect("restarted state"));
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let pending = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let pending = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         let pending: Value = test::read_body_json(pending).await;
         assert_eq!(pending["status"], "pending");
 
@@ -2035,20 +1949,10 @@ mod tests {
         // route must read the durable pending receipt without joining this
         // lock, otherwise timeout recovery would wait for the original POST.
         let claim = state.session_create_operations.lock(&digest).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = tokio::time::timeout(
             std::time::Duration::from_millis(250),
-            test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/api/v1/session-create-operations/{key}"))
-                    .to_request(),
-            ),
+            app.get(&format!("/api/v1/session-create-operations/{key}")),
         )
         .await
         .expect("status lookup must not block on the POST claim lock");
@@ -2103,19 +2007,10 @@ mod tests {
             .get_index_entry(&reserved_id)
             .await
             .is_none());
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let status = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let status = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         assert_eq!(status.status(), StatusCode::OK);
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "succeeded");
@@ -2180,19 +2075,10 @@ mod tests {
                 .rel_path,
             "sessions/not-the-reserved-session"
         );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let status = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let status = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         assert_eq!(status.status(), StatusCode::OK);
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "succeeded");
@@ -2250,19 +2136,10 @@ mod tests {
             .await
             .is_none());
         let mut account_events = state.account_sink.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let status = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let status = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         assert_eq!(status.status(), StatusCode::OK);
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "succeeded");
@@ -2313,16 +2190,9 @@ mod tests {
             .await
             .unwrap();
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         for request in [
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
+            crate::test_http::get(&format!("/api/v1/session-create-operations/{key}")),
             test::TestRequest::post()
                 .uri("/api/v1/sessions")
                 .insert_header((IDEMPOTENCY_KEY_HEADER, key))
@@ -2379,12 +2249,7 @@ mod tests {
             .await
             .unwrap();
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -2424,12 +2289,7 @@ mod tests {
             .await;
         let key = "rolling-state-success";
         let payload = serde_json::json!({"title": "Rolling success"});
-        let app_a = test::init_service(
-            App::new()
-                .app_data(state_a.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app_a = crate::test_http::app(state_a.clone(), configure_routes).await;
         let created = test::call_service(
             &app_a,
             test::TestRequest::post()
@@ -2452,18 +2312,8 @@ mod tests {
             .is_none());
 
         let mut account_events = state_b.account_sink.subscribe();
-        let app_b = test::init_service(
-            App::new()
-                .app_data(state_b.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let request = test::call_service(
-            &app_b,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        );
+        let app_b = crate::test_http::app(state_b.clone(), configure_routes).await;
+        let request = app_b.get(&format!("/api/v1/session-create-operations/{key}"));
         let status = tokio::time::timeout(std::time::Duration::from_secs(10), request)
             .await
             .expect("status must recover the session without waiting for a list refresh");
@@ -2514,12 +2364,7 @@ mod tests {
         let state = new_state().await;
         let key = "succeeded-live-cache";
         let payload = serde_json::json!({"title": "Durable title"});
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let created = test::call_service(
             &app,
             test::TestRequest::post()
@@ -2559,13 +2404,9 @@ mod tests {
             .unwrap();
         let mut account_events = state.account_sink.subscribe();
 
-        let status = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let status = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "succeeded");
         assert_eq!(status["session"]["id"], session_id);
@@ -2614,12 +2455,7 @@ mod tests {
     #[actix_web::test]
     async fn deleted_succeeded_target_is_terminal_gone_and_is_never_recreated() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let key = "deleted-success";
         let payload = serde_json::json!({"title": "Delete after create", "category": "Planning"});
         let created = test::call_service(
@@ -2656,13 +2492,9 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let status = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/session-create-operations/{key}"))
-                .to_request(),
-        )
-        .await;
+        let status = app
+            .get(&format!("/api/v1/session-create-operations/{key}"))
+            .await;
         let status: Value = test::read_body_json(status).await;
         assert_eq!(status["status"], "failed");
         assert_eq!(status["error"]["code"], "session_result_gone");
@@ -2671,12 +2503,7 @@ mod tests {
     #[actix_web::test]
     async fn invalid_unknown_and_expired_operation_contracts_are_explicit() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let invalid = test::call_service(
             &app,
             test::TestRequest::post()
@@ -2690,13 +2517,9 @@ mod tests {
         let invalid: Value = test::read_body_json(invalid).await;
         assert_eq!(invalid["error"]["code"], "invalid_idempotency_key");
 
-        let unknown = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/session-create-operations/unknown-key")
-                .to_request(),
-        )
-        .await;
+        let unknown = app
+            .get("/api/v1/session-create-operations/unknown-key")
+            .await;
         assert_eq!(unknown.headers().get("Cache-Control").unwrap(), "no-store");
         let unknown: Value = test::read_body_json(unknown).await;
         assert_eq!(unknown["status"], "unknown");
@@ -2714,13 +2537,9 @@ mod tests {
             .save(&expired)
             .await
             .unwrap();
-        let expired_response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/session-create-operations/expired-key")
-                .to_request(),
-        )
-        .await;
+        let expired_response = app
+            .get("/api/v1/session-create-operations/expired-key")
+            .await;
         let expired_response: Value = test::read_body_json(expired_response).await;
         assert_eq!(expired_response["status"], "expired");
         assert_eq!(expired_response["error"]["code"], "idempotency_key_expired");
@@ -2765,13 +2584,11 @@ mod tests {
                     "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
                 ),
                 password_salt: Some("01010101010101010101010101010101".to_string()),
-                password_credential_ref: None,
                 password_configured: false,
-                updated_at: None,
-                devices: Vec::new(),
+                ..Default::default()
             });
         }
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::get()
@@ -2818,12 +2635,7 @@ mod tests {
     #[actix_web::test]
     async fn create_session_with_workspace_path_sets_it() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let workspace_dir = tempdir().expect("workspace tempdir");
         let workspace_path = workspace_dir.path().to_string_lossy().to_string();
@@ -2832,17 +2644,15 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let resp = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Session with workspace",
                     "workspace_path": workspace_path,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(resp.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(resp).await;
@@ -2866,13 +2676,7 @@ mod tests {
             Some(canonical_workspace_path.as_str())
         );
 
-        let list_resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list_resp = app.get("/api/v1/sessions").await;
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_body: Value = test::read_body_json(list_resp).await;
         assert_eq!(
@@ -2880,13 +2684,7 @@ mod tests {
             Some(canonical_workspace_path.as_str())
         );
 
-        let detail_resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{session_id}"))
-                .to_request(),
-        )
-        .await;
+        let detail_resp = app.get(&format!("/api/v1/sessions/{session_id}")).await;
         assert_eq!(detail_resp.status(), StatusCode::OK);
         let detail_body: Value = test::read_body_json(detail_resp).await;
         assert_eq!(
@@ -2901,12 +2699,7 @@ mod tests {
     #[actix_web::test]
     async fn create_session_stamps_permission_mode_and_policy_default() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         // Set the durable policy seed to bypass through the live config.
         state
@@ -2916,14 +2709,12 @@ mod tests {
             .set_default_session_permission_mode(bamboo_domain::SessionPermissionMode::Bypass);
 
         // 1) Omitted mode → policy default (bypass).
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({ "title": "Policy default" }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({ "title": "Policy default" }),
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(resp).await;
         assert_eq!(body["session"]["permission_mode"].as_str(), Some("bypass"));
@@ -2951,17 +2742,15 @@ mod tests {
             .is_some_and(|state| state.bypass_permissions));
 
         // 2) Explicit request mode wins over the policy default.
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let resp = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Explicit auto",
                     "permission_mode": "auto",
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(resp).await;
         assert_eq!(body["session"]["permission_mode"].as_str(), Some("auto"));
@@ -2985,17 +2774,15 @@ mod tests {
         );
 
         // 3) An unknown mode string is rejected before any durable write.
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let resp = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Bad mode",
                     "permission_mode": "yolo",
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -3004,21 +2791,14 @@ mod tests {
     #[actix_web::test]
     async fn create_session_without_workspace_path_persists_validated_fallback() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({ "title": "No workspace" }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({ "title": "No workspace" }),
+            )
+            .await;
 
         assert_eq!(resp.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(resp).await;
@@ -3063,13 +2843,7 @@ mod tests {
             "tool cwd must be usable immediately after create"
         );
 
-        let list = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list = app.get("/api/v1/sessions").await;
         let list: Value = test::read_body_json(list).await;
         let listed = list["sessions"]
             .as_array()
@@ -3083,13 +2857,7 @@ mod tests {
         );
         assert!(listed["project_id"].is_null());
 
-        let detail = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{session_id}"))
-                .to_request(),
-        )
-        .await;
+        let detail = app.get(&format!("/api/v1/sessions/{session_id}")).await;
         let detail: Value = test::read_body_json(detail).await;
         assert!(
             detail["session"].get("project_id").is_some(),
@@ -3109,11 +2877,9 @@ mod tests {
             .create_with_bindings(
                 "Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: owner_workspace.path().to_string_lossy().to_string(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    owner_workspace.path().to_string_lossy().to_string(),
+                )],
             )
             .expect("owner Project");
         let other = state
@@ -3121,63 +2887,44 @@ mod tests {
             .create("Other", None)
             .expect("other Project");
         let nested_workspace_display = nested_workspace.to_string_lossy().to_string();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let conflict = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let conflict = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Must not exist",
                     "project_id": other.id.to_string(),
                     "workspace_path": nested_workspace_display.clone(),
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
         let conflict_body: Value = test::read_body_json(conflict).await;
         assert_eq!(conflict_body["error"]["code"], "project_workspace_conflict");
 
-        let list = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list = app.get("/api/v1/sessions").await;
         let list: Value = test::read_body_json(list).await;
         assert_eq!(list["sessions"].as_array().map(Vec::len), Some(0));
 
-        let created = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let created = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Owned nested workspace",
                     "project_id": owner.id.to_string(),
                     "workspace_path": nested_workspace_display.clone(),
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(created.status(), StatusCode::CREATED);
         let created: Value = test::read_body_json(created).await;
         assert_eq!(created["session"]["project_id"], owner.id.as_str());
         let session_id = created["session"]["id"].as_str().expect("session id");
 
-        let prompt = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{session_id}/system-prompt"))
-                .to_request(),
-        )
-        .await;
+        let prompt = app
+            .get(&format!("/api/v1/sessions/{session_id}/system-prompt"))
+            .await;
         assert_eq!(prompt.status(), StatusCode::OK);
         let prompt: Value = test::read_body_json(prompt).await;
         assert!(prompt["project_context"]
@@ -3226,24 +2973,17 @@ mod tests {
             )
             .expect("Project");
         let mut live = state.account_sink.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Journaled session",
                     "project_id": project.id.to_string()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(response).await;
         let session_id = body["session"]["id"].as_str().expect("session id");
@@ -3301,24 +3041,17 @@ mod tests {
         state.config.write().await.default_work_area = Some(bamboo_config::DefaultWorkAreaConfig {
             path: Some(workspace.path().to_string_lossy().into_owned()),
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Uses Project path",
                     "project_id": other.id.to_string()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(
@@ -3347,24 +3080,17 @@ mod tests {
         state.config.write().await.default_work_area = Some(bamboo_config::DefaultWorkAreaConfig {
             path: Some(foreign_default.path().to_string_lossy().into_owned()),
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Uses validated default",
                     "project_id": project.id.to_string()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(response).await;
         let session_id = body["session"]["id"].as_str().expect("session id");
@@ -3448,24 +3174,17 @@ mod tests {
             .project_store
             .create("Legacy unconfigured", None)
             .expect("legacy Project");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Must not persist",
                     "project_id": project.id.to_string()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "project_path_missing");
@@ -3486,24 +3205,17 @@ mod tests {
             )
             .expect("Project");
         project_path.close().expect("remove Project path");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({
                     "title": "Must not persist",
                     "project_id": project.id.to_string()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "project_path_unavailable");
@@ -3529,12 +3241,7 @@ mod tests {
                 }],
             )
             .expect("Project");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let mut created = Vec::new();
         for (title, workspace) in [
@@ -3545,18 +3252,16 @@ mod tests {
                 .expect("canonical workspace")
                 .to_string_lossy()
                 .into_owned();
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/sessions")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/api/v1/sessions",
+                    serde_json::json!({
                         "title": title,
                         "project_id": project.id,
                         "workspace_path": workspace,
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::CREATED);
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["session"]["project_id"], project.id.as_str());
@@ -3570,13 +3275,7 @@ mod tests {
             ));
         }
 
-        let list = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list = app.get("/api/v1/sessions").await;
         let list: Value = test::read_body_json(list).await;
         for (session_id, workspace) in &created {
             let listed = list["sessions"]
@@ -3588,13 +3287,7 @@ mod tests {
             assert_eq!(listed["project_id"], project.id.as_str());
             assert_eq!(listed["workspace_path"], workspace.as_str());
 
-            let detail = test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/api/v1/sessions/{session_id}"))
-                    .to_request(),
-            )
-            .await;
+            let detail = app.get(&format!("/api/v1/sessions/{session_id}")).await;
             let detail: Value = test::read_body_json(detail).await;
             assert_eq!(detail["session"]["project_id"], project.id.as_str());
             assert_eq!(detail["session"]["workspace_path"], workspace.as_str());
@@ -3608,12 +3301,7 @@ mod tests {
         let missing = fixture.path().join("missing");
         let file = fixture.path().join("file.txt");
         std::fs::write(&file, "not a directory").expect("file fixture");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         for (path, code) in [
             (missing.to_string_lossy().to_string(), "workspace_not_found"),
@@ -3622,29 +3310,21 @@ mod tests {
                 "workspace_not_directory",
             ),
         ] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/sessions")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/api/v1/sessions",
+                    serde_json::json!({
                         "title": "Must not exist",
                         "workspace_path": path,
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["error"]["code"], code);
         }
 
-        let list = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list = app.get("/api/v1/sessions").await;
         let list: Value = test::read_body_json(list).await;
         assert_eq!(list["sessions"].as_array().map(Vec::len), Some(0));
     }

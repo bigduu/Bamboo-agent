@@ -355,9 +355,11 @@ async fn patch_category(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
+    use bamboo_infrastructure::test_support::within_secs;
     use std::path::Path;
 
-    use actix_web::{http::header, http::StatusCode, test, web, App};
+    use actix_web::{http::header, http::StatusCode, test, web};
     use bamboo_domain::{
         Message, PendingQuestionSource, Session, Storage as _, DEFAULT_SUPERVISOR_SESSION_ID,
     };
@@ -371,7 +373,7 @@ mod tests {
     async fn new_state() -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir").keep();
         bamboo_config::paths::init_bamboo_dir(temp_dir.clone());
-        web::Data::new(AppState::new(temp_dir).await.expect("app state"))
+        AppState::test_data(temp_dir).await
     }
 
     macro_rules! create_session {
@@ -396,11 +398,7 @@ mod tests {
     }
 
     fn binding(path: &Path) -> bamboo_domain::WorkspaceBinding {
-        bamboo_domain::WorkspaceBinding {
-            path: path.to_string_lossy().into_owned(),
-            label: None,
-            git_common_dir: None,
-        }
+        bamboo_domain::WorkspaceBinding::path_only(path.to_string_lossy().into_owned())
     }
 
     #[actix_web::test]
@@ -409,19 +407,14 @@ mod tests {
 
         let temp = tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let state = AppState::test_data(home.clone()).await;
         let root = Session::new("title-snapshot-root", "model");
         let child = Session::new_child_of("title-snapshot-child", &root, "model", "Child");
         state.session_store.save_session(&root).await.unwrap();
         state.session_store.save_session(&child).await.unwrap();
         let root_before = state.session_store.ensure_actor(&root.id).await.unwrap();
         let child_before = state.session_store.ensure_actor(&child.id).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let snapshot_uri = format!("/api/v1/actors/{}/snapshot", root.id);
         let before = test::call_service(
             &app,
@@ -434,21 +427,14 @@ mod tests {
         .await;
         assert_eq!(before.status(), StatusCode::OK);
 
-        let patch = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{}", root.id))
-                .set_json(serde_json::json!({"title": "Renamed actor root"}))
-                .to_request(),
-        )
-        .await;
+        let patch = app
+            .patch_json(
+                &format!("/api/v1/sessions/{}", root.id),
+                serde_json::json!({"title": "Renamed actor root"}),
+            )
+            .await;
         assert_eq!(patch.status(), StatusCode::OK);
-        let canonical = state
-            .session_store
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let canonical = state.session_store.expect_session(&root.id).await;
         let read_row = |path| async move {
             serde_json::from_slice::<ActorDirectoryEntry>(&tokio::fs::read(path).await.unwrap())
                 .unwrap()
@@ -499,7 +485,7 @@ mod tests {
         use bamboo_engine::session_app::metadata::SessionMetadataService;
         let temp = tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let state = AppState::test_data(home.clone()).await;
         let mut root = Session::new("title-noop-root", "model");
         root.title = "Original title".into();
         root.title_generated = true;
@@ -524,13 +510,7 @@ mod tests {
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         assert_eq!(
-            state
-                .session_store
-                .load_session(&root.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .title,
+            state.session_store.expect_session(&root.id).await.title,
             root.title
         );
     }
@@ -572,7 +552,7 @@ mod tests {
         }
         let temp = tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
-        let mut state = AppState::new(home).await.unwrap();
+        let mut state = AppState::for_test(home).await;
         let mut root = Session::new("title-collision-root", "model");
         root.title = "Before collision".into();
         root.title_generated = true;
@@ -594,12 +574,7 @@ mod tests {
             result.is_err(),
             "successful save with stale rows must not report title success"
         );
-        let committed = state
-            .session_store
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let committed = state.session_store.expect_session(&root.id).await;
         assert_eq!(committed.title, "Concurrent same title");
         assert!(state
             .session_store
@@ -611,25 +586,18 @@ mod tests {
     #[actix_web::test]
     async fn ordinary_create_and_real_title_patch_cannot_forge_supervisor_identity() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let forged = serde_json::json!({"kind":"supervisor","incarnation_id":uuid::Uuid::new_v4()});
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions")
-                .set_json(serde_json::json!({"title":"Ordinary", "authority_identity":forged}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(
+                "/api/v1/sessions",
+                serde_json::json!({"title":"Ordinary", "authority_identity":forged}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(response).await;
         let id = body["session"]["id"].as_str().unwrap();
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(id).await;
         assert!(before.authority_identity.is_ordinary());
         let response = test::call_service(
             &app,
@@ -643,7 +611,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let persisted = state.storage.load_session(id).await.unwrap().unwrap();
+        let persisted = state.storage.expect_session(id).await;
         assert_eq!(persisted.title, "Really patched");
         assert!(persisted.metadata_version > before.metadata_version);
         assert!(persisted.authority_identity.is_ordinary());
@@ -652,12 +620,7 @@ mod tests {
     #[actix_web::test]
     async fn permission_mode_auto_persists_and_is_indexed_distinctly() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
         let initial_version = state
             .storage
@@ -734,12 +697,7 @@ mod tests {
     #[actix_web::test]
     async fn execution_profile_patch_is_atomic_versioned_and_rejects_stale_writes() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
         let initial_version = state
             .storage
@@ -854,17 +812,10 @@ mod tests {
         let home = tempdir().unwrap();
         let state = supervisor_profile_test_state(home.path()).await;
         let id = DEFAULT_SUPERVISOR_SESSION_ID;
-        let other = bamboo_storage::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap();
-        let mut parked = other.load_session(id).await.unwrap().unwrap();
+        let other = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+        let mut parked = other.expect_session(id).await;
         let initial_version = parked.metadata_version;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let hook_key = super::patch_test_hooks::execution_profile_key(&state.app_data_dir, id);
         let hook = super::patch_test_hooks::install(&hook_key);
         let request = test::TestRequest::patch()
@@ -881,13 +832,12 @@ mod tests {
             other.save_session(&parked).await.unwrap();
             hook.resume.notify_one();
         };
-        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let (response, ()) = within_secs(15, async {
             tokio::join!(test::call_service(&app, request), publish)
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let current = other.load_session(id).await.unwrap().unwrap();
+        let current = other.expect_session(id).await;
         assert_eq!(
             current.pending_question, parked.pending_question,
             "the profile update erased the independently parked question"
@@ -921,26 +871,17 @@ mod tests {
         let home = tempdir().unwrap();
         let state = supervisor_profile_test_state(home.path()).await;
         let id = DEFAULT_SUPERVISOR_SESSION_ID;
-        let other = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let other = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let repo = bamboo_engine::SessionRepository::new(
             Default::default(),
             other.clone(),
             Arc::new(bamboo_storage::LockedSessionStore::new(other.clone())),
         );
-        let mut parked = other.load_session(id).await.unwrap().unwrap();
+        let mut parked = other.expect_session(id).await;
         park_supervisor_permission(&mut parked);
         other.save_session(&parked).await.unwrap();
         let initial_version = parked.metadata_version;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let profile_request = |version| {
             test::TestRequest::patch()
                 .uri(&format!("/api/v1/sessions/{id}"))
@@ -988,15 +929,13 @@ mod tests {
             hook.resume.notify_one();
             answered
         };
-        let (response, answered) =
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                tokio::join!(
-                    test::call_service(&app, profile_request(initial_version)),
-                    publish
-                )
-            })
-            .await
-            .unwrap();
+        let (response, answered) = within_secs(15, async {
+            tokio::join!(
+                test::call_service(&app, profile_request(initial_version)),
+                publish
+            )
+        })
+        .await;
         assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
         assert_eq!(
             response
@@ -1008,12 +947,12 @@ mod tests {
             format!("\"{}\"", answered.metadata_version)
         );
         assert_eq!(answered.metadata_version, initial_version + 1);
-        let unchanged = other.load_session(id).await.unwrap().unwrap();
+        let unchanged = other.expect_session(id).await;
         assert_eq!(unchanged.reasoning_effort, answered.reasoning_effort);
         assert_eq!(unchanged.metadata_version, answered.metadata_version);
         let response = test::call_service(&app, profile_request(answered.metadata_version)).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let current = other.load_session(id).await.unwrap().unwrap();
+        let current = other.expect_session(id).await;
         assert_eq!(current.model, "concurrent-model");
         assert_eq!(
             current.provider_name().as_deref(),
@@ -1051,12 +990,7 @@ mod tests {
     #[actix_web::test]
     async fn typed_permission_mode_requires_cas_and_rejects_stale_reordering() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
         let initial_version = state
             .storage
@@ -1067,14 +1001,12 @@ mod tests {
             .metadata_version;
         let initial_etag = format!("\"{initial_version}\"");
 
-        let missing = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .set_json(serde_json::json!({"permission_mode": "auto"}))
-                .to_request(),
-        )
-        .await;
+        let missing = app
+            .patch_json(
+                &format!("/api/v1/sessions/{id}"),
+                serde_json::json!({"permission_mode": "auto"}),
+            )
+            .await;
         assert_eq!(missing.status(), StatusCode::PRECONDITION_REQUIRED);
 
         let first = test::call_service(
@@ -1131,12 +1063,7 @@ mod tests {
     #[actix_web::test]
     async fn mixed_field_patch_rejects_permission_write_that_loses_an_interleaving_cas() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
         let initial_version = state
             .storage
@@ -1212,14 +1139,9 @@ mod tests {
     #[actix_web::test]
     async fn no_op_earlier_field_does_not_blindly_advance_permission_cas_token() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
-        let initial = state.storage.load_session(&id).await.unwrap().unwrap();
+        let initial = state.storage.expect_session(&id).await;
         let initial_version = initial.metadata_version;
         let initial_audit =
             bamboo_domain::PermissionAuditSnapshot::from_metadata(&initial.metadata);
@@ -1258,7 +1180,7 @@ mod tests {
             stale_auto.headers().get(header::ETAG).unwrap(),
             format!("\"{}\"", initial_version + 1).as_str()
         );
-        let persisted = state.storage.load_session(&id).await.unwrap().unwrap();
+        let persisted = state.storage.expect_session(&id).await;
         assert_eq!(persisted.metadata_version, initial_version + 1);
         assert!(persisted.pinned);
         assert_eq!(
@@ -1291,21 +1213,11 @@ mod tests {
             .expect("Project");
         let session_id = "workspace-mixed-permission-cas";
         seed_session(&state, session_id, Some(&project.id), Some(first.path())).await;
-        let initial = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let initial = state.storage.expect_session(session_id).await;
         let initial_audit =
             bamboo_domain::PermissionAuditSnapshot::from_metadata(&initial.metadata);
         let hook = super::patch_test_hooks::install(session_id);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let workspace_then_auto = test::call_service(
             &app,
@@ -1337,12 +1249,7 @@ mod tests {
         assert_eq!(third_party.status(), StatusCode::OK);
         assert_eq!(stale_auto.status(), StatusCode::PRECONDITION_FAILED);
         assert_eq!(stale_auto.headers().get(header::ETAG).unwrap(), "\"2\"");
-        let persisted = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(session_id).await;
         assert_eq!(persisted.metadata_version, 2);
         assert!(persisted.pinned);
         assert_eq!(
@@ -1366,12 +1273,7 @@ mod tests {
     #[actix_web::test]
     async fn permission_patch_rejects_ambiguous_new_and_legacy_fields() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
         let before = state
             .storage
@@ -1380,17 +1282,15 @@ mod tests {
             .expect("load initial session")
             .expect("initial session");
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .set_json(serde_json::json!({
+        let response = app
+            .patch_json(
+                &format!("/api/v1/sessions/{id}"),
+                serde_json::json!({
                     "permission_mode": "auto",
                     "bypass_permissions": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
         let persisted = state
@@ -1438,12 +1338,7 @@ mod tests {
         state: &web::Data<AppState>,
         session_id: &str,
     ) -> std::sync::Arc<bamboo_skills::store::SkillStore> {
-        let mut session = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = state.storage.expect_session(session_id).await;
         let workspace = session.workspace_path_meta().map(std::path::PathBuf::from);
         let project = state
             .project_context_resolver
@@ -1586,17 +1481,12 @@ mod tests {
             )
             .await;
             let old_store = seed_scope_workflow(&state, id).await;
-            let before = state.storage.load_session(id).await.unwrap().unwrap();
+            let before = state.storage.expect_session(id).await;
             assert!(before
                 .metadata
                 .contains_key(bamboo_skills::ACTIVE_WORKFLOW_SNAPSHOT_METADATA_KEY));
             assert!(!before.messages.is_empty());
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let response = test::call_service(
                 &app,
                 test::TestRequest::patch()
@@ -1621,7 +1511,7 @@ mod tests {
                 "PATCH error: {}",
                 response_body["error"]
             );
-            let session = state.storage.load_session(id).await.unwrap().unwrap();
+            let session = state.storage.expect_session(id).await;
             assert_scope_workflow_retired(&session);
             assert_eq!(
                 session.project_id_meta().as_deref(),
@@ -1636,10 +1526,9 @@ mod tests {
                 serde_json::to_value(&session.messages).unwrap(),
                 serde_json::to_value(&before.messages).unwrap()
             );
-            let restarted = bamboo_storage::SessionStoreV2::new(state.app_data_dir.clone())
-                .await
-                .unwrap();
-            let restored = restarted.load_session(id).await.unwrap().unwrap();
+            let restarted =
+                bamboo_storage::SessionStoreV2::for_test(state.app_data_dir.clone()).await;
+            let restored = restarted.expect_session(id).await;
             assert_scope_workflow_retired(&restored);
             assert_eq!(
                 serde_json::to_value(&restored.messages).unwrap(),
@@ -1664,13 +1553,8 @@ mod tests {
         let id = "scope-retire-noop";
         seed_session(&state, id, Some(&project.id), Some(workspace.path())).await;
         let old_store = seed_scope_workflow(&state, id).await;
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let before = state.storage.expect_session(id).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         for (version, status) in [
             ("\"0\"", StatusCode::OK),
             ("\"99\"", StatusCode::PRECONDITION_FAILED),
@@ -1685,7 +1569,7 @@ mod tests {
             )
             .await;
             assert_eq!(response.status(), status);
-            let after = state.storage.load_session(id).await.unwrap().unwrap();
+            let after = state.storage.expect_session(id).await;
             assert_eq!(after.metadata, before.metadata);
             assert_eq!(after.metadata_version, before.metadata_version);
             assert!(old_store.activation_descriptor(id).await.is_some());
@@ -1717,13 +1601,8 @@ mod tests {
         );
         state.storage.save_session(&session).await.unwrap();
         let store = seed_scope_workflow(&state, id).await;
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let before = state.storage.expect_session(id).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::patch()
@@ -1734,7 +1613,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(after.metadata_version, 1);
         assert_eq!(
             after.metadata[bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY],
@@ -1782,12 +1661,7 @@ mod tests {
         let workspace_before = bamboo_agent_core::workspace_state::peek_workspace(id);
         let mut feed = state.account_sink.subscribe();
         let hook = super::patch_test_hooks::install(&format!("scope-saved:{id}"));
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let target_id = target.id.clone();
         let target_path = display(target_workspace.path());
         let caller = actix_web::rt::spawn(async move {
@@ -1804,10 +1678,8 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
-            .await
-            .unwrap();
-        assert_scope_workflow_retired(&state.storage.load_session(id).await.unwrap().unwrap());
+        within_secs(5, hook.reached.notified()).await;
+        assert_scope_workflow_retired(&state.storage.expect_session(id).await);
         assert!(old_store.activation_descriptor(id).await.is_some());
         assert_eq!(
             bamboo_agent_core::workspace_state::peek_workspace(id),
@@ -1896,10 +1768,8 @@ mod tests {
         let workflow_store = seed_scope_workflow(&state, id).await;
         let cached_before = state.sessions.get(id).unwrap().value().clone();
         let workspace_before = bamboo_agent_core::workspace_state::peek_workspace(id);
-        let second = bamboo_storage::SessionStoreV2::new(state.app_data_dir.clone())
-            .await
-            .unwrap();
-        let mut winner = second.load_session(id).await.unwrap().unwrap();
+        let second = bamboo_storage::SessionStoreV2::for_test(state.app_data_dir.clone()).await;
+        let mut winner = second.expect_session(id).await;
         winner.set_project_id_meta(winner_project.id.to_string());
         winner.metadata_version += 1;
         let path = state
@@ -1910,12 +1780,7 @@ mod tests {
         let history_before = std::fs::read(&path).unwrap();
         let mut feed = state.account_sink.subscribe();
         let hook = super::patch_test_hooks::install(&format!("project-save:{id}"));
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let patch = test::call_service(
             &app,
             test::TestRequest::patch()
@@ -1925,9 +1790,7 @@ mod tests {
                 .to_request(),
         );
         let compete = async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
-                .await
-                .unwrap();
+            within_secs(5, hook.reached.notified()).await;
             second.save_runtime_state(&winner).await.unwrap();
             hook.resume.notify_one();
         };
@@ -1944,7 +1807,7 @@ mod tests {
             workspace_before
         );
         assert_eq!(std::fs::read(path).unwrap(), history_before);
-        let persisted = second.load_root_authority(id).await.unwrap().unwrap();
+        let persisted = second.expect_root_authority(id).await;
         assert_eq!(
             persisted.project_id_meta().as_deref(),
             Some(winner_project.id.as_str())
@@ -1985,12 +1848,7 @@ mod tests {
         state.sessions.insert(id.to_string(), cached.clone());
         let before = serde_json::to_vec(&session).unwrap();
         let mut feed = state.account_sink.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         for request in [
             serde_json::json!({"project_id":project.id}),
             serde_json::json!({"workspace_path":workspace.path().to_string_lossy()}),
@@ -2007,7 +1865,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["error"]["code"], "session_metadata_revision_exhausted");
-            let persisted = state.storage.load_session(id).await.unwrap().unwrap();
+            let persisted = state.storage.expect_session(id).await;
             assert_eq!(
                 serde_json::to_value(&persisted).unwrap(),
                 serde_json::from_slice::<Value>(&before).unwrap()
@@ -2028,22 +1886,11 @@ mod tests {
     #[actix_web::test]
     async fn patch_with_matching_if_match_succeeds_and_bumps_etag() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
 
         // GET exposes the current ETag ("0").
-        let get = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .to_request(),
-        )
-        .await;
+        let get = app.get(&format!("/api/v1/sessions/{id}")).await;
         let etag = get
             .headers()
             .get(header::ETAG)
@@ -2073,23 +1920,16 @@ mod tests {
     #[actix_web::test]
     async fn patch_with_stale_if_match_returns_412() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
 
         // Advance the version once (no precondition).
-        let first = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .set_json(serde_json::json!({ "pinned": true }))
-                .to_request(),
-        )
-        .await;
+        let first = app
+            .patch_json(
+                &format!("/api/v1/sessions/{id}"),
+                serde_json::json!({ "pinned": true }),
+            )
+            .await;
         assert_eq!(first.status(), StatusCode::OK);
 
         // A stale If-Match ("0") must now be rejected with 412 + current ETag.
@@ -2114,12 +1954,7 @@ mod tests {
     #[actix_web::test]
     async fn explicit_null_clears_malformed_legacy_project_membership() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let id = create_session!(app);
 
         let mut session = state
@@ -2170,11 +2005,9 @@ mod tests {
             .create_with_bindings(
                 "Workspace Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.path().to_string_lossy().into_owned(),
+                )],
             )
             .expect("workspace owner");
         let target = state
@@ -2196,16 +2029,8 @@ mod tests {
             .save_session(&session)
             .await
             .expect("persist session");
-        state.sessions.insert(
-            session.id.clone(),
-            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-        );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        state.sessions.publish(session);
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -2250,11 +2075,9 @@ mod tests {
             .create_with_bindings(
                 "Default Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.path().to_string_lossy().into_owned(),
+                )],
             )
             .expect("owner Project");
         let target = state
@@ -2277,12 +2100,7 @@ mod tests {
             bamboo_agent_core::Session::new("project-reassign-default-unassigned", "model");
         assigned.set_project_id_meta(owner.id.to_string());
         state.storage.save_session(&assigned).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -2294,12 +2112,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let persisted = state
-            .storage
-            .load_session(&unassigned.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(&unassigned.id).await;
         assert_eq!(
             persisted.project_id_meta().as_deref(),
             Some(target.id.as_str())
@@ -2329,12 +2142,7 @@ mod tests {
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "project_workspace_conflict");
         assert_eq!(body["owner_project_id"], owner.id.as_str());
-        let persisted = state
-            .storage
-            .load_session(&assigned.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(&assigned.id).await;
         assert_eq!(
             persisted.project_id_meta().as_deref(),
             Some(owner.id.as_str())
@@ -2352,11 +2160,9 @@ mod tests {
             .create_with_bindings(
                 "Runtime Workspace Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.path().to_string_lossy().into_owned(),
+                )],
             )
             .expect("workspace owner");
         let mut session =
@@ -2372,12 +2178,7 @@ mod tests {
             &session.id,
             workspace.path().to_path_buf(),
         );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -2425,12 +2226,7 @@ mod tests {
             .project_store
             .create("Assigned Project", None)
             .expect("Project");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let session_id = create_session!(app);
         let mut feed = state.account_sink.subscribe();
 
@@ -2534,12 +2330,7 @@ mod tests {
             crate::handlers::agent::events::begin_execute_startup(state.as_ref(), &session.id);
         drop(persistence_guard);
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::patch()
@@ -2584,12 +2375,7 @@ mod tests {
         let session_id = "workspace-patch-assigned";
         seed_session(&state, session_id, Some(&project.id), Some(first.path())).await;
         let mut feed = state.account_sink.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -2647,13 +2433,7 @@ mod tests {
         );
         assert_eq!(index_entry.project_id.as_deref(), Some(project.id.as_str()));
 
-        let get = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{session_id}"))
-                .to_request(),
-        )
-        .await;
+        let get = app.get(&format!("/api/v1/sessions/{session_id}")).await;
         let get_body: Value = test::read_body_json(get).await;
         assert_eq!(
             get_body["session"]["workspace_path"],
@@ -2661,13 +2441,7 @@ mod tests {
         );
         assert_eq!(get_body["session"]["project_id"], project.id.as_str());
 
-        let list = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list = app.get("/api/v1/sessions").await;
         let list_body: Value = test::read_body_json(list).await;
         let listed = list_body["sessions"]
             .as_array()
@@ -2724,12 +2498,7 @@ mod tests {
         let second = tempdir().expect("second workspace");
         let session_id = "workspace-patch-unassigned";
         seed_session(&state, session_id, None, Some(first.path())).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -2745,12 +2514,7 @@ mod tests {
         assert!(body["session"]["project_id"].is_null());
         assert_eq!(body["session"]["workspace_path"], display(second.path()));
 
-        let persisted = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(session_id).await;
         assert!(persisted.project_id_meta().is_none());
         assert_eq!(
             persisted.workspace_path_meta().as_deref(),
@@ -2790,12 +2554,7 @@ mod tests {
             Some(own_workspace.path()),
         )
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let response = test::call_service(
             &app,
@@ -2815,12 +2574,7 @@ mod tests {
         assert_eq!(body["owner_project_id"], foreign.id.as_str());
         assert_eq!(body["session_project_id"], own.id.as_str());
 
-        let persisted = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(session_id).await;
         assert_eq!(
             persisted.project_id_meta().as_deref(),
             Some(own.id.as_str())
@@ -2859,12 +2613,7 @@ mod tests {
             Some(archived_workspace.path()),
         )
         .await;
-        let archived_app = test::init_service(
-            App::new()
-                .app_data(archived_state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let archived_app = crate::test_http::app(archived_state.clone(), configure_routes).await;
         let archived_response = test::call_service(
             &archived_app,
             test::TestRequest::patch()
@@ -2908,12 +2657,7 @@ mod tests {
             .write()
             .await
             .insert(running_id.to_string(), runner);
-        let running_app = test::init_service(
-            App::new()
-                .app_data(running_state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let running_app = crate::test_http::app(running_state.clone(), configure_routes).await;
         let running_response = test::call_service(
             &running_app,
             test::TestRequest::patch()
@@ -2951,12 +2695,8 @@ mod tests {
             Some(bound_workspace.path()),
         )
         .await;
-        let validation_app = test::init_service(
-            App::new()
-                .app_data(validation_state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let validation_app =
+            crate::test_http::app(validation_state.clone(), configure_routes).await;
         let missing = bound_workspace.path().join("missing");
         let invalid_response = test::call_service(
             &validation_app,
@@ -2999,12 +2739,7 @@ mod tests {
             (&running_state, running_id, running_workspace.path()),
             (&validation_state, validation_id, bound_workspace.path()),
         ] {
-            let persisted = state
-                .storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let persisted = state.storage.expect_session(session_id).await;
             assert_eq!(
                 persisted.workspace_path_meta().as_deref(),
                 Some(display(expected_workspace).as_str())
@@ -3045,12 +2780,7 @@ mod tests {
             Some(original_workspace.path()),
         )
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let rejected = test::call_service(
             &app,
@@ -3073,12 +2803,7 @@ mod tests {
             target.id.as_str(),
             "combined validation must use the target Project"
         );
-        let unchanged = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let unchanged = state.storage.expect_session(session_id).await;
         assert_eq!(
             unchanged.project_id_meta().as_deref(),
             Some(original.id.as_str())
@@ -3103,12 +2828,7 @@ mod tests {
         )
         .await;
         assert_eq!(accepted.status(), StatusCode::OK);
-        let changed = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let changed = state.storage.expect_session(session_id).await;
         assert_eq!(
             changed.project_id_meta().as_deref(),
             Some(target.id.as_str())
@@ -3136,21 +2856,14 @@ mod tests {
             .expect("Project");
         let session_id = "workspace-patch-cas";
         seed_session(&state, session_id, Some(&project.id), Some(first.path())).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let missing = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{session_id}"))
-                .set_json(serde_json::json!({ "workspace_path": second.path() }))
-                .to_request(),
-        )
-        .await;
+        let missing = app
+            .patch_json(
+                &format!("/api/v1/sessions/{session_id}"),
+                serde_json::json!({ "workspace_path": second.path() }),
+            )
+            .await;
         assert_eq!(
             missing.status(),
             actix_web::http::StatusCode::PRECONDITION_REQUIRED
@@ -3158,10 +2871,8 @@ mod tests {
         assert_eq!(
             state
                 .storage
-                .load_session(session_id)
+                .expect_session(session_id)
                 .await
-                .unwrap()
-                .unwrap()
                 .workspace_path_meta()
                 .as_deref(),
             Some(display(first.path()).as_str())
@@ -3191,12 +2902,7 @@ mod tests {
         assert_eq!(stale.headers().get(header::ETAG).unwrap(), "\"1\"");
         let stale_body: Value = test::read_body_json(stale).await;
         assert_eq!(stale_body["current_version"], 1);
-        let persisted = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(session_id).await;
         assert_eq!(
             persisted.workspace_path_meta().as_deref(),
             Some(display(second.path()).as_str())

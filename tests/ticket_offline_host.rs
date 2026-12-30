@@ -9,16 +9,14 @@ use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use serde_json::json;
 
 async fn legacy(root: &std::path::Path) -> SessionStoreV2 {
-    let storage = SessionStoreV2::new(root.to_path_buf()).await.unwrap();
+    let storage = SessionStoreV2::for_test(root.to_path_buf()).await;
     storage
         .get_or_create_default_supervisor("fixture-model")
         .await
         .unwrap();
     let mut session = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     session.task_list = Some(serde_json::from_value::<TaskList>(json!({"session_id":session.id,"title":"Legacy tasks","items":[{"id":"old-a","description":"旧已完成任务","status":"completed","notes":"original evidence"},{"id":"old-b","description":"旧待执行任务","status":"pending"}],"created_at":chrono::Utc::now(),"updated_at":chrono::Utc::now()})).unwrap());
     storage.save_session(&session).await.unwrap();
     storage
@@ -208,10 +206,8 @@ async fn running_legacy_source_preview_is_readonly_and_changed_snapshot_cannot_i
     let dir = tempfile::tempdir().unwrap();
     let storage = legacy(dir.path()).await;
     let mut session = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     session.set_last_run_status("running");
     storage.save_session(&session).await.unwrap();
     let preview = ticket_cli::preview(dir.path(), DEFAULT_SUPERVISOR_SESSION_ID)
@@ -249,10 +245,8 @@ async fn interrupted_attach_finishes_root_binding_without_republishing_ticket_re
     let dir = tempfile::tempdir().unwrap();
     let storage = legacy(dir.path()).await;
     let original = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let bytes = canonical_bytes(&original).unwrap();
     let hash = content_hash(&bytes);
     let mut attached = original;
@@ -352,10 +346,8 @@ async fn offline_migration_accepts_actual_terminal_run_statuses_and_rejects_live
         .await
         .unwrap();
         let mut session = storage
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         session.set_last_run_status(status);
         storage.save_session(&session).await.unwrap();
         let terminal = matches!(
@@ -405,7 +397,7 @@ async fn offline_host_migration_preserves_canonical_supervisor_inbox_and_exact_r
     let first = ticket_cli::migrate(&source, &request).await.unwrap();
     let second = ticket_cli::migrate(&source, &request).await.unwrap();
     assert_eq!(first["receipt"], second["receipt"]);
-    let storage = std::sync::Arc::new(SessionStoreV2::new(destination.clone()).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(destination.clone()).await;
     let (binding, session) =
         ticket_runtime::verified_scope_binding(storage.as_ref(), DEFAULT_SUPERVISOR_SESSION_ID)
             .await

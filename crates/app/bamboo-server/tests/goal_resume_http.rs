@@ -120,7 +120,7 @@ async fn explicit_goal_resume_honors_the_confirmed_session_etag() {
         .to_str()
         .unwrap();
     assert_eq!(fresh, "\"2\"");
-    let before = state.storage.load_session(id).await.unwrap().unwrap();
+    let before = state.storage.expect_session(id).await;
     let attempt = state
         .session_store
         .inspect_actor(id)
@@ -151,7 +151,7 @@ async fn explicit_goal_resume_honors_the_confirmed_session_etag() {
             assert_eq!(body["current_version"], 2);
         }
     }
-    let after = state.storage.load_session(id).await.unwrap().unwrap();
+    let after = state.storage.expect_session(id).await;
     assert_eq!(
         serde_json::to_value(before).unwrap(),
         serde_json::to_value(after).unwrap()
@@ -220,7 +220,7 @@ async fn explicit_goal_resume_honors_the_confirmed_session_etag() {
         let body: Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["goal_command"]["action"], "resume");
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert_eq!(read_goal_state(&saved).unwrap().objective, "Review draft B");
         assert_eq!(
             saved

@@ -240,12 +240,7 @@ async fn responses_activation_strict_presence_null_headers_foreign_and_owner_rej
             "missing{missing}"
         );
     }
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     for duplicate in [
         "Bamboo-Activation",
         "Bamboo-Session-Id",
@@ -395,12 +390,7 @@ async fn responses_activation_preserves_ordinary_proxy_session_dto_sse_and_never
     let worker = "responses-scoped-worker";
     let issued = state.codex_run_tokens.issue(worker).unwrap();
     let auth = format!("Bearer {}", issued.token);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     // Flat Responses tools and its own continuation/instructions stay on the
     // original ordinary DTO path, including the genuine middleware context.
     for streaming in [false, true] {

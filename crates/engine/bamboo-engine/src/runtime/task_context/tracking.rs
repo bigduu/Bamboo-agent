@@ -214,7 +214,7 @@ impl TaskLoopContext {
     ) -> bool {
         let previous_version = self.version;
         self.update_item_status(item_id, status);
-        if let Some(note) = notes.map(str::trim).filter(|note| !note.is_empty()) {
+        if let Some(note) = notes.and_then(bamboo_domain::trim_nonempty) {
             if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
                 let previous_notes = item.notes.clone();
                 Self::append_item_notes(item, note);
@@ -236,10 +236,7 @@ impl TaskLoopContext {
     ) {
         let mut changed = false;
         if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
-            if let Some(summary) = evidence
-                .map(str::trim)
-                .filter(|summary| !summary.is_empty())
-            {
+            if let Some(summary) = evidence.and_then(bamboo_domain::trim_nonempty) {
                 Self::push_item_evidence(
                     item,
                     TaskEvidence {
@@ -254,7 +251,7 @@ impl TaskLoopContext {
                 );
                 changed = true;
             }
-            if let Some(summary) = blocker.map(str::trim).filter(|summary| !summary.is_empty()) {
+            if let Some(summary) = blocker.and_then(bamboo_domain::trim_nonempty) {
                 Self::add_item_blocker(
                     item,
                     TaskBlocker {

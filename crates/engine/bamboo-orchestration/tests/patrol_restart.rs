@@ -208,13 +208,7 @@ impl Fixture {
         let created = fixture.apply(
             supervisor.clone(),
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.clone(),
@@ -255,11 +249,7 @@ impl Fixture {
                         project_id: project.clone(),
                         project_revision: 1,
                         resource_revision: 1,
-                        workspace_binding: WorkspaceBinding {
-                            path: workspace.repo.clone(),
-                            label: None,
-                            git_common_dir: None,
-                        },
+                        workspace_binding: WorkspaceBinding::path_only(workspace.repo.clone()),
                         contract_revision: 1,
                         contract,
                         sources: BTreeMap::from([("spec".into(), "v1".into())]),
@@ -636,13 +626,7 @@ fn program_entry_authorizes_all_valid_ready_selections_above_the_inspect_batch_l
             let mut operations = Vec::new();
             for index in first..(first + 16).min(count) {
                 let id = format!("batch-work-{index}");
-                operations.push(Operation::Create {
-                    temp_id: id.clone(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                });
+                operations.push(Operation::create_work(id.clone(), contract.clone()));
                 operations.push(Operation::AssociateProject {
                     ticket_id: id,
                     project_id: project.clone(),
@@ -694,13 +678,7 @@ fn staged_settlement_does_not_interrupt_the_next_work_in_the_same_pass() {
         .apply(
             supervisor.clone(),
             vec![
-                Operation::Create {
-                    temp_id: "other".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("other".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "other".into(),
                     project_id: project.clone(),
@@ -729,11 +707,7 @@ fn staged_settlement_does_not_interrupt_the_next_work_in_the_same_pass() {
                     project_id: project.clone(),
                     project_revision: 1,
                     resource_revision: 1,
-                    workspace_binding: WorkspaceBinding {
-                        path: workspace.repo.clone(),
-                        label: None,
-                        git_common_dir: None,
-                    },
+                    workspace_binding: WorkspaceBinding::path_only(workspace.repo.clone()),
                     contract_revision: 1,
                     contract,
                     sources: BTreeMap::new(),

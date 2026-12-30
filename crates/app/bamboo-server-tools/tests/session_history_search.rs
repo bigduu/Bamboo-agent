@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use bamboo_agent_core::{
-    CompressionEvent, CompressionTriggerType, ConversationSummary, FunctionCall, Message, Session,
-    Storage, Tool, ToolCall, ToolCtx, ToolError, ToolOutcome,
+    CompressionEvent, CompressionTriggerType, ConversationSummary, Message, Session, Storage, Tool,
+    ToolCall, ToolCtx, ToolError, ToolOutcome,
 };
 use bamboo_server_tools::SessionInspectorTool;
 use bamboo_storage::SessionStoreV2;
@@ -15,41 +15,32 @@ fn context(session_id: &str, tool_call_id: &str) -> ToolCtx {
 }
 
 fn history_call(id: &str, query: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "session_history".to_string(),
-            arguments: json!({
-                "action": "search_current",
-                "query": query,
-                "limit": 20,
-            })
-            .to_string(),
-        },
-    }
+    ToolCall::function(
+        id.to_string(),
+        "session_history",
+        json!({
+            "action": "search_current",
+            "query": query,
+            "limit": 20,
+        })
+        .to_string(),
+    )
 }
 
 fn history_read_call(id: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "session_history".to_string(),
-            arguments: json!({"action":"read_current"}).to_string(),
-        },
-    }
+    ToolCall::function(
+        id.to_string(),
+        "session_history",
+        json!({"action":"read_current"}).to_string(),
+    )
 }
 
 fn history_around_call(id: &str, message_id: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "session_history".to_string(),
-            arguments: json!({"action":"read_around","message_id":message_id}).to_string(),
-        },
-    }
+    ToolCall::function(
+        id.to_string(),
+        "session_history",
+        json!({"action":"read_around","message_id":message_id}).to_string(),
+    )
 }
 
 fn completed(outcome: ToolOutcome) -> Value {
@@ -63,11 +54,7 @@ fn completed(outcome: ToolOutcome) -> Value {
 #[tokio::test]
 async fn search_current_is_self_scoped_reads_compressed_history_and_never_mutates_session() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let query = "SELF-HISTORY-SENTINEL";
     let mut current = Session::new("current-session", "test-model");
     current.conversation_summary = Some(ConversationSummary::new("durable summary", 1, 4));
@@ -140,7 +127,7 @@ async fn search_current_is_self_scoped_reads_compressed_history_and_never_mutate
 
     store.save_session(&current).await.unwrap();
     store.save_session(&other).await.unwrap();
-    let before = serde_json::to_value(store.load_session(&current.id).await.unwrap().unwrap())
+    let before = serde_json::to_value(store.expect_session(&current.id).await)
         .expect("serialize before state");
 
     let tool = SessionInspectorTool::self_only(store.clone(), store.clone());
@@ -178,7 +165,7 @@ async fn search_current_is_self_scoped_reads_compressed_history_and_never_mutate
     assert!(!result.to_string().contains("current-search-call-message"));
     assert!(!result.to_string().contains("current-user-request-message"));
 
-    let after = serde_json::to_value(store.load_session(&current.id).await.unwrap().unwrap())
+    let after = serde_json::to_value(store.expect_session(&current.id).await)
         .expect("serialize after state");
     assert_eq!(
         after, before,
@@ -189,11 +176,7 @@ async fn search_current_is_self_scoped_reads_compressed_history_and_never_mutate
 #[tokio::test]
 async fn search_current_uses_fresh_index_for_cjk_latin_infix_and_negative_pages() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("fresh-cjk-session", "test-model");
     let mut valid = Message::assistant(
         "我们要压缩上下文，再用 memory 继续任务；release notes 保留搜索设计",
@@ -284,11 +267,7 @@ async fn search_current_uses_fresh_index_for_cjk_latin_infix_and_negative_pages(
 #[tokio::test]
 async fn search_current_recovers_compressed_messages_from_the_current_turn() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let query = "MID-TURN-COMPRESSED-SENTINEL";
     let mut session = Session::new("mid-turn-compression-session", "test-model");
 
@@ -298,14 +277,11 @@ async fn search_current_recovers_compressed_messages_from_the_current_turn() {
 
     let mut compressed_assistant = Message::assistant(
         format!("{query}: exact detail archived by host compression"),
-        Some(vec![ToolCall {
-            id: "mid-turn-other-tool".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "read_file".to_string(),
-                arguments: json!({"path": "/tmp/example"}).to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "mid-turn-other-tool",
+            "read_file",
+            json!({"path": "/tmp/example"}).to_string(),
+        )]),
     );
     compressed_assistant.id = "mid-turn-compressed-assistant".to_string();
     compressed_assistant.compressed = true;
@@ -326,7 +302,7 @@ async fn search_current_recovers_compressed_messages_from_the_current_turn() {
     current_call.id = "mid-turn-current-search-call".to_string();
     session.add_message(current_call);
     store.save_session(&session).await.unwrap();
-    let before = serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap())
+    let before = serde_json::to_value(store.expect_session(&session.id).await)
         .expect("serialize before state");
 
     let tool = SessionInspectorTool::self_only(store.clone(), store.clone());
@@ -362,7 +338,7 @@ async fn search_current_recovers_compressed_messages_from_the_current_turn() {
     assert!(!result.to_string().contains("mid-turn-current-request"));
     assert!(!result.to_string().contains("mid-turn-current-search-call"));
 
-    let after = serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap())
+    let after = serde_json::to_value(store.expect_session(&session.id).await)
         .expect("serialize after state");
     assert_eq!(after, before, "mid-turn history search must be read-only");
 }
@@ -370,11 +346,7 @@ async fn search_current_recovers_compressed_messages_from_the_current_turn() {
 #[tokio::test]
 async fn search_current_without_persisted_call_searches_latest_completed_turn() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let query = "LATEST-STANDALONE-SEARCH-SENTINEL";
     let mut session = Session::new("standalone-search-session", "test-model");
     let mut latest_user = Message::user(format!("{query}: latest completed user message"));
@@ -418,11 +390,7 @@ async fn search_current_without_persisted_call_searches_latest_completed_turn() 
 #[tokio::test]
 async fn self_only_schema_and_invoke_fail_closed_while_full_surface_keeps_root_actions() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let session = Session::new("schema-session", "test-model");
     store.save_session(&session).await.unwrap();
 
@@ -473,11 +441,7 @@ async fn self_only_schema_and_invoke_fail_closed_while_full_surface_keeps_root_a
 #[tokio::test]
 async fn search_current_validates_queries_and_bounds_the_result_page() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("bounded-search-session", "test-model");
     for index in 0..55 {
         session.add_message(Message::user(format!(
@@ -577,11 +541,7 @@ async fn search_current_validates_queries_and_bounds_the_result_page() {
 #[tokio::test]
 async fn search_current_rejects_stale_derived_index_content() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut authoritative = Session::new("stale-index-session", "test-model");
     let mut prior = Message::assistant("authoritative content after an edit", None);
     prior.id = "edited-message".to_string();
@@ -622,11 +582,7 @@ async fn search_current_rejects_stale_derived_index_content() {
 #[tokio::test]
 async fn search_current_falls_back_when_the_derived_index_query_fails() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let query = "INDEX-ERROR-FALLBACK-SENTINEL";
     let mut session = Session::new("index-error-session", "test-model");
     let mut prior = Message::assistant(format!("{query}: canonical content"), None);
@@ -657,7 +613,7 @@ async fn search_current_falls_back_when_the_derived_index_query_fails() {
 async fn relevance_search_ranks_turns_and_recovers_the_canonical_archive_without_mutation() {
     use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("rank-session", "test");
     let mut source = Message::user("修复上传失败问题，见 #4021");
     source.compressed = true;
@@ -688,7 +644,7 @@ async fn relevance_search_ranks_turns_and_recovers_the_canonical_archive_without
     ));
     session.add_message(Message::user("future #4021 src/upload.rs"));
     store.save_session(&session).await.unwrap();
-    let before = store.load_session(&session.id).await.unwrap().unwrap();
+    let before = store.expect_session(&session.id).await;
     let tool = SessionInspectorTool::current(store.clone(), store.clone());
     assert_eq!(
         tool.parameters_schema()["properties"]["ranking"]["enum"],
@@ -733,7 +689,7 @@ async fn relevance_search_ranks_turns_and_recovers_the_canonical_archive_without
     assert!(around.to_string().contains("verified retries"));
     assert_eq!(
         serde_json::to_value(before).unwrap(),
-        serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap()).unwrap()
+        serde_json::to_value(store.expect_session(&session.id).await).unwrap()
     );
     for args in [
         json!({"action":"search_current","ranking":"relevance","query":"x","session_id":"other"}),
@@ -755,7 +711,7 @@ async fn relevance_search_ranks_turns_and_recovers_the_canonical_archive_without
 #[tokio::test]
 async fn relevance_ties_prefer_new_evidence_and_respect_session_scope() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("rank-a", "test");
     session.add_message(Message::user("old decision #17"));
     session.add_message(Message::user("updated decision #17"));

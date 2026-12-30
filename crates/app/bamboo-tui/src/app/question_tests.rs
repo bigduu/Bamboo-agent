@@ -5353,16 +5353,11 @@ async fn successful_delete_of_active_session_resets_server_backed_chat_state() {
     app.chat.project_id = Some("project-1".to_string());
     app.chat.model = "gpt-5".to_string();
     app.chat.provider = Some("openai".to_string());
-    app.chat.messages.push(ChatMessage {
-        id: "old-assistant".to_string(),
-        role: MessageRole::Assistant,
-        content: "old transcript".to_string(),
-        tool_calls: Vec::new(),
-        reasoning: None,
-        sub_agents: Vec::new(),
-        image_count: 0,
-        terminal_status: None,
-    });
+    app.chat.messages.push(chat_message(
+        "old-assistant",
+        MessageRole::Assistant,
+        "old transcript",
+    ));
     app.chat.current_response = "partial".to_string();
     app.chat.streaming = true;
     app.chat.textarea.input(key(KeyCode::Char('d')));
@@ -5393,16 +5388,11 @@ async fn successful_delete_of_active_session_resets_server_backed_chat_state() {
 async fn successful_delete_of_opening_non_active_session_preserves_current_chat() {
     let mut app = test_app();
     app.chat.session_id = Some("active".to_string());
-    app.chat.messages.push(ChatMessage {
-        id: "keep-assistant".to_string(),
-        role: MessageRole::Assistant,
-        content: "keep transcript".to_string(),
-        tool_calls: Vec::new(),
-        reasoning: None,
-        sub_agents: Vec::new(),
-        image_count: 0,
-        terminal_status: None,
-    });
+    app.chat.messages.push(chat_message(
+        "keep-assistant",
+        MessageRole::Assistant,
+        "keep transcript",
+    ));
     app.opening_session_id = Some("delete-me".to_string());
     app.deleting_session_id = Some("delete-me".to_string());
 
@@ -9253,30 +9243,15 @@ fn historical_running_child_does_not_hold_a_new_parent_turn_open() {
     let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
-            id: "history:old-parent".to_string(),
-            role: MessageRole::Assistant,
-            content: "old answer".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
             sub_agents: vec![SubAgentDisplay {
                 child_session_id: "old-child".to_string(),
                 title: Some("old background work".to_string()),
                 status: "running_in_background".to_string(),
                 error: None,
             }],
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message("history:old-parent", MessageRole::Assistant, "old answer")
         },
-        ChatMessage {
-            id: "history:new-user".to_string(),
-            role: MessageRole::User,
-            content: "new request".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
-        },
+        chat_message("history:new-user", MessageRole::User, "new request"),
     ];
     app.chat.prepare_replay_reconciliation();
     assert!(app.chat.replay_child_ids.contains("old-child"));
@@ -9540,11 +9515,6 @@ fn resumed_completed_rerun_uses_latest_coalesced_lifecycle() {
     let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
-            id: "history:old-parent".to_string(),
-            role: MessageRole::Assistant,
-            content: "old result".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
             sub_agents: vec![SubAgentDisplay {
                 child_session_id: "reusable-child".to_string(),
                 title: Some("worker".to_string()),
@@ -9554,23 +9524,10 @@ fn resumed_completed_rerun_uses_latest_coalesced_lifecycle() {
                 status: "queued".to_string(),
                 error: None,
             }],
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message("history:old-parent", MessageRole::Assistant, "old result")
         },
+        chat_message("history:new-user", MessageRole::User, "retry the worker"),
         ChatMessage {
-            id: "history:new-user".to_string(),
-            role: MessageRole::User,
-            content: "retry the worker".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
-        },
-        ChatMessage {
-            id: "history:rerun-round".to_string(),
-            role: MessageRole::Assistant,
-            content: String::new(),
             tool_calls: vec![ToolCallDisplay {
                 id: "rerun-call".to_string(),
                 tool_name: "SubAgent".to_string(),
@@ -9584,10 +9541,7 @@ fn resumed_completed_rerun_uses_latest_coalesced_lifecycle() {
                 error: None,
                 phase: "complete".to_string(),
             }],
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message("history:rerun-round", MessageRole::Assistant, "")
         },
     ];
     app.chat.messages[2].tool_calls[0].result = Some(
@@ -9638,34 +9592,20 @@ fn pending_resident_create_keeps_any_intent_through_old_terminal_snapshot() {
     let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
-            id: "history:old-parent".to_string(),
-            role: MessageRole::Assistant,
-            content: "old resident result".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
             sub_agents: vec![SubAgentDisplay {
                 child_session_id: "resident-child".to_string(),
                 title: Some("resident worker".to_string()),
                 status: "completed".to_string(),
                 error: None,
             }],
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message(
+                "history:old-parent",
+                MessageRole::Assistant,
+                "old resident result",
+            )
         },
+        chat_message("history:new-user", MessageRole::User, "reuse resident"),
         ChatMessage {
-            id: "history:new-user".to_string(),
-            role: MessageRole::User,
-            content: "reuse resident".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
-        },
-        ChatMessage {
-            id: "history:pending-resident-create".to_string(),
-            role: MessageRole::Assistant,
-            content: String::new(),
             tool_calls: vec![ToolCallDisplay {
                 id: "resident-create".to_string(),
                 tool_name: "SubAgent".to_string(),
@@ -9681,10 +9621,11 @@ fn pending_resident_create_keeps_any_intent_through_old_terminal_snapshot() {
                 error: None,
                 phase: "pending".to_string(),
             }],
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message(
+                "history:pending-resident-create",
+                MessageRole::Assistant,
+                "",
+            )
         },
     ];
     app.chat.prepare_replay_reconciliation();
@@ -9751,11 +9692,6 @@ fn replayed_active_child_does_not_consume_pending_resident_create() {
     let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
-            id: "history:old-parent".to_string(),
-            role: MessageRole::Assistant,
-            content: "resident history".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
             sub_agents: vec![
                 SubAgentDisplay {
                     child_session_id: "active-child".to_string(),
@@ -9770,23 +9706,18 @@ fn replayed_active_child_does_not_consume_pending_resident_create() {
                     error: None,
                 },
             ],
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message(
+                "history:old-parent",
+                MessageRole::Assistant,
+                "resident history",
+            )
         },
+        chat_message(
+            "history:new-user",
+            MessageRole::User,
+            "continue both workers",
+        ),
         ChatMessage {
-            id: "history:new-user".to_string(),
-            role: MessageRole::User,
-            content: "continue both workers".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
-        },
-        ChatMessage {
-            id: "history:active-round".to_string(),
-            role: MessageRole::Assistant,
-            content: String::new(),
             tool_calls: vec![
                 ToolCallDisplay {
                     id: "active-run".to_string(),
@@ -9824,10 +9755,7 @@ fn replayed_active_child_does_not_consume_pending_resident_create() {
                     phase: "pending".to_string(),
                 },
             ],
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message("history:active-round", MessageRole::Assistant, "")
         },
     ];
     app.chat.prepare_replay_reconciliation();
@@ -9890,30 +9818,23 @@ fn replayed_active_child_does_not_consume_pending_resident_create() {
 fn resumed_latest_turn_child_holds_parent_terminal_until_completion() {
     let mut app = test_app();
     app.chat.messages = vec![
+        chat_message(
+            "history:latest-user",
+            MessageRole::User,
+            "run background work",
+        ),
         ChatMessage {
-            id: "history:latest-user".to_string(),
-            role: MessageRole::User,
-            content: "run background work".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
-        },
-        ChatMessage {
-            id: "history:active-parent".to_string(),
-            role: MessageRole::Assistant,
-            content: "parent answer".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
             sub_agents: vec![SubAgentDisplay {
                 child_session_id: "resumed-child".to_string(),
                 title: Some("background work".to_string()),
                 status: "running_in_background".to_string(),
                 error: None,
             }],
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message(
+                "history:active-parent",
+                MessageRole::Assistant,
+                "parent answer",
+            )
         },
     ];
     app.chat.prepare_replay_reconciliation();
@@ -9985,9 +9906,6 @@ async fn tool_events_pair_by_id_not_position() {
 fn completed_history_tool_id_can_be_reused_by_a_new_turn() {
     let mut app = test_app();
     app.chat.messages.push(ChatMessage {
-        id: "history:old-tool".to_string(),
-        role: MessageRole::Assistant,
-        content: String::new(),
         tool_calls: vec![ToolCallDisplay {
             id: "provider-reused-id".to_string(),
             tool_name: "Read".to_string(),
@@ -9997,10 +9915,7 @@ fn completed_history_tool_id_can_be_reused_by_a_new_turn() {
             error: None,
             phase: "complete".to_string(),
         }],
-        reasoning: None,
-        sub_agents: Vec::new(),
-        image_count: 0,
-        terminal_status: None,
+        ..chat_message("history:old-tool", MessageRole::Assistant, "")
     });
     app.chat.prepare_replay_reconciliation();
     assert!(!app.chat.replay_tool_ids.contains("provider-reused-id"));
@@ -10458,16 +10373,9 @@ fn expanding_one_block_does_not_change_siblings_or_the_new_block_default() {
     assert!(app.chat.block_ui[&tool_a].expanded);
     assert!(!app.chat.block_ui[&tool_b].expanded);
 
-    app.chat.messages.push(ChatMessage {
-        id: "user-1".to_string(),
-        role: MessageRole::User,
-        content: "plain message".to_string(),
-        tool_calls: Vec::new(),
-        reasoning: None,
-        sub_agents: Vec::new(),
-        image_count: 0,
-        terminal_status: None,
-    });
+    app.chat
+        .messages
+        .push(chat_message("user-1", MessageRole::User, "plain message"));
     app.chat.focused_block = Some("user-1:user".to_string());
     app.toggle_conversation_details();
     assert!(
@@ -11324,10 +11232,10 @@ async fn resumed_browser_eval_pending_status_uses_projected_question() {
     }
 }
 
-fn asst_msg(content: &str) -> ChatMessage {
+fn chat_message(id: impl Into<String>, role: MessageRole, content: &str) -> ChatMessage {
     ChatMessage {
-        id: format!("test:{content}"),
-        role: MessageRole::Assistant,
+        id: id.into(),
+        role,
         content: content.to_string(),
         tool_calls: Vec::new(),
         reasoning: None,
@@ -11335,6 +11243,10 @@ fn asst_msg(content: &str) -> ChatMessage {
         image_count: 0,
         terminal_status: None,
     }
+}
+
+fn asst_msg(content: &str) -> ChatMessage {
+    chat_message(format!("test:{content}"), MessageRole::Assistant, content)
 }
 
 #[tokio::test]
@@ -11575,9 +11487,6 @@ async fn streaming_reply_does_not_open_the_fence_picker() {
 fn replayed_running_tool_and_child_update_history_without_duplicate_live_rows() {
     let mut app = test_app();
     app.chat.messages.push(ChatMessage {
-        id: "history:active".to_string(),
-        role: MessageRole::Assistant,
-        content: String::new(),
         tool_calls: vec![ToolCallDisplay {
             id: "tool-active".to_string(),
             tool_name: "Read".to_string(),
@@ -11587,15 +11496,13 @@ fn replayed_running_tool_and_child_update_history_without_duplicate_live_rows() 
             error: None,
             phase: "pending".to_string(),
         }],
-        reasoning: None,
         sub_agents: vec![SubAgentDisplay {
             child_session_id: "child-active".to_string(),
             title: Some("worker".to_string()),
             status: "running".to_string(),
             error: None,
         }],
-        image_count: 0,
-        terminal_status: None,
+        ..chat_message("history:active", MessageRole::Assistant, "")
     });
     app.chat.prepare_replay_reconciliation();
     app.chat.streaming = true;
@@ -11656,34 +11563,13 @@ fn replay_tool_reconciliation_is_scoped_to_the_latest_user_turn() {
     let mut app = test_app();
     app.chat.messages = vec![
         ChatMessage {
-            id: "history:older-assistant".to_string(),
-            role: MessageRole::Assistant,
-            content: String::new(),
             tool_calls: vec![pending_tool("provider-reused-id")],
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message("history:older-assistant", MessageRole::Assistant, "")
         },
+        chat_message("history:latest-user", MessageRole::User, "new turn"),
         ChatMessage {
-            id: "history:latest-user".to_string(),
-            role: MessageRole::User,
-            content: "new turn".to_string(),
-            tool_calls: Vec::new(),
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
-        },
-        ChatMessage {
-            id: "history:active-assistant".to_string(),
-            role: MessageRole::Assistant,
-            content: String::new(),
             tool_calls: vec![pending_tool("active-id")],
-            reasoning: None,
-            sub_agents: Vec::new(),
-            image_count: 0,
-            terminal_status: None,
+            ..chat_message("history:active-assistant", MessageRole::Assistant, "")
         },
     ];
 

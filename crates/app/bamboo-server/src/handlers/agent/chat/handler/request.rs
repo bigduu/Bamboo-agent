@@ -1,5 +1,5 @@
-use crate::error::ResponseResult;
-use actix_web::HttpResponse;
+use crate::error::{json_error, ResponseResult};
+use actix_web::http::StatusCode;
 use bamboo_engine::session_app::provider_model::{derive_model_ref, session_effective_model_ref};
 use bamboo_engine::session_app::types::ChatTurnInput;
 use uuid::Uuid;
@@ -84,16 +84,14 @@ pub(super) fn resolve_model(
 
     match optional_non_empty(default_model) {
         Some(model) => Ok(model.to_string()),
-        None => Err(HttpResponse::BadRequest()
-            .json(serde_json::json!({
-                "error": crate::error::error_value(
-                    "model is required and no default model is configured on this server"
-                )
-            }))
-            .into()),
+        None => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "model is required and no default model is configured on this server",
+        )
+        .into()),
     }
 }
 
 pub(super) fn optional_non_empty(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
+    value.and_then(bamboo_domain::trim_nonempty)
 }

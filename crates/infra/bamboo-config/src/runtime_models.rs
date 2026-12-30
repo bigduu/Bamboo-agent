@@ -27,8 +27,7 @@ fn explicit_runtime_models_from_extra(
     for value in values {
         let model = value
             .as_str()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .ok_or_else(|| "runtime_models must contain only non-empty model IDs".to_string())?;
         models.insert(model.to_string());
     }
@@ -273,9 +272,7 @@ fn configured_models_from_inputs(
     let mut models: BTreeSet<String> = [inputs.model, inputs.fast_model, inputs.vision_model]
         .into_iter()
         .flatten()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(ToString::to_string)
+        .filter_map(bamboo_domain::trim_nonempty_owned)
         .collect();
     if let Some(defaults) = config.defaults.as_ref() {
         for reference in default_refs(defaults) {

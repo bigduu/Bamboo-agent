@@ -19,9 +19,7 @@ pub(super) fn parent_request_is_durable(parent: &Session, question: &ParentQuest
     };
     matches.next().is_none()
         && message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("session_message"))
+            .metadata_value("session_message")
             .and_then(|marker| {
                 serde_json::from_value::<SessionMessageEnvelope>(marker.clone()).ok()
             })
@@ -333,7 +331,7 @@ impl SessionStoreV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{FunctionCall, ParentQuestionResolution, PendingQuestion, ToolCall};
+    use bamboo_domain::{ParentQuestionResolution, PendingQuestion, ToolCall};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn expired_root_answer_cannot_publish_child_winner_at_final_main_replace() {
@@ -348,7 +346,7 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let mut parent = Session::new("origin-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("origin-child", &parent, "model", "Child");
@@ -423,7 +421,7 @@ mod tests {
             .is_err());
         assert_eq!(std::fs::read(&child_path).unwrap(), bytes);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let cold = store.load_session(&child.id).await.unwrap().unwrap();
+        let cold = store.expect_session(&child.id).await;
         assert_eq!(
             serde_json::to_value(&cold.messages).unwrap(),
             serde_json::to_value(&before.messages).unwrap()
@@ -432,18 +430,16 @@ mod tests {
             ParentQuestionResolution::from_child(&parent, &cold, &question.id),
             None
         );
-        let other = SessionStoreV2::new(temp.path().into()).await.unwrap();
+        let other = SessionStoreV2::for_test(temp.path()).await;
         let now = Utc::now();
         let successor = other
-            .claim_activation(&ActorActivationClaim {
-                actor_id: parent.id.clone(),
-                run_id: "answer-b".into(),
-                lease_owner: "host-b".into(),
-                lease_expires_at: now + chrono::Duration::seconds(30),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                parent.id.clone(),
+                "answer-b".into(),
+                "host-b".into(),
                 now,
-            })
+                chrono::Duration::seconds(30),
+            ))
             .await
             .unwrap();
         assert!(successor.lease_epoch > claim.lease_epoch);
@@ -472,14 +468,11 @@ mod tests {
     ) -> ParentQuestionCheckpointV1 {
         let assistant = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "question-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AgenticQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "question-call",
+                "AgenticQuestion",
+                "{}",
+            )]),
         );
         let result = Message::tool_result_with_status(
             "question-call",
@@ -509,9 +502,7 @@ mod tests {
     #[tokio::test]
     async fn child_question_checkpoint_is_atomic_replayable_and_rejects_pause_source() {
         let temp = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(temp.path()).await;
         let parent = Session::new("question-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("question-child", &parent, "model", "Child");
@@ -544,9 +535,7 @@ mod tests {
             ParentQuestion::for_pending(&parent, &saved),
             Some(issued.clone())
         );
-        let reopened = SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let reopened = SessionStoreV2::for_test(temp.path()).await;
         let (replayed, same) = reopened
             .checkpoint_parent_question(&child, &parent, &valid)
             .await
@@ -590,9 +579,7 @@ mod tests {
     #[tokio::test]
     async fn choice_only_child_question_checkpoints_with_exact_options() {
         let temp = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(temp.path()).await;
         let parent = Session::new("choice-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("choice-child", &parent, "model", "Child");

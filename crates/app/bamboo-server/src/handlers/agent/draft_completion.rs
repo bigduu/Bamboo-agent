@@ -87,9 +87,7 @@ async fn complete(
             .iter()
             .any(|message| message.content.chars().count() > MAX_LEGACY_CONTEXT_CHARS)
     {
-        return Err(AppError::BadRequest(
-            "Draft completion input is too long".into(),
-        ));
+        return Err(AppError::bad_request("Draft completion input is too long"));
     }
 
     let draft = request.draft.trim();
@@ -262,12 +260,13 @@ fn parse_suffix(content: &str, draft: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
     };
 
-    use actix_web::{http::StatusCode, test as http_test, App};
+    use actix_web::{http::StatusCode, test as http_test};
     use bamboo_agent_core::ToolSchema;
     use bamboo_domain::ConversationSummary;
     use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
@@ -375,12 +374,7 @@ mod tests {
         let assistant_id = session.messages.last().unwrap().id.clone();
         state.storage.save_session(&session).await.unwrap();
         let state = web::Data::new(state);
-        let app = http_test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
 
         let legacy_context = json!([{ "role": "assistant", "content": "There are two options." }]);
         for (request, status, expected) in [
@@ -421,14 +415,9 @@ mod tests {
                 Value::Null,
             ),
         ] {
-            let response = http_test::call_service(
-                &app,
-                http_test::TestRequest::post()
-                    .uri("/api/v1/chat/draft-completion")
-                    .set_json(request)
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .post_json("/api/v1/chat/draft-completion", request)
+                .await;
             assert_eq!(response.status(), status);
             if status.is_success() {
                 assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");

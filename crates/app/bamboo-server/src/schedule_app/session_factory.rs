@@ -117,8 +117,7 @@ pub(super) fn prepare_schedule_turn(
         .run_config
         .task_message
         .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
     {
         session.add_message(Message::user(task.to_string()));
     }

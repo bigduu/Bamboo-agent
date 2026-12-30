@@ -904,22 +904,7 @@ mod tests {
         let (sink, mut rx) = EventSink::channel();
         let outcome = EchoExecutor
             .run(
-                RunSpec {
-                    assignment: "alpha beta".into(),
-                    logical_session: None,
-                    project_id: None,
-                    reasoning_effort: None,
-                    permission_policy: None,
-                    messages: Vec::new(),
-                    activation_run_id: None,
-                    execution_epoch: 0,
-                    forwarded_idle_drafts: false,
-                    forwarded_parent_work: false,
-                    session_peer_discovery: false,
-                    session_peer_send: false,
-                    initial_session_messages: Vec::new(),
-                    secrets: Default::default(),
-                },
+                RunSpec::new("alpha beta"),
                 sink,
                 SteerInbox::disconnected(),
                 CancellationToken::new(),
@@ -944,22 +929,7 @@ mod tests {
         cancel.cancel();
         let outcome = EchoExecutor
             .run(
-                RunSpec {
-                    assignment: "a b c".into(),
-                    logical_session: None,
-                    project_id: None,
-                    reasoning_effort: None,
-                    permission_policy: None,
-                    messages: Vec::new(),
-                    activation_run_id: None,
-                    execution_epoch: 0,
-                    forwarded_idle_drafts: false,
-                    forwarded_parent_work: false,
-                    session_peer_discovery: false,
-                    session_peer_send: false,
-                    initial_session_messages: Vec::new(),
-                    secrets: Default::default(),
-                },
+                RunSpec::new("a b c"),
                 sink,
                 SteerInbox::disconnected(),
                 cancel,

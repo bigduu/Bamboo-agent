@@ -1,13 +1,12 @@
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{Message, Role, WorkspaceBinding};
 use bamboo_engine::execution::AgentStatus;
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use bamboo_server::app_state::ticket_application::{ReadyWorkGrant, ReadyWorkPolicy};
 use bamboo_server::AppState;
 use bamboo_tickets::{
-    Contract, ExecutionWorkspace, Operation, Principal, ProjectContextSnapshot, Snapshot,
-    TicketKind, WorkState,
+    Contract, ExecutionWorkspace, Operation, Principal, ProjectContextSnapshot, Snapshot, WorkState,
 };
 use serde_json::json;
 use std::{
@@ -83,18 +82,15 @@ impl LLMProvider for ControlledProvider {
             .await
             .map_err(|_| LLMError::Api("assembly gate closed".into()))?
         {
-            Reply::Task => LLMChunk::ToolCalls(vec![ToolCall {
-                id: TASK_CALL.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Task".into(),
-                    arguments: json!({"tasks":[{
-                        "id":"assembly-result", "content":"Produce the bounded result",
-                        "status":"completed"
-                    }]})
-                    .to_string(),
-                },
-            }]),
+            Reply::Task => LLMChunk::ToolCalls(vec![ToolCall::function(
+                TASK_CALL,
+                "Task",
+                json!({"tasks":[{
+                    "id":"assembly-result", "content":"Produce the bounded result",
+                    "status":"completed"
+                }]})
+                .to_string(),
+            )]),
             Reply::Complete => LLMChunk::Token("Bounded result for human review.".into()),
         };
         Ok(Box::pin(futures::stream::iter([
@@ -257,11 +253,7 @@ impl Host {
             .bind_workspace(
                 &manifest.id,
                 manifest.revision,
-                WorkspaceBinding {
-                    path: workspace.repo.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace.repo.clone()),
             )
             .unwrap();
         let owner = Principal::User {
@@ -273,11 +265,9 @@ impl Host {
                 &authority,
                 "assembly-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: Contract {
+                    Operation::create_work(
+                        "work".into(),
+                        Contract {
                             title: "Patrol/Ready assembly".into(),
                             objective: OBJECTIVE.into(),
                             constraints: vec!["Use the controlled local provider".into()],
@@ -285,8 +275,7 @@ impl Host {
                             user_acceptance_required: true,
                             allowed_tools: BTreeSet::from(["Task".into()]),
                         },
-                        depends_on: BTreeSet::new(),
-                    },
+                    ),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: manifest.id.clone(),
@@ -371,13 +360,7 @@ impl Host {
                 {
                     let assignment = &snapshot.assignments[&submission.assignment_id];
                     let child_id = &submission.runtime.session_id;
-                    let child = self
-                        .state()
-                        .storage
-                        .load_session(child_id)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    let child = self.state().storage.expect_session(child_id).await;
                     let stopped = child
                         .metadata
                         .get("runtime.local_task.state")

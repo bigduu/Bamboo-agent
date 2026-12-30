@@ -1,19 +1,16 @@
 use super::*;
-use bamboo_agent_core::{tools::FunctionCall, ToolExecutionContext};
+use bamboo_agent_core::ToolExecutionContext;
 use bamboo_storage::SessionStoreV2;
 use bamboo_tools::tools::exec_command::{with_start_observer, StartObserver};
 
 const CMD: &str = "go test -json -count=1 .";
 
 fn call() -> ToolCall {
-    ToolCall {
-        id: uuid::Uuid::new_v4().to_string(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "exec_command".into(),
-            arguments: json!({"cmd":CMD,"yield_time_ms":30000}).to_string(),
-        },
-    }
+    ToolCall::function(
+        uuid::Uuid::new_v4().to_string(),
+        "exec_command",
+        json!({"cmd":CMD,"yield_time_ms":30000}).to_string(),
+    )
 }
 
 async fn package() -> Fixture {
@@ -24,7 +21,7 @@ async fn package() -> Fixture {
     f.config.project_context_resolver =
         Some(Arc::new(ProjectContextResolver::new(f.source.clone())));
     let home = f._tmp.path().join("home");
-    f.config.storage = Some(Arc::new(SessionStoreV2::new(home.clone()).await.unwrap()));
+    f.config.storage = Some(SessionStoreV2::shared_for_test(home.clone()).await);
     std::fs::write(
         f.source.0.join("go.mod"),
         "module example.test/repair\n\ngo 1.18\n",
@@ -224,10 +221,8 @@ async fn repair_native_shell_retries_and_restart() {
     .await;
     assert!(file.exists());
     f.config.storage.take();
-    let store = SessionStoreV2::new(f._tmp.path().join("home"))
-        .await
-        .unwrap();
-    let current = store.load_session(&s.id).await.unwrap().unwrap();
+    let store = SessionStoreV2::for_test(f._tmp.path().join("home")).await;
+    let current = store.expect_session(&s.id).await;
     let scope = DerivedSessionScope::for_session(&current).unwrap();
     let cases = store
         .load_repair_cases(&scope, f.project.as_str())

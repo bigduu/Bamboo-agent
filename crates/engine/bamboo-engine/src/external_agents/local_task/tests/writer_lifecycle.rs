@@ -173,10 +173,8 @@ async fn unknown_unstarted_stop_keeps_the_unique_ticket_writer_across_shutdown_r
         .abandon_child_execution(&child, run_id)
         .await
         .is_err());
-    let cold = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
-    let saved = cold.load_session(&child.id).await.unwrap().unwrap();
+    let cold = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+    let saved = cold.expect_session(&child.id).await;
     assert_eq!(
         saved.metadata["runtime.local_task.state"],
         "stop_unconfirmed"

@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::tool_names::resolve_alias;
 use bamboo_tools::normalize_tool_ref;
 use serde_json::Value;
@@ -39,7 +39,7 @@ pub(super) fn canonical_tool_name_or_error(tool_name: &str) -> Result<String, Ap
 }
 
 pub(super) fn trimmed_session_id(session_id: Option<&str>) -> Option<&str> {
-    session_id.map(str::trim).filter(|value| !value.is_empty())
+    session_id.and_then(bamboo_domain::trim_nonempty)
 }
 
 pub(super) fn validate_session_context_requirement(
@@ -57,9 +57,8 @@ pub(super) fn validate_session_context_requirement(
 
 pub(super) fn validate_direct_dispatch_support(tool_name: &str) -> Result<(), AppError> {
     if tool_name == "archive_context" {
-        return Err(AppError::BadRequest(
-            "Tool 'archive_context' is lifecycle-only and must be invoked by an active agent run"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "Tool 'archive_context' is lifecycle-only and must be invoked by an active agent run",
         ));
     }
     Ok(())
@@ -78,14 +77,11 @@ pub(super) fn build_tool_call(
     canonical_tool_name: String,
     args: serde_json::Map<String, Value>,
 ) -> Result<ToolCall, AppError> {
-    Ok(ToolCall {
-        id: "tool_call".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: canonical_tool_name,
-            arguments: serde_json::to_string(&args).map_err(AppError::SerializationError)?,
-        },
-    })
+    Ok(ToolCall::function(
+        "tool_call",
+        canonical_tool_name,
+        serde_json::to_string(&args).map_err(AppError::SerializationError)?,
+    ))
 }
 
 pub(super) fn requires_session_context(tool_name: &str) -> bool {

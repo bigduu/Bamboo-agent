@@ -23,8 +23,7 @@ pub async fn detect_codex_cli(
     let binary = payload
         .binary
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
     // Reuse the anchored CLI selected by the Worker. This endpoint remains
     // read-only, including when no adapter has been installed yet.
     let cached = if binary.is_none() {

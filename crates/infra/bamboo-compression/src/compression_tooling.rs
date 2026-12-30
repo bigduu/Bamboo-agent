@@ -1994,14 +1994,10 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
         total_tokens,
         max_context_tokens,
         budget_limit,
-        truncation_occurred: false,
-        segments_removed: 0,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
         cache_read_input_tokens: previous_cache_read_input_tokens,
         provider_prompt_usage: previous_provider_prompt_usage,
         context_pressure: plan.context_pressure_after,
+        ..Default::default()
     });
 
     session.reset_model_context_epoch(ModelContextResetReason::Compression);
@@ -2064,7 +2060,7 @@ pub fn build_summary_prompt(
         "Critical requirements:\n- First capture the in-flight work right before compression (what was being done, where, and with which tool/file)\n- Distinguish clearly between ACTIVE work, COMPLETED work, and OBSOLETE or superseded work\n- Do not restate old tasks as active unless they are still unresolved\n- The current task list is the source of truth for what is actively being worked on\n- Preserve constraints, decisions, file paths, code changes, errors, tool findings, blockers, and the next step\n- If earlier plans conflict with the current task list or newer messages, treat the earlier plans as obsolete or completed\n- Explicitly evaluate each clear user requirement (e.g. requirement 1, requirement 2) with a status and evidence\n- Return only summary text in the same language as the conversation\n\n",
     );
 
-    if let Some(existing) = existing_summary.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(existing) = existing_summary.and_then(bamboo_domain::trim_nonempty) {
         content.push_str("## Existing Summary\n");
         content.push_str(existing);
         content.push_str("\n\n");
@@ -2134,9 +2130,7 @@ mod message_summary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{
-        CompressionEventKind, FunctionCall, TaskItem, TaskItemStatus, TaskList, ToolCall,
-    };
+    use bamboo_domain::{CompressionEventKind, TaskItem, TaskItemStatus, TaskList, ToolCall};
     use bamboo_domain::{
         ModelContextResetReason, ModelContextState, ProviderPromptUsage, TokenBudgetUsage,
     };
@@ -2240,14 +2234,11 @@ mod tests {
                     notes: "避免刚压缩完又立刻再次压缩".to_string(),
                     ..TaskItem::default()
                 },
-                TaskItem {
-                    id: "task_2".to_string(),
-                    description: "重写 summarizer prompt 并纳入 task list".to_string(),
-                    status: TaskItemStatus::Pending,
-                    depends_on: Vec::new(),
-                    notes: String::new(),
-                    ..TaskItem::default()
-                },
+                TaskItem::new(
+                    "task_2".to_string(),
+                    "重写 summarizer prompt 并纳入 task list".to_string(),
+                    TaskItemStatus::Pending,
+                ),
             ],
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -2404,19 +2395,13 @@ mod tests {
         session.add_message(Message::assistant("reply", None));
         session.token_usage = Some(TokenBudgetUsage {
             system_tokens: 100,
-            summary_tokens: 0,
             window_tokens: 95_900,
             total_tokens: 96_000,
             max_context_tokens: 100_000,
             budget_limit: 10_000,
             truncation_occurred: true,
             segments_removed: 12,
-            context_pressure: None,
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-            thinking_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_prompt_usage: None,
+            ..Default::default()
         });
 
         let exposure = estimate_context_compression_exposure(
@@ -2528,14 +2513,7 @@ mod tests {
             ] {
                 let mut message = Message::assistant("", None);
                 message.role = role.clone();
-                message.tool_calls = Some(vec![ToolCall {
-                    id: "candidate-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: "{}".into(),
-                    },
-                }]);
+                message.tool_calls = Some(vec![ToolCall::function("candidate-call", name, "{}")]);
                 assert_eq!(
                     is_skill_tool_chain_message(&message),
                     expected,
@@ -2551,14 +2529,7 @@ mod tests {
             let mut session = Session::new("mixed-skill-history", "gpt-4o-mini");
             let calls = [("skill-call", name), ("other-call", "Read")]
                 .into_iter()
-                .map(|(id, name)| ToolCall {
-                    id: id.into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: "{}".into(),
-                    },
-                })
+                .map(|(id, name)| ToolCall::function(id, name, "{}"))
                 .collect();
             session.add_message(Message::assistant("", Some(calls)));
             session.add_message(Message::tool_result("skill-call", "skill payload"));
@@ -2623,14 +2594,11 @@ mod tests {
 
         // Skill tool chain (load_skill + read_skill_resource)
         let mut skill_call = Message::assistant(String::new(), None);
-        skill_call.tool_calls = Some(vec![ToolCall {
-            id: "tc-skill".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "load_skill".to_string(),
-                arguments: r#"{"skill_id":"my-skill"}"#.to_string(),
-            },
-        }]);
+        skill_call.tool_calls = Some(vec![ToolCall::function(
+            "tc-skill",
+            "load_skill",
+            r#"{"skill_id":"my-skill"}"#,
+        )]);
         session.add_message(skill_call);
 
         let mut skill_result = Message::tool_result("tc-skill", "skill loaded");
@@ -2719,14 +2687,11 @@ mod tests {
         // A generic tool chain (search + its result) placed early so it is an
         // eviction candidate; the large result makes it a prime compression target.
         let mut call = Message::assistant(String::new(), None);
-        call.tool_calls = Some(vec![ToolCall {
-            id: "tc-gen".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"q":"rust"}"#.to_string(),
-            },
-        }]);
+        call.tool_calls = Some(vec![ToolCall::function(
+            "tc-gen",
+            "search",
+            r#"{"q":"rust"}"#,
+        )]);
         session.add_message(call);
         let mut result = Message::tool_result("tc-gen", "search result payload ".repeat(20));
         result.tool_success = Some(true);
@@ -2786,14 +2751,11 @@ mod tests {
 
     fn tool_use_message(call_id: &str) -> Message {
         let mut assistant = Message::assistant(String::new(), None);
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: call_id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            call_id.to_string(),
+            "search",
+            "{}",
+        )]);
         assistant
     }
 
@@ -2869,12 +2831,11 @@ mod tests {
         session.set_task_list(TaskList {
             session_id: session.id.clone(),
             title: "Tasks".to_string(),
-            items: vec![TaskItem {
-                id: "t1".to_string(),
-                description: "Active task".to_string(),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
+            items: vec![TaskItem::new(
+                "t1".to_string(),
+                "Active task".to_string(),
+                TaskItemStatus::InProgress,
+            )],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         });
@@ -2888,23 +2849,17 @@ mod tests {
     fn recovery_message_extracts_file_paths_from_tool_calls() {
         let session = Session::new("recovery-files", "model");
         let mut write_call = Message::assistant("writing file", None);
-        write_call.tool_calls = Some(vec![ToolCall {
-            id: "tc1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: r#"{"file_path":"/src/main.rs","content":"fn main() {}"}"#.to_string(),
-            },
-        }]);
+        write_call.tool_calls = Some(vec![ToolCall::function(
+            "tc1",
+            "Write",
+            r#"{"file_path":"/src/main.rs","content":"fn main() {}"}"#,
+        )]);
         let mut edit_call = Message::assistant("editing file", None);
-        edit_call.tool_calls = Some(vec![ToolCall {
-            id: "tc2".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Edit".to_string(),
-                arguments: r#"{"file_path":"/lib/utils.rs","old":"x","new":"y"}"#.to_string(),
-            },
-        }]);
+        edit_call.tool_calls = Some(vec![ToolCall::function(
+            "tc2",
+            "Edit",
+            r#"{"file_path":"/lib/utils.rs","old":"x","new":"y"}"#,
+        )]);
         let messages = vec![write_call, edit_call];
 
         let recovery = build_post_compaction_recovery_message(&messages, &session)
@@ -2921,24 +2876,21 @@ mod tests {
             session_id: session.id.clone(),
             title: "Tasks".to_string(),
             items: vec![
-                TaskItem {
-                    id: "t1".to_string(),
-                    description: "Fix auth middleware".to_string(),
-                    status: TaskItemStatus::InProgress,
-                    ..TaskItem::default()
-                },
-                TaskItem {
-                    id: "t2".to_string(),
-                    description: "Add tests".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
-                TaskItem {
-                    id: "t3".to_string(),
-                    description: "Done task".to_string(),
-                    status: TaskItemStatus::Completed,
-                    ..TaskItem::default()
-                },
+                TaskItem::new(
+                    "t1".to_string(),
+                    "Fix auth middleware".to_string(),
+                    TaskItemStatus::InProgress,
+                ),
+                TaskItem::new(
+                    "t2".to_string(),
+                    "Add tests".to_string(),
+                    TaskItemStatus::Pending,
+                ),
+                TaskItem::new(
+                    "t3".to_string(),
+                    "Done task".to_string(),
+                    TaskItemStatus::Completed,
+                ),
             ],
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -2960,12 +2912,11 @@ mod tests {
         session.set_task_list(TaskList {
             session_id: session.id.clone(),
             title: "Tasks".into(),
-            items: vec![TaskItem {
-                id: "active".into(),
-                description: "Check archive result".into(),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
+            items: vec![TaskItem::new(
+                "active".into(),
+                "Check archive result".into(),
+                TaskItemStatus::InProgress,
+            )],
             created_at: Utc::now(),
             updated_at: Utc::now(),
         });
@@ -2985,14 +2936,11 @@ mod tests {
             };
             let message = Message::assistant(
                 format!("Decided to record fixture {index}."),
-                Some(vec![ToolCall {
-                    id: format!("fixture-{index}"),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Bash".into(),
-                        arguments: serde_json::json!({ "command": command }).to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    format!("fixture-{index}"),
+                    "Bash",
+                    serde_json::json!({ "command": command }).to_string(),
+                )]),
             );
             assert_eq!(recovery.extend(std::slice::from_ref(&message)), index < 5);
             history.push(message);
@@ -3050,15 +2998,11 @@ mod tests {
 
         // Old messages with tool calls containing file paths
         let mut write_msg = Message::assistant("writing", None);
-        write_msg.tool_calls = Some(vec![ToolCall {
-            id: "tc-w".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: r#"{"file_path":"/src/lib.rs","content":"pub fn hello() {}"}"#
-                    .to_string(),
-            },
-        }]);
+        write_msg.tool_calls = Some(vec![ToolCall::function(
+            "tc-w",
+            "Write",
+            r#"{"file_path":"/src/lib.rs","content":"pub fn hello() {}"}"#,
+        )]);
         session.add_message(Message::user("Write the file"));
         session.add_message(write_msg);
 
@@ -3087,17 +3031,10 @@ mod tests {
 
         session.token_usage = Some(TokenBudgetUsage {
             system_tokens: 10,
-            summary_tokens: 0,
             window_tokens: 90,
             total_tokens: 100,
             max_context_tokens: 1200,
             budget_limit: 1100,
-            truncation_occurred: false,
-            segments_removed: 0,
-            context_pressure: None,
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-            thinking_tokens: 0,
             cache_read_input_tokens: 80,
             provider_prompt_usage: Some(ProviderPromptUsage {
                 input_tokens: 20,
@@ -3105,6 +3042,7 @@ mod tests {
                 cache_read_input_tokens: 80,
                 retained_from_previous_call: false,
             }),
+            ..Default::default()
         });
 
         let compressed_count = apply_compression_plan(&mut session, plan);
@@ -3161,15 +3099,11 @@ mod tests {
     fn summary_quality_full_coverage_when_all_files_mentioned() {
         let messages = vec![{
             let mut m = Message::assistant("writing", None);
-            m.tool_calls = Some(vec![ToolCall {
-                id: "tc1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Write".to_string(),
-                    arguments: r#"{"file_path":"/src/main.rs","content":"fn main() {}"}"#
-                        .to_string(),
-                },
-            }]);
+            m.tool_calls = Some(vec![ToolCall::function(
+                "tc1",
+                "Write",
+                r#"{"file_path":"/src/main.rs","content":"fn main() {}"}"#,
+            )]);
             m
         }];
         let summary = "Modified /src/main.rs to add main function";
@@ -3185,15 +3119,11 @@ mod tests {
     fn summary_quality_zero_coverage_when_no_files_mentioned() {
         let messages = vec![{
             let mut m = Message::assistant("writing", None);
-            m.tool_calls = Some(vec![ToolCall {
-                id: "tc1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Write".to_string(),
-                    arguments: r#"{"file_path":"/src/main.rs","content":"fn main() {}"}"#
-                        .to_string(),
-                },
-            }]);
+            m.tool_calls = Some(vec![ToolCall::function(
+                "tc1",
+                "Write",
+                r#"{"file_path":"/src/main.rs","content":"fn main() {}"}"#,
+            )]);
             m
         }];
         let summary = "Summary that mentions nothing about files";
@@ -3433,14 +3363,11 @@ mod tests {
         session.add_message(Message::system("system"));
 
         let mut tool_call = Message::assistant("searching", None);
-        tool_call.tool_calls = Some(vec![ToolCall {
-            id: "candidate-chain".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"q":"compression"}"#.to_string(),
-            },
-        }]);
+        tool_call.tool_calls = Some(vec![ToolCall::function(
+            "candidate-chain",
+            "search",
+            r#"{"q":"compression"}"#,
+        )]);
         let tool_call_id = tool_call.id.clone();
         session.add_message(tool_call);
         let tool_result = Message::tool_result(
@@ -3626,16 +3553,11 @@ mod tests {
                 None,
             );
             if index == 0 {
-                assistant.tool_calls = Some(vec![ToolCall {
-                    id: "write-recovery-763".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "Write".to_string(),
-                        arguments:
-                            r#"{"file_path":"/workspace/src/recovery_763.rs","content":"fixed"}"#
-                                .to_string(),
-                    },
-                }]);
+                assistant.tool_calls = Some(vec![ToolCall::function(
+                    "write-recovery-763",
+                    "Write",
+                    r#"{"file_path":"/workspace/src/recovery_763.rs","content":"fixed"}"#,
+                )]);
             }
             session.add_message(assistant);
             if index == 0 {

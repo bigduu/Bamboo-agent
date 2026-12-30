@@ -1,7 +1,7 @@
 use super::{TerminalRecovery, Utc};
 use crate::app_state::AppState;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::{FunctionCall, Message, Session, ToolCall, ToolSchema};
+use bamboo_agent_core::{Message, Session, ToolCall, ToolSchema};
 use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort};
 use bamboo_engine::runtime::goal_restart::eligible_checkpoint;
 use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
@@ -35,19 +35,16 @@ impl LLMProvider for Probe {
             .iter()
             .any(|tool| tool.function.name == "report_gold_evaluation")
         {
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: "verify-resumed-goal".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "report_gold_evaluation".into(),
-                    arguments: json!({
-                        "decision": "achieved",
-                        "confidence": "high",
-                        "reasoning": "The existing fixture was verified."
-                    })
-                    .to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                "verify-resumed-goal",
+                "report_gold_evaluation",
+                json!({
+                    "decision": "achieved",
+                    "confidence": "high",
+                    "reasoning": "The existing fixture was verified."
+                })
+                .to_string(),
+            )])
         } else {
             assert!(messages.iter().any(|message| message.content == READY));
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -64,9 +61,7 @@ impl LLMProvider for Probe {
 async fn goal_restart_uses_one_expired_owned_checkpoint_and_skips_newer_input() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = std::fs::canonicalize(directory.path()).unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(workspace.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(workspace.clone()).await;
     let mut ids = Vec::new();
 
     for (id, newer_input) in [("restart-able-goal", false), ("restart-stale-goal", true)] {
@@ -111,15 +106,13 @@ async fn goal_restart_uses_one_expired_owned_checkpoint_and_skips_newer_input() 
         store.save_session(&session).await.unwrap();
         let now = Utc::now() - chrono::Duration::seconds(5);
         let owner = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: id.into(),
-                run_id: OLD_RUN.into(),
-                lease_owner: "predecessor-host".into(),
-                lease_expires_at: now + chrono::Duration::seconds(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                id.into(),
+                OLD_RUN.into(),
+                "predecessor-host".into(),
                 now,
-            })
+                chrono::Duration::seconds(1),
+            ))
             .await
             .unwrap();
         store.start_activation(&owner.fence(), now).await.unwrap();
@@ -151,23 +144,13 @@ async fn goal_restart_uses_one_expired_owned_checkpoint_and_skips_newer_input() 
         child_completion: Some(state.child_completion_coordinator.clone()),
         settled: HashMap::new(),
     };
-    let before = recovery
-        .store
-        .load_session(ids[0].0)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = recovery.store.expect_session(ids[0].0).await;
     assert!(eligible_checkpoint(&before, cutoff).is_some());
     recovery.inspect(ids[1].0).await;
     recovery.inspect(ids[0].0).await;
     let saved = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let session = recovery
-                .store
-                .load_session(ids[0].0)
-                .await
-                .unwrap()
-                .unwrap();
+            let session = recovery.store.expect_session(ids[0].0).await;
             if read_goal_state(&session)
                 .is_some_and(|goal| goal.status == GoalRuntimeStatus::Complete)
             {

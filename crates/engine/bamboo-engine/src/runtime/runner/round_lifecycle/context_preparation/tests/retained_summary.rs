@@ -84,19 +84,7 @@ async fn retrieval_window_retains_supervisor_summary_across_archives_and_reload(
             &llm,
             &prepared.prepared_context,
             &tools,
-            &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id: &id,
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &prepared.budget,
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
-            },
+            &LlmStreamFrame::test(&event_tx, &CancellationToken::new(), &id, &prepared.budget),
         )
         .await
         .unwrap();

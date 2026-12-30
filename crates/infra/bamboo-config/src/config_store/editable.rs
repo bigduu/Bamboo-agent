@@ -2,6 +2,7 @@
 //! last API precondition across processes and restarts, never the settings.
 //! All operations here run under the corresponding section's file lock.
 use super::*;
+use crate::config_store::invalid_config;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -76,8 +77,8 @@ fn check_bindings(
                 && ciphertext_hash.is_some()
                 && ciphertext_hash != bound.ciphertext_hash;
             if !replaced && !origins.is_subset(&bound.origins) {
-                return Err(ConfigStoreError::Validation(
-                    "Changing provider origin requires a new API key".into(),
+                return Err(invalid_config(
+                    "Changing provider origin requires a new API key",
                 ));
             }
             if !replaced && ciphertext_hash.is_none() {
@@ -163,7 +164,7 @@ fn observation(
         state.revision = state
             .revision
             .checked_add(1)
-            .ok_or_else(|| ConfigStoreError::Validation("revision counter exhausted".into()))?;
+            .ok_or_else(|| invalid_config("revision counter exhausted"))?;
     }
     state.digest = digest;
     state.revision = floor.max(state.revision);
@@ -322,8 +323,8 @@ pub(crate) fn exact_input(path: &Path, bytes: &[u8]) -> ConfigStoreResult<u64> {
     let _lock = file.lock()?;
     if crate::credential_migration::read_section_attestation_target(path)?.as_deref() != Some(bytes)
     {
-        return Err(ConfigStoreError::Validation(
-            "settings changed while planning a transaction".into(),
+        return Err(invalid_config(
+            "settings changed while planning a transaction",
         ));
     }
     observe_bytes(

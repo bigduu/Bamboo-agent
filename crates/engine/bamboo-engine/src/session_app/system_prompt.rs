@@ -156,9 +156,7 @@ fn metadata_value(session: &Session, key: &str) -> Option<String> {
         .metadata
         .get(key)
         .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+        .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 fn extract_wrapped_section(prompt: &str, start_marker: &str, end_marker: &str) -> Option<String> {
@@ -526,7 +524,6 @@ mod tests {
                 prompt_memory_observability: Some(PromptMemoryObservability {
                     project_prompt_injection_enabled: true,
                     relevant_recall_enabled: true,
-                    relevant_recall_rerank_enabled: false,
                     project_first_dream_enabled: true,
                     latest_user_query_present: true,
                     resolved_project_key: Some("shared-project".to_string()),
@@ -538,15 +535,13 @@ mod tests {
                         .to_string(),
                     dream_source: "project".to_string(),
                     session_topic_count: 1,
-                    truncated_session_topic_count: 0,
                     relevant_memory_count: 1,
                     session_note_section_chars: 10,
                     project_memory_index_section_chars: 20,
                     relevant_memory_section_chars: 30,
                     project_dream_section_chars: 40,
-                    global_dream_fallback_section_chars: 0,
-                    context_pressure_warning_chars: 0,
                     external_memory_section_chars: 120,
+                    ..Default::default()
                 }),
                 external_memory: Some("Shared memory".to_string()),
                 task_list: Some("Shared task list".to_string()),

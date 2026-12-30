@@ -244,17 +244,10 @@ impl Review {
 mod tests {
     use super::*;
     use crate::session_app::child_completion_coordinator::exec_completion_message;
-    use bamboo_agent_core::{BashCompletionInfo, FunctionCall};
+    use bamboo_agent_core::BashCompletionInfo;
 
     fn tool(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(id, name, args.to_string())
     }
 
     fn append(session: &mut Session, call: ToolCall, body: serde_json::Value) {

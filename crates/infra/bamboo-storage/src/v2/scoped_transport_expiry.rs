@@ -14,8 +14,7 @@ pub(crate) struct ScopedTransportCensus {
 fn regular_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => std::fs::read(path).map(Some),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Ok(_) => Err(crate::invalid_data(
             "transport census witness is not regular",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -47,13 +46,8 @@ impl ScopedTransportCensus {
         if main.kind != SessionKind::Root || !main.authority_identity.is_ordinary() {
             return Ok(None);
         }
-        let side_bytes =
-            regular_optional(&directory.join(RUNTIME_SIDECAR_FILE))?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "transport census runtime sidecar missing",
-                )
-            })?;
+        let side_bytes = regular_optional(&directory.join(RUNTIME_SIDECAR_FILE))?
+            .ok_or_else(|| crate::invalid_data("transport census runtime sidecar missing"))?;
         let mut side: Session = if joint_runtime::linked(&side_bytes) {
             joint_runtime::project(&main, &side_bytes)?
         } else {
@@ -78,8 +72,7 @@ impl ScopedTransportCensus {
             || side.root_session_id != main.id
             || main.project_id_meta() != side.project_id_meta()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "transport census Root identity changed",
             ));
         }
@@ -92,7 +85,7 @@ impl ScopedTransportCensus {
                     .project_id_meta()
                     .map(ProjectId::parse)
                     .transpose()
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    .map_err(crate::invalid_data)?;
                 actor_directory::validate_census_witnesses(
                     &record,
                     &marker,
@@ -108,8 +101,7 @@ impl ScopedTransportCensus {
                 Some(serde_json::from_slice::<ActorDirectoryEntry>(&record)?)
             }
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(crate::invalid_data(
                     "transport census witness pair incomplete",
                 ))
             }

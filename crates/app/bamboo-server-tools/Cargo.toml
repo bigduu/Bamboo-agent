@@ -37,6 +37,8 @@ sha2 = "0.11"
 hex = "0.4"
 
 [dev-dependencies]
+bamboo-storage = { path = "../../infra/bamboo-storage", features = ["test-utils"] }
+bamboo-domain = { path = "../../core/bamboo-domain", features = ["test-utils"] }
 bamboo-metrics = { path = "../../infra/bamboo-metrics" }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 bamboo-config = { path = "../../infra/bamboo-config", features = ["test-utils"] }

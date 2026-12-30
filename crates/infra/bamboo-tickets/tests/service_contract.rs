@@ -134,13 +134,10 @@ fn empty_update_and_dispatch_do_not_publish_or_invalidate_a_valid_command() {
         let valid = command(
             &service,
             "valid-after-empty",
-            vec![Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract("unchanged CAS"),
-                depends_on: BTreeSet::new(),
-            }],
+            vec![Operation::create_work(
+                "work".into(),
+                contract("unchanged CAS"),
+            )],
         );
         let empty = command(&service, "empty", vec![]);
         let result = if dispatch {
@@ -1342,13 +1339,7 @@ fn cas_receipt_replay_precedes_cas_and_checks_subject_and_payload() {
     let request = command(
         &service,
         "op",
-        vec![Operation::Create {
-            temp_id: "A".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract("A"),
-            depends_on: BTreeSet::new(),
-        }],
+        vec![Operation::create_work("A".into(), contract("A"))],
     );
     let receipt = service.execute(&supervisor(), &request).unwrap();
     assert_eq!(service.execute(&supervisor(), &request).unwrap(), receipt);
@@ -1900,13 +1891,7 @@ fn after_head_rename_failure_is_readonly_until_restart_and_receipt_survives() {
     let request = command(
         &service,
         "published",
-        vec![Operation::Create {
-            temp_id: "A".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract("A"),
-            depends_on: BTreeSet::new(),
-        }],
+        vec![Operation::create_work("A".into(), contract("A"))],
     );
     let old = service.published().unwrap().0;
     service.set_publication_fault(Some(Arc::new(|point| {
@@ -1948,13 +1933,10 @@ fn injected_enospc_and_eacces_preserve_receipts_and_fence_uncertain_publication(
             let request = command(
                 &service,
                 "create-errno",
-                vec![Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("Errno recovery"),
-                    depends_on: BTreeSet::new(),
-                }],
+                vec![Operation::create_work(
+                    "work".into(),
+                    contract("Errno recovery"),
+                )],
             );
             let old = service.published().unwrap().0;
             let renamed = Arc::new(AtomicBool::new(false));
@@ -2025,13 +2007,7 @@ fn every_publication_failure_boundary_recovers_a_complete_old_or_new_snapshot() 
             &service,
             "create-A",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("A"),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract("A")),
                 Operation::Ready {
                     work_id: "work".into(),
                 },

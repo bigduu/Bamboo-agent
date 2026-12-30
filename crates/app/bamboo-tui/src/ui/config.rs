@@ -2,7 +2,7 @@ use super::catalog;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::App;
@@ -65,7 +65,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             app.key_hint(ActionContext::Config, ActionId::NavigateUp),
             app.key_hint(ActionContext::Config, ActionId::EditConfig),
         ),
-        Style::default().fg(colors::brand()),
+        colors::brand(),
     ));
     let viewport_height = block.inner(area).height as usize;
     let config = Paragraph::new(lines).block(block);
@@ -89,10 +89,7 @@ pub fn render_editor(f: &mut Frame, app: &App) {
     let screen = f.area();
     let area = centered(screen, 94, 90);
     f.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors::brand()))
-        .title(" Edit config ");
+    let block = crate::theme::bordered(colors::brand()).title(" Edit config ");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let error_height = u16::from(editor.error.is_some());
@@ -106,7 +103,7 @@ pub fn render_editor(f: &mut Frame, app: &App) {
     if let Some(error) = &editor.error {
         f.render_widget(
             Paragraph::new(crate::text::clip_cells(error, chunks[1].width as usize))
-                .style(Style::default().fg(colors::error())),
+                .style(colors::error()),
             chunks[1],
         );
     }
@@ -116,7 +113,7 @@ pub fn render_editor(f: &mut Frame, app: &App) {
             app.primary_key_hint(ActionContext::ConfigEditor, ActionId::SaveConfig),
             app.primary_key_hint(ActionContext::ConfigEditor, ActionId::Cancel),
         ))
-        .style(Style::default().fg(colors::inactive())),
+        .style(colors::inactive()),
         chunks[2],
     );
 }

@@ -116,14 +116,7 @@ impl Tool for ParallelTimeoutControl {
 }
 
 fn timeout_call(id: &str, name: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: "{}".into(),
-        },
-    }
+    ToolCall::function(id, name, "{}")
 }
 
 struct TimeoutObservationProvider {
@@ -362,12 +355,7 @@ async fn self_control_pre_start_running_observation_survives_tool_and_batch_time
         assert!(!events
             .iter()
             .any(|event| matches!(event, AgentEvent::NeedClarification { .. })));
-        let durable = fixture
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = fixture.storage.expect_session(SESSION_ID).await;
         for session in [&fixture.session, &durable] {
             assert!(read_loop_state(session).unwrap().is_none());
             assert!(admitted_objectives(&session.messages).is_empty());

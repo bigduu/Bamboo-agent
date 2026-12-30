@@ -1,8 +1,8 @@
 use crate::provider::Result;
 use crate::types::LLMChunk;
 use bamboo_domain::Message;
-use bamboo_domain::{FunctionCall, ToolCall};
-use bamboo_domain::{FunctionSchema, ToolSchema};
+use bamboo_domain::ToolCall;
+use bamboo_domain::ToolSchema;
 use futures::{Future, StreamExt};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,14 +85,7 @@ async fn collect_chat_stream(body: &str, parse: MultiParser) -> Vec<Result<LLMCh
 }
 
 fn tool_call(id: &str, name: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: "{}".to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), name.to_string(), "{}")
 }
 
 #[test]
@@ -126,14 +119,7 @@ fn messages_to_openai_compat_json_omits_internal_fields() {
 
 #[test]
 fn messages_to_openai_compat_json_includes_tool_fields() {
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: r#"{"q":"test"}"#.to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call_1", "search", r#"{"q":"test"}"#);
 
     let messages = vec![
         Message::assistant("", Some(vec![tool_call])),
@@ -312,19 +298,16 @@ fn separate_tool_blocks_each_flush_independently() {
 
 #[test]
 fn tools_to_openai_compat_json_serializes_shape() {
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "search".to_string(),
-            description: "Search the web".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "q": { "type": "string" }
-                },
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "search",
+        "Search the web",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q": { "type": "string" }
+            },
+        }),
+    )];
 
     let out = super::tools_to_openai_compat_json(&tools);
 
@@ -338,24 +321,21 @@ fn tools_to_openai_compat_json_serializes_shape() {
 
 #[test]
 fn tools_to_openai_compat_json_sanitizes_top_level_combinators() {
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "edit".to_string(),
-            description: "Edit file".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string" },
-                    "patch": { "type": "string" }
-                },
-                "oneOf": [
-                    { "required": ["patch"] },
-                    { "required": ["old_string", "new_string"] }
-                ]
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "edit",
+        "Edit file",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "file_path": { "type": "string" },
+                "patch": { "type": "string" }
+            },
+            "oneOf": [
+                { "required": ["patch"] },
+                { "required": ["old_string", "new_string"] }
+            ]
+        }),
+    )];
 
     let out = super::tools_to_openai_compat_json(&tools);
     assert!(out[0]["function"]["parameters"]["oneOf"].is_null());
@@ -854,14 +834,7 @@ fn messages_with_empty_content_serializes_correctly() {
 
 #[test]
 fn tool_calls_with_empty_arguments() {
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: String::new(),
-        },
-    };
+    let tool_call = ToolCall::function("call_1", "search", String::new());
 
     let messages = vec![Message::assistant("", Some(vec![tool_call]))];
     let out = super::messages_to_openai_compat_json(&messages);

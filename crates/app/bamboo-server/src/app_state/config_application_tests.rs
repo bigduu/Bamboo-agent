@@ -197,7 +197,7 @@ async fn application_state_with_core(document: Value) -> (tempfile::TempDir, App
         "api_key_encrypted": bamboo_config::encryption::encrypt("application-secret-sentinel").unwrap(),
         "base_url": "http://127.0.0.1:9876/v1", "model": "old-model"
     }})).unwrap()).unwrap();
-    let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.stop_config_watcher_for_test();
     let mcp = application_section(&state, SectionId::Mcp);
     state
@@ -271,7 +271,7 @@ fn environment_backed_inputs_remain_available_without_hiding_other_missing_crede
                 serde_json::to_vec(&document).unwrap(),
             )
             .unwrap();
-            let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+            let mut state = AppState::for_test(dir.path()).await;
             state.stop_config_watcher_for_test();
             let report = application_report(&state).await;
             let provider = consumer(&report, "provider-runtime");
@@ -1040,14 +1040,9 @@ fn safe_observed_receipts_exclude_digests_and_credential_bindings() {
 fn changed_connect_platform_requires_restart_while_defaults_are_ready_for_the_next_run() {
     with_application_runtime(async {
         let (_dir, state) = application_state().await;
-        use actix_web::{test, web, App};
+        use actix_web::{test, web};
         let state = web::Data::new(state);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let request = || {
             test::TestRequest::get()
                 .uri("/api/v1/bamboo/config/live-health")

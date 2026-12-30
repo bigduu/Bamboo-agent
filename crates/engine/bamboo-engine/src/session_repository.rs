@@ -81,10 +81,7 @@ impl SessionRepository {
     /// Only full snapshots replace the cache entry. Control-plane writes below
     /// merge the fields they own into the existing session instead.
     fn cache_snapshot(&self, saved: &Session) {
-        self.cache.insert(
-            saved.id.clone(),
-            Arc::new(crate::SessionSnapshot::new(saved.clone())),
-        );
+        self.cache.publish(saved.clone());
     }
 
     fn publish_snapshot(&self, saved: &Session, _operation: &'static str) {
@@ -390,10 +387,7 @@ impl SessionRepository {
         let terminal_cache = self.cache.clone();
         let terminal_publisher: bamboo_domain::storage::RootActorRuntimePublisher =
             Arc::new(move |saved| {
-                terminal_cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                terminal_cache.publish(saved.clone());
             });
         let abandon_publisher = terminal_publisher.clone();
         let mut binding = bamboo_domain::RootActorExecutionBinding::new(
@@ -458,10 +452,7 @@ impl SessionRepository {
         })?;
         let host_cache = self.cache.clone();
         let publisher: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |saved| {
-            host_cache.insert(
-                saved.id.clone(),
-                Arc::new(crate::SessionSnapshot::new(saved.clone())),
-            );
+            host_cache.publish(saved.clone());
         });
         let mut bound_store = self
             .persistence
@@ -1375,10 +1366,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         let _guard = self.persistence.acquire_lock(&session.id).await;
         let cache = self.cache.clone();
         let publish: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |saved| {
-            cache.insert(
-                saved.id.clone(),
-                Arc::new(crate::SessionSnapshot::new(saved.clone())),
-            );
+            cache.publish(saved.clone());
         });
         self.storage
             .checkpoint_scoped_loop(bamboo_domain::ScopedLoopControlCheckpoint {
@@ -1664,10 +1652,9 @@ fn validate_bound_root_snapshot(
 }
 
 fn root_actor_binding_error(reason: impl std::fmt::Display) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        bamboo_domain::SessionAuthorityConflict(format!("Root Actor execution rejected: {reason}")),
-    )
+    bamboo_domain::SessionAuthorityConflict::would_block(format!(
+        "Root Actor execution rejected: {reason}"
+    ))
 }
 
 #[cfg(test)]
@@ -1739,10 +1726,7 @@ mod tests {
             assert!(later.host_run_id().is_none());
             assert!(later.session_inbox_admission().is_none());
             let before = serde_json::to_value(&later).unwrap();
-            cache.insert(
-                later.id.clone(),
-                Arc::new(crate::SessionSnapshot::new(later)),
-            );
+            cache.publish(later);
             SessionRepository::publish_reconciled_child(&cache, &expected, &saved);
             assert_eq!(
                 serde_json::to_value(&*cache.get(&saved.id).unwrap().read()).unwrap(),
@@ -1762,10 +1746,7 @@ mod tests {
             .unwrap()
             .round
             .current_round = 99;
-        cache.insert(
-            current.id.clone(),
-            Arc::new(crate::SessionSnapshot::new(current.clone())),
-        );
+        cache.publish(current.clone());
         SessionRepository::publish_reconciled_child(&cache, &expected, &saved);
         let entry = cache.get(&saved.id).unwrap();
         let repaired = entry.read();
@@ -1983,10 +1964,7 @@ mod tests {
     }
 
     fn cache_put(repo: &SessionRepository, session: &Session) {
-        repo.cache().insert(
-            session.id.clone(),
-            Arc::new(crate::SessionSnapshot::new(session.clone())),
-        );
+        repo.cache().publish(session.clone());
     }
 
     #[tokio::test]
@@ -2018,7 +1996,7 @@ mod tests {
             assert_eq!(serde_json::to_value(&detached).unwrap(), expected);
         }
         assert_eq!(
-            serde_json::to_value(storage.load_session("cold").await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(storage.expect_session("cold").await).unwrap(),
             expected
         );
     }
@@ -2100,11 +2078,7 @@ mod tests {
             RootModeOperationAction::Recover,
         ] {
             let home = tempfile::tempdir().unwrap();
-            let concrete = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let concrete = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let storage: Arc<dyn Storage> = concrete.clone();
             let repo = test_repo(storage.clone());
             let mut running = Session::new("runtime-root-mode-merge", "model");
@@ -2130,7 +2104,7 @@ mod tests {
                 running.root_orchestration_only_enabled(),
                 action == RootModeOperationAction::Select
             );
-            let durable = storage.load_session(&running.id).await.unwrap().unwrap();
+            let durable = storage.expect_session(&running.id).await;
             assert_eq!(durable.root_mode_transition_epoch, 1);
             assert_eq!(durable.root_mode_operations, running.root_mode_operations);
             assert_eq!(durable.messages.last().unwrap().content, "run result");
@@ -2140,13 +2114,7 @@ mod tests {
 
     fn task_list(session_id: &str, title: &str) -> bamboo_domain::TaskList {
         let now = Utc::now();
-        bamboo_domain::TaskList {
-            session_id: session_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        }
+        bamboo_domain::TaskList::at(session_id.to_string(), title.to_string(), Vec::new(), now)
     }
 
     fn staged_retrieval_window_archive(expected: &Session) -> Session {
@@ -2295,7 +2263,7 @@ mod tests {
                 Some("keep")
             );
 
-            let durable = storage.load_session(id).await.unwrap().unwrap();
+            let durable = storage.expect_session(id).await;
             assert_eq!(durable.task_list_version_meta().as_deref(), Some("1"));
             assert_eq!(
                 durable.task_list.as_ref().map(|list| list.title.as_str()),
@@ -2397,11 +2365,7 @@ mod tests {
 
     async fn assert_full_save_route_serializes_cache_publish(route: FullSaveRoute) {
         let temp = tempfile::tempdir().unwrap();
-        let concrete_storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let concrete_storage = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = concrete_storage;
         let id = format!("root-full-cache-order-{}", route.name());
         let (hook, first_durable, release) = durable_cache_fence(route.operation(), id.clone());
@@ -2460,7 +2424,7 @@ mod tests {
         });
         assert_second_write_waits_for_cache_publish(first, second, release).await;
 
-        let durable = storage.load_session(&id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&id).await;
         let cached = read_cached_session(repo.cache(), &id).expect("cached root");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -2503,11 +2467,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn checkpoint_and_child_task_patch_share_publish_order() {
         let temp = tempfile::tempdir().unwrap();
-        let concrete_storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let concrete_storage = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = concrete_storage;
         let id = "checkpoint-cache-order";
         let (hook, checkpoint_durable, release) = durable_cache_fence("checkpoint", id);
@@ -2556,7 +2516,7 @@ mod tests {
         });
         assert_second_write_waits_for_cache_publish(checkpoint, child_patch, release).await;
 
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("cached root");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -2609,11 +2569,7 @@ mod tests {
 
     async fn assert_cache_backfill_serializes_with_task_patch(route: CacheBackfillRoute) {
         let temp = tempfile::tempdir().unwrap();
-        let concrete_storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let concrete_storage = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = concrete_storage;
         let id = format!("cache-backfill-order-{}", route.name());
         let (hook, loaded_old_durable, release) =
@@ -2660,7 +2616,7 @@ mod tests {
         });
         assert_second_write_waits_for_cache_publish(load, patch, release).await;
 
-        let durable = storage.load_session(&id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&id).await;
         let cached = read_cached_session(repo.cache(), &id).expect("backfilled cache");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -2716,11 +2672,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn load_merged_storage_refresh_and_child_task_patch_share_publish_order() {
         let temp = tempfile::tempdir().unwrap();
-        let concrete_storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let concrete_storage = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = concrete_storage;
         let id = "load-merged-cache-order";
         let (hook, loaded_old_durable, release) = durable_cache_fence("load_merged", id);
@@ -2763,7 +2715,7 @@ mod tests {
         });
         assert_second_write_waits_for_cache_publish(load, patch, release).await;
 
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("refreshed cache");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -2782,11 +2734,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn legacy_clear_refresh_and_child_task_patch_share_publish_order() {
         let temp = tempfile::tempdir().unwrap();
-        let concrete_storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let concrete_storage = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = concrete_storage;
         let id = "legacy-clear-cache-order";
         let expected = vec![serde_json::json!({"content": "legacy"})];
@@ -2829,7 +2777,7 @@ mod tests {
         });
         assert_second_write_waits_for_cache_publish(clear, patch, release).await;
 
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("refreshed cache");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -2889,7 +2837,7 @@ mod tests {
             assert_second_write_waits_for_cache_publish(first, second, release).await;
         assert!(first_updated && second_updated);
 
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("cached root");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -2951,7 +2899,7 @@ mod tests {
         });
         assert_second_write_waits_for_cache_publish(root_save, child_patch, release).await;
 
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("cached root");
         for (tier, session) in [("durable", durable), ("cache", cached)] {
             assert_eq!(
@@ -3033,11 +2981,8 @@ mod tests {
     #[tokio::test]
     async fn stale_control_plane_save_keeps_checkpointed_ledger_in_durable_and_cache() {
         let temp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let storage: Arc<dyn Storage> =
+            bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let repo = test_repo(storage.clone());
         let id = "control-plane-ledger-cache";
         let initial = session_with_native_transcript(id);
@@ -3066,7 +3011,7 @@ mod tests {
 
         let expected = runner.model_context_state;
         let expected_native = runner.provider_transcript;
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("cached session");
         for (tier, session) in [("durable", durable), ("cache", cached.clone())] {
             assert_eq!(session.model_context_state, expected, "tier={tier}");
@@ -3099,7 +3044,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let restarted = storage.load_session(id).await.unwrap().unwrap();
+        let restarted = storage.expect_session(id).await;
         assert_eq!(restarted.provider_transcript, expected_native);
     }
 
@@ -3344,7 +3289,7 @@ mod tests {
         .await
         .unwrap();
 
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("final snapshot published");
         for saved in [&durable, &cached] {
             assert!(saved
@@ -3498,11 +3443,8 @@ mod tests {
     #[tokio::test]
     async fn retrieval_window_checkpoint_publishes_the_exact_archived_snapshot() {
         let temp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
+        let storage: Arc<dyn Storage> =
+            bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let repo = test_repo(storage.clone());
         let id = "retrieval-window-repository-checkpoint";
         let mut expected = Session::new(id, "model");
@@ -3521,7 +3463,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let durable = storage.load_session(id).await.unwrap().unwrap();
+        let durable = storage.expect_session(id).await;
         let cached = read_cached_session(repo.cache(), id).expect("cached archived Session");
         for (tier, saved) in [("durable", durable), ("cache", cached)] {
             assert!(saved.messages[0].compressed, "tier={tier}");
@@ -3563,10 +3505,8 @@ mod tests {
         assert!(!cleared, "the durable compare-and-clear must reject drift");
         assert_eq!(
             storage
-                .load_session(id)
+                .expect_session(id)
                 .await
-                .unwrap()
-                .unwrap()
                 .pending_injected_messages()
                 .unwrap(),
             durable.pending_injected_messages().unwrap(),
@@ -3619,16 +3559,12 @@ mod tests {
     #[tokio::test]
     async fn repository_final_save_publishes_host_checkpointed_parent_question() {
         use bamboo_domain::{
-            FunctionCall, ParentQuestion, ParentQuestionCheckpointV1, PendingQuestion,
-            PendingQuestionSource, ToolCall,
+            ParentQuestion, ParentQuestionCheckpointV1, PendingQuestion, PendingQuestionSource,
+            ToolCall,
         };
 
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let repo = test_repo(storage);
         let parent = Session::new("repository-question-parent", "model");
@@ -3642,14 +3578,11 @@ mod tests {
 
         let assistant = bamboo_agent_core::Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "question-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AgenticQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "question-call",
+                "AgenticQuestion",
+                "{}",
+            )]),
         );
         let result = bamboo_agent_core::Message::tool_result_with_status(
             "question-call",
@@ -3696,13 +3629,10 @@ mod tests {
             .unwrap();
 
         let cached = repo.load(&child.id).await.unwrap();
-        let reopened = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+        let reopened = bamboo_storage::SessionStoreV2::for_test(temp.path())
             .await
-            .unwrap()
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&child.id)
+            .await;
         for saved in [&cached, &reopened] {
             assert_eq!(saved.last_run_status().as_deref(), Some("suspended"));
             assert_eq!(saved.messages.len(), child.messages.len() + 2);

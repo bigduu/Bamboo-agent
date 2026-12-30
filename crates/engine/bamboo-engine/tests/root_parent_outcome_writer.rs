@@ -12,7 +12,7 @@ use bamboo_domain::{
     SessionInboxPort, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
     SessionMessageKind, SessionMessageSource, Storage,
 };
-use bamboo_engine::{read_cached_session, SessionRepository, SessionSnapshot};
+use bamboo_engine::{read_cached_session, SessionRepository};
 use bamboo_storage::{LockedSessionStore, SessionStoreV2};
 use chrono::Utc;
 use tokio::sync::oneshot;
@@ -158,7 +158,7 @@ async fn root_input_ack_recovery_preserves_a_later_owned_prompt_checkpoint() {
         .remove(0);
 
     // A full actual Root checkpoint reached Main before its exact input ACK.
-    let mut committed = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut committed = f.a.expect_session(ROOT).await;
     committed.messages.insert(0, Message::system("PROMPT_A"));
     committed.add_message(envelope.to_provider_message().unwrap());
     committed
@@ -180,7 +180,7 @@ async fn root_input_ack_recovery_preserves_a_later_owned_prompt_checkpoint() {
     while Utc::now() < claim.lease.expires_at {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let mut recovered = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut recovered = f.a.expect_session(ROOT).await;
     let admission = binding
         .persistence
         .admit_root_inbox(&mut recovered, raw.clone(), Some("prompt-recovery"))
@@ -190,7 +190,7 @@ async fn root_input_ack_recovery_preserves_a_later_owned_prompt_checkpoint() {
     assert_eq!(admission.merged, 0);
     assert!(admission.admission_error.is_none(), "{admission:?}");
     assert!(raw.was_admitted(ROOT, &envelope.id).await.unwrap());
-    let canonical = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let canonical = f.a.expect_session(ROOT).await;
     let cached = read_cached_session(f.host_a.cache(), ROOT).unwrap();
     for session in [&recovered, &canonical, &cached] {
         assert_eq!(count(session, "PROMPT_A"), 0);
@@ -269,7 +269,7 @@ async fn ordinary_root_defers_over_budget_child_outcomes_at_the_provider_boundar
         receipts.push(receipt);
     }
 
-    let mut live = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut live = f.a.expect_session(ROOT).await;
     let initial = binding
         .persistence
         .admit_root_inbox(&mut live, raw.clone(), Some("child-outcome-budget"))
@@ -289,7 +289,7 @@ async fn ordinary_root_defers_over_budget_child_outcomes_at_the_provider_boundar
         ids(&initial),
         [&first, &input, &second].map(|envelope| envelope.id.to_string())
     );
-    let first_snapshot = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let first_snapshot = f.b.expect_session(ROOT).await;
     for envelope in [&deferred, &tail] {
         assert!(!raw.was_admitted(ROOT, &envelope.id).await.unwrap());
         assert!(first_snapshot
@@ -320,7 +320,7 @@ async fn ordinary_root_defers_over_budget_child_outcomes_at_the_provider_boundar
         ids(&subsequent),
         [&deferred, &tail].map(|envelope| envelope.id.to_string())
     );
-    let final_snapshot = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let final_snapshot = f.b.expect_session(ROOT).await;
     for envelope in delivered {
         assert!(raw.was_admitted(ROOT, &envelope.id).await.unwrap());
         let mut matching = final_snapshot
@@ -370,7 +370,7 @@ async fn ordinary_root_admits_an_older_outcome_that_exceeds_the_current_batch_on
             ..SessionInboxLimits::default()
         },
     ));
-    let mut live = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut live = f.a.expect_session(ROOT).await;
     for (expected, pending) in [(&older, Some(&following)), (&following, None)] {
         let result = binding
             .persistence

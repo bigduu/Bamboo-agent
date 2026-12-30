@@ -101,7 +101,7 @@ pub(super) async fn consume_llm_stream_internal(
     .map_err(|failure| failure.error)
 }
 
-pub(super) async fn consume_llm_stream_internal_with_partial(
+pub(crate) async fn consume_llm_stream_internal_with_partial(
     mut stream: LLMStream,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     cancel_token: &CancellationToken,

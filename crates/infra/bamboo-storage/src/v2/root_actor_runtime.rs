@@ -133,10 +133,9 @@ impl RootExecutions {
 }
 
 pub(super) fn conflict(reason: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!("Root Actor runtime authority rejected: {reason}")),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Root Actor runtime authority rejected: {reason}"
+    ))
 }
 
 fn validate_background_wait_startup(

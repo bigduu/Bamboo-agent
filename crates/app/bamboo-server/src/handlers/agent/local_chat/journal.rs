@@ -616,7 +616,7 @@ mod tests {
         assert!(store.search_messages("field notes", 10).unwrap().is_empty());
 
         let local = LocalChats::new(home.path()).await;
-        let hit = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let hit = bamboo_infrastructure::test_support::within_secs(10, async {
             loop {
                 let disk = store.clone();
                 let hits = blocking(move || disk.search_messages("field notes", 10))
@@ -628,8 +628,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(hit.session_id, id);
         assert_eq!(hit.message_id, message_id);
         local.drain().await;

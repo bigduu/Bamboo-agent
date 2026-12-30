@@ -724,7 +724,7 @@ async fn session_version_sdk_race_rejects_without_borrowed_input_or_checkpoint_s
                 } else {
                     defaults_race_agent(&fixture).await
                 };
-                let mut session = agent.storage().load_session(&id).await.unwrap().unwrap();
+                let mut session = agent.storage().expect_session(&id).await;
                 let before_memory = serde_json::to_value(&session).unwrap();
                 let before_pair = durable_pair(&fixture, &id).await;
                 let publication = future_durable(&fixture, &id, conflict).await;

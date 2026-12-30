@@ -296,7 +296,7 @@ pub(super) async fn receive_while_committing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::{tools::FunctionCall, Message};
+    use bamboo_agent_core::Message;
 
     use tokio_util::sync::CancellationToken;
 
@@ -420,14 +420,7 @@ mod tests {
     }
 
     fn single_read_call() -> ToolCall {
-        ToolCall {
-            id: "call-read".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Read".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function("call-read", "Read", "{}")
     }
 
     #[test]
@@ -436,14 +429,7 @@ mod tests {
         session.add_message(Message::user("inspect"));
         let calls: Vec<_> = ["a", "b"]
             .iter()
-            .map(|id| ToolCall {
-                id: id.to_string(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: "{}".into(),
-                },
-            })
+            .map(|id| ToolCall::function(id.to_string(), "Read", "{}"))
             .collect();
         session.add_message(Message::assistant("", Some(calls)));
         let observation = Observation { start: 1, count: 2 };

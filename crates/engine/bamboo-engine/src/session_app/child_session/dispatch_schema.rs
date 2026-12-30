@@ -251,17 +251,9 @@ pub(crate) fn omits_suggestions(session: &bamboo_domain::Session, wire: &[ToolSc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionSchema;
 
     fn original() -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "SubAgent".into(),
-                description: description().into(),
-                parameters: parameters(),
-            },
-        }
+        ToolSchema::function("SubAgent", description(), parameters())
     }
 
     fn rules(mut params: Value) -> Value {
@@ -350,13 +342,12 @@ mod tests {
         session.add_message(bamboo_domain::Message::user("用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 查自己负责的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。一人只读 items.csv 提取 id 和价格，另一人只读 sales.csv 求销量之和。只回复一行 DATA=文件名:结果，整数。"));
         let mut wire = [original()];
         assert!(project_dispatch(&session, &mut wire[0]));
-        let call = |id: &str, message: &str| bamboo_domain::ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"message":message}).to_string(),
-            },
+        let call = |id: &str, message: &str| {
+            bamboo_domain::ToolCall::function(
+                id,
+                "SubAgent",
+                json!({"message":message}).to_string(),
+            )
         };
         let a = "items.csv 提取 id 和价格";
         let b = "sales.csv 求销量之和";

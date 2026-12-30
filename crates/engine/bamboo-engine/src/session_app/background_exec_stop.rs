@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
 use bamboo_domain::{
     AgentRuntimeState, AgentStatusState, BackgroundExecConversation,
@@ -222,10 +220,7 @@ impl ChildCompletionCoordinator {
     }
 
     fn cache_background_exec_stop(&self, saved: &Session) {
-        self.sessions.insert(
-            saved.id.clone(),
-            Arc::new(crate::SessionSnapshot::new(saved.clone())),
-        );
+        self.sessions.publish(saved.clone());
     }
 }
 

@@ -591,18 +591,8 @@ mod tests {
             "openai",
             ProviderConfigs {
                 openai: Some(OpenAIConfig {
-                    api_key: "".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: None,
-                    fast_model: None,
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
                     extra: Default::default(),
+                    ..Default::default()
                 }),
                 ..ProviderConfigs::default()
             },
@@ -625,17 +615,10 @@ mod tests {
             ProviderConfigs {
                 openai: Some(OpenAIConfig {
                     api_key: "sk-test123".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
                     base_url: Some("https://custom.openai.com/v1".to_string()),
                     model: Some("gpt-4o".to_string()),
-                    fast_model: None,
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
                     extra: Default::default(),
+                    ..Default::default()
                 }),
                 ..ProviderConfigs::default()
             },

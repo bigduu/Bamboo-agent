@@ -1,8 +1,8 @@
-use crate::error::ResponseResult;
+use crate::error::{json_error, ResponseResult};
 use std::collections::HashSet;
 use std::fmt::Display;
 
-use actix_web::{web, Error, HttpMessage, HttpRequest, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, Error, HttpMessage, HttpRequest, HttpResponse, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::json;
 
@@ -38,8 +38,9 @@ fn ledger_store(state: &AppState) -> LedgerApi {
 }
 
 fn conflict() -> HttpResponse {
-    HttpResponse::Conflict().json(
-        json!({"error":crate::error::error_value("Ledger record changed. Reload before saving.")}),
+    json_error(
+        StatusCode::CONFLICT,
+        "Ledger record changed. Reload before saving.",
     )
 }
 
@@ -97,9 +98,10 @@ pub async fn todos(
             BootstrapRequestState::LocalBypass | BootstrapRequestState::Authenticated
         )
     {
-        return Ok(HttpResponse::Forbidden().json(json!({
-            "error":crate::error::error_value("verified owner access required")
-        })));
+        return Ok(json_error(
+            StatusCode::FORBIDDEN,
+            "verified owner access required",
+        ));
     }
     drop(config);
     todos_core(&ledger_store(&state), query.summary).await
@@ -221,7 +223,7 @@ fn internal_server_error(action: &str, error: impl Display) -> Error {
 }
 
 fn bad_request(message: impl Into<String>) -> HttpResponse {
-    HttpResponse::BadRequest().json(json!({ "error": crate::error::error_value(message.into()) }))
+    json_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn record_not_found(record_id: &str) -> HttpResponse {
@@ -234,10 +236,7 @@ fn record_not_found(record_id: &str) -> HttpResponse {
 // ── parsing helpers (same conventions as the `ledger` agent tool) ───────────
 
 fn normalize_opt(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+    value.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 fn parse_datetime(raw: &str, field: &str) -> ResponseResult<DateTime<Utc>> {
@@ -310,7 +309,7 @@ fn resolve_scopes(
     scope: Option<&str>,
     project_key: Option<String>,
 ) -> ResponseResult<Vec<(LedgerScope, Option<String>)>> {
-    match scope.map(str::trim).filter(|value| !value.is_empty()) {
+    match scope.and_then(bamboo_domain::trim_nonempty) {
         Some("global") => Ok(vec![(LedgerScope::Global, None)]),
         Some("project") => match project_key {
             Some(key) => Ok(vec![(LedgerScope::Project, Some(key))]),
@@ -457,12 +456,7 @@ pub(super) async fn upsert_record_core(
     api: &LedgerApi,
     req: UpsertRecordRequest,
 ) -> Result<HttpResponse> {
-    let explicit_scope = match req
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let explicit_scope = match req.scope.as_deref().and_then(bamboo_domain::trim_nonempty) {
         Some(raw) => match LedgerScope::parse(raw) {
             Some(scope) => Some(scope),
             None => {

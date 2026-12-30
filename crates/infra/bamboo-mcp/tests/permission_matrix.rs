@@ -1,6 +1,6 @@
 //! Loopback-only MCP peer. Count requests at the server, independently of
 //! the catalog and the client's reported result. Never record arguments.
-use bamboo_agent_core::{FunctionCall, ToolCall, ToolError, ToolExecutionContext, ToolExecutor};
+use bamboo_agent_core::{ToolCall, ToolError, ToolExecutionContext, ToolExecutor};
 use bamboo_mcp::{McpConfig, McpError, McpServerManager, McpToolExecutor};
 use rmcp::model::*;
 use rmcp::service::RequestContext;
@@ -59,14 +59,7 @@ async fn check_access(
             .any(|t| t.function.name == alias),
         allowed
     );
-    let call = ToolCall {
-        id: format!("read-{name}"),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: alias,
-            arguments: "{}".into(),
-        },
-    };
+    let call = ToolCall::function(format!("read-{name}"), alias, "{}");
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some("fixture");
     ctx.auto_approve_permissions = true;

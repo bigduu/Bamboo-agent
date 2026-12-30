@@ -112,7 +112,7 @@ impl TicketService {
     /// path and file limits without collecting any source bytes or granting tools.
     pub fn verify_work_input(&self, workspace: &ExecutionWorkspace, relative: &str) -> Result<()> {
         if !valid_relative_input(relative) {
-            return Err(Error::ScopeDenied("invalid worktree-relative input".into()));
+            return Err(Error::denied("invalid worktree-relative input"));
         }
         let path = Path::new(&workspace.worktree).join(relative);
         let (dir, name) = {
@@ -154,21 +154,15 @@ impl TicketService {
         source: Option<&PatchSource>,
     ) -> Result<FileReply> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         validate_authority(authority, snapshot)?;
         let Principal::Worker { assignment_id, .. } = &authority.principal else {
-            return Err(Error::ScopeDenied("Worker file capability required".into()));
+            return Err(Error::denied("Worker file capability required"));
         };
         let assignment = &snapshot.assignments[assignment_id];
         authority.worker(assignment)?;
         if call_id.is_empty() || call_id.len() > 128 || canonical_bytes(op)?.len() > 32768 {
-            return Err(Error::InvalidTransition(
-                "file callback budget exceeded".into(),
-            ));
+            return Err(Error::invalid("file callback budget exceeded"));
         }
         // Rendered bytes are the physical write intent. Keep the original
         // request identity separately so replay never depends on current files.
@@ -187,7 +181,7 @@ impl TicketService {
         );
         if let Some(receipt) = snapshot.receipts.get(&operation_id) {
             if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("file receipt subject".into()));
+                return Err(Error::denied("file receipt subject"));
             }
             let saved = assignment
                 .effects
@@ -209,9 +203,7 @@ impl TicketService {
                 page: None,
             });
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
-        }
+        store.require_writable()?;
         active_permit(snapshot, assignment)?;
         let patch;
         let op = if let Some(source) = source {
@@ -222,16 +214,17 @@ impl TicketService {
         };
         let request_hash = content_hash(&canonical_bytes(op)?);
         if !assignment.allowed_tools.contains(op.tool()) {
-            return Err(Error::ScopeDenied("file tool outside contract".into()));
+            return Err(Error::denied("file tool outside contract"));
         }
         if assignment.effects.contains_key(&operation_id) {
-            return Err(Error::ResourceBlocked(
-                "file effect outcome requires reconciliation; no automatic retry".into(),
+            return Err(Error::blocked(
+                "file effect outcome requires reconciliation; no automatic retry",
             ));
         }
-        let workspace = assignment.workspace.as_ref().ok_or_else(|| {
-            Error::ScopeDenied("file capability has no isolated workspace".into())
-        })?;
+        let workspace = assignment
+            .workspace
+            .as_ref()
+            .ok_or_else(|| Error::denied("file capability has no isolated workspace"))?;
         let path = Path::new(op.path());
         let root = file_root(&store, workspace, path)?;
         let required_new_files = &snapshot.tickets[&assignment.work_id].required_new_files;
@@ -243,8 +236,8 @@ impl TicketService {
                 .and_then(Path::to_str)
                 .is_some_and(|relative| required_new_files.contains(relative))
         {
-            return Err(Error::ScopeDenied(
-                "Write target is outside the Work's declared new files".into(),
+            return Err(Error::denied(
+                "Write target is outside the Work's declared new files",
             ));
         }
         if matches!(op, FileOperation::Write { .. })
@@ -255,8 +248,8 @@ impl TicketService {
                 )
             })
         {
-            return Err(Error::ResourceBlocked(
-                "unresolved Assignment effect; no new file writes".into(),
+            return Err(Error::blocked(
+                "unresolved Assignment effect; no new file writes",
             ));
         }
         let (dir, name) = physical::parent(root, path)?;
@@ -283,8 +276,8 @@ impl TicketService {
                 .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?
                 .bytes;
             let sha256 = content_hash(&bytes);
-            let content = String::from_utf8(bytes)
-                .map_err(|_| Error::InvalidTransition("file is not UTF-8".into()))?;
+            let content =
+                String::from_utf8(bytes).map_err(|_| Error::invalid("file is not UTF-8"))?;
             let reply = FileReply {
                 content: Some(content),
                 sha256,
@@ -313,9 +306,7 @@ impl TicketService {
             return Err(Error::RevisionConflict);
         }
         if prior.is_some() {
-            return Err(Error::ScopeDenied(
-                "existing-file replacement requires atomic content CAS and is unsupported; create a new file instead".into(),
-            ));
+            return Err(Error::denied("existing-file replacement requires atomic content CAS and is unsupported; create a new file instead"));
         }
         let artifact = store.store_artifact(content.as_bytes())?;
         let mut started = snapshot.clone();
@@ -414,7 +405,7 @@ fn file_root<'a>(
     let worktree = Path::new(&workspace.worktree);
     let relative = path
         .strip_prefix(worktree)
-        .map_err(|_| Error::ScopeDenied("file outside Assignment worktree".into()))?;
+        .map_err(|_| Error::denied("file outside Assignment worktree"))?;
     let is_control_name = |name: &std::ffi::OsStr| {
         name.to_str().is_some_and(|name| {
             name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".bamboo")
@@ -436,9 +427,8 @@ fn file_root<'a>(
                 name.eq_ignore_ascii_case(".git")))
         })
     {
-        return Err(Error::ScopeDenied(
-            "file path must be absolute without traversal, .git or workspace .bamboo controls"
-                .into(),
+        return Err(Error::denied(
+            "file path must be absolute without traversal, .git or workspace .bamboo controls",
         ));
     }
     let root = workspace
@@ -446,11 +436,9 @@ fn file_root<'a>(
         .iter()
         .map(Path::new)
         .find(|root| path.starts_with(root))
-        .ok_or_else(|| Error::ScopeDenied("file outside Assignment write roots".into()))?;
+        .ok_or_else(|| Error::denied("file outside Assignment write roots"))?;
     if store.root().starts_with(root) || root.starts_with(store.root()) {
-        return Err(Error::ScopeDenied(
-            "TicketStore cannot be a Worker file root".into(),
-        ));
+        return Err(Error::denied("TicketStore cannot be a Worker file root"));
     }
     Ok(root)
 }
@@ -473,9 +461,7 @@ pub(crate) fn verify_new_output(
     relative: &str,
 ) -> Result<()> {
     if !valid_relative_input(relative) {
-        return Err(Error::ScopeDenied(
-            "invalid worktree-relative output".into(),
-        ));
+        return Err(Error::denied("invalid worktree-relative output"));
     }
     let path = Path::new(&workspace.worktree).join(relative);
     let root = file_root(store, workspace, &path)?;
@@ -512,7 +498,7 @@ mod physical {
         },
     };
     fn name(value: &std::ffi::OsStr) -> Result<CString> {
-        CString::new(value.as_bytes()).map_err(|_| Error::ScopeDenied("NUL in file path".into()))
+        CString::new(value.as_bytes()).map_err(|_| Error::denied("NUL in file path"))
     }
     fn open(parent: &File, name: &CString, flags: i32) -> Result<File> {
         // The parent owns a live directory FD; the returned FD is exclusively
@@ -538,16 +524,16 @@ mod physical {
                 Component::Normal(part) => {
                     dir = open(&dir, &name(part)?, libc::O_RDONLY | libc::O_DIRECTORY)?;
                 }
-                _ => return Err(Error::ScopeDenied("invalid write root".into())),
+                _ => return Err(Error::denied("invalid write root")),
             }
         }
         let relative = path
             .strip_prefix(root)
-            .map_err(|_| Error::ScopeDenied("outside root".into()))?;
+            .map_err(|_| Error::denied("outside root"))?;
         let mut parts = relative.components().peekable();
         while let Some(part) = parts.next() {
             let Component::Normal(part) = part else {
-                return Err(Error::ScopeDenied("invalid file path".into()));
+                return Err(Error::denied("invalid file path"));
             };
             let part = name(part)?;
             if parts.peek().is_none() {
@@ -555,7 +541,7 @@ mod physical {
             }
             dir = open(&dir, &part, libc::O_RDONLY | libc::O_DIRECTORY)?;
         }
-        Err(Error::ScopeDenied("file path is a write root".into()))
+        Err(Error::denied("file path is a write root"))
     }
     pub(super) fn read(dir: &File, name: &CString) -> Result<Option<FileContents>> {
         read_bounded(dir, name, FILE_BYTES_LIMIT, false)
@@ -601,9 +587,7 @@ mod physical {
         };
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 {
-            return Err(Error::ScopeDenied(
-                "only regular unlinked files are supported".into(),
-            ));
+            return Err(Error::denied("only regular unlinked files are supported"));
         }
         if meta.len() > limit as u64 {
             return Err(Error::ContextBudgetExceeded);
@@ -730,9 +714,7 @@ mod physical {
 mod physical {
     use super::*;
     fn unavailable() -> Error {
-        Error::AuthorityUnavailable(
-            "Ticket file tools require the tested Unix directory capability".into(),
-        )
+        Error::unavailable("Ticket file tools require the tested Unix directory capability")
     }
     pub fn parent(_: &Path, _: &Path) -> Result<((), ())> {
         Err(unavailable())

@@ -39,17 +39,10 @@ impl Tool for ArchiveContextTool {
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         if !args.as_object().is_some_and(serde_json::Map::is_empty) {
-            return Err(ToolError::Execution(
-                "archive_context accepts no arguments".to_string(),
-            ));
+            return Err(ToolError::execution("archive_context accepts no arguments"));
         }
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: "Retrieval-window archive requested. The engine will validate the active strategy and apply it at the next safe context boundary.".to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(true, "Retrieval-window archive requested. The engine will validate the active strategy and apply it at the next safe context boundary.").with_display_preference("Collapsible")))
     }
 }
 

@@ -215,11 +215,8 @@ pub(crate) fn reject_stale_permission_response(
                     && changes_permission_receipt(current, proposed, entry, confirming))
         });
     if stale {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "permission response was already consumed".into(),
-            ),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "permission response was already consumed",
         ));
     }
     Ok(())
@@ -248,22 +245,16 @@ fn changes_permission_receipt(
         // entire occurrence after its handoff has been claimed.
         return false;
     };
-    fn metadata<'a>(
-        message: &'a bamboo_domain::Message,
-        key: &str,
-    ) -> Option<&'a serde_json::Value> {
-        message.metadata.as_ref().and_then(|value| value.get(key))
-    }
     let receipt = "permission_decision_receipt";
-    let saved_receipt = metadata(saved, receipt);
+    let saved_receipt = saved.metadata_value(receipt);
     let claim = bamboo_domain::PERMISSION_CONTINUATION_CLAIM_KEY;
-    let saved_claim = metadata(saved, claim);
-    let proposed_claim = metadata(candidate, claim);
+    let saved_claim = saved.metadata_value(claim);
+    let proposed_claim = candidate.metadata_value(claim);
     let confirms_pending = saved_claim.is_none()
         && confirming == Some(entry)
         && proposed_claim.and_then(serde_json::Value::as_str)
             == entry.permission_generation.as_deref();
-    (saved_receipt.is_some() && saved_receipt != metadata(candidate, receipt))
+    (saved_receipt.is_some() && saved_receipt != candidate.metadata_value(receipt))
         || (saved_claim != proposed_claim && !confirms_pending)
 }
 
@@ -272,11 +263,7 @@ pub(crate) fn apply_authoritative_permission_posture(
     seed: &PermissionAuditSeed,
     mutate: impl FnOnce(&mut Session) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let previous_mode = latest
-        .agent_runtime_state
-        .as_ref()
-        .map(|state| state.effective_permission_mode())
-        .unwrap_or_default();
+    let previous_mode = latest.runtime_permission_mode();
     let previous_resolution = PermissionAuditSnapshot::from_metadata(&latest.metadata)
         .map(|snapshot| snapshot.resolution);
     mutate(latest)?;
@@ -288,7 +275,7 @@ pub(crate) fn apply_authoritative_permission_posture(
     let posture_changed = previous_resolution != Some(seed.resolution);
     let transitioned_at = posture_changed.then(|| chrono::Utc::now().to_rfc3339());
     bamboo_domain::record_permission_audit(&mut latest.metadata, seed, transitioned_at.as_deref())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+        .map_err(|error| crate::invalid_data(error.to_string()))?;
     if mode_changed {
         latest.metadata_version = latest.metadata_version.saturating_add(1);
     }
@@ -368,8 +355,7 @@ pub(crate) fn adopt_durable_actor_parent_question_handoff(
         })
         || !(pending_question || resolved_question)
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(crate::invalid_data(
             "canonical direct-parent question handoff is missing or changed",
         ));
     }
@@ -422,10 +408,7 @@ fn ensure_session_execution_compatible(session: &Session) -> std::io::Result<()>
     session.check_execution_compatibility().map_err(|error| {
         // Use the existing rejected-snapshot publication fence. Refusal must
         // not turn an unknown schema into an adopted or cached replacement.
-        std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            bamboo_domain::SessionAuthorityConflict(error.to_string()),
-        )
+        bamboo_domain::SessionAuthorityConflict::unsupported(error.to_string())
     })
 }
 
@@ -502,9 +485,8 @@ fn adopt_durable_supervised_outcomes(
         || session.kind != latest.kind
         || session.authority_identity != latest.authority_identity
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict("Root outcome lifetime changed".into()),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "Root outcome lifetime changed",
         ));
     }
     ensure_conversation_generation_is_current(session, latest)?;
@@ -549,11 +531,8 @@ pub(crate) fn adopt_root_publication(
     slot: &std::sync::Mutex<(bool, Option<Session>)>,
 ) -> std::io::Result<()> {
     let unknown = || {
-        std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "Root committed snapshot unavailable; write outcome is unknown".into(),
-            ),
+        bamboo_domain::SessionAuthorityConflict::would_block(
+            "Root committed snapshot unavailable; write outcome is unknown",
         )
     };
     let committed = slot
@@ -576,9 +555,8 @@ pub(crate) fn adopt_confirmed_root(
         || session.kind != committed.kind
         || session.authority_identity != committed.authority_identity
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict("Root publication lifetime changed".into()),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "Root publication lifetime changed",
         ));
     }
     ensure_conversation_generation_is_current(session, &committed)?;
@@ -633,10 +611,7 @@ impl LiveBootstrapSizeCounter {
             .checked_add(bytes)
             .filter(|total| *total <= LIVE_BOOTSTRAP_SESSION_JSON_LIMIT)
             .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "live bootstrap Session exceeds recovery proof limit",
-                )
+                crate::invalid_data("live bootstrap Session exceeds recovery proof limit")
             })?;
         Ok(())
     }
@@ -682,11 +657,9 @@ fn ensure_live_bootstrap_session_size(session: &Session) -> std::io::Result<()> 
     // full writer uses a pretty runtime sidecar; deeply nested small compact
     // values can otherwise expand dramatically when indented.
     let mut compact = live_bootstrap_skipped_size_counter(session)?;
-    serde_json::to_writer(&mut compact, session)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    serde_json::to_writer(&mut compact, session).map_err(crate::invalid_data)?;
     let mut pretty = live_bootstrap_skipped_size_counter(session)?;
-    serde_json::to_writer_pretty(&mut pretty, session)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    serde_json::to_writer_pretty(&mut pretty, session).map_err(crate::invalid_data)
 }
 
 pub(crate) fn bounded_live_bootstrap_value(
@@ -714,21 +687,11 @@ pub(crate) fn validate_live_bootstrap_candidate(
     let expected_messages = expected
         .get("messages")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing prepared transcript",
-            )
-        })?;
+        .ok_or_else(|| crate::invalid_data("missing prepared transcript"))?;
     let durable_messages = durable
         .get("messages")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing canonical transcript",
-            )
-        })?;
+        .ok_or_else(|| crate::invalid_data("missing canonical transcript"))?;
     let invalid_prefix = expected_messages.len() < durable_messages.len()
         || expected_messages[..durable_messages.len()] != durable_messages[..];
     let invalid_suffix = prepared
@@ -743,47 +706,36 @@ pub(crate) fn validate_live_bootstrap_candidate(
                     .is_none_or(|id| id.trim().is_empty())
         });
     if invalid_prefix || invalid_suffix || prepared.updated_at < latest.updated_at {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "live bootstrap transcript is not an exact tool-result extension".into(),
-            ),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "live bootstrap transcript is not an exact tool-result extension",
         ));
     }
     let mut normalized = expected.clone();
-    let object = normalized.as_object_mut().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid prepared Session")
-    })?;
+    let object = normalized
+        .as_object_mut()
+        .ok_or_else(|| crate::invalid_data("invalid prepared Session"))?;
     object.insert(
         "messages".into(),
         serde_json::Value::Array(durable_messages.clone()),
     );
     object.insert(
         "updated_at".into(),
-        durable.get("updated_at").cloned().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "missing canonical update time",
-            )
-        })?,
+        durable
+            .get("updated_at")
+            .cloned()
+            .ok_or_else(|| crate::invalid_data("missing canonical update time"))?,
     );
     if normalized != durable {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "live bootstrap canonical Session changed".into(),
-            ),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "live bootstrap canonical Session changed",
         ));
     }
     let mut reconciled = prepared.clone();
     reconcile_runtime_checkpoint(&mut reconciled, latest)?;
     let actual = bounded_live_bootstrap_value(&reconciled)?;
     if actual != expected {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "live bootstrap prepared Session changed during reconciliation".into(),
-            ),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "live bootstrap prepared Session changed during reconciliation",
         ));
     }
     Ok(())
@@ -835,6 +787,43 @@ fn is_direct_parent_terminal_conflict(error: &std::io::Error) -> bool {
             .is_some_and(|cause| cause.is::<crate::v2::DirectParentTerminalConflict>())
 }
 
+fn clear_wait_marker(metadata: &mut std::collections::HashMap<String, String>, reason: &str) {
+    if metadata
+        .get("runtime.suspend_reason")
+        .is_some_and(|value| value == reason)
+    {
+        metadata.remove("runtime.suspend_reason");
+    }
+}
+
+/// Copy the durable child wait. Return true if it has cleared, leaving
+/// unrelated suspensions and the caller's legacy-mirror policy alone.
+fn adopt_child_wait_state(
+    incoming: &mut bamboo_domain::AgentRuntimeState,
+    metadata: &mut std::collections::HashMap<String, String>,
+    latest: &Session,
+) -> bool {
+    incoming.waiting_for_children = latest
+        .agent_runtime_state
+        .as_ref()
+        .and_then(|state| state.waiting_for_children.clone());
+    if incoming.waiting_for_children.is_some() {
+        return false;
+    }
+    clear_wait_marker(metadata, "waiting_for_children");
+    if incoming
+        .suspension
+        .as_ref()
+        .is_some_and(|s| s.reason == "waiting_for_children")
+    {
+        incoming.suspension = None;
+        if incoming.status == bamboo_domain::AgentStatusState::Suspended {
+            incoming.status = bamboo_domain::AgentStatusState::Idle;
+        }
+    }
+    true
+}
+
 /// Ordinary runner writes do not author tagged tool waits. Their first arm is
 /// a runtime-only control-plane write; untagged safety-net waits remain owned
 /// by the runner. Adopt the latest wait under the same lock as this save,
@@ -850,32 +839,7 @@ pub(crate) fn adopt_durable_tagged_child_wait(
     let wait = incoming.waiting_for_children.as_ref()?;
     wait.registered_by_tool_call_id.as_ref()?;
     let registered_at = wait.registered_at;
-    incoming.waiting_for_children = latest
-        .agent_runtime_state
-        .as_ref()
-        .and_then(|state| state.waiting_for_children.clone());
-    if incoming.waiting_for_children.is_some() {
-        return None;
-    }
-    if session
-        .metadata
-        .get("runtime.suspend_reason")
-        .map(String::as_str)
-        == Some("waiting_for_children")
-    {
-        session.metadata.remove("runtime.suspend_reason");
-    }
-    if incoming
-        .suspension
-        .as_ref()
-        .is_some_and(|s| s.reason == "waiting_for_children")
-    {
-        incoming.suspension = None;
-        if incoming.status == bamboo_domain::AgentStatusState::Suspended {
-            incoming.status = bamboo_domain::AgentStatusState::Idle;
-        }
-    }
-    Some(registered_at)
+    adopt_child_wait_state(incoming, &mut session.metadata, latest).then_some(registered_at)
 }
 
 pub use bamboo_domain::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX;
@@ -946,14 +910,7 @@ pub(crate) fn adopt_durable_background_exec_wait(session: &mut Session, latest: 
         session.metadata.remove(EXEC_ID);
     }
     if runtime.waiting_for_bash.is_none() {
-        if session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            == Some("waiting_for_bash")
-        {
-            session.metadata.remove("runtime.suspend_reason");
-        }
+        clear_wait_marker(&mut session.metadata, "waiting_for_bash");
         if runtime
             .suspension
             .as_ref()
@@ -987,17 +944,15 @@ pub(crate) fn adopt_finalized_child_wait(
     latest: &Session,
     inherited: bool,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
+    if !inherited && session.suspend_reason() != Some("waiting_for_children") {
+        return None;
+    }
     let incoming = session.agent_runtime_state.as_mut()?;
     if !inherited
-        && (session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            != Some("waiting_for_children")
-            || incoming
-                .waiting_for_children
-                .as_ref()
-                .is_none_or(|wait| wait.registered_by_tool_call_id.is_none()))
+        && incoming
+            .waiting_for_children
+            .as_ref()
+            .is_none_or(|wait| wait.registered_by_tool_call_id.is_none())
     {
         return None;
     }
@@ -1085,31 +1040,7 @@ pub(crate) fn reconcile_inherited_child_wait(
         .agent_runtime_state
         .as_mut()
         .expect("matched Child wait");
-    incoming.waiting_for_children = latest
-        .agent_runtime_state
-        .as_ref()
-        .and_then(|state| state.waiting_for_children.clone());
-    let cleared = incoming.waiting_for_children.is_none();
-    if cleared {
-        if session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            == Some("waiting_for_children")
-        {
-            session.metadata.remove("runtime.suspend_reason");
-        }
-        if incoming
-            .suspension
-            .as_ref()
-            .is_some_and(|s| s.reason == "waiting_for_children")
-        {
-            incoming.suspension = None;
-            if incoming.status == bamboo_domain::AgentStatusState::Suspended {
-                incoming.status = bamboo_domain::AgentStatusState::Idle;
-            }
-        }
-    }
+    let cleared = adopt_child_wait_state(incoming, &mut session.metadata, latest);
     // Preserve the legacy mirror only where an adapter already installed it.
     if session.metadata.contains_key("agent.runtime.state") {
         session.metadata.insert(
@@ -1140,9 +1071,7 @@ pub(crate) fn preserve_finalized_hidden_child_resumes(
             !existing.contains(message.id.as_str())
                 && message.created_at >= registered_at
                 && message
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("runtime_kind"))
+                    .metadata_value("runtime_kind")
                     .and_then(|value| value.as_str())
                     .is_some_and(|kind| {
                         matches!(kind, "child_completion_resume" | "guardian_review_resume")
@@ -1429,11 +1358,7 @@ impl LockedSessionStore {
         if self.published_root_wait.get().is_some()
             || owner.fence.actor_id != committed.id
             || owner.created_at != committed.created_at
-            || committed
-                .metadata
-                .get("runtime.suspend_reason")
-                .map(String::as_str)
-                != Some("waiting_for_children")
+            || committed.suspend_reason() != Some("waiting_for_children")
         {
             return;
         }
@@ -1586,19 +1511,13 @@ impl LockedSessionStore {
             }
             let result = if let Some(expected) = startup_expected {
                 if self.child_actor_writer.is_some() || input.is_some() || inherited.is_some() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        bamboo_domain::SessionAuthorityConflict(
-                            "bound startup requires its Root execution writer".into(),
-                        ),
+                    return Err(bamboo_domain::SessionAuthorityConflict::unsupported(
+                        "bound startup requires its Root execution writer",
                     ));
                 }
                 let (owner, publish) = self.root_actor_writer.as_ref().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        bamboo_domain::SessionAuthorityConflict(
-                            "bound startup has no bound Root execution writer".into(),
-                        ),
+                    bamboo_domain::SessionAuthorityConflict::unsupported(
+                        "bound startup has no bound Root execution writer",
                     )
                 })?;
                 let carried_wait = self.inherited_for_session(session).cloned();
@@ -2865,7 +2784,11 @@ impl LockedSessionStore {
     where
         F: FnOnce(&Session) + Send,
     {
-        validate_staged_manual_archive_rejection_transition(expected_base, staged)?;
+        validate_staged_manual_archive_transition(
+            expected_base,
+            staged,
+            ManualArchiveChange::Rejection,
+        )?;
         self.checkpoint_rewrite_and_publish(
             expected_base,
             staged,
@@ -2890,7 +2813,11 @@ impl LockedSessionStore {
     where
         F: FnOnce(&Session) + Send,
     {
-        validate_staged_manual_archive_consumption_transition(expected_base, staged)?;
+        validate_staged_manual_archive_transition(
+            expected_base,
+            staged,
+            ManualArchiveChange::Consumption,
+        )?;
         self.checkpoint_rewrite_and_publish(
             expected_base,
             staged,
@@ -3111,12 +3038,8 @@ impl LockedSessionStore {
                     || latest.spawn_depth != session.spawn_depth
                     || latest.project_id_meta() != session.project_id_meta()
                 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        bamboo_domain::SessionAuthorityConflict(
-                            "warm Child activation disagrees with durable creation identity or Project"
-                                .to_string(),
-                        ),
+                    return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+                        "warm Child activation disagrees with durable creation identity or Project",
                     ));
                 }
                 session.created_at = latest.created_at;
@@ -3139,9 +3062,7 @@ impl LockedSessionStore {
             incoming_audit.audit_revision = bamboo_domain::next_permission_audit_revision_after(
                 durable_floor.max(incoming_audit.audit_revision),
             )
-            .map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?;
+            .map_err(|error| crate::invalid_data(error.to_string()))?;
         }
 
         session
@@ -3210,25 +3131,18 @@ impl LockedSessionStore {
             .as_ref()
             .map(|snapshot| snapshot.audit_revision);
         if durable_revision != expected_audit_revision {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "stale permission posture activation: durable audit changed after dispatch",
             ));
         }
-        let durable_requested = latest
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
+        let durable_requested = latest.runtime_permission_mode();
         if durable_requested != seed.resolution.requested || !seed.resolution.is_consistent() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "stale or inconsistent permission posture activation",
             ));
         }
-        bamboo_domain::record_permission_audit(&mut latest.metadata, seed, None).map_err(
-            |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()),
-        )?;
+        bamboo_domain::record_permission_audit(&mut latest.metadata, seed, None)
+            .map_err(|error| crate::invalid_data(error.to_string()))?;
         self.save_session_rebasing_task_conflicts(&mut latest)
             .await?;
         publish(&latest);
@@ -3858,12 +3772,7 @@ fn ensure_conversation_generation_is_current(
 ) -> std::io::Result<()> {
     session
         .check_conversation_generation(latest)
-        .map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict(error.to_string()),
-            )
-        })
+        .map_err(|error| bamboo_domain::SessionAuthorityConflict::would_block(error.to_string()))
 }
 
 // Only a newly admitted exact input can change either prompt. Recheck after
@@ -3878,10 +3787,7 @@ fn apply_root_chat_input(
         .root_chat_delegation()
         .map_err(std::io::Error::other)?;
     let conflict = || {
-        std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict("Root chat delegation context changed".into()),
-        )
+        bamboo_domain::SessionAuthorityConflict::would_block("Root chat delegation context changed")
     };
     if let Some(saved) = durable.filter(|saved| {
         saved.messages.iter().any(|message| {
@@ -3961,10 +3867,8 @@ fn message_matches_retrieval_window_base(
     // durable prefix used for planning.
     expected.image_ocr = None;
     durable.image_ocr = None;
-    let expected = serde_json::to_vec(&expected)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let durable = serde_json::to_vec(&durable)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let expected = serde_json::to_vec(&expected).map_err(crate::invalid_data)?;
+    let durable = serde_json::to_vec(&durable).map_err(crate::invalid_data)?;
     Ok(expected == durable)
 }
 
@@ -3972,108 +3876,33 @@ fn invalid_retrieval_window_checkpoint(message: impl Into<String>) -> std::io::E
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
 }
 
-fn validate_staged_manual_archive_consumption_transition(
-    expected: &Session,
-    staged: &Session,
-) -> std::io::Result<()> {
-    if expected.id != staged.id || expected.messages.len() != staged.messages.len() {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-consumption checkpoint must preserve the Session ID and message array length",
-        ));
-    }
-
-    let occurrence = staged
-        .metadata
-        .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-        .ok_or_else(|| {
-            invalid_retrieval_window_checkpoint(
-                "manual archive-consumption checkpoint is missing its consumed occurrence",
-            )
-        })
-        .and_then(|value| {
-            serde_json::from_str::<ResponseOccurrence>(value).map_err(|error| {
-                invalid_retrieval_window_checkpoint(format!(
-                    "manual archive-consumption checkpoint has an invalid consumed occurrence: {error}"
-                ))
-            })
-        })?;
-    let result_index = expected
-        .messages
-        .iter()
-        .position(|message| {
-            message.id == occurrence.tool_result_message_id
-                && message.tool_call_id.as_deref() == Some(occurrence.tool_call_id.as_str())
-                && matches!(message.role, bamboo_domain::Role::Tool)
-        })
-        .ok_or_else(|| {
-            invalid_retrieval_window_checkpoint(
-                "manual archive-consumption checkpoint occurrence does not identify a Tool result",
-            )
-        })?;
-    let correlated_archive_call = expected.messages[..result_index]
-        .iter()
-        .rev()
-        .find(|message| !matches!(message.role, bamboo_domain::Role::Tool))
-        .filter(|message| matches!(message.role, bamboo_domain::Role::Assistant))
-        .and_then(|message| message.tool_calls.as_ref())
-        .into_iter()
-        .flatten()
-        .any(|call| {
-            call.id == occurrence.tool_call_id
-                && bamboo_domain::canonical_tool_name(&call.function.name) == "archive_context"
-        });
-    if !correlated_archive_call {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-consumption checkpoint is not correlated to the current archive_context batch",
-        ));
-    }
-
-    let mut canonical = expected.clone();
-    canonical.metadata.insert(
-        LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY.to_string(),
-        staged
-            .metadata
-            .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-            .expect("validated occurrence metadata")
-            .clone(),
-    );
-    let canonical = serde_json::to_vec(&canonical)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let staged = serde_json::to_vec(staged)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    if canonical != staged {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-consumption checkpoint contains mutations outside the correlated consumed marker",
-        ));
-    }
-    Ok(())
+enum ManualArchiveChange {
+    Consumption,
+    Rejection,
 }
 
-fn validate_staged_manual_archive_rejection_transition(
+fn validate_staged_manual_archive_transition(
     expected: &Session,
     staged: &Session,
+    change: ManualArchiveChange,
 ) -> std::io::Result<()> {
+    let label = match change {
+        ManualArchiveChange::Consumption => "manual archive-consumption checkpoint",
+        ManualArchiveChange::Rejection => "manual archive-rejection checkpoint",
+    };
+    let invalid = |detail: &str| invalid_retrieval_window_checkpoint(format!("{label} {detail}"));
     if expected.id != staged.id || expected.messages.len() != staged.messages.len() {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint must preserve the Session ID and message array length",
+        return Err(invalid(
+            "must preserve the Session ID and message array length",
         ));
     }
 
-    let occurrence = staged
+    let marker = staged
         .metadata
         .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-        .ok_or_else(|| {
-            invalid_retrieval_window_checkpoint(
-                "manual archive-rejection checkpoint is missing its consumed occurrence",
-            )
-        })
-        .and_then(|value| {
-            serde_json::from_str::<ResponseOccurrence>(value).map_err(|error| {
-                invalid_retrieval_window_checkpoint(format!(
-                    "manual archive-rejection checkpoint has an invalid consumed occurrence: {error}"
-                ))
-            })
-        })?;
+        .ok_or_else(|| invalid("is missing its consumed occurrence"))?;
+    let occurrence: ResponseOccurrence = serde_json::from_str(marker)
+        .map_err(|error| invalid(&format!("has an invalid consumed occurrence: {error}")))?;
     let result_index = expected
         .messages
         .iter()
@@ -4082,29 +3911,25 @@ fn validate_staged_manual_archive_rejection_transition(
                 && message.tool_call_id.as_deref() == Some(occurrence.tool_call_id.as_str())
                 && matches!(message.role, bamboo_domain::Role::Tool)
         })
-        .ok_or_else(|| {
-            invalid_retrieval_window_checkpoint(
-                "manual archive-rejection checkpoint occurrence does not identify a Tool result",
-            )
-        })?;
+        .ok_or_else(|| invalid("occurrence does not identify a Tool result"))?;
     let before = &expected.messages[result_index];
     let after = &staged.messages[result_index];
-    let rejection_reason = after
-        .content
-        .strip_prefix("archive_context rejected: ")
-        .filter(|reason| !reason.trim().is_empty())
-        .ok_or_else(|| {
-            invalid_retrieval_window_checkpoint(
-                "manual archive-rejection checkpoint has an invalid Tool result message",
-            )
-        })?;
-    if after.tool_success != Some(false)
-        || (before.content == after.content && before.tool_success == after.tool_success)
-    {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint did not reject the Tool result",
-        ));
-    }
+    let rejection = match change {
+        ManualArchiveChange::Consumption => None,
+        ManualArchiveChange::Rejection => {
+            let reason = after
+                .content
+                .strip_prefix("archive_context rejected: ")
+                .filter(|reason| !reason.trim().is_empty())
+                .ok_or_else(|| invalid("has an invalid Tool result message"))?;
+            if after.tool_success != Some(false)
+                || (before.content == after.content && before.tool_success == after.tool_success)
+            {
+                return Err(invalid("did not reject the Tool result"));
+            }
+            Some(reason)
+        }
+    };
 
     let correlated_archive_call = expected.messages[..result_index]
         .iter()
@@ -4119,93 +3944,72 @@ fn validate_staged_manual_archive_rejection_transition(
                 && bamboo_domain::canonical_tool_name(&call.function.name) == "archive_context"
         });
     if !correlated_archive_call {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint is not correlated to the current archive_context batch",
+        return Err(invalid(
+            "is not correlated to the current archive_context batch",
         ));
     }
 
-    let staged_rejections = staged
-        .metadata
-        .get(MANUAL_ARCHIVE_REJECTIONS_KEY)
-        .ok_or_else(|| {
-            invalid_retrieval_window_checkpoint(
-                "manual archive-rejection checkpoint is missing its rejection ledger",
-            )
-        })
-        .and_then(|value| {
-            serde_json::from_str::<Vec<serde_json::Value>>(value).map_err(|error| {
-                invalid_retrieval_window_checkpoint(format!(
-                    "manual archive-rejection checkpoint has an invalid rejection ledger: {error}"
-                ))
-            })
-        })?;
-    let occurrence_value = serde_json::to_value(&occurrence)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let Some(last_rejection) = staged_rejections.last() else {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint has an empty rejection ledger",
-        ));
-    };
-    if last_rejection.get("occurrence") != Some(&occurrence_value)
-        || last_rejection
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            != Some(rejection_reason)
-    {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint ledger does not match its Tool result",
-        ));
-    }
-    let mut expected_rejections = expected
-        .metadata
-        .get(MANUAL_ARCHIVE_REJECTIONS_KEY)
-        .and_then(|value| serde_json::from_str::<Vec<serde_json::Value>>(value).ok())
-        .unwrap_or_default();
-    expected_rejections.retain(|rejection| rejection.get("occurrence") != Some(&occurrence_value));
-    expected_rejections.push(last_rejection.clone());
-    if expected_rejections.len() > MAX_MANUAL_ARCHIVE_REJECTIONS {
-        expected_rejections.drain(..expected_rejections.len() - MAX_MANUAL_ARCHIVE_REJECTIONS);
-    }
-    if expected_rejections != staged_rejections {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint rewrote unrelated rejection-ledger entries",
-        ));
-    }
-
+    // Rebuild only the allowed mutations, then compare the complete Session.
     let mut canonical = expected.clone();
-    canonical.messages[result_index]
-        .content
-        .clone_from(&after.content);
-    canonical.messages[result_index].tool_success = Some(false);
     canonical.metadata.insert(
         LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY.to_string(),
-        staged
-            .metadata
-            .get(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY)
-            .expect("validated occurrence metadata")
-            .clone(),
+        marker.clone(),
     );
-    canonical.metadata.insert(
-        MANUAL_ARCHIVE_REJECTIONS_KEY.to_string(),
-        staged
+    let allowed = if let Some(rejection_reason) = rejection {
+        let ledger = staged
             .metadata
             .get(MANUAL_ARCHIVE_REJECTIONS_KEY)
-            .expect("validated rejection metadata")
-            .clone(),
-    );
-    canonical
-        .metadata
-        .remove(RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
-    canonical
-        .reset_model_context_epoch(bamboo_domain::ModelContextResetReason::ExplicitHistoryRewrite);
-    let canonical = serde_json::to_vec(&canonical)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let staged = serde_json::to_vec(staged)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            .ok_or_else(|| invalid("is missing its rejection ledger"))?;
+        let staged_rejections: Vec<serde_json::Value> = serde_json::from_str(ledger)
+            .map_err(|error| invalid(&format!("has an invalid rejection ledger: {error}")))?;
+        let occurrence_value = serde_json::to_value(&occurrence).map_err(crate::invalid_data)?;
+        let Some(last_rejection) = staged_rejections.last() else {
+            return Err(invalid("has an empty rejection ledger"));
+        };
+        if last_rejection.get("occurrence") != Some(&occurrence_value)
+            || last_rejection
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                != Some(rejection_reason)
+        {
+            return Err(invalid("ledger does not match its Tool result"));
+        }
+        let mut expected_rejections = expected
+            .metadata
+            .get(MANUAL_ARCHIVE_REJECTIONS_KEY)
+            .and_then(|value| serde_json::from_str::<Vec<serde_json::Value>>(value).ok())
+            .unwrap_or_default();
+        expected_rejections
+            .retain(|rejection| rejection.get("occurrence") != Some(&occurrence_value));
+        expected_rejections.push(last_rejection.clone());
+        if expected_rejections.len() > MAX_MANUAL_ARCHIVE_REJECTIONS {
+            expected_rejections.drain(..expected_rejections.len() - MAX_MANUAL_ARCHIVE_REJECTIONS);
+        }
+        if expected_rejections != staged_rejections {
+            return Err(invalid("rewrote unrelated rejection-ledger entries"));
+        }
+
+        canonical.messages[result_index]
+            .content
+            .clone_from(&after.content);
+        canonical.messages[result_index].tool_success = Some(false);
+        canonical
+            .metadata
+            .insert(MANUAL_ARCHIVE_REJECTIONS_KEY.to_string(), ledger.clone());
+        canonical
+            .metadata
+            .remove(RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+        canonical.reset_model_context_epoch(
+            bamboo_domain::ModelContextResetReason::ExplicitHistoryRewrite,
+        );
+        "the correlated Tool result, bounded metadata, and provider reset"
+    } else {
+        "the correlated consumed marker"
+    };
+    let canonical = serde_json::to_vec(&canonical).map_err(crate::invalid_data)?;
+    let staged = serde_json::to_vec(staged).map_err(crate::invalid_data)?;
     if canonical != staged {
-        return Err(invalid_retrieval_window_checkpoint(
-            "manual archive-rejection checkpoint contains mutations outside the correlated Tool result, bounded metadata, and provider reset",
-        ));
+        return Err(invalid(&format!("contains mutations outside {allowed}")));
     }
     Ok(())
 }
@@ -4254,10 +4058,8 @@ fn validate_staged_prompt_rewrite_transition(
     canonical.metadata.remove("responses.previous_response_id");
     canonical
         .reset_model_context_epoch(bamboo_domain::ModelContextResetReason::ExplicitHistoryRewrite);
-    let canonical = serde_json::to_vec(&canonical)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let staged = serde_json::to_vec(staged)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let canonical = serde_json::to_vec(&canonical).map_err(crate::invalid_data)?;
+    let staged = serde_json::to_vec(staged).map_err(crate::invalid_data)?;
     if canonical != staged {
         return Err(invalid_retrieval_window_checkpoint(
             "prompt-rewrite checkpoint contains mutations outside the System prompt and provider reset",
@@ -4302,8 +4104,7 @@ fn validate_staged_retrieval_window_transition(
         // Never authorize dropping, editing, or replacing the retained summary.
         // Rebuilding above is still the only path that can remove a summary.
         let summary = |session: &Session| {
-            serde_json::to_vec(&session.conversation_summary)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            serde_json::to_vec(&session.conversation_summary).map_err(crate::invalid_data)
         };
         if !expected.can_retain_summary_for_retrieval()
             || summary(expected)? != summary(staged)?
@@ -4325,11 +4126,11 @@ fn validate_staged_retrieval_window_transition(
         ));
     }
 
-    let expected_events = serde_json::to_vec(&expected.compression_events)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let expected_events =
+        serde_json::to_vec(&expected.compression_events).map_err(crate::invalid_data)?;
     let staged_prefix =
         serde_json::to_vec(&staged.compression_events[..expected.compression_events.len()])
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            .map_err(crate::invalid_data)?;
     if expected_events != staged_prefix {
         return Err(invalid_retrieval_window_checkpoint(
             "retrieval-window checkpoint rewrote an existing compression event",
@@ -4383,10 +4184,8 @@ fn validate_staged_retrieval_window_transition(
         normalized_after
             .compressed_by_event_id
             .clone_from(&before.compressed_by_event_id);
-        let before = serde_json::to_vec(before)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let after = serde_json::to_vec(&normalized_after)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let before = serde_json::to_vec(before).map_err(crate::invalid_data)?;
+        let after = serde_json::to_vec(&normalized_after).map_err(crate::invalid_data)?;
         if before != after {
             return Err(invalid_retrieval_window_checkpoint(
                 "retrieval-window checkpoint mutated message content",
@@ -4497,10 +4296,8 @@ fn validate_staged_message_summary_transition(
         .metadata
         .remove(RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
     canonical.reset_model_context_epoch(ModelContextResetReason::Compression);
-    let canonical = serde_json::to_vec(&canonical)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let staged = serde_json::to_vec(staged)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let canonical = serde_json::to_vec(&canonical).map_err(crate::invalid_data)?;
+    let staged = serde_json::to_vec(staged).map_err(crate::invalid_data)?;
     if canonical != staged {
         return Err(invalid_retrieval_window_checkpoint(
             "message-summary checkpoint changed raw history, protected anchors, or state outside the compression projection and provider reset",
@@ -4528,10 +4325,8 @@ fn retrieval_window_base_matches(expected: &Session, durable: &Session) -> std::
         .iter()
         .zip(expected.compression_events.iter())
     {
-        let durable_event = serde_json::to_vec(durable_event)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let expected_event = serde_json::to_vec(expected_event)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let durable_event = serde_json::to_vec(durable_event).map_err(crate::invalid_data)?;
+        let expected_event = serde_json::to_vec(expected_event).map_err(crate::invalid_data)?;
         if durable_event != expected_event {
             return Ok(false);
         }
@@ -4541,7 +4336,7 @@ fn retrieval_window_base_matches(expected: &Session, durable: &Session) -> std::
         .and_then(|expected| {
             serde_json::to_vec(&durable.conversation_summary).map(|durable| expected == durable)
         })
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        .map_err(crate::invalid_data)?;
     if !summary_matches {
         return Ok(false);
     }
@@ -4615,11 +4410,7 @@ fn adopt_fresher_disk_permission_posture(session: &mut Session, latest: &Session
     else {
         return;
     };
-    let current_mode = session
-        .agent_runtime_state
-        .as_ref()
-        .map(|state| state.effective_permission_mode())
-        .unwrap_or_default();
+    let current_mode = session.runtime_permission_mode();
     let Some(disk_audit) = bamboo_domain::fresher_disk_permission_audit(
         current_mode,
         &session.metadata,
@@ -4707,10 +4498,10 @@ fn apply_authoritative_metadata(session: &mut Session, latest: &Session) {
         // Promoting it to a newer pending launch would turn an old finish or
         // enqueue/cancel failure into the newer launch's outcome. The
         // physical writer below must reject the retained stale generation.
-        let closes_launch = matches!(
-            session.last_run_status().as_deref(),
-            Some("completed" | "cancelled" | "error" | "timeout" | "skipped")
-        );
+        let closes_launch = session
+            .last_run_status()
+            .as_deref()
+            .is_some_and(bamboo_domain::is_terminal_child_status);
         if latest_launch > incoming_launch && !closes_launch {
             session
                 .runtime_metadata
@@ -4971,16 +4762,11 @@ mod tests {
     #[tokio::test]
     async fn scoped_unknown_checkpoint_cannot_enter_generic_merge_or_publish_callbacks() {
         let dir = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(
-            SessionStoreV2::new(dir.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let storage: Arc<dyn Storage> =
+            SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
         let canonical = Session::new("scoped-unknown-merge", "model");
         storage.save_session(&canonical).await.unwrap();
-        let before =
-            serde_json::to_value(storage.load_session(&canonical.id).await.unwrap().unwrap())
-                .unwrap();
+        let before = serde_json::to_value(storage.expect_session(&canonical.id).await).unwrap();
         let store = LockedSessionStore::new(storage.clone());
         let published = AtomicUsize::new(0);
         for mode in 0..4 {
@@ -5027,9 +4813,7 @@ mod tests {
                 .metadata
                 .contains_key(bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY));
             assert_eq!(published.load(Ordering::SeqCst), 0);
-            let after =
-                serde_json::to_value(storage.load_session(&canonical.id).await.unwrap().unwrap())
-                    .unwrap();
+            let after = serde_json::to_value(storage.expect_session(&canonical.id).await).unwrap();
             assert_eq!(
                 after, before,
                 "mode {mode} wrote or projected an unknown candidate"
@@ -5068,7 +4852,7 @@ mod tests {
         for runtime_only in [false, true] {
             for equal_revision in [false, true] {
                 let temp = tempfile::tempdir().unwrap();
-                let storage = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+                let storage = SessionStoreV2::shared_for_test(temp.path()).await;
                 let mut stale = Session::new("root-project-merge", "model");
                 stale.set_project_id_meta("project-a");
                 stale.set_workspace_path_meta("/project-a");
@@ -5131,7 +4915,7 @@ mod tests {
                 }
                 assert!(published.load(Ordering::SeqCst));
                 assert_eq!(stale.project_id_meta(), current.project_id_meta());
-                let loaded = storage.load_session(&stale.id).await.unwrap().unwrap();
+                let loaded = storage.expect_session(&stale.id).await;
                 assert_eq!(loaded.project_id_meta(), current.project_id_meta());
                 assert_eq!(loaded.messages.len(), 1);
                 storage.flush_search_index().await;
@@ -5143,12 +4927,12 @@ mod tests {
     async fn root_project_change_after_merge_read_rejects_without_cache_publication() {
         for runtime_only in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let first = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let first = SessionStoreV2::shared_for_test(temp.path()).await;
             let mut stale = Session::new("root-project-race", "model");
             stale.set_project_id_meta("project-a");
             stale.add_message(bamboo_domain::Message::user("Keep transcript"));
             first.save_session(&stale).await.unwrap();
-            let second = SessionStoreV2::new(temp.path().into()).await.unwrap();
+            let second = SessionStoreV2::for_test(temp.path()).await;
             let mut current = stale.clone();
             current.metadata_version += 1;
             current.set_project_id_meta("project-b");
@@ -5187,7 +4971,7 @@ mod tests {
             .expect("deterministic Project/save race completes");
             assert!(!may_publish_runtime_result(&Err(result.unwrap_err())));
             assert!(!published.load(Ordering::SeqCst));
-            let loaded = first.load_session(&current.id).await.unwrap().unwrap();
+            let loaded = first.expect_session(&current.id).await;
             assert_eq!(loaded.project_id_meta(), current.project_id_meta());
             assert_eq!(loaded.metadata_version, current.metadata_version);
             assert_eq!(loaded.messages.len(), 1);
@@ -5226,11 +5010,11 @@ mod tests {
         use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort};
         for runtime_only in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let first = SessionStoreV2::shared_for_test(home.path()).await;
             let mut stale = Session::new("actor-cache-race", "model");
             stale.add_message(bamboo_domain::Message::user("durable"));
             first.save_session(&stale).await.unwrap();
-            let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let second = SessionStoreV2::for_test(home.path()).await;
             let paused = Arc::new(AuthoritySavePauseStorage {
                 inner: first.clone(),
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -5264,15 +5048,13 @@ mod tests {
                 paused.reached.wait().await;
                 let now = chrono::Utc::now();
                 second
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: id.clone(),
-                        run_id: "claim".into(),
-                        lease_owner: "owner".into(),
-                        lease_expires_at: now + chrono::Duration::minutes(5),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        id.clone(),
+                        "claim".into(),
+                        "owner".into(),
                         now,
-                    })
+                        chrono::Duration::minutes(5),
+                    ))
                     .await
                     .unwrap();
                 paused.release.wait().await;
@@ -5290,10 +5072,8 @@ mod tests {
             assert_eq!(publications.load(Ordering::SeqCst), 0);
             assert!(cached.lock().unwrap().conversation_summary.is_none());
             assert!(first
-                .load_session(&id)
+                .expect_session(&id)
                 .await
-                .unwrap()
-                .unwrap()
                 .conversation_summary
                 .is_none());
         }
@@ -5303,13 +5083,13 @@ mod tests {
     async fn root_deleted_after_merge_read_rejects_without_cache_or_event_publication() {
         for runtime_only in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let first = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let first = SessionStoreV2::shared_for_test(temp.path()).await;
             let mut stale = Session::new("root-delete-race", "model");
             stale.set_project_id_meta("project-a");
             stale.add_message(bamboo_domain::Message::user("Old lifetime"));
             first.save_session(&stale).await.unwrap();
             let id = stale.id.clone();
-            let second = SessionStoreV2::new(temp.path().into()).await.unwrap();
+            let second = SessionStoreV2::for_test(temp.path()).await;
             let paused = Arc::new(AuthoritySavePauseStorage {
                 inner: first.clone(),
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -5356,8 +5136,8 @@ mod tests {
     async fn supervisor_bootstrap_between_merge_read_and_save_rejects_without_publishing() {
         for runtime_only in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let first = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
-            let second = SessionStoreV2::new(temp.path().into()).await.unwrap();
+            let first = SessionStoreV2::shared_for_test(temp.path()).await;
+            let second = SessionStoreV2::for_test(temp.path()).await;
             let paused = Arc::new(AuthoritySavePauseStorage {
                 inner: first.clone(),
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -5406,18 +5186,10 @@ mod tests {
             assert!(!may_publish_runtime_result(&Err(error)));
             assert!(!published.load(Ordering::SeqCst));
             assert!(stale.authority_identity.is_ordinary());
-            let observed = first
-                .load_root_authority(&receipt.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let observed = first.expect_root_authority(&receipt.session_id).await;
             // The independent store's ordinary lookup index can remain stale;
             // strict authority must observe canonical publication without it.
-            let durable = second
-                .load_session(&receipt.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let durable = second.expect_session(&receipt.session_id).await;
             assert_eq!(durable.model, "supervisor");
             assert_eq!(observed.authority_identity, durable.authority_identity);
             assert!(durable.messages.is_empty());
@@ -5434,16 +5206,12 @@ mod tests {
     async fn supervisor_merge_publishes_adopted_identity_but_never_a_rejected_incarnation() {
         for runtime_only in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let storage = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let storage = SessionStoreV2::shared_for_test(temp.path()).await;
             let receipt = storage
                 .get_or_create_default_supervisor("model")
                 .await
                 .unwrap();
-            let baseline = storage
-                .load_session(&receipt.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let baseline = storage.expect_session(&receipt.session_id).await;
             let expected = baseline.authority_identity.clone();
             let store = LockedSessionStore::new(storage.clone());
             for case in 0..3 {
@@ -5483,11 +5251,7 @@ mod tests {
                 if !rejected {
                     assert_eq!(snapshot.authority_identity, expected);
                 }
-                let durable = storage
-                    .load_session(&receipt.session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let durable = storage.expect_session(&receipt.session_id).await;
                 assert_eq!(durable.authority_identity, expected);
                 assert_eq!(durable.created_at, baseline.created_at);
                 assert_eq!(durable.model, baseline.model);
@@ -5581,17 +5345,13 @@ mod tests {
 
         for mode in 0..4 {
             let home = tempfile::tempdir().unwrap();
-            let inner = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let inner = SessionStoreV2::shared_for_test(home.path()).await;
             let receipt = inner
                 .get_or_create_default_supervisor("model")
                 .await
                 .unwrap();
             let reference = SupervisorReference::from(&receipt);
-            let mut root = inner
-                .load_session(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut root = inner.expect_session(&reference.session_id).await;
             let list = bamboo_domain::TaskList {
                 session_id: root.id.clone(),
                 title: "original".into(),
@@ -5611,7 +5371,7 @@ mod tests {
             child.task_list = Some(list.clone());
             child.set_task_list_version_meta("1");
             inner.save_session(&child).await.unwrap();
-            let independent = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let independent = SessionStoreV2::for_test(home.path()).await;
             let commit_reached = Arc::new(tokio::sync::Barrier::new(2));
             let release_commit = Arc::new(tokio::sync::Barrier::new(2));
             let paused = LockedSessionStore::new(Arc::new(SingleCommitPauseStorage {
@@ -5897,9 +5657,7 @@ mod tests {
 
     async fn make_storage() -> (tempfile::TempDir, Arc<dyn Storage>) {
         let temp = tempfile::tempdir().unwrap();
-        let storage = SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .expect("storage init");
+        let storage = SessionStoreV2::for_test(temp.path()).await;
         (temp, Arc::new(storage) as Arc<dyn Storage>)
     }
 
@@ -5932,21 +5690,18 @@ mod tests {
     fn message_summary_fixture(id: &str) -> (Session, Session) {
         use bamboo_domain::{
             CompressionEvent, CompressionEventKind, CompressionTriggerType, ConversationSummary,
-            FunctionCall, Message, ModelContextResetReason, ToolCall,
+            Message, ModelContextResetReason, ToolCall,
         };
 
         let mut expected = fresh(id);
         expected.add_message(Message::system("Keep system policy"));
         expected.add_message(Message::user("Historical request"));
         let mut assistant = Message::assistant("Historical assistant prose", None);
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "summary-tool-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "skills_read".into(),
-                arguments: "{\"path\":\"skill.md\"}".into(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            "summary-tool-call",
+            "skills_read",
+            "{\"path\":\"skill.md\"}",
+        )]);
         expected.add_message(assistant);
         expected.add_message(Message::tool_result("summary-tool-call", "Raw tool output"));
         let mut recovery = Message::assistant(
@@ -6103,10 +5858,8 @@ mod tests {
 
         assert!(saved.pending_question.is_none());
         assert!(storage
-            .load_session("cache-only-response")
+            .expect_session("cache-only-response")
             .await
-            .unwrap()
-            .unwrap()
             .pending_question
             .is_none());
     }
@@ -6157,7 +5910,7 @@ mod tests {
             .unwrap()
             .expect("session should exist");
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(saved.title, "Durable title");
         assert_eq!(saved.title_version, 4);
         assert_eq!(saved.metadata_version, 9);
@@ -6262,7 +6015,7 @@ mod tests {
             .expect("session should be inspectable");
         assert!(inspected.pending_question.is_none());
 
-        let unchanged = storage.load_session(session_id).await.unwrap().unwrap();
+        let unchanged = storage.expect_session(session_id).await;
         assert_eq!(unchanged.updated_at, durable.updated_at);
         assert!(unchanged.pending_question.is_none());
     }
@@ -6306,7 +6059,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            let saved = storage.load_session(&session_id).await.unwrap().unwrap();
+            let saved = storage.expect_session(&session_id).await;
             let audit = PermissionAuditSnapshot::from_metadata(&saved.metadata).unwrap();
             assert_eq!(audit.audit_revision, new_revision, "path={path}");
             assert_eq!(audit.policy_revision, 2, "path={path}");
@@ -6349,7 +6102,7 @@ mod tests {
         storage.save_session(&durable).await.unwrap();
 
         store.merge_save_runtime(&mut stale_runtime).await.unwrap();
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         let audit = PermissionAuditSnapshot::from_metadata(&saved.metadata).unwrap();
         assert_eq!(audit.audit_revision, durable_revision);
         assert_eq!(audit.policy_revision, 3);
@@ -6408,7 +6161,7 @@ mod tests {
             RuntimeSessionPersistence::seed_runtime_activation(&store, &mut activation)
                 .await
                 .unwrap();
-            let durable = storage.load_session(session_id).await.unwrap().unwrap();
+            let durable = storage.expect_session(session_id).await;
             assert_eq!(
                 durable
                     .agent_runtime_state
@@ -6569,7 +6322,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("durable audit changed"));
 
-        let durable = storage.load_session(session_id).await.unwrap().unwrap();
+        let durable = storage.expect_session(session_id).await;
         let durable_audit = PermissionAuditSnapshot::from_metadata(&durable.metadata).unwrap();
         assert_eq!(durable_audit, patched_audit);
         assert_eq!(durable_audit.executor_mapping, "patch:auto");
@@ -6593,7 +6346,7 @@ mod tests {
         storage.save_session(&initial).await.unwrap();
 
         // Simulate `POST /chat` appending a new user message to disk.
-        let mut after_chat = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut after_chat = storage.expect_session(session_id).await;
         after_chat.add_message(Message::user("second question"));
         storage.save_session(&after_chat).await.unwrap();
         assert_eq!(after_chat.messages.len(), 3);
@@ -6616,7 +6369,7 @@ mod tests {
             "config patch must not revert a concurrently-appended message"
         );
 
-        let on_disk = storage.load_session(session_id).await.unwrap().unwrap();
+        let on_disk = storage.expect_session(session_id).await;
         assert_eq!(on_disk.messages.len(), 3);
         assert_eq!(on_disk.reasoning_effort, Some(ReasoningEffort::Max));
     }
@@ -6652,26 +6405,17 @@ mod tests {
         let mut baseline = fresh(session_id);
         baseline.add_message(Message::user("hello"));
         storage.save_session(&baseline).await.unwrap();
-        let mut stale_snapshot = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut stale_snapshot = storage.expect_session(session_id).await;
 
         // … then `POST /chat` appends a second message to disk …
-        let mut after_chat = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut after_chat = storage.expect_session(session_id).await;
         after_chat.add_message(Message::user("second"));
         storage.save_session(&after_chat).await.unwrap();
-        assert_eq!(
-            storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-                .len(),
-            2
-        );
+        assert_eq!(storage.expect_session(session_id).await.messages.len(), 2);
 
         // … and the stale handler saves via merge_save_runtime -> append reverted.
         store.merge_save_runtime(&mut stale_snapshot).await.unwrap();
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert_eq!(
             after.messages.len(),
             1,
@@ -6709,7 +6453,7 @@ mod tests {
         storage.save_session(&durable).await.unwrap();
 
         store.merge_save_runtime(&mut stale).await.unwrap();
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         let ids = saved
             .messages
             .iter()
@@ -6753,7 +6497,7 @@ mod tests {
         let mut stale = fresh(session_id);
         stale.created_at = durable.created_at;
         store.merge_save_runtime(&mut stale).await.unwrap();
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             saved
                 .messages
@@ -6820,7 +6564,7 @@ mod tests {
 
         store.merge_save_runtime(&mut stale_runner).await.unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert!(saved.pending_question.is_none());
         assert!(!saved.metadata.contains_key("runtime.suspend_reason"));
         assert_eq!(
@@ -6849,8 +6593,7 @@ mod tests {
     #[tokio::test]
     async fn actor_parent_question_handoff_adopts_canonical_question_and_discards_terminal_text() {
         use bamboo_domain::{
-            FunctionCall, Message, ParentQuestion, PendingQuestionSource, ToolCall,
-            PARENT_QUESTION_REQUEST_KEY,
+            Message, ParentQuestion, PendingQuestionSource, ToolCall, PARENT_QUESTION_REQUEST_KEY,
         };
 
         let (_temp, storage) = make_storage().await;
@@ -6869,14 +6612,11 @@ mod tests {
 
         child.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "ask-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AskUserQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "ask-call",
+                "AskUserQuestion",
+                "{}",
+            )]),
         ));
         child.add_message(Message::tool_result_with_status(
             "ask-call",
@@ -6903,7 +6643,7 @@ mod tests {
         storage.save_session(&child).await.unwrap();
 
         store.merge_save_runtime(&mut old_run).await.unwrap();
-        let saved = storage.load_session(&child.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&child.id).await;
         assert_eq!(
             serde_json::to_value(&saved.messages).unwrap(),
             serde_json::to_value(&child.messages).unwrap()
@@ -6925,8 +6665,8 @@ mod tests {
     #[tokio::test]
     async fn actor_parent_question_handoff_cannot_undo_fast_parent_answer() {
         use bamboo_domain::{
-            FunctionCall, Message, ParentQuestion, ParentQuestionResolution, PendingQuestionSource,
-            ToolCall, PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY,
+            Message, ParentQuestion, ParentQuestionResolution, PendingQuestionSource, ToolCall,
+            PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY,
         };
 
         let (_temp, storage) = make_storage().await;
@@ -6944,14 +6684,11 @@ mod tests {
 
         child.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "ask-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AskUserQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "ask-call",
+                "AskUserQuestion",
+                "{}",
+            )]),
         ));
         child.add_message(Message::tool_result_with_status(
             "ask-call",
@@ -7006,7 +6743,7 @@ mod tests {
         storage.save_session(&answered).await.unwrap();
 
         store.merge_save_runtime(&mut old_run).await.unwrap();
-        let saved = storage.load_session(&answered.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&answered.id).await;
         assert_eq!(
             saved.metadata.get(source_key),
             answered.metadata.get(source_key),
@@ -7068,7 +6805,7 @@ mod tests {
             .await
             .unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert!(saved.pending_question.is_none());
         assert!(!saved.metadata.contains_key("runtime.suspend_reason"));
         assert_eq!(saved.messages.len(), 1);
@@ -7120,7 +6857,7 @@ mod tests {
 
         store.merge_save_runtime(&mut new_runner).await.unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             saved
                 .pending_question
@@ -7179,7 +6916,7 @@ mod tests {
 
         store.merge_save_runtime(&mut new_runner).await.unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             saved
                 .pending_question
@@ -7242,7 +6979,7 @@ mod tests {
             .await
             .unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             saved
                 .pending_question
@@ -7306,7 +7043,7 @@ mod tests {
 
         store.merge_save_runtime(&mut stale_runner).await.unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert!(saved.pending_question.is_none());
         assert_eq!(
             saved
@@ -7379,7 +7116,7 @@ mod tests {
             .merge_save_finalized_runtime(&mut session)
             .await
             .unwrap();
-        let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&session.id).await;
         assert_eq!(
             saved.agent_runtime_state.unwrap().waiting_for_bash,
             Some(replacement)
@@ -7415,7 +7152,7 @@ mod tests {
             .await
             .unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         let ids = saved
             .messages
             .iter()
@@ -7441,9 +7178,8 @@ mod tests {
         use bamboo_domain::{
             ParentRequest, ParentRequestActivation, ParentRequestActor, ParentRequestDelegation,
             ParentRequestKind, ParentRequestOption, ParentResolution, SessionMessageBody,
-            SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-            SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
-            PARENT_REQUEST_VERSION,
+            SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
+            SessionProviderMessage, SessionRuntimeInstruction, PARENT_REQUEST_VERSION,
         };
         use serde_json::json;
 
@@ -7500,14 +7236,11 @@ mod tests {
             "deadline": deadline,
         });
         let request_text = "Parent permission request";
-        let request = SessionMessageEnvelope {
-            id: request_id.clone(),
-            source: SessionMessageSource::Runtime {
-                subsystem: "direct_parent_permission_review".into(),
-            },
-            target_session_id: parent.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+        let request = SessionMessageEnvelope::runtime_instruction(
+            request_id.clone(),
+            "direct_parent_permission_review".into(),
+            parent.id.clone(),
+            SessionRuntimeInstruction {
                 instruction: "direct_parent_forced_permission_request_v1".into(),
                 content: Some(SessionMessageContent::text(request_text)),
                 data: Some(json!({
@@ -7527,13 +7260,10 @@ mod tests {
                     metadata: Default::default(),
                     never_compress: true,
                 }),
-            }),
+            },
             created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            None,
+        );
         assert!(ParentRequest::from_forced_permission_envelope(&request).is_some());
         let resolved_at = created_at + chrono::Duration::seconds(1);
         let resolution = ParentResolution::for_forced_permission(&typed, resolved_at, false);
@@ -7565,12 +7295,12 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_rebases_direct_parent_terminal_committed_by_another_store() {
         let home = tempfile::tempdir().unwrap();
-        let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let first = SessionStoreV2::shared_for_test(home.path()).await;
         let mut parent = fresh("direct-parent-terminal-race");
         let (request, terminal) = direct_parent_proof_pair(&parent);
         parent.add_message(request.to_provider_message().unwrap());
         first.save_session(&parent).await.unwrap();
-        let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let second = SessionStoreV2::for_test(home.path()).await;
 
         let paused = Arc::new(AuthoritySavePauseStorage {
             inner: first.clone(),
@@ -7592,7 +7322,7 @@ mod tests {
         // paused before its V2 file lock. Commit the decision through a second
         // Store, whose in-memory session lock is independent.
         paused.reached.wait().await;
-        let mut decided = second.load_session(&parent.id).await.unwrap().unwrap();
+        let mut decided = second.expect_session(&parent.id).await;
         decided.add_message(terminal.to_provider_message().unwrap());
         second.save_session(&decided).await.unwrap();
 
@@ -7609,7 +7339,7 @@ mod tests {
         paused.reached.wait().await;
         paused.release.wait().await;
         let reconciled = checkpoint.await.unwrap().unwrap();
-        let saved = second.load_session(&parent.id).await.unwrap().unwrap();
+        let saved = second.expect_session(&parent.id).await;
         assert_eq!(paused.calls.load(Ordering::SeqCst), 2);
         assert_eq!(saved.messages.len(), 3);
         assert_eq!(saved.messages[0].id, request.id.as_str());
@@ -7647,7 +7377,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(saved.messages[0].content, "Base");
         assert!(saved.compression_events.is_empty());
         assert!(!saved
@@ -7695,7 +7425,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Rebased);
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(&durable).unwrap()
@@ -7734,7 +7464,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Rebased);
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(&durable).unwrap()
@@ -7786,7 +7516,7 @@ mod tests {
         );
         assert_eq!(staged.messages[0].content, expected.messages[0].content);
         assert!(staged.model_context_state.is_none());
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(&durable).unwrap()
@@ -7825,7 +7555,7 @@ mod tests {
         assert_eq!(staged.metadata_version, 1);
         assert_eq!(staged.messages[0].content, expected.messages[0].content);
         assert!(staged.model_context_state.is_none());
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(&durable).unwrap()
@@ -7834,7 +7564,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_archive_rejection_checkpoint_persists_the_rewritten_tool_result() {
-        use bamboo_domain::{FunctionCall, Message, ToolCall};
+        use bamboo_domain::{Message, ToolCall};
 
         let (_temp, storage) = make_storage().await;
         let store = LockedSessionStore::new(storage.clone());
@@ -7842,14 +7572,11 @@ mod tests {
         let mut expected = fresh(session_id);
         expected.add_message(Message::user("archive older context"));
         let mut assistant = Message::assistant("", None);
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "archive-call".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "archive_context".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            "archive-call",
+            "archive_context",
+            "{}",
+        )]);
         expected.add_message(assistant);
         let mut result = Message::tool_result("archive-call", "Retrieval-window archive requested");
         result.id = "archive-result".to_string();
@@ -7912,7 +7639,7 @@ mod tests {
             staged.pending_injected_messages(),
             durable.pending_injected_messages()
         );
-        let unchanged = storage.load_session(session_id).await.unwrap().unwrap();
+        let unchanged = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&unchanged).unwrap(),
             serde_json::to_value(&durable).unwrap()
@@ -7927,7 +7654,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         let saved_result = saved
             .messages
             .iter()
@@ -7964,7 +7691,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_archive_consumption_checkpoint_rebases_concurrent_open_metadata() {
-        use bamboo_domain::{FunctionCall, Message, ToolCall};
+        use bamboo_domain::{Message, ToolCall};
 
         let (_temp, storage) = make_storage().await;
         let store = LockedSessionStore::new(storage.clone());
@@ -7972,14 +7699,11 @@ mod tests {
         let mut expected = fresh(session_id);
         expected.add_message(Message::user("archive older context"));
         let mut assistant = Message::assistant("", None);
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "archive-call".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "archive_context".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(
+            "archive-call",
+            "archive_context",
+            "{}",
+        )]);
         expected.add_message(assistant);
         let mut result = Message::tool_result("archive-call", "Retrieval-window archive requested");
         result.id = "archive-result".to_string();
@@ -8023,7 +7747,7 @@ mod tests {
             serde_json::to_value(&staged).unwrap(),
             serde_json::to_value(&durable).unwrap()
         );
-        let unchanged = storage.load_session(session_id).await.unwrap().unwrap();
+        let unchanged = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&unchanged).unwrap(),
             serde_json::to_value(&durable).unwrap()
@@ -8037,7 +7761,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             saved.metadata.get("concurrent.workflow_index"),
             Some(&"workflow-42".to_string())
@@ -8071,7 +7795,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&expected.id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(published.lock().unwrap().as_ref().unwrap()).unwrap()
@@ -8122,7 +7846,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&expected.id).await;
         assert_eq!(saved.messages.len(), expected.messages.len());
         assert!(saved.messages[1..5]
             .iter()
@@ -8164,7 +7888,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{id}");
-            let saved = storage.load_session(id).await.unwrap().unwrap();
+            let saved = storage.expect_session(id).await;
             assert_eq!(saved.pending_question, durable.pending_question);
             assert!(saved.compression_events.is_empty());
             assert!(saved.messages.iter().all(|message| !message.compressed));
@@ -8196,7 +7920,7 @@ mod tests {
             serde_json::to_value(&*cached.lock().unwrap()).unwrap(),
             serde_json::to_value(&expected).unwrap()
         );
-        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&expected.id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(&expected).unwrap()
@@ -8236,7 +7960,7 @@ mod tests {
                 serde_json::to_value(&staged).unwrap(),
                 serde_json::to_value(&durable).unwrap()
             );
-            let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+            let saved = storage.expect_session(&expected.id).await;
             assert_eq!(
                 serde_json::to_value(&saved).unwrap(),
                 serde_json::to_value(&durable).unwrap()
@@ -8357,7 +8081,7 @@ mod tests {
                 .unwrap(),
             RetrievalWindowCheckpointOutcome::Committed
         );
-        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&expected.id).await;
         assert_eq!(
             saved.compression_events[0].message_summary_prefix_len,
             Some(prefix_len)
@@ -8411,7 +8135,7 @@ mod tests {
                 .unwrap(),
             RetrievalWindowCheckpointOutcome::Committed
         );
-        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&expected.id).await;
         assert_eq!(
             serde_json::to_value(&saved.conversation_summary).unwrap(),
             serde_json::to_value(&expected.conversation_summary).unwrap()
@@ -8446,7 +8170,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&expected.id).await;
         assert!(saved.conversation_summary.is_none());
         assert_eq!(
             serde_json::to_value(&saved.reopened_compaction_history().unwrap().messages).unwrap(),
@@ -8478,7 +8202,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Committed);
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert!(saved.messages[0].compressed);
         assert_eq!(
             saved.messages[0].compressed_by_event_id.as_deref(),
@@ -8529,7 +8253,7 @@ mod tests {
 
         assert_eq!(outcome, RetrievalWindowCheckpointOutcome::Rebased);
         assert!(!published.load(Ordering::SeqCst));
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),
             serde_json::to_value(&durable).unwrap(),
@@ -8549,7 +8273,7 @@ mod tests {
         let session_id = "runtime-only-ledger-race";
         let baseline = fresh(session_id);
         storage.save_session(&baseline).await.unwrap();
-        let mut stale_control = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut stale_control = storage.expect_session(session_id).await;
 
         let mut runner = baseline;
         runner.model_context_state = Some(ledger_state(1, "runner-l1"));
@@ -8592,7 +8316,7 @@ mod tests {
                 .map(String::as_str),
             Some("waiting_for_children")
         );
-        let reloaded = storage.load_session(session_id).await.unwrap().unwrap();
+        let reloaded = storage.expect_session(session_id).await;
         assert_eq!(reloaded.model_context_state, expected);
     }
 
@@ -8603,7 +8327,7 @@ mod tests {
         let session_id = "full-save-ledger-race";
         let baseline = fresh(session_id);
         storage.save_session(&baseline).await.unwrap();
-        let mut stale = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut stale = storage.expect_session(session_id).await;
 
         let mut runner = baseline;
         runner.model_context_state = Some(ledger_state(1, "runner-l1"));
@@ -8639,7 +8363,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sidecar.model_context_state, expected);
-        let reloaded = storage.load_session(session_id).await.unwrap().unwrap();
+        let reloaded = storage.expect_session(session_id).await;
         assert_eq!(reloaded.model_context_state, expected);
         assert_eq!(
             reloaded.metadata.get("activated_tools").map(String::as_str),
@@ -8656,13 +8380,13 @@ mod tests {
         durable.model_context_state = Some(ledger_state(1, "runner-l1"));
         storage.save_session(&durable).await.unwrap();
 
-        let mut compression = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut compression = storage.expect_session(session_id).await;
         compression.reset_model_context_epoch(bamboo_domain::ModelContextResetReason::Compression);
         let reset = compression.model_context_state.clone();
         assert_eq!(reset.as_ref().unwrap().state_revision, 2);
         store.merge_save_runtime(&mut compression).await.unwrap();
 
-        let reloaded = storage.load_session(session_id).await.unwrap().unwrap();
+        let reloaded = storage.expect_session(session_id).await;
         assert_eq!(reloaded.model_context_state, reset);
         assert_eq!(
             reloaded
@@ -8701,7 +8425,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-        let reloaded = storage.load_session(session_id).await.unwrap().unwrap();
+        let reloaded = storage.expect_session(session_id).await;
         assert_eq!(reloaded.model_context_state, first.model_context_state);
     }
 
@@ -8749,7 +8473,7 @@ mod tests {
             .await
             .unwrap();
 
-        let saved = storage.load_session(session_id).await.unwrap().unwrap();
+        let saved = storage.expect_session(session_id).await;
         assert!(saved
             .messages
             .iter()
@@ -8817,8 +8541,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     if expected.is_none() {
-                        let mut completed =
-                            storage.load_session(&parent.id).await.unwrap().unwrap();
+                        let mut completed = storage.expect_session(&parent.id).await;
                         for (content, created_at) in [
                             (
                                 "old consumed outcome",
@@ -8842,10 +8565,7 @@ mod tests {
                     } else {
                         store.merge_save_runtime(&mut incoming).await.unwrap();
                     }
-                    for saved in [
-                        incoming.clone(),
-                        storage.load_session(&parent.id).await.unwrap().unwrap(),
-                    ] {
+                    for saved in [incoming.clone(), storage.expect_session(&parent.id).await] {
                         let runtime = saved.agent_runtime_state.unwrap();
                         assert_eq!(runtime.waiting_for_children, expected);
                         assert_eq!(runtime.status, status);
@@ -8887,7 +8607,7 @@ mod tests {
                             .merge_save_finalized_runtime(&mut incoming)
                             .await
                             .unwrap();
-                        let finalized = storage.load_session(&parent.id).await.unwrap().unwrap();
+                        let finalized = storage.expect_session(&parent.id).await;
                         assert!(finalized
                             .agent_runtime_state
                             .as_ref()
@@ -8969,7 +8689,7 @@ mod tests {
             } else {
                 store.merge_save_runtime(&mut parent).await.unwrap();
             }
-            let saved = storage.load_session(&parent.id).await.unwrap().unwrap();
+            let saved = storage.expect_session(&parent.id).await;
             assert_eq!(
                 saved
                     .agent_runtime_state
@@ -9046,11 +8766,7 @@ mod tests {
         RuntimeSessionPersistence::save_finalized_runtime_session(&store, &mut stale_runner)
             .await
             .unwrap();
-        let saved = storage
-            .load_session("finalize-fast-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = storage.expect_session("finalize-fast-child").await;
         let state = saved.agent_runtime_state.as_ref().unwrap();
         assert!(state.waiting_for_children.is_none());
         assert!(state.suspension.is_none());
@@ -9102,11 +8818,7 @@ mod tests {
         RuntimeSessionPersistence::save_finalized_runtime_session(&store, &mut runner)
             .await
             .unwrap();
-        let saved = storage
-            .load_session("finalize-safety-net")
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = storage.expect_session("finalize-safety-net").await;
         assert!(saved
             .agent_runtime_state
             .as_ref()
@@ -9141,10 +8853,10 @@ mod tests {
         storage.save_session(&baseline).await.unwrap();
 
         // A stale runtime snapshot (still metadata_version 0, old title).
-        let mut stale_snapshot = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut stale_snapshot = storage.expect_session(session_id).await;
 
         // An authoritative UI rename bumps metadata_version on disk.
-        let mut renamed = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut renamed = storage.expect_session(session_id).await;
         renamed.title = "User Renamed".to_string();
         renamed.title_version = 1;
         renamed.pinned = true;
@@ -9155,7 +8867,7 @@ mod tests {
         stale_snapshot.title = "Auto Title".to_string();
         store.merge_save_runtime(&mut stale_snapshot).await.unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert_eq!(after.title, "User Renamed");
         assert!(after.pinned);
         assert_eq!(after.metadata_version, 1);
@@ -9169,11 +8881,7 @@ mod tests {
         use bamboo_domain::session::PACED_LOOP_METADATA_KEY;
 
         let home = tempfile::tempdir().unwrap();
-        let storage = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let storage = SessionStoreV2::shared_for_test(home.path()).await;
         let store = LockedSessionStore::new(storage.clone());
         let mut stale = fresh("runtime-paced-loop");
         storage.save_session(&stale).await.unwrap();
@@ -9192,7 +8900,7 @@ mod tests {
         store.merge_save_runtime(&mut stale).await.unwrap();
 
         assert!(!stale.metadata.contains_key(PACED_LOOP_METADATA_KEY));
-        let saved = storage.load_session(&stale.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&stale.id).await;
         assert!(!saved.metadata.contains_key(PACED_LOOP_METADATA_KEY));
         assert_eq!(saved.metadata_version, registered.metadata_version);
     }
@@ -9205,7 +8913,7 @@ mod tests {
 
         let baseline = fresh(session_id);
         storage.save_session(&baseline).await.unwrap();
-        let mut stale_runner = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut stale_runner = storage.expect_session(session_id).await;
 
         store
             .update_runtime_config(session_id, |session| {
@@ -9227,7 +8935,7 @@ mod tests {
                 .map(String::as_str),
             Some(r#"["http-started-run"]"#)
         );
-        let durable = storage.load_session(session_id).await.unwrap().unwrap();
+        let durable = storage.expect_session(session_id).await;
         assert_eq!(
             durable
                 .metadata
@@ -9253,7 +8961,7 @@ mod tests {
         storage.save_session(&baseline).await.unwrap();
 
         // The running loop holds a snapshot with bypass OFF (run-start value).
-        let mut loop_snapshot = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut loop_snapshot = storage.expect_session(session_id).await;
         loop_snapshot.agent_runtime_state = Some(AgentRuntimeState::default());
 
         // A concurrent PATCH flips bypass ON on disk (via update_runtime_config).
@@ -9271,7 +8979,7 @@ mod tests {
         // revert to OFF.
         store.merge_save_runtime(&mut loop_snapshot).await.unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert!(
             after
                 .agent_runtime_state
@@ -9297,7 +9005,7 @@ mod tests {
         let session_id = "runtime-auto";
 
         storage.save_session(&fresh(session_id)).await.unwrap();
-        let mut loop_snapshot = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut loop_snapshot = storage.expect_session(session_id).await;
         loop_snapshot.agent_runtime_state = Some(AgentRuntimeState::default());
         loop_snapshot.metadata.insert(
             "permission.requested_mode".to_string(),
@@ -9343,7 +9051,7 @@ mod tests {
 
         store.merge_save_runtime(&mut loop_snapshot).await.unwrap();
 
-        let durable = storage.load_session(session_id).await.unwrap().unwrap();
+        let durable = storage.expect_session(session_id).await;
         for state in [
             durable.agent_runtime_state.as_ref(),
             loop_snapshot.agent_runtime_state.as_ref(),
@@ -9397,7 +9105,7 @@ mod tests {
         storage.save_session(&baseline).await.unwrap();
 
         // Loop snapshot still ON.
-        let mut loop_snapshot = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut loop_snapshot = storage.expect_session(session_id).await;
 
         // PATCH flips OFF on disk.
         store
@@ -9412,7 +9120,7 @@ mod tests {
 
         store.merge_save_runtime(&mut loop_snapshot).await.unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert!(
             !after
                 .agent_runtime_state
@@ -9452,7 +9160,7 @@ mod tests {
 
         // Parent re-seeds the reused child to OFF (parent flipped bypass off),
         // loading the child then setting the flag in memory.
-        let mut child = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut child = storage.expect_session(session_id).await;
         child
             .agent_runtime_state
             .get_or_insert_with(AgentRuntimeState::default)
@@ -9473,7 +9181,7 @@ mod tests {
             .await
             .unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert!(
             !after
                 .agent_runtime_state
@@ -9507,7 +9215,7 @@ mod tests {
         storage.save_session(&baseline).await.unwrap();
 
         // A running loop legitimately carries bypass ON in memory.
-        let mut running = storage.load_session(session_id).await.unwrap().unwrap();
+        let mut running = storage.expect_session(session_id).await;
         let on_state = AgentRuntimeState {
             bypass_permissions: true,
             ..AgentRuntimeState::default()
@@ -9551,7 +9259,7 @@ mod tests {
             .await
             .unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert_eq!(after.title, "User Set This");
         assert_eq!(after.title_version, 0);
         assert!(after.title_generated);
@@ -9580,7 +9288,7 @@ mod tests {
             .await
             .unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert_eq!(after.title, "User Title v3");
         assert_eq!(after.title_version, 3);
         assert_eq!(after.metadata_version, 5);
@@ -9605,7 +9313,7 @@ mod tests {
             .await
             .unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert!(
             after.pinned,
             "disk pinned=true should win over runtime false"
@@ -9635,7 +9343,7 @@ mod tests {
             .await
             .unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert_eq!(after.title, "New Authoritative");
         assert_eq!(after.title_version, 2);
         assert_eq!(after.metadata_version, 4);
@@ -9681,7 +9389,7 @@ mod tests {
             .await
             .unwrap();
 
-        let after = storage.load_session(session_id).await.unwrap().unwrap();
+        let after = storage.expect_session(session_id).await;
         assert_eq!(after.title, "Fresh Title");
         assert_eq!(after.metadata_version, 5);
         assert_eq!(after.messages.len(), 1);
@@ -9735,11 +9443,7 @@ mod tests {
     #[tokio::test]
     async fn atomic_task_patch_loads_inside_lock_and_preserves_interleaved_runtime_state() {
         let temp = tempfile::tempdir().unwrap();
-        let inner = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("storage init"),
-        );
+        let inner = SessionStoreV2::shared_for_test(temp.path()).await;
         let session_id = "atomic-task-patch";
         inner
             .save_session(&fresh(session_id))
@@ -9756,13 +9460,12 @@ mod tests {
         let store = Arc::new(LockedSessionStore::new(storage));
         let guard = store.acquire_lock(session_id).await;
         let now = chrono::Utc::now();
-        let task_list = bamboo_domain::TaskList {
-            session_id: session_id.to_string(),
-            title: "Atomic Task patch".to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        };
+        let task_list = bamboo_domain::TaskList::at(
+            session_id.to_string(),
+            "Atomic Task patch".to_string(),
+            Vec::new(),
+            now,
+        );
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let patch_store = store.clone();
         let patch = tokio::spawn(async move {
@@ -9839,12 +9542,8 @@ mod tests {
         let root_id = "task-cas-root";
         let child_id = "task-cas-child";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
 
         let mut root = fresh(root_id);
@@ -9905,20 +9604,12 @@ mod tests {
         use bamboo_domain::session::types::Message;
 
         let temp = tempfile::tempdir().unwrap();
-        let inner = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("storage init"),
-        );
+        let inner = SessionStoreV2::shared_for_test(temp.path()).await;
         let root_id = "task-cas-success-root";
         let child_id = "task-cas-success-child";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
 
         let mut root = fresh(root_id);
@@ -9969,8 +9660,8 @@ mod tests {
             "evaluation CAS must not call full save_session for child or root"
         );
 
-        let durable_root = inner.load_session(root_id).await.unwrap().unwrap();
-        let durable_child = inner.load_session(child_id).await.unwrap().unwrap();
+        let durable_root = inner.expect_session(root_id).await;
+        let durable_child = inner.expect_session(child_id).await;
         for (session, transcript, metadata_key, run_id) in [
             (
                 &durable_root,
@@ -10021,12 +9712,8 @@ mod tests {
                 .expect("second storage init"),
         );
         let now = chrono::Utc::now();
-        let task_list = |session_id: &str, title: &str| bamboo_domain::TaskList {
-            session_id: session_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |session_id: &str, title: &str| {
+            bamboo_domain::TaskList::at(session_id.to_string(), title.to_string(), Vec::new(), now)
         };
 
         let runtime_id = "ordinary-task-retry-runtime";
@@ -10137,12 +9824,8 @@ mod tests {
         let store = LockedSessionStore::new(storage.clone());
         let session_id = "single-task-exact-snapshot";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: session_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(session_id.to_string(), title.to_string(), Vec::new(), now)
         };
         let durable_winner = task_list("durable winner");
         let stale_snapshot = task_list("stale same-version snapshot");
@@ -10184,12 +9867,8 @@ mod tests {
         let root_id = "paired-task-exact-snapshot-root";
         let child_id = "paired-task-exact-snapshot-child";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
         let durable_winner = task_list("durable winner");
         let stale_snapshot = task_list("stale same-version snapshot");
@@ -10242,12 +9921,8 @@ mod tests {
         );
         let root_id = "single-task-unconditional-loser";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
         let mut root = fresh(root_id);
         root.task_list = Some(task_list("original"));
@@ -10319,12 +9994,8 @@ mod tests {
         );
         let root_id = "single-task-cas-race-root";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
         let mut root = fresh(root_id);
         root.set_task_list(task_list("original"));
@@ -10407,12 +10078,8 @@ mod tests {
         let root_id = "task-cas-race-root";
         let child_id = "task-cas-race-child";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
 
         let mut root = fresh(root_id);
@@ -10502,20 +10169,12 @@ mod tests {
         use bamboo_domain::session::types::Message;
 
         let temp = tempfile::tempdir().unwrap();
-        let inner = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("storage init"),
-        );
+        let inner = SessionStoreV2::shared_for_test(temp.path()).await;
         let root_id = "task-cas-failure-root";
         let child_id = "task-cas-failure-child";
         let now = chrono::Utc::now();
-        let task_list = |title: &str| bamboo_domain::TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: Vec::new(),
-            created_at: now,
-            updated_at: now,
+        let task_list = |title: &str| {
+            bamboo_domain::TaskList::at(root_id.to_string(), title.to_string(), Vec::new(), now)
         };
 
         let mut root = fresh(root_id);
@@ -10559,8 +10218,8 @@ mod tests {
             "durable failure must not publish either cache snapshot"
         );
 
-        let durable_root = inner.load_session(root_id).await.unwrap().unwrap();
-        let durable_child = inner.load_session(child_id).await.unwrap().unwrap();
+        let durable_root = inner.expect_session(root_id).await;
+        let durable_child = inner.expect_session(child_id).await;
         for (session, title, transcript, metadata_key) in [
             (
                 &durable_root,
@@ -10609,12 +10268,7 @@ mod tests {
 
         let a = tokio::spawn(async move {
             let _guard = store_a.acquire_lock(&sid_a).await;
-            let mut s = store_a
-                .storage()
-                .load_session(&sid_a)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut s = store_a.storage().expect_session(&sid_a).await;
             s.title = "Writer A".to_string();
             s.title_version = s.title_version.saturating_add(1);
             s.metadata_version = s.metadata_version.saturating_add(1);
@@ -10628,12 +10282,7 @@ mod tests {
 
         let b = tokio::spawn(async move {
             let _guard = store_b.acquire_lock(&sid_b).await;
-            let mut s = store_b
-                .storage()
-                .load_session(&sid_b)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut s = store_b.storage().expect_session(&sid_b).await;
             s.title = "Writer B".to_string();
             s.title_version = s.title_version.saturating_add(1);
             s.metadata_version = s.metadata_version.saturating_add(1);
@@ -10643,12 +10292,7 @@ mod tests {
         });
 
         let (ver_a, ver_b) = tokio::join!(a, b);
-        let final_s = store
-            .storage()
-            .load_session(&session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let final_s = store.storage().expect_session(&session_id).await;
         assert!(
             ver_a.unwrap() != ver_b.unwrap(),
             "concurrent writers must produce distinct versions"
@@ -10669,12 +10313,7 @@ mod tests {
 
         store.commit_metadata(&s).await.unwrap();
 
-        let after = store
-            .storage()
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let after = store.storage().expect_session(session_id).await;
         assert_eq!(after.title, "Committed");
         assert_eq!(after.metadata_version, 1);
         assert_eq!(after.title_version, 2);

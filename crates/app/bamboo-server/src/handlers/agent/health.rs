@@ -73,7 +73,7 @@ mod tests {
         use actix_web::{test, web, App};
 
         let app = test::init_service(App::new().route("/healthz", web::get().to(healthz))).await;
-        let req = test::TestRequest::get().uri("/healthz").to_request();
+        let req = crate::test_http::get("/healthz");
         let resp = test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), 200);
@@ -98,7 +98,7 @@ mod tests {
         use actix_web::{test, web, App};
 
         let app = test::init_service(App::new().route("/readyz", web::get().to(readyz))).await;
-        let req = test::TestRequest::get().uri("/readyz").to_request();
+        let req = crate::test_http::get("/readyz");
         let resp = test::call_service(&app, req).await;
 
         assert_eq!(resp.status(), 200);
@@ -115,7 +115,7 @@ mod tests {
 
         // Make multiple requests to ensure handler works repeatedly
         for _ in 0..10 {
-            let req = test::TestRequest::get().uri("/health").to_request();
+            let req = crate::test_http::get("/health");
 
             let resp = test::call_service(&app, req).await;
             assert_eq!(resp.status(), 200);

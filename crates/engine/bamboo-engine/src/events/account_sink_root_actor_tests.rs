@@ -2,6 +2,7 @@
 //! Production execution creates the capability in the #1488 Host fixture;
 //! these focused port tests exercise its lifetime after queue admission.
 
+use bamboo_infrastructure::test_support::await_within;
 use std::{
     fs::File,
     path::Path,
@@ -81,13 +82,13 @@ impl Fixture {
     async fn with_inbox_capacity(capacity: usize) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("bamboo");
-        let a = Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
+        let a = SessionStoreV2::shared_for_test(data.clone()).await;
         let mut root = Session::new(ROOT, "controlled-model");
         root.add_message(Message::user("Root account publication fixture"));
         a.save_session(&root).await.unwrap();
         // The independent Store discovers the existing canonical Root through
         // normal initialization, without manufactured index or authority files.
-        let b = Arc::new(SessionStoreV2::new(data).await.unwrap());
+        let b = SessionStoreV2::shared_for_test(data).await;
         let sink =
             AccountEventSink::with_inbox_capacity(temp.path().join("events"), capacity).unwrap();
         Self {
@@ -108,15 +109,13 @@ impl Fixture {
         let now = Utc::now();
         let activation = tokio::time::timeout(
             WAIT,
-            store.claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: format!("run-{label}"),
-                lease_owner: format!("host-{label}"),
-                lease_expires_at: now + ChronoDuration::from_std(lease).unwrap(),
-                inbox_generation: 0,
-                placement_ref: None,
+            store.claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                format!("run-{label}"),
+                format!("host-{label}"),
                 now,
-            }),
+                ChronoDuration::from_std(lease).unwrap(),
+            )),
         )
         .await
         .expect("Actor claim must not wait behind the blocked account journal")
@@ -276,9 +275,8 @@ async fn full_account_queue_at_start_interrupts_obsolete_generic_transport() {
             owner,
         )),
     );
-    tokio::time::timeout(super::CONFIRMATION_TIMEOUT * 2, task)
+    await_within(super::CONFIRMATION_TIMEOUT * 2, task)
         .await
-        .unwrap()
         .unwrap();
     tokio::time::resume();
 
@@ -310,9 +308,8 @@ async fn full_account_queue_revalidates_the_root_before_either_publication() {
     let mut live = fixture.sink.subscribe();
     let claim = JournalClaim::acquire(fixture.sink.events_dir());
     for session_id in ["queued-first", "queued-second"] {
-        tokio::time::timeout(WAIT, fixture.sink.tx.reserve())
+        await_within(WAIT, fixture.sink.tx.reserve())
             .await
-            .unwrap()
             .unwrap()
             .send(super::QueuedEvent::Legacy((
                 Some(session_id.into()),
@@ -372,25 +369,18 @@ async fn full_account_queue_revalidates_the_root_before_either_publication() {
     assert!(!published_b.load(Ordering::SeqCst));
     drop(claim);
 
-    let error = tokio::time::timeout(WAIT, outdated)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
+    let error = await_within(WAIT, outdated).await.unwrap().unwrap_err();
     assert!(error
         .get_ref()
         .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()));
     assert!(!published_a.load(Ordering::SeqCst));
-    tokio::time::timeout(WAIT, current).await.unwrap().unwrap();
+    await_within(WAIT, current).await.unwrap();
     assert!(published_b.load(Ordering::SeqCst));
     for (index, session_id) in ["queued-first", "queued-second", ROOT]
         .into_iter()
         .enumerate()
     {
-        let frame = tokio::time::timeout(WAIT, live.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let frame = await_within(WAIT, live.recv()).await.unwrap();
         assert_eq!(frame.seq, index as u64 + 1);
         assert_eq!(frame.session_id.as_deref(), Some(session_id));
     }
@@ -468,10 +458,7 @@ async fn queued_root_terminal_and_history_reject_expired_reclaimed_owner_before_
             .record_root_actor(fixture.b.clone(), b.clone(), Some(ROOT), &event)
             .expect("replacement B enters the same existing writer queue");
         assert!(confirmed(receipt).await);
-        let frame = tokio::time::timeout(WAIT, live.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let frame = await_within(WAIT, live.recv()).await.unwrap();
         assert_eq!(frame.seq, 1);
         assert_eq!(frame.session_id.as_deref(), Some(ROOT));
         assert_eq!(
@@ -637,28 +624,25 @@ async fn aborted_final_publication_keeps_real_guards_until_fresh_validator_rejec
     // Reading ActorDirectory through its lock would wait behind this callback.
     // Use its captured, actual persisted deadline, without changing clocks,
     // renewing/finishing A, or editing the authority sidecar.
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while Utc::now() < expiry {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let b_store = fixture.b.clone();
     let (claim_started_tx, claim_started_rx) = oneshot::channel();
     let b_claim = tokio::spawn(async move {
         let now = Utc::now();
         claim_started_tx.send(()).unwrap();
         b_store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "run-b".into(),
-                lease_owner: "host-b".into(),
-                lease_expires_at: now + ChronoDuration::seconds(30),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "run-b".into(),
+                "host-b".into(),
                 now,
-            })
+                ChronoDuration::seconds(30),
+            ))
             .await
     });
     claim_started_rx.await.unwrap();
@@ -753,10 +737,7 @@ async fn rejected_root_queue_entry_does_not_fail_same_id_legacy_confirmation() {
         tokio::time::timeout(WAIT, legacy).await.unwrap().unwrap(),
         "obsolete Root failure belongs to its receipt; the later lawful legacy entry succeeds"
     );
-    let frame = tokio::time::timeout(WAIT, live.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let frame = await_within(WAIT, live.recv()).await.unwrap();
     assert_eq!(frame.seq, 1);
     assert_eq!(
         serde_json::to_value(&frame.event).unwrap(),

@@ -2,6 +2,7 @@
 //! They own wait/control fields, never transcript or Actor execution authority.
 
 use super::*;
+pub(crate) use bamboo_domain::is_terminal_child_status as terminal;
 use bamboo_domain::{
     AgentRuntimeState, ChildWaitPolicy, RootActorRuntimePublisher, WaitingForChildrenState,
 };
@@ -39,11 +40,8 @@ pub(crate) fn validate_incarnation(expected: &Session, latest: &Session) -> io::
         || expected.spawn_depth != latest.spawn_depth
         || expected.project_id_meta() != latest.project_id_meta()
     {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(
-                "child wait Session incarnation changed".into(),
-            ),
+        return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+            "child wait Session incarnation changed",
         ));
     }
     Ok(())
@@ -64,13 +62,6 @@ pub(crate) fn validate_delivery_child(
         io::ErrorKind::WouldBlock,
         "Child Inbox wait target changed",
     ))
-}
-
-pub(crate) fn terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "error" | "timeout" | "cancelled" | "skipped"
-    )
 }
 
 pub(crate) fn is_observation(expected: &Session, updated: &Session) -> bool {
@@ -311,7 +302,7 @@ mod incremental_wait_tests {
     #[tokio::test]
     async fn partial_guardian_verdict_preserves_concurrently_activated_parent() {
         let temp = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(temp.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(temp.path()).await;
         let mut expected = Session::new("partial-guardian-parent", "model");
         let mut state = AgentRuntimeState::new("waiting-run");
         state.status = AgentStatusState::Suspended;
@@ -346,7 +337,7 @@ mod incremental_wait_tests {
             .compare_exchange_child_wait(&expected, &mut verdict, true, Arc::new(|_| {}),)
             .await
             .unwrap());
-        let saved = store.load_session(&expected.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&expected.id).await;
         let state = runtime(&saved);
         assert_eq!(state.run_id, "new-parent-owner");
         assert_eq!(state.status, AgentStatusState::Running);
@@ -448,11 +439,8 @@ impl SessionStoreV2 {
                 || main.spawn_depth != side.spawn_depth
                 || !super::resident_idle_assignment::views_match(&main, side)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    bamboo_domain::SessionAuthorityConflict(
-                        "child wait canonical pair changed".into(),
-                    ),
+                return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+                    "child wait canonical pair changed",
                 ));
             }
         }

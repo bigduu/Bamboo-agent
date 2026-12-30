@@ -11,7 +11,7 @@ use bamboo_agent::agent::{Message, Role, Session};
 use bamboo_agent_core::agent::types::{
     CompressionEvent, CompressionTriggerType, ConversationSummary, SessionKind,
 };
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
 use chrono::Utc;
 
@@ -48,14 +48,7 @@ fn plain_messages_set_their_role_and_start_without_tool_calls() {
 
 #[test]
 fn test_message_assistant_with_tool_calls() {
-    let tool_call = ToolCall {
-        id: "call-123".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "test_tool".to_string(),
-            arguments: r#"{"arg": "value"}"#.to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call-123", "test_tool", r#"{"arg": "value"}"#);
 
     let msg = Message::assistant("Using tool", Some(vec![tool_call.clone()]));
 
@@ -217,20 +210,15 @@ fn test_session_add_multiple_messages() {
 fn test_session_set_task_list() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![TaskItem {
-            id: "item-1".to_string(),
-            description: "Task 1".to_string(),
-            status: TaskItemStatus::Pending,
-            depends_on: vec![],
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test(
+        "session-1".to_string(),
+        "Task List".to_string(),
+        vec![TaskItem::new(
+            "item-1".to_string(),
+            "Task 1".to_string(),
+            TaskItemStatus::Pending,
+        )],
+    );
 
     session.set_task_list(task_list);
 
@@ -245,20 +233,15 @@ fn test_session_update_task_item() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
     // Set initial task list
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![TaskItem {
-            id: "item-1".to_string(),
-            description: "Task 1".to_string(),
-            status: TaskItemStatus::Pending,
-            depends_on: vec![],
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test(
+        "session-1".to_string(),
+        "Task List".to_string(),
+        vec![TaskItem::new(
+            "item-1".to_string(),
+            "Task 1".to_string(),
+            TaskItemStatus::Pending,
+        )],
+    );
     session.set_task_list(task_list);
 
     // Update the task item
@@ -287,20 +270,15 @@ fn test_session_update_task_item() {
 fn test_session_update_task_item_same_status_does_not_create_transition() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![TaskItem {
-            id: "item-1".to_string(),
-            description: "Task 1".to_string(),
-            status: TaskItemStatus::Pending,
-            depends_on: vec![],
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test(
+        "session-1".to_string(),
+        "Task List".to_string(),
+        vec![TaskItem::new(
+            "item-1".to_string(),
+            "Task 1".to_string(),
+            TaskItemStatus::Pending,
+        )],
+    );
     session.set_task_list(task_list);
 
     let result = session.update_task_item(
@@ -321,10 +299,10 @@ fn test_session_update_task_item_same_status_does_not_create_transition() {
 fn test_session_update_task_item_enforces_completion_criteria_gate() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![TaskItem {
+    let task_list = TaskList::for_test(
+        "session-1".to_string(),
+        "Task List".to_string(),
+        vec![TaskItem {
             id: "item-1".to_string(),
             description: "Task with criteria".to_string(),
             status: TaskItemStatus::InProgress,
@@ -333,9 +311,7 @@ fn test_session_update_task_item_enforces_completion_criteria_gate() {
             completion_criteria: vec!["All tests pass".to_string(), "No lint errors".to_string()],
             ..TaskItem::default()
         }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    );
     session.set_task_list(task_list);
 
     let incomplete = vec!["c1".to_string()];
@@ -370,10 +346,10 @@ fn test_session_update_task_item_enforces_completion_criteria_gate() {
 fn test_session_update_task_item_completion_gate_blocks_when_criteria_not_provided() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![TaskItem {
+    let task_list = TaskList::for_test(
+        "session-1".to_string(),
+        "Task List".to_string(),
+        vec![TaskItem {
             id: "item-1".to_string(),
             description: "Task with criteria".to_string(),
             status: TaskItemStatus::InProgress,
@@ -382,9 +358,7 @@ fn test_session_update_task_item_completion_gate_blocks_when_criteria_not_provid
             completion_criteria: vec!["All tests pass".to_string(), "No lint errors".to_string()],
             ..TaskItem::default()
         }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    );
     session.set_task_list(task_list);
 
     let result = session.update_task_item("item-1", TaskItemStatus::Completed, Some("Done"), None);
@@ -401,13 +375,7 @@ fn test_session_update_task_item_completion_gate_blocks_when_criteria_not_provid
 fn test_session_update_task_item_not_found() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test("session-1".to_string(), "Task List".to_string(), vec![]);
     session.set_task_list(task_list);
 
     let result = session.update_task_item("nonexistent", TaskItemStatus::Completed, None, None);
@@ -556,20 +524,15 @@ fn test_session_format_task_list_for_prompt() {
     assert!(session.format_task_list_for_prompt().is_empty());
 
     // With task list
-    let task_list = TaskList {
-        session_id: "session-1".to_string(),
-        title: "Task List".to_string(),
-        items: vec![TaskItem {
-            id: "item-1".to_string(),
-            description: "Task 1".to_string(),
-            status: TaskItemStatus::Pending,
-            depends_on: vec![],
-            notes: String::new(),
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
+    let task_list = TaskList::for_test(
+        "session-1".to_string(),
+        "Task List".to_string(),
+        vec![TaskItem::new(
+            "item-1".to_string(),
+            "Task 1".to_string(),
+            TaskItemStatus::Pending,
+        )],
+    );
     session.set_task_list(task_list);
 
     let formatted = session.format_task_list_for_prompt();

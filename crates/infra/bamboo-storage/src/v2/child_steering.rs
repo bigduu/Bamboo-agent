@@ -369,8 +369,8 @@ mod tests {
     #[tokio::test]
     async fn child_steering_journal_preserves_receipts_across_cancelled_replacement_and_reopen() {
         let home = tempfile::tempdir().unwrap();
-        let first = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let first = SessionStoreV2::for_test(home.path()).await;
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         let active = first.lock_child_steering("child").await.unwrap();
         assert!(reopened
             .try_lock_child_steering("child")

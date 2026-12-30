@@ -121,12 +121,7 @@ async fn test_patch_after_chat_append_keeps_user_message() {
         })
         .await;
         if completed.is_err() {
-            let session = state
-                .storage
-                .load_session(&session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let session = state.storage.expect_session(&session_id).await;
             panic!(
                 "mock provider did not finish input {message_id}: receipt={receipt}, status={:?}, error={:?}, messages={:?}",
                 session.last_run_status(),

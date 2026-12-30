@@ -112,8 +112,8 @@ pub async fn read_approval_receipt(
     validate_supervisor_target_id(&query.session_id)
         .map_err(|error| AppError::BadRequest(error.into()))?;
     if query.request_id.trim().is_empty() || query.request_generation.trim().is_empty() {
-        return Err(AppError::BadRequest(
-            "An exact approval request ID and generation are required".into(),
+        return Err(AppError::bad_request(
+            "An exact approval request ID and generation are required",
         )
         .into());
     }

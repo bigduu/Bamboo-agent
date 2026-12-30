@@ -910,7 +910,7 @@ fn compress_by_scenario(
 mod tests {
     use super::super::policy::{ToolPolicyGuard, ToolPolicyPrecheckViolation};
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+    use bamboo_agent_core::tools::{ToolCall, ToolResult};
 
     // Declare the identity retained after executor selection, without changing
     // the pre-promotion model catalog or testing admission in this fixture.
@@ -933,15 +933,8 @@ mod tests {
             raw.push_str(&format!("a unique input line {i}\n"));
         }
         let new_outcome = || ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(true, raw.clone())),
-            needs_human: None,
             portable_tool: selected_tool_identity("Read"),
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())))
         };
         let outcome = new_outcome();
         assert!(prepare_parallel("exec_command", "{}", &outcome, None).is_none());
@@ -990,15 +983,11 @@ mod tests {
                     .remove("output_omitted_bytes");
                 for cap in [0, 1, 32, 96, 512] {
                     let outcome = ToolExecutionOutcome {
-                        output_cap: None,
-                        permission_replay_origin: None,
-                        result: Ok(ToolResult::text(true, raw.clone())),
-                        needs_human: None,
                         portable_tool: selected_tool_identity(execution_name),
-                        post_tool_hook_eligible: true,
-                        managed_running_violation: false,
-                        rejected_before_dispatch: false,
-                        tool_duration: std::time::Duration::ZERO,
+                        ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(
+                            true,
+                            raw.clone(),
+                        )))
                     };
                     let result = maybe_compress(name, "{}", "exec-cap", outcome, cap, None, None)
                         .await
@@ -1041,15 +1030,8 @@ mod tests {
             ("exec_command", &approval),
         ] {
             let outcome = ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                result: Ok(ToolResult::text(true, raw.clone())),
-                needs_human: None,
                 portable_tool: selected_tool_identity(name),
-                post_tool_hook_eligible: true,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
+                ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())))
             };
             let result = maybe_compress(name, "{}", "other-cap", outcome, 1, None, None)
                 .await
@@ -1178,15 +1160,8 @@ mod tests {
         })
         .to_string();
         let make_outcome = |execution_name: &str| ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(true, raw.clone())),
-            needs_human: None,
             portable_tool: selected_tool_identity(execution_name),
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())))
         };
         for name in ["SubAgent", "default::SubAgent"] {
             let result = maybe_compress(
@@ -1251,20 +1226,13 @@ mod tests {
         let counter = TiktokenTokenCounter::default();
         assert!(counter.count_text(&raw) > 128);
         let make_outcome = |execution_name, action| ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(true, raw.clone())),
-            needs_human: None,
             portable_tool: Some(
                 super::super::per_call::PortableToolExecution::with_input_fixture(
                     execution_name,
                     serde_json::json!({"action":action,"offset":100}),
                 ),
             ),
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())))
         };
         let compress = |cap, execution_name, action| {
             maybe_compress(
@@ -1332,17 +1300,8 @@ mod tests {
         })
         .to_string();
         let args = r##"{"action":"download","selector":"#link","expected_epoch":17}"##;
-        let outcome = || ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(true, raw.clone())),
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-        };
+        let outcome =
+            || ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())));
         for tool_name in ["browser", "default::browser"] {
             for arguments in [
                 args,
@@ -1399,29 +1358,12 @@ mod tests {
     #[tokio::test]
     async fn over_budget_downloads_open_the_three_failure_circuit() {
         let args = r##"{"action":"download","selector":"#link","expected_epoch":17"##;
-        let call = ToolCall {
-            id: "download-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "default::browser".into(),
-                arguments: args.into(),
-            },
-        };
+        let call = ToolCall::function("download-call", "default::browser", args);
         let mut guard = ToolPolicyGuard::default();
         for _ in 0..3 {
             guard.check_before_execution(&call, 0).unwrap();
             let raw = serde_json::json!({ "data_base64": "QUJD".repeat(4096) }).to_string();
-            let outcome = ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                result: Ok(ToolResult::text(true, raw)),
-                needs_human: None,
-                portable_tool: None,
-                post_tool_hook_eligible: true,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
-            };
+            let outcome = ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw)));
             let compressed = maybe_compress(
                 "default::browser",
                 args,
@@ -1743,17 +1685,8 @@ mod tests {
         let counter = TiktokenTokenCounter::default();
         assert!(counter.count_text(&raw) as usize <= raw.len());
         for cap in [raw.len() as u32, 0] {
-            let outcome = ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                portable_tool: None,
-                result: Ok(ToolResult::text(true, raw.clone())),
-                needs_human: None,
-                post_tool_hook_eligible: true,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
-            };
+            let outcome =
+                ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, raw.clone())));
             let result =
                 maybe_compress("skills_read", "{}", "output-test", outcome, cap, None, None)
                     .await
@@ -1777,17 +1710,10 @@ mod tests {
             "unrelated",
         ] {
             for success in [true, false] {
-                let outcome = ToolExecutionOutcome {
-                    output_cap: None,
-                    permission_replay_origin: None,
-                    portable_tool: None,
-                    result: Ok(ToolResult::text(success, raw.clone())),
-                    needs_human: None,
-                    post_tool_hook_eligible: true,
-                    managed_running_violation: false,
-                    rejected_before_dispatch: false,
-                    tool_duration: std::time::Duration::ZERO,
-                };
+                let outcome = ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(
+                    success,
+                    raw.clone(),
+                )));
                 let result = maybe_compress(name, "{}", "output-test", outcome, 128, None, None)
                     .await
                     .result
@@ -1798,17 +1724,7 @@ mod tests {
             }
         }
         let error = "genuine execution error ".repeat(200);
-        let outcome = ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            portable_tool: None,
-            result: Err(error.clone()),
-            needs_human: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-        };
+        let outcome = ToolExecutionOutcome::with_post_hook(Err(error.clone()));
         let result = maybe_compress("skills_read", "{}", "output-test", outcome, 1, None, None)
             .await
             .result
@@ -1823,14 +1739,7 @@ mod tests {
             for name in ["skills_read", "ordinary_custom_tool"] {
                 let make_outcome = |result| ToolExecutionOutcome {
                     output_cap: observation,
-                    permission_replay_origin: None,
-                    portable_tool: None,
-                    result,
-                    needs_human: None,
-                    post_tool_hook_eligible: true,
-                    managed_running_violation: false,
-                    rejected_before_dispatch: false,
-                    tool_duration: std::time::Duration::ZERO,
+                    ..ToolExecutionOutcome::with_post_hook(result)
                 };
                 let compressed = maybe_compress(
                     name,

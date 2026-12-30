@@ -68,10 +68,7 @@ async fn catalog_projection_excludes_invalid_bundles_and_tracks_changed_raw_inpu
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("skills");
     write_skill(&root, "catalog-source");
-    let store = crate::SkillStore::new(crate::SkillStoreConfig {
-        skills_dir: root.clone(),
-        ..Default::default()
-    });
+    let store = crate::SkillStore::new(crate::SkillStoreConfig::for_directory(root.clone()));
     store.initialize().await.unwrap();
     let first = store
         .progressive_catalog_for_mode(None, &access("catalog-source"))
@@ -132,10 +129,9 @@ async fn catalog_projection_holds_publication_read_lifetime_but_returns_no_retai
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("skills");
     write_skill(&root, "catalog-lock");
-    let store = std::sync::Arc::new(crate::SkillStore::new(crate::SkillStoreConfig {
-        skills_dir: root.clone(),
-        ..Default::default()
-    }));
+    let store = std::sync::Arc::new(crate::SkillStore::new(
+        crate::SkillStoreConfig::for_directory(root.clone()),
+    ));
     store.initialize().await.unwrap();
     let pool = store.source_pool();
     let baseline = pool.counts().0;
@@ -247,10 +243,9 @@ async fn input_store_fixture() -> (
     let root = directory.path().join("skills");
     write_skill(&root, "current-input");
     std::fs::write(root.join("current-input/aux.txt"), "PRIVATE AUXILIARY").unwrap();
-    let store = std::sync::Arc::new(crate::SkillStore::new(crate::SkillStoreConfig {
-        skills_dir: root,
-        ..Default::default()
-    }));
+    let store = std::sync::Arc::new(crate::SkillStore::new(
+        crate::SkillStoreConfig::for_directory(root),
+    ));
     store.initialize().await.unwrap();
     let catalog = store.skill_catalog_snapshot().await;
     let entry = catalog

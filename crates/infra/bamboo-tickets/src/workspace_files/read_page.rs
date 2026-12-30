@@ -22,8 +22,8 @@ pub struct ReadPageInfo {
 
 pub(super) fn validate(offset: u64, max_bytes: usize, expected: Option<&str>) -> Result<()> {
     if max_bytes == 0 || max_bytes > FILE_BYTES_LIMIT || offset > READ_SOURCE_BYTES_LIMIT as u64 {
-        return Err(Error::InvalidTransition(
-            "Read requires max_bytes 1..16384 and offset_bytes within a 1 MiB source".into(),
+        return Err(Error::invalid(
+            "Read requires max_bytes 1..16384 and offset_bytes within a 1 MiB source",
         ));
     }
     if (offset > 0 && expected.is_none())
@@ -34,9 +34,8 @@ pub(super) fn validate(offset: u64, max_bytes: usize, expected: Option<&str>) ->
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
     {
-        return Err(Error::InvalidTransition(
-            "Read continuation requires the previous page's full-file sha256 as expected_sha256"
-                .into(),
+        return Err(Error::invalid(
+            "Read continuation requires the previous page's full-file sha256 as expected_sha256",
         ));
     }
     Ok(())
@@ -64,12 +63,11 @@ pub(super) fn reply(
     if expected.is_some_and(|expected| expected != sha256) {
         return Err(Error::RevisionConflict);
     }
-    let source = String::from_utf8(bytes)
-        .map_err(|_| Error::InvalidTransition("file is not UTF-8".into()))?;
+    let source = String::from_utf8(bytes).map_err(|_| Error::invalid("file is not UTF-8"))?;
     let start = offset as usize;
     if start > source.len() || !source.is_char_boundary(start) {
-        return Err(Error::InvalidTransition(
-            "offset_bytes must be a UTF-8 boundary at or before EOF".into(),
+        return Err(Error::invalid(
+            "offset_bytes must be a UTF-8 boundary at or before EOF",
         ));
     }
     let mut end = start;
@@ -84,8 +82,8 @@ pub(super) fn reply(
         end = start + next;
     }
     if end == start && start < source.len() {
-        return Err(Error::InvalidTransition(
-            "max_bytes is too small for the next UTF-8 character".into(),
+        return Err(Error::invalid(
+            "max_bytes is too small for the next UTF-8 character",
         ));
     }
     let content = &source[start..end];
