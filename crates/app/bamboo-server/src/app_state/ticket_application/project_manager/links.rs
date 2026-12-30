@@ -180,6 +180,9 @@ impl TicketApplication {
         row["execution_kind"] = json!(link.execution_kind);
         row["submission_id"] = json!(link.submission_id);
         row["accepted"] = json!(link.accepted);
+        if let Some(report) = correction::inspect(snapshot, assignment, &session) {
+            row["correction"] = report;
+        }
         row
     }
 }

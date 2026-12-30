@@ -3028,20 +3028,26 @@ async fn handle_no_tool_calls_with_native(
         return Ok(TurnOutcome::Continue);
     }
 
-    // Only a natural, unowned idle transition can be reconsidered. Never
+    // Only a natural idle transition can be reconsidered. Never
     // override Gold, counted repetition, explicit waits or budget finalization.
+    let coding_run = config
+        .ticket_worker_plan
+        .as_ref()
+        .filter(|plan| plan.correction_enabled())
+        .map(|plan| plan.run_id());
     if !add_message_before_gold
         && !private_delivery
         && !goal_no_progress_limit
         && config.paced_loop_turn.is_none()
         && config.run_deadline.is_none()
-        && config.run_budget == Default::default()
+        && (coding_run.is_some() || config.run_budget == Default::default())
+        && runtime_state.suspension.is_none()
         && runtime_state.plan_mode.is_none()
         && !session.has_runtime_wait()
         && !session.has_pending_question()
         && !runtime_state.has_background_wait()
         && runtime_state.waiting_for_children.is_none()
-        && bamboo_orchestration::autonomy::tracking(session)
+        && (coding_run.is_some() || bamboo_orchestration::autonomy::tracking(session))
     {
         use bamboo_orchestration::autonomy::Decision;
         if let Some(host) = config
@@ -3050,10 +3056,32 @@ async fn handle_no_tool_calls_with_native(
             .filter(|hook| hook.supports_conditions() && config.persistence.is_some())
             .and_then(|hook| hook.condition_host())
         {
-            let next = tokio::select! {
-                biased;
-                _=cancel_token.cancelled()=>return Err(AgentError::Cancelled),
-                result=tokio::time::timeout(Duration::from_secs(3),host.objective_decision(session))=>result.unwrap_or(Decision::Stop)
+            let next = if let Some(run_id) = coding_run {
+                // A final round can close a previous request, but cannot
+                // spend another model turn. Include this uncommitted usage.
+                let room = config
+                    .run_budget
+                    .max_rounds
+                    .is_none_or(|cap| iteration < cap)
+                    && check_run_budget_exceeded(&runtime_state.round, &config.run_budget)
+                        .is_none()
+                    && config.run_budget.max_total_tokens.is_none_or(|cap| {
+                        run_tokens_used(&runtime_state.round)
+                            .saturating_add(round_usage.total_tokens)
+                            < cap
+                    });
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                    reason = host.coding_handoff(session, run_id, room) =>
+                        reason.filter(|_| room).map_or(Decision::Stop, Decision::Reconsider)
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _=cancel_token.cancelled()=>return Err(AgentError::Cancelled),
+                    result=tokio::time::timeout(Duration::from_secs(3),host.objective_decision(session))=>result.unwrap_or(Decision::Stop)
+                }
             };
             if !matches!(next, Decision::Stop) {
                 if cancel_token.is_cancelled() {
@@ -3068,9 +3096,13 @@ async fn handle_no_tool_calls_with_native(
                 let waiting = match next {
                     Decision::Reconsider(reason) => {
                         let mut message = Message::user(reason);
-                        message.metadata = Some(
-                            serde_json::json!({"hidden_from_ui":true,"runtime_kind":"objective_reconsider"}),
-                        );
+                        let kind = if coding_run.is_some() {
+                            "coding_correction"
+                        } else {
+                            "objective_reconsider"
+                        };
+                        message.metadata =
+                            Some(serde_json::json!({"hidden_from_ui":true,"runtime_kind":kind}));
                         session.add_message(message);
                         false
                     }

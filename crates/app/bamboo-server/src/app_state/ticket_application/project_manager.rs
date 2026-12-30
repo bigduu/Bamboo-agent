@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod actions;
 mod conditions;
+mod correction;
 mod followups;
 pub(super) mod goal_dispatch;
 mod links;
