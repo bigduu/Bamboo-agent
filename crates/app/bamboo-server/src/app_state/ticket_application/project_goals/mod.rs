@@ -6,6 +6,7 @@ mod check;
 mod commands;
 mod evidence;
 mod model;
+mod plan;
 mod policy;
 mod portfolio;
 mod runtime;

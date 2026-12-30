@@ -191,6 +191,16 @@ impl Entry {
         self.goal
             .schedule(now + Duration::minutes(i64::from(d.next_minutes)), None);
         match d.action {
+            Action::Plan => {
+                let text = self.say(
+                    "请审核项目经理拟定的工单和依赖关系，确认后才会创建工单。",
+                    "Review the proposed Tickets and dependencies before creating them.",
+                );
+                self.goal.proposed_plan = d.proposed_plan.unwrap_or_default();
+                self.goal.hold(Status::Active, Some(Reason::Owner));
+                self.goal.blocker = Some(text.clone());
+                Some((Kind::Blocked, text))
+            }
             Action::Blocked => {
                 // A pending Ticket decision or dependency may be resolved
                 // outside this dialog. Preserve only the existing grant and

@@ -27,6 +27,12 @@ enum Action {
         mode: Mode,
         language: String,
     },
+    ApprovePlan {
+        id: Uuid,
+    },
+    RejectPlan {
+        id: Uuid,
+    },
     Pause {
         id: Uuid,
     },
@@ -194,6 +200,17 @@ impl TicketApplication {
                 entry.goal.mode = mode;
                 entry.goal.language = language;
                 self.enable_goal(project, entry).await?;
+            }
+            ApprovePlan { id } if id == current.id && !view.activity.paused => {
+                self.approve_plan(project, entry).await?;
+            }
+            RejectPlan { id }
+                if id == current.id && !current.terminal() && !current.proposed_plan.is_empty() =>
+            {
+                entry.goal.proposed_plan.clear();
+                entry.goal.blocker = None;
+                entry.revoke();
+                entry.goal.hold(Status::Paused, Some(Reason::Owner));
             }
             Pause { id }
                 if id == current.id

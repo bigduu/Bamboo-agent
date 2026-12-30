@@ -128,6 +128,10 @@ pub(super) struct Goal {
     pub last_check_at: Option<DateTime<Utc>>,
     pub next_check_at: Option<DateTime<Utc>>,
     pub steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_plan: Vec<plan::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_tickets: Vec<String>,
     pub evidence: Option<Counts>,
     pub progress: Option<String>,
     pub blocker: Option<String>,
@@ -148,6 +152,8 @@ impl Goal {
             last_check_at: None,
             next_check_at: None,
             steps: vec![],
+            proposed_plan: vec![],
+            planned_tickets: vec![],
             evidence: None,
             progress: None,
             blocker: None,
@@ -239,7 +245,15 @@ impl Entry {
         if self.goal.expires_at.is_none_or(|t| t <= now) {
             self.goal.expires_at = Some(now + Duration::days(30));
         }
-        // Resume never bypasses the per-project budget or outstanding reservation.
+        if !self.goal.proposed_plan.is_empty() {
+            self.goal.hold(Status::Active, Some(Reason::Owner));
+            return;
+        }
+        self.schedule_check(now);
+    }
+
+    // Neither approving a plan nor resuming bypasses a model reservation.
+    pub fn schedule_check(&mut self, now: DateTime<Utc>) {
         let at = self
             .goal
             .last_check_at

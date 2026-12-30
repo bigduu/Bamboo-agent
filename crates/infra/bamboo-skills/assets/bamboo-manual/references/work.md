@@ -74,6 +74,15 @@ The Manager can start eligible Ready Tickets only after dispatch consent.
 After a Host restart the owner must resume project activity. Point the owner
 to **Project reports** in Personal Bot for updates and blockers.
 
+With automatic dispatch enabled for an entire empty board, a Manager check
+can propose up to six Tickets. Review each objective, acceptance criterion
+and dependency. Numbers in `goal.proposed_plan[].depends_on` refer to earlier
+items starting at 1. The owner sends `approve_plan` or `reject_plan` with the
+goal `id` and the displayed `expected_revision` to the Project goals actions
+API. Approval returns `goal.planned_tickets` in plan order. Only eligible
+Tickets can be dispatched. Rejection pauses the goal. Approval grants no
+extra tools and each submission still needs the owner's acceptance.
+
 ## Project work
 
 Work records a deliverable, its acceptance criteria and its execution history.

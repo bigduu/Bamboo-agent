@@ -273,3 +273,27 @@ async fn a_second_host_cannot_claim_or_replay_a_live_reservation() {
         .next_check_at
         .is_none());
 }
+
+#[test]
+fn plan_dependencies_only_reference_distinct_earlier_items() {
+    let mut reply = decision("plan");
+    let item = json!({"title":"First","objective":"Produce evidence","acceptance":"Evidence verified","depends_on":[]});
+    reply["proposed_plan"] = json!([item, item]);
+    reply["proposed_plan"][1]["title"] = json!("Next");
+    for invalid in [
+        json!([0]),
+        json!([2]),
+        json!([1, 1]),
+        json!(["other-project"]),
+    ] {
+        reply["proposed_plan"][1]["depends_on"] = invalid;
+        assert!(Decision::parse(&reply.to_string()).is_err());
+    }
+    reply["proposed_plan"][1]["depends_on"] = json!([1]);
+    Decision::parse(&reply.to_string()).unwrap();
+    reply["proposed_plan"][0]["depends_on"] = json!([2]);
+    assert!(Decision::parse(&reply.to_string()).is_err());
+    reply["proposed_plan"][0]["depends_on"] = json!([]);
+    reply["action"] = json!("wait");
+    assert!(Decision::parse(&reply.to_string()).is_err());
+}

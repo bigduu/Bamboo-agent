@@ -538,3 +538,253 @@ async fn accepted_work_still_requires_owner_confirmation_of_the_goal() {
 async fn reopening_the_ticket_invalidates_the_goal_review_and_its_confirmation() {
     Box::pin(exercise(Case::Reopened)).await;
 }
+
+#[actix_web::test]
+async fn empty_project_requires_owner_approval_for_an_atomic_dependent_plan() {
+    Box::pin(exercise_plan(true, false)).await;
+}
+
+#[actix_web::test]
+async fn observation_cannot_propose_a_dispatch_plan() {
+    Box::pin(exercise_plan(false, false)).await;
+}
+
+#[actix_web::test]
+async fn rejected_plan_leaves_the_board_empty() {
+    Box::pin(exercise_plan(true, true)).await;
+}
+
+async fn exercise_plan(manage: bool, reject: bool) {
+    use bamboo_orchestration::dispatch::{eligible, Route};
+    let home = managed_work_home();
+    let root = home.path().canonicalize().unwrap();
+    let (endpoint, server, mut requests) = manager_gate();
+    let workspace = execution_workspace(&root);
+    let workers = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|request: &Request| worker_response(&request.body_json::<Value>().unwrap()))
+        .mount(&workers)
+        .await;
+    let state =
+        web::Data::new(Box::pin(host_for_scan(&root, &endpoint, Some(&workers.uri()))).await);
+    let project = state
+        .project_store
+        .create_with_project_path(
+            "New project",
+            None,
+            workspace.repo.clone(),
+            vec![WorkspaceBinding {
+                path: workspace.worktree.clone(),
+                label: None,
+                git_common_dir: None,
+            }],
+        )
+        .unwrap();
+    let (service, owner) = state
+        .tickets
+        .authority(Principal::User {
+            user_id: "host-owner".into(),
+        })
+        .await
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(bamboo_server::configure_routes),
+    )
+    .await;
+    let route = format!("/api/v1/projects/{}/goals", project.id);
+    let actions = format!("{route}/actions");
+    let empty = read_goal!(app, route);
+    let started = owner_post!(
+        app,
+        &actions,
+        &json!({
+            "action":"start","expected_revision":empty["revision"],"mode":if manage{"manage"}else{"observe"},
+            "objective":OBJECTIVE,"acceptance":ACCEPTANCE,"language":"en"
+        }),
+        StatusCode::OK
+    );
+    let (request, reply) = tokio::time::timeout(WAIT, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let context: Value =
+        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(context["can_plan"], manage);
+    let items = json!([
+        {"title":"Inspect","objective":"List platforms","acceptance":"Platforms listed","depends_on":[]},
+        {"title":"Linux","objective":"Check Linux","acceptance":"Linux steps verified","depends_on":[1]},
+        {"title":"Mac","objective":"Check macOS","acceptance":"Mac steps verified","depends_on":[1]},
+        {"title":"Combine","objective":"Merge results","acceptance":"Both platforms covered","depends_on":[2,3]}
+    ]);
+    reply.send(json!({"action":"plan","progress":"Review the proposal","next_minutes":5,"next_reason":"Check approvals","proposed_plan":items})).unwrap();
+    let view = tokio::time::timeout(WAIT, async {
+        loop {
+            let view = read_goal!(app, route);
+            if view["goal"]["proposed_plan"] == items || view["goal"]["status"] == "blocked" {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let edit = |action: &str, current: &Value| json!({"action":action,"expected_revision":current["revision"],"id":started["goal"]["id"]});
+    if !manage || reject {
+        if !manage {
+            assert_eq!(view["goal"]["reason"], "permission", "{view}");
+            assert!(view["goal"]["proposed_plan"].is_null());
+        } else {
+            let rejected = owner_post!(app, &actions, &edit("reject_plan", &view), StatusCode::OK);
+            assert_eq!(rejected["goal"]["status"], "paused");
+            assert!(rejected["goal"]["proposed_plan"].is_null());
+        }
+        owner_post!(
+            app,
+            &actions,
+            &edit("approve_plan", &view),
+            StatusCode::CONFLICT
+        );
+        assert!(service.published().unwrap().1.tickets.is_empty());
+        state.shutdown().await;
+        server.stop(false).await;
+        return;
+    }
+    let paused = owner_post!(app, &actions, &edit("pause", &view), StatusCode::OK);
+    owner_post!(
+        app,
+        &actions,
+        &edit("approve_plan", &view),
+        StatusCode::CONFLICT
+    );
+    owner_post!(
+        app,
+        &actions,
+        &edit("approve_plan", &paused),
+        StatusCode::CONFLICT
+    );
+    let resumed = owner_post!(app, &actions, &edit("resume", &paused), StatusCode::OK);
+    assert_eq!(resumed["goal"]["reason"], "owner");
+    assert!(resumed["goal"]["next_check_at"].is_null());
+    let mut forged = edit("approve_plan", &resumed);
+    forged["proposed_plan"] = json!([]);
+    let invalid = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri(&actions)
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .set_json(&forged)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let before = service.published().unwrap().1;
+    assert!(before.tickets.is_empty());
+    let approve = edit("approve_plan", &resumed);
+    // A live card inserted after the proposal must not be silently folded
+    // into it. A settled cancellation is excluded just as it was at proposal.
+    let other = create_work(
+        &service,
+        &owner,
+        &project.id,
+        "External work",
+        true,
+        None,
+        &[],
+    );
+    owner_post!(app, &actions, &approve, StatusCode::CONFLICT);
+    assert_eq!(service.published().unwrap().1.tickets.len(), 1);
+    let cancel = service
+        .prepare_command(
+            &owner,
+            "cancel-external",
+            vec![Operation::Cancel {
+                work_id: other.clone(),
+            }],
+        )
+        .unwrap();
+    owner_post!(app, "/api/v1/tickets/update", &cancel, StatusCode::OK);
+    let before = service.published().unwrap().1;
+    assert_eq!(before.tickets[&other].state, WorkState::Cancelled);
+    let approved = owner_post!(app, &actions, &approve, StatusCode::OK);
+    assert_eq!(approved["goal"]["reason"], "cooldown");
+    owner_post!(app, &actions, &approve, StatusCode::CONFLICT);
+    let ids: Vec<String> =
+        serde_json::from_value(approved["goal"]["planned_tickets"].clone()).unwrap();
+    assert!(approved["goal"]["proposed_plan"].is_null());
+    let board = service.published().unwrap().1;
+    assert_eq!(board.seq, before.seq + 1);
+    assert_eq!(board.tickets.len(), before.tickets.len() + 4);
+    assert_eq!(ids.len(), 4);
+    for (i, id) in ids.iter().enumerate() {
+        let t = &board.tickets[id];
+        assert_eq!(board.project.links[id], project.id);
+        assert_eq!(t.contract.objective, items[i]["objective"]);
+        assert_eq!(t.contract.acceptance[0], items[i]["acceptance"]);
+        assert!(t.contract.user_acceptance_required);
+        assert_eq!(eligible(&board, &project.id, t, Route::Project), i == 0);
+        assert_eq!(t.state, WorkState::Ready);
+    }
+    assert_eq!(
+        board.tickets[&ids[3]].depends_on,
+        BTreeSet::from([ids[1].clone(), ids[2].clone()])
+    );
+    assert!(board.assignments.is_empty());
+    // Exercise the real Manager start and the owner's exact Submission decision.
+    // The next automatic check still honors the existing model cooldown.
+    let opened = owner_post!(
+        app,
+        &format!("/api/v1/projects/{}/manager", project.id),
+        &json!({}),
+        StatusCode::OK
+    );
+    let manager = state
+        .storage
+        .load_session(opened["session_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    for (index, work) in ids.iter().take(3).enumerate() {
+        let current = service.published().unwrap().1;
+        assert!(eligible(
+            &current,
+            &project.id,
+            &current.tickets[work],
+            Route::Project
+        ));
+        super::managed_root::project_tool(&state,&manager,"project_manager_work",
+            json!({"action":"start","work_id":work,"expected_record_revision":current.tickets[work].record_revision,
+            "operation_id":uuid::Uuid::new_v4(),"worktree":workspace.worktree}),true).await;
+        let submitted = settled_submission(&service, work).await;
+        assert!(!eligible(
+            &submitted,
+            &project.id,
+            &submitted.tickets[&ids[3]],
+            Route::Project
+        ));
+        let decision = service
+            .prepare_command(
+                &owner,
+                &format!("accept-planned-{index}"),
+                vec![Operation::Accept {
+                    work_id: work.clone(),
+                    submission_id: submitted.tickets[work].current_submission.clone().unwrap(),
+                    evidence: vec!["Owner inspected this checklist".into()],
+                }],
+            )
+            .unwrap();
+        owner_post!(app, "/api/v1/tickets/update", &decision, StatusCode::OK);
+    }
+    let ready = service.published().unwrap().1;
+    assert!(eligible(
+        &ready,
+        &project.id,
+        &ready.tickets[&ids[3]],
+        Route::Project
+    ));
+    drop(app);
+    state.shutdown().await;
+    server.stop(false).await;
+}

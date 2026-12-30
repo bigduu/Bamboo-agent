@@ -13,7 +13,7 @@ use bamboo_tickets::{Error, Health, Result, Snapshot};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-mod cards;
+pub(super) mod cards;
 #[cfg(test)]
 mod tests;
 

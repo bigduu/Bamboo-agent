@@ -618,6 +618,17 @@ impl TicketApplication {
         principal: Principal,
         command: &Command,
     ) -> Result<OperationReceipt> {
+        self.update_guarded(principal, command, || Ok(())).await
+    }
+
+    // Acquire any additional Host proof after the async admission and
+    // authority reads. Hold it for the synchronous ledger mutation only.
+    async fn update_guarded<G>(
+        &self,
+        principal: Principal,
+        command: &Command,
+        retain: impl FnOnce() -> Result<G>,
+    ) -> Result<OperationReceipt> {
         if command
             .operations
             .iter()
@@ -652,7 +663,10 @@ impl TicketApplication {
                 .map_err(|error| Error::ResourceBlocked(error.to_string()))?;
             let (service, authority) = self.authority(principal.clone()).await?;
             self.validate_project_operations(&service, command)?;
-            let receipt = service.work_update(&authority, command)?;
+            let receipt = {
+                let _guard = retain()?;
+                service.work_update(&authority, command)?
+            };
             if self.cancel_after_commit(&service, command) {
                 admission.record_dispatch();
             }
