@@ -291,7 +291,7 @@ pub(in crate::session_app) fn coordinator_read_count(
 
 pub(in crate::session_app) const MAX_CONSECUTIVE_READS: usize = 8;
 
-fn mentions_path(assignment: &str, path: &str) -> bool {
+pub(crate) fn mentions_path(assignment: &str, path: &str) -> bool {
     assignment
         .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
         .any(|token| token == path)

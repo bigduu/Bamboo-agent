@@ -227,6 +227,7 @@ impl TicketApplication {
                     }
                     require_existing_context_idle(current)?;
                     let target = ManagedWorkRoot {
+                        owner_coding_operation: None,
                         operation_id: request.operation_id,
                         caller,
                         scope_revision: 0,

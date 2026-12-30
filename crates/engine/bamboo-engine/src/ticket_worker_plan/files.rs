@@ -589,9 +589,123 @@ impl ToolExecutor for RemoteFileExecutor {
 /// with the remote route; only its authority transport differs.
 pub struct LocalFileExecutor {
     executor: RemoteFileExecutor,
+    coding: Option<(Arc<TicketWorkerPlan>, bamboo_tickets::ExecutionWorkspace)>,
 }
 
 impl LocalFileExecutor {
+    /// Only a Host-owned managed Run may attach its live Assignment permit.
+    /// The shared native contract decoder remains closed to these tools.
+    pub(crate) fn enable_coding(
+        &mut self,
+        plan: Arc<TicketWorkerPlan>,
+        workspace: bamboo_tickets::ExecutionWorkspace,
+    ) -> Result<()> {
+        for name in bamboo_tickets::MANAGED_CODING_TOOLS
+            .into_iter()
+            .chain(["Read"])
+        {
+            plan.service.authorize_tool(&plan.authority, name)?;
+            if !self.is_builtin(name) {
+                return Err(Error::ScopeDenied(format!(
+                    "Missing native coding tool {name}"
+                )));
+            }
+        }
+        self.executor
+            .tools
+            .extend(bamboo_tickets::MANAGED_CODING_TOOLS.map(str::to_owned));
+        self.coding = Some((plan, workspace));
+        Ok(())
+    }
+
+    fn is_builtin(&self, name: &str) -> bool {
+        self.executor
+            .inner
+            .exact_tool_owner(name)
+            .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+    }
+
+    async fn execute_coding(
+        &self,
+        call: &ToolCall,
+        ctx: ToolExecutionContext<'_>,
+    ) -> std::result::Result<ToolOutcome, ToolError> {
+        let name = call.function.name.as_str();
+        self.executor.permitted(call)?;
+        let Some((plan, workspace)) = &self.coding else {
+            return Err(ToolError::NotFound(name.into()));
+        };
+        if ctx.session_id != Some(self.executor.session_id.as_str())
+            || ctx.tool_call_id != call.id
+            || ctx.plan_read_only
+            || !self.is_builtin(name)
+        {
+            return Err(ToolError::Execution(
+                "Coding tool owner or Run changed".into(),
+            ));
+        }
+        self.executor.endpoint.local_resources()?;
+        let denied = |e: Error| ToolError::Execution(e.to_string());
+        plan.service
+            .authorize_tool(&plan.authority, name)
+            .map_err(denied)?;
+        verify_continuation_workspace(workspace.clone())
+            .await
+            .map_err(denied)?;
+        let mut args: Value = serde_json::from_str(&call.function.arguments)
+            .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let mut bound = call.clone();
+        if matches!(name, "Edit" | "Read") {
+            let relative = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .and_then(|path| {
+                    std::path::Path::new(path)
+                        .strip_prefix(&workspace.worktree)
+                        .ok()
+                })
+                .and_then(|p| p.to_str())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "Use an existing file in the assigned checkout".into(),
+                    )
+                })?;
+            plan.service
+                .verify_work_input(workspace, relative)
+                .map_err(denied)?;
+        } else if name == "exec_command" {
+            let object = args
+                .as_object_mut()
+                .ok_or_else(|| ToolError::InvalidArguments("Expected command arguments".into()))?;
+            if object
+                .get("workdir")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(&workspace.worktree))
+                || object.get("service") == Some(&Value::Bool(true))
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Use the assigned working directory and a Run-owned command".into(),
+                ));
+            }
+            object.insert("workdir".into(), json!(workspace.worktree));
+            bound.function.arguments = args.to_string();
+        }
+        // Delegate through the normal permission/approval path. Only the
+        // command's initial working directory is pinned; a shell is not a sandbox.
+        plan.service
+            .authorize_tool(&plan.authority, name)
+            .map_err(denied)?;
+        self.executor
+            .inner
+            .execute_with_context_outcome(
+                &bound,
+                ToolExecutionContext {
+                    pre_parsed_args: None,
+                    ..ctx
+                },
+            )
+            .await
+    }
+
     pub fn new(
         inner: Arc<dyn ToolExecutor>,
         service: Arc<TicketService>,
@@ -612,6 +726,7 @@ impl LocalFileExecutor {
             ));
         }
         Ok(Self {
+            coding: None,
             executor: RemoteFileExecutor {
                 session_id: canonical_child_snapshot.id.clone(),
                 inner,
@@ -638,6 +753,9 @@ impl ToolExecutor for LocalFileExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolOutcome, ToolError> {
+        if self.coding.is_some() && call.function.name != "Task" {
+            return self.execute_coding(call, ctx).await;
+        }
         self.executor.execute_with_context_outcome(call, ctx).await
     }
     async fn execute_with_context(
@@ -645,7 +763,9 @@ impl ToolExecutor for LocalFileExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolResult, ToolError> {
-        self.executor.execute_with_context(call, ctx).await
+        self.execute_with_context_outcome(call, ctx)
+            .await
+            .map(ToolOutcome::into_tool_result)
     }
     async fn check_permissions_for(
         &self,
@@ -655,6 +775,17 @@ impl ToolExecutor for LocalFileExecutor {
         self.executor.check_permissions_for(call, ctx).await
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
+        if self.coding.is_some() {
+            // Edit consumes the native Read snapshot. Expose that matching Read
+            // schema on coding Runs, leaving the paged Ticket protocol unchanged.
+            return self
+                .executor
+                .inner
+                .list_tools()
+                .into_iter()
+                .filter(|s| self.owns_exact_tool(&s.function.name))
+                .collect();
+        }
         self.executor.list_tools()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
