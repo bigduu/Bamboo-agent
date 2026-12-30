@@ -220,6 +220,7 @@ impl TicketApplication {
         project: &ProjectManifest,
         identity: &Identity,
         mode: Mode,
+        monitor_only: bool,
     ) -> Result<Session, Reason> {
         let host = self.project_work_host().map_err(|_| Reason::Source)?;
         let manager = self
@@ -240,11 +241,18 @@ impl TicketApplication {
                 .await
                 .map_err(|_| Reason::Permission)?
                 != identity.supervisor
-            || self
-                .project_activity(&project.id)
-                .await
-                .map_err(|_| Reason::Source)?
-                .paused
+        {
+            return Err(Reason::Permission);
+        }
+        if monitor_only {
+            if !self.can_monitor_cold_project(&project.id, &manager).await {
+                return Err(Reason::Owner);
+            }
+        } else if self
+            .project_activity(&project.id)
+            .await
+            .map_err(|_| Reason::Source)?
+            .paused
             || !self.project_admission.manager_allowed(&manager)
         {
             return Err(Reason::Permission);

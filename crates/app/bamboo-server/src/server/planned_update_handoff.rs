@@ -191,7 +191,45 @@ pub(super) fn read_update_file(
     Ok(bytes)
 }
 
-fn read(profile: &Path, request: Uuid) -> io::Result<UpdateHandoff> {
+/// A Root keeps only its most recent predecessor. Seal the exact, authorized
+/// batch once all members have advanced, before another update can replace
+/// that evidence. This receipt never authorizes desktop execution.
+#[derive(Debug)]
+struct VerifiedHandoff {
+    directory: PathBuf,
+    record: UpdateHandoff,
+    settlement: String,
+}
+
+impl VerifiedHandoff {
+    fn settlement_path(&self) -> PathBuf {
+        self.directory
+            .join(format!("{}.settled", self.record.request))
+    }
+
+    fn settled(&self) -> io::Result<bool> {
+        match read_bounded(&self.settlement_path(), self.settlement.len() as u64) {
+            Ok(bytes) if bytes == self.settlement.as_bytes() => Ok(true),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn seal(self) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            persist_immutable(
+                &self.directory,
+                &self.settlement_path(),
+                self.settlement.as_bytes(),
+            )
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+fn read(profile: &Path, request: Uuid) -> io::Result<VerifiedHandoff> {
     let directory = directory(profile, false)?;
     let bytes = read_bounded(&record_path(&directory, request), MAX_BYTES)?;
     let handoff: UpdateHandoff = serde_json::from_slice(&bytes)?;
@@ -200,13 +238,18 @@ fn read(profile: &Path, request: Uuid) -> io::Result<UpdateHandoff> {
         &authorization_path(&directory, request),
         AUTHORIZATION_BYTES,
     )?;
-    if sha256_hex(&bytes).as_bytes() != authorization.as_slice() {
+    let digest = sha256_hex(&bytes);
+    if digest.as_bytes() != authorization.as_slice() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Planned update authorization does not match its intent",
         ));
     }
-    Ok(handoff)
+    Ok(VerifiedHandoff {
+        directory,
+        record: handoff,
+        settlement: format!("settled-v1:{digest}"),
+    })
 }
 
 enum RootReplay {
@@ -305,6 +348,79 @@ async fn observe_root(state: &crate::app_state::AppState, root: &ParkedUpdateRoo
     RootReplay::Pending
 }
 
+async fn confirm_previous(state: &crate::app_state::AppState, request: Uuid) -> io::Result<bool> {
+    let profile = state.app_data_dir.clone();
+    let unsealed = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let handoff = read(&profile, request)?;
+        Ok((!handoff.settled()?).then_some(handoff))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let Some(handoff) = unsealed else {
+        return Ok(true);
+    };
+    // Migrate only historical records with proof for every member. Never
+    // replay a parked Root while inspecting an unrelated update.
+    for root in &handoff.record.roots {
+        if !matches!(observe_root(state, root).await, RootReplay::Advanced) {
+            return Ok(false);
+        }
+    }
+    handoff.seal().await?;
+    Ok(true)
+}
+
+// An uncertain batch holds standalone monitoring but must not prevent us
+// from preserving the remaining proofs before another desktop continuation.
+pub(super) async fn updates_settled(
+    state: &crate::app_state::AppState,
+    current: Option<Uuid>,
+) -> io::Result<bool> {
+    let path = match directory(&state.app_data_dir, false) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let mut files = tokio::fs::read_dir(path).await?;
+    let mut complete = true;
+    while let Some(file) = files.next_entry().await? {
+        let path = file.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(request) = path
+            .file_stem()
+            .and_then(|id| id.to_str())
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            complete = false;
+            continue;
+        };
+        if Some(request) == current {
+            continue;
+        }
+        // Desktop is only backfilling missing receipts. The standalone
+        // admission path always validates the intent, authorization and seal.
+        if current.is_some()
+            && tokio::fs::try_exists(path.with_extension("settled"))
+                .await
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        complete &= confirm_previous(state, request).await.unwrap_or(false);
+    }
+    Ok(complete)
+}
+
+impl crate::app_state::AppState {
+    pub(crate) async fn resume_standalone_monitoring(&self) {
+        self.tickets
+            .resume_project_monitoring(async { updates_settled(self, None).await.unwrap_or(false) })
+            .await;
+    }
+}
+
 /// Called after the desktop has verified its replacement runtime. Only durable
 /// progress by the authorized continuation completes a recorded member.
 pub(super) async fn resume(
@@ -315,8 +431,12 @@ pub(super) async fn resume(
     let handoff = tokio::task::spawn_blocking(move || read(&profile, request))
         .await
         .map_err(io::Error::other)??;
+    // The first upgraded Host may itself be a managed replacement. Preserve
+    // earlier completions while their predecessor digests are still current.
+    // This is best effort and never gates the actual desktop resume.
+    let _ = updates_settled(state, Some(request)).await;
     let mut report = UpdateResumeReport::default();
-    for root in &handoff.roots {
+    for root in &handoff.record.roots {
         match observe_root(state, root).await {
             RootReplay::Advanced => {
                 report.advanced += 1;
@@ -348,12 +468,42 @@ pub(super) async fn resume(
         }
         report.pending_sessions.push(root.session_id.clone());
     }
+    if report.pending_sessions.is_empty() {
+        // A failed write leaves monitoring subject to live proof. It cannot
+        // undo a desktop continuation that already completed.
+        if let Err(error) = handoff.seal().await {
+            tracing::warn!(%error, "Could not record planned update settlement");
+        }
+    }
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_settlement_is_bound_to_one_authorized_handoff() {
+        let profile = tempfile::tempdir().unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        for request in [first, second] {
+            publish(profile.path(), request, &[])
+                .unwrap()
+                .authorize()
+                .unwrap();
+        }
+        let confirmed = read(profile.path(), first).unwrap();
+        assert!(!confirmed.settled().unwrap());
+        confirmed.seal().await.unwrap();
+        let confirmed = read(profile.path(), first).unwrap();
+        assert!(confirmed.settled().unwrap());
+        let pending = read(profile.path(), second).unwrap();
+        fs::copy(confirmed.settlement_path(), pending.settlement_path()).unwrap();
+        assert!(pending.settled().is_err());
+        fs::write(authorization_path(&confirmed.directory, first), b"stale").unwrap();
+        assert!(read(profile.path(), first).is_err());
+    }
 
     #[test]
     fn reopens_exact_request_and_rejects_a_record_from_another_update() {
@@ -368,7 +518,7 @@ mod tests {
         intent.authorize().unwrap();
         let repeated = publish(profile.path(), first, &[]).unwrap();
         repeated.authorize().unwrap();
-        assert!(read(profile.path(), first).unwrap().roots.is_empty());
+        assert!(read(profile.path(), first).unwrap().record.roots.is_empty());
         assert!(read(profile.path(), second).is_err());
         let folder = directory(profile.path(), false).unwrap();
         fs::copy(record_path(&folder, first), record_path(&folder, second)).unwrap();

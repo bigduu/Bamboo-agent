@@ -381,10 +381,10 @@ fn unique_assignment(
 /// A mixed checkpoint may put one failed-call notice between the user
 /// request and this Assistant. Never scan past a turn or trust a user
 /// row on its own, even one carrying the runtime kind.
-fn before_checkpoint<'a>(
+pub(crate) fn before_checkpoint<'a>(
     prefix: &'a [Message],
     assistant: &Message,
-    tool_call_id: &str,
+    retained: impl Fn(&str) -> bool,
 ) -> Option<&'a [Message]> {
     let Some(bound) = assistant.metadata_value("invalid_tool_notice_id") else {
         return Some(prefix);
@@ -406,7 +406,7 @@ fn before_checkpoint<'a>(
                     r["reason"] == "invalid_arguments"
                         // A rejected sibling with the same ID makes the
                         // remaining call ambiguous even after filtering.
-                        && r["id"].as_str().is_some_and(|id| id != tool_call_id)
+                        && r["id"].as_str().is_some_and(|id| !retained(id))
                         && r["name"].is_string()
                 })
         }))
@@ -435,7 +435,7 @@ pub(crate) async fn resolve_prior_chat(
         return None;
     }
     let calls = assistant.tool_calls.as_deref()?;
-    let prefix = before_checkpoint(prefix, assistant, tool_call_id)?;
+    let prefix = before_checkpoint(prefix, assistant, |id| id == tool_call_id)?;
     let mut selected = None;
     let mut matches = 0;
     visit_team(port, parent, prefix, |member, child| {

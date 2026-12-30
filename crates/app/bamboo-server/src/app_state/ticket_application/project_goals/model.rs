@@ -118,11 +118,11 @@ pub(super) async fn decide(
 ) -> Result<Decision, Reason> {
     let goal = &entry.goal;
     let context = json!({
-        "now":Utc::now(), "language":goal.language, "mode":goal.mode,
+        "now":Utc::now(), "language":goal.language, "mode":entry.check_mode(),
         "objective":goal.target.objective, "acceptance":goal.target.acceptance,
         "previous_progress":goal.progress, "steps":goal.steps, "previous_reason":goal.next_reason,
         "unchanged_since":(entry.marker.as_ref()==Some(&facts.marker)).then_some(entry.unchanged_since),
-        "can_plan":goal.mode==Mode::Manage && goal.target.ticket_ids.is_empty() && goal.planned_tickets.is_empty() && facts.data["board"]=="empty",
+        "can_plan":entry.check_mode()==Mode::Manage && goal.target.ticket_ids.is_empty() && goal.planned_tickets.is_empty() && facts.data["board"]=="empty",
         "evidence":facts.data,
     });
     let raw = proactive::answer(

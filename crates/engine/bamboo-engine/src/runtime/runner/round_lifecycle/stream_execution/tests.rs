@@ -34,6 +34,7 @@ mod child_notice;
 mod handoff;
 mod input_ownership;
 mod lesson_exposure;
+mod peer_reply;
 mod selected_root_prefix;
 mod task_snapshot_position;
 mod team_timing;

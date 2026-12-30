@@ -69,6 +69,56 @@ fn reply() -> ToolSchema {
 }
 
 #[tokio::test]
+async fn peer_reply_offer_tracks_the_actual_first_wire_without_loading_later_requests() {
+    let _env_lock = crate::runtime::tests::isolate_prompt_safe_env_cache().await;
+    let server = MockServer::start().await;
+    let chat = json!({
+        "id":"mock","object":"chat.completion.chunk","created":0,"model":MODEL,
+        "choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]
+    });
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chat}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider: Arc<dyn LLMProvider> = Arc::new(
+        OpenAIProvider::new("fixture")
+            .with_base_url(server.uri())
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
+    );
+    let (mut child, local) =
+        crate::runtime::runner::session_setup::capabilities::peer_reply_fixture();
+    let tools = [local, schema("Read")];
+    let first = run_round(&mut child, &provider, &tools, None)
+        .await
+        .unwrap();
+    assert!(first.tool_dispatch.peer_reply.is_some());
+    assert!(first.tool_dispatch.fallback_discovery);
+    child.add_message(Message::assistant("Done", None));
+    child.add_message(Message::user("Next independent assignment"));
+    let next = run_round(&mut child, &provider, &tools, None)
+        .await
+        .unwrap();
+    assert!(next.tool_dispatch.peer_reply.is_none());
+    let requests = capture(&server).await;
+    let [inbound, later] = requests.as_slice() else {
+        panic!("expected two rounds")
+    };
+    let mut baseline = tool_names(later);
+    assert!(!baseline.contains(&"session_message"));
+    assert!(baseline.contains(&DISCOVERY_CONTROL_FALLBACK_TOOL_NAME));
+    baseline.push("session_message");
+    assert_eq!(tool_names(inbound), baseline);
+    let text = inbound.to_string();
+    assert!(text.contains("reply_to=message_id"));
+    assert!(!text.contains("query=session_message"));
+    assert!(!later.to_string().contains("acknowledgment loops"));
+}
+
+#[tokio::test]
 async fn peer_reply_appears_only_on_the_inbound_request() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

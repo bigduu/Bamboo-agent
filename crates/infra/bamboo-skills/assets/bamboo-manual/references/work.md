@@ -71,8 +71,15 @@ future project board. Ask if the intended project or scope is ambiguous.
 A proposal cannot authorize a check or start a Worker. Ask the owner to
 review **Project goal** and choose observation or automatic dispatch.
 The Manager can start eligible Ready Tickets only after dispatch consent.
-After a Host restart the owner must resume project activity. Point the owner
-to **Project reports** in Personal Bot for updates and blockers.
+After a Host restart the owner must resume ordinary project activity.
+On a standalone server the owner can opt into read-only monitoring through
+the project goals API. Use `allow_monitoring_resume` with the current goal
+`id`, `expected_revision` and a future `expires_at` within the goal's grant.
+Use `revoke_monitoring_resume` with the goal ID and a fresh revision to stop
+recovery. Check `monitoring.state`, `goal.last_check_at` and
+`goal.last_check_result` on reconnect. Monitoring never resumes dispatch,
+scans or saved Manager messages. Only the owner can change this permission.
+Point the owner to **Project reports** in Personal Bot for updates and blockers.
 
 With automatic dispatch enabled for an entire empty board, a Manager check
 can propose up to six Tickets. Review each objective, acceptance criterion

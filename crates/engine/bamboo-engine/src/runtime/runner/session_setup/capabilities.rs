@@ -25,7 +25,12 @@ mod worker_assignment;
 
 #[path = "peer_reply.rs"]
 mod peer_reply;
-pub(crate) use peer_reply::peer_reply_advisory;
+pub(crate) use peer_reply::{peer_reply_advisory, PeerReplyOffer};
+#[cfg(test)]
+#[path = "peer_reply_tests.rs"]
+mod peer_reply_tests;
+#[cfg(test)]
+pub(crate) use peer_reply_tests::peer_reply_fixture;
 
 #[path = "project_assignment.rs"]
 mod assignment;
@@ -124,13 +129,14 @@ pub(crate) async fn round_schemas(
     schemas
 }
 
-fn unique_parameters<'a>(tools: &'a [ToolSchema], name: &str) -> Option<&'a Value> {
+fn unique_schema<'a>(tools: &'a [ToolSchema], name: &str) -> Option<&'a ToolSchema> {
     let mut matches = tools.iter().filter(|s| s.function.name == name);
     let first = matches.next()?;
-    matches
-        .next()
-        .is_none()
-        .then_some(&first.function.parameters)
+    matches.next().is_none().then_some(first)
+}
+
+fn unique_parameters<'a>(tools: &'a [ToolSchema], name: &str) -> Option<&'a Value> {
+    Some(&unique_schema(tools, name)?.function.parameters)
 }
 
 // Existing-member chat may still be exposed even when the projection

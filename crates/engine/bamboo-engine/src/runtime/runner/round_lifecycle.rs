@@ -439,6 +439,8 @@ pub(super) struct RoundToolDispatch {
     pub mode: CapabilityLoadingMode,
     pub catalog: Vec<ToolSchema>,
     pub fallback_discovery: bool,
+    /// Request-local projection. Never carried into a later provider round.
+    pub peer_reply: Option<super::session_setup::capabilities::PeerReplyOffer>,
     pub selection: RequestToolSelection,
 }
 
