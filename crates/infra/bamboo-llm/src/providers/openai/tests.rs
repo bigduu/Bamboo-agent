@@ -209,6 +209,80 @@ async fn collect_tokens(mut stream: LLMStream) -> String {
     text
 }
 
+#[tokio::test]
+async fn chat_reasoning_uses_the_first_nonempty_field_once_per_delta() {
+    use futures::TryStreamExt;
+    use serde_json::json;
+
+    for (delta, expected) in [
+        (json!({"reasoning_content":"","reasoning":"x"}), Some("x")),
+        (json!({"reasoning_content":null,"reasoning":"x"}), Some("x")),
+        (json!({"reasoning":"x"}), Some("x")),
+        (json!({"reasoning_content":"y","reasoning":"x"}), Some("y")),
+        (json!({"reasoning_content":" ","reasoning":"x"}), Some(" ")),
+        (json!({"reasoning_content":"","reasoning":""}), None),
+        (
+            json!({"reasoning_content":"","reasoning":"x","content":"answer"}),
+            None,
+        ),
+    ] {
+        let frame = json!({"choices":[{"delta":delta}]});
+        let response = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(format!("data: {frame}\n\ndata: [DONE]\n\n"))
+            .unwrap();
+        let chunks = super::stream::chat(response.into(), "test-model", None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let content = delta["content"].as_str().unwrap_or_default();
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|chunk| chunk.is_semantic_progress())
+                .count(),
+            usize::from(expected.is_some() || !content.is_empty()),
+            "{delta}"
+        );
+        match (expected, chunks.as_slice()) {
+            (Some(value), [LLMChunk::ReasoningToken(token), LLMChunk::Done]) => {
+                assert_eq!(token, value)
+            }
+            (None, [LLMChunk::Token(token), LLMChunk::Done]) => assert_eq!(token, content),
+            _ => panic!("unexpected chunks for {delta}: {chunks:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_reasoning_fallback_precedes_the_answer_across_sse_fragments() {
+    use futures::TryStreamExt;
+
+    let fragments = [
+        r#"data: {"choices":[{"delta":{"reasoning_content":"","reason"#,
+        "ing\":\"x\"}}]}\r\n\r",
+        "\ndata: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n",
+    ];
+    let body = futures::stream::iter(fragments.into_iter().map(Ok::<_, std::io::Error>));
+    let response = http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(reqwest::Body::wrap_stream(body))
+        .unwrap();
+    let mut chunks = super::stream::chat(response.into(), "test-model", None)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    chunks.retain(|chunk| !matches!(chunk, LLMChunk::TransportActivity));
+    assert!(
+        matches!(
+            chunks.as_slice(),
+            [LLMChunk::ReasoningToken(reasoning), LLMChunk::Token(answer), LLMChunk::Done]
+                if reasoning == "x" && answer == "answer"
+        ),
+        "{chunks:?}"
+    );
+}
+
 mod cache;
 mod capability;
 mod provider;
