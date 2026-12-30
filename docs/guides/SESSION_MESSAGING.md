@@ -48,8 +48,8 @@ keeps the parent's existing wait, cancellation and budget responsibilities.
    {"action":"reply","scope":"current_user","target_session_id":"session-a","reply_to":"<received message_id>","operation_id":"api-result-1","message":"v2 passed.","delivery_intent":"queue_only"}
    ```
 
-   With this example the answer reaches an idle requester on its next
-   independent turn. To resume a waiting conversation promptly, use
+   With this example an idle requester can receive the answer on a later
+   independently started turn. To request a prompt response, use
    `trigger_turn` when the requester supports activation. Existing specific
    waits still take priority.
 
