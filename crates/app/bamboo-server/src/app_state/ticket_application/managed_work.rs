@@ -19,8 +19,13 @@ use std::collections::BTreeMap;
 use crate::app_state::supervised_root_create::SupervisedRootCreator;
 use crate::app_state::supervised_root_run::SupervisedRootRunController;
 
+#[cfg(test)]
+type CorrectionForge = Arc<dyn Fn(&bamboo_domain::ConditionWait, &str) -> Value + Send + Sync>;
+
 #[derive(Clone)]
 pub(super) struct ManagedWorkHost {
+    #[cfg(test)]
+    pub(super) correction_forge: OnceLock<CorrectionForge>,
     pub(super) creator: Arc<SupervisedRootCreator>,
     pub(super) persistence: Arc<bamboo_storage::LockedSessionStore>,
     pub(super) providers: Arc<bamboo_llm::ProviderRegistry>,
@@ -37,6 +42,8 @@ impl TicketApplication {
         inbox: Arc<bamboo_storage::FileSessionInbox>,
     ) {
         let _ = self.managed_work_host.set(ManagedWorkHost {
+            #[cfg(test)]
+            correction_forge: OnceLock::new(),
             creator,
             persistence,
             providers,
@@ -343,6 +350,9 @@ impl TicketApplication {
                 .ok_or_else(|| Error::denied("Worktree Project changed"))?;
             Ok(ManagedWorkRoot {
                 owner_coding_operation,
+                correction: placement
+                    .and_then(|(_, _, initiator)| initiator.correction())
+                    .cloned(),
                 operation_id: uuid::Uuid::new_v4(),
                 caller: caller.clone(),
                 scope_revision: scope.legacy_state_revision,

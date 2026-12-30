@@ -15,6 +15,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Let owners opt a coding Ticket into one correction for an existing GitHub
+  pull request. Project Managers report the checked commit, CI, review and
+  next action. Approval and merge decisions stay with the owner (#5372).
 - Restrict scheduled Workers to an operator-managed cluster. The Host checks
   current membership before sending work and batches capacity observations
   across the pool. Clearing the last member now persists across Host restarts
