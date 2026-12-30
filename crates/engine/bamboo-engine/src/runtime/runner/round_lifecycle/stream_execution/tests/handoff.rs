@@ -52,8 +52,43 @@ fn fixture(
     (root, config, tools)
 }
 
+async fn request(
+    root: &mut Session,
+    config: &crate::runtime::config::AgentLoopConfig,
+    tools: &[ToolSchema],
+) -> Arc<MockLlmProvider> {
+    let prepared = browser_history_prepared(root);
+    let llm = mock_llm(vec![LLMChunk::Done]);
+    let provider: Arc<dyn LLMProvider> = llm.clone();
+    let (event_tx, _rx) = mpsc::channel(16);
+    execute_llm_stream(
+        root,
+        config,
+        &provider,
+        &prepared,
+        tools,
+        &LlmStreamFrame {
+            event_tx: &event_tx,
+            cancel_token: &CancellationToken::new(),
+            session_id: "parent",
+            model: "test-model",
+            provider_name: None,
+            provider_type: None,
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            budget: &TokenBudget::new(400_000, 128, Default::default()),
+            observation_progress_hint: None,
+            prompt_memory_exposure: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(root.messages, prepared.messages);
+    llm
+}
+
 #[tokio::test]
-async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
+async fn dispatch_and_admitted_report_reach_the_next_provider_request() {
     let _lock = isolate_prompt_safe_env_cache().await;
     for (reported, prior, local_read, marker) in [
         (false, false, false, "[Input ownership]"),
@@ -97,33 +132,7 @@ async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
             read.metadata = Some(json!({"tool_name":"Read","success":true}));
             root.messages.insert(3, read);
         }
-        let prepared = browser_history_prepared(&root);
-        let llm = mock_llm(vec![LLMChunk::Done]);
-        let provider: Arc<dyn LLMProvider> = llm.clone();
-        let (event_tx, _rx) = mpsc::channel(16);
-        execute_llm_stream(
-            &mut root,
-            &config,
-            &provider,
-            &prepared,
-            &tools,
-            &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id: "parent",
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(400_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(root.messages, prepared.messages);
+        let llm = request(&mut root, &config, &tools).await;
         let body = llm.requested_responses_body.lock().unwrap().take().unwrap();
         assert_eq!(
             body["input"].to_string().matches(marker).count(),
@@ -142,6 +151,140 @@ async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
             note.content.contains("Never guess paths"),
             reported && local_read
         );
+    }
+}
+
+fn read(root: &mut Session, id: &str, path: &str) {
+    root.add_message(Message::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: json!({"file_path":path}).to_string(),
+            },
+        }]),
+    ));
+    let mut result = Message::tool_result(id, "private-answer");
+    result.metadata = Some(json!({"tool_name":"Read","success":true}));
+    root.add_message(result);
+}
+
+#[tokio::test]
+async fn fixed_report_survives_local_reads_without_repeating_the_same_review() {
+    let _lock = isolate_prompt_safe_env_cache().await;
+    let (mut root, config, tools) = fixture(true);
+    // The fixed answer is the literal value returned by the local recheck.
+    root.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments =
+        json!({"message":"Report the literal value of `private-assignment`"}).to_string();
+    let report = root.messages[3].clone();
+    for (id, path, expected) in [
+        ("one", "local", true),
+        ("two", "private-assignment-copy", false),
+        ("three", "private-assignment", true),
+        ("four", "private-assignment", false),
+    ] {
+        read(&mut root, id, path);
+        let llm = request(&mut root, &config, &tools).await;
+        assert_eq!(root.messages[3], report);
+        let body = llm.requested_responses_body.lock().unwrap().take().unwrap();
+        let input = body["input"].to_string();
+        assert_eq!(
+            input.matches("[Delta review]").count(),
+            usize::from(expected),
+            "{id}"
+        );
+        if expected {
+            let wire = llm.requested_messages.lock().unwrap();
+            let note = &wire
+                .iter()
+                .find(|row| row.content.contains("[Delta review]"))
+                .unwrap()
+                .content;
+            assert_eq!(note.contains("mentioned"), id == "three");
+            assert!(note.contains("unverified") && note.contains("required checks"));
+            assert!(!note.contains("private-"));
+        }
+    }
+}
+
+#[test]
+fn overlap_in_first_batch_is_a_single_decision_even_on_reuse() {
+    let (mut root, config, tools) = fixture(true);
+    let actor = root.messages[3].metadata.as_ref().unwrap()["child_session_id"].clone();
+    root.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments =
+        json!({"intent":"chat","target":actor,"message":"查阅：private-assignment。"}).to_string();
+    root.messages[2].content =
+        json!({"actor_id":actor,"observed_status":"queued","delivery_message_id":"receipt"})
+            .to_string();
+    let hint = |session: &Session| {
+        super::super::handoff::advice(session, &config, &browser_history_prepared(session), &tools)
+    };
+    read(&mut root, "one", "local");
+    read(&mut root, "two", "private-assignment");
+    let request = root.messages.remove(6);
+    root.messages[4]
+        .tool_calls
+        .as_mut()
+        .unwrap()
+        .extend(request.tool_calls.unwrap());
+    assert!(hint(&root).unwrap().contains("path mentioned"));
+    read(&mut root, "three", "private-assignment");
+    assert!(hint(&root).is_none());
+}
+
+#[test]
+fn delta_review_requires_intact_read_only_progress() {
+    let (root, config, tools) = fixture(true);
+    let hint = |session: &Session| {
+        super::super::handoff::advice(session, &config, &browser_history_prepared(session), &tools)
+    };
+    for case in [
+        "write",
+        "error",
+        "wrong-id",
+        "repeated-id",
+        "ambiguous",
+        "pending",
+        "compressed",
+        "new-input",
+    ] {
+        let mut session = root.clone();
+        read(&mut session, "one", "local");
+        match case {
+            "write" => {
+                session.messages[4].tool_calls.as_mut().unwrap()[0]
+                    .function
+                    .name = "Write".into();
+                session.messages[5].metadata.as_mut().unwrap()["tool_name"] = "Write".into();
+            }
+            "error" => session.messages[5].tool_success = Some(false),
+            "wrong-id" => session.messages[5].tool_call_id = Some("other".into()),
+            "repeated-id" => {
+                session.messages[4].tool_calls.as_mut().unwrap()[0].id = "two".into();
+                session.messages[5].tool_call_id = Some("two".into());
+            }
+            "ambiguous" => {
+                session.messages[4].tool_calls.as_mut().unwrap()[0]
+                    .function
+                    .arguments = r#"{"file_path":"local","file_path":"private-assignment"}"#.into()
+            }
+            "pending" => session.session_inbox_admission_mut().observe(3),
+            "compressed" => session.messages[3].compressed = true,
+            "new-input" => {
+                let input = SessionMessageEnvelope::user_input(&session.id, "different request");
+                session.add_message(input.to_provider_message().unwrap());
+                session.session_inbox_admission_mut().record(input.id, 3);
+            }
+            _ => unreachable!(),
+        }
+        read(&mut session, "two", "private-assignment");
+        assert!(hint(&session).is_none(), "{case}");
     }
 }
 
