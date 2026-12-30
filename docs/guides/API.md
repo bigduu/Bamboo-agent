@@ -174,8 +174,11 @@ mode), `held` (requires owner attention) and `expired`. During `resumed`,
 `activity.needs_resume` stays true for ordinary Manager activity. Even a
 `manage` goal cannot dispatch, resume a Worker, approve a plan or start a
 scan this way. Pending Manager work, unresolved assignments, lost permission
-or an incomplete update handoff prevent recovery. Existing cooldowns and
-daily limits still apply. Read a fresh snapshot on reconnect. Never repeat
+or an incomplete update handoff prevent recovery. The Host keeps a completion
+receipt for each confirmed update so later updates or deleted sessions do
+not invalidate it. If an older update has neither a receipt nor verifiable
+completion evidence, resume manually. Existing cooldowns and daily limits
+still apply. Read a fresh snapshot on reconnect. Never repeat
 an uncertain action with an old revision.
 
 Treat model output as

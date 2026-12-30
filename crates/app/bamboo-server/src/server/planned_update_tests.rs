@@ -1348,6 +1348,14 @@ async fn planned_update_keeps_uncertain_dispatch_and_unrelated_newer_progress_pe
         .unwrap();
     assert_eq!(serde_json::to_value(report).unwrap(), expected);
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    assert!(!planned_update_handoff::updates_settled(&state)
+        .await
+        .unwrap());
+    assert!(!state
+        .app_data_dir
+        .join("managed-update")
+        .join(format!("{request}.settled"))
+        .exists());
     state.shutdown().await;
 }
 
@@ -1401,6 +1409,21 @@ async fn planned_update_recognizes_a_durable_provider_rejection_without_replay()
         serde_json::to_value(report).unwrap(),
         serde_json::json!({"resumed": 0, "advanced": 1, "pending_sessions": []})
     );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    // A later update can replace the predecessor digest, or the owner may
+    // delete the Root altogether. A settled request must survive either.
+    assert!(state.storage.delete_session(&session.id).await.unwrap());
+    assert!(planned_update_handoff::updates_settled(&state)
+        .await
+        .unwrap());
+    let next = uuid::Uuid::new_v4();
+    planned_update_handoff::publish(&state.app_data_dir, next, &[checkpoint])
+        .unwrap()
+        .authorize()
+        .unwrap();
+    assert!(!planned_update_handoff::updates_settled(&state)
+        .await
+        .unwrap());
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     state.shutdown().await;
 }
