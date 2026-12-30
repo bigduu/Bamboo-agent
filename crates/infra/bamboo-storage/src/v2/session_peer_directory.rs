@@ -150,6 +150,65 @@ mod tests {
     use bamboo_domain::{Message, Session, Storage};
 
     #[tokio::test]
+    async fn delegated_child_uses_the_same_public_title_for_listing_and_search() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let mut requester = Session::new("requester", "model");
+        requester.set_project_id_meta("alpha");
+        let mut owner = Session::new("owner", "model");
+        owner.set_project_id_meta("beta");
+        let mut child = Session::new_child_of("member-1234abcd", &owner, "model", "Private opener");
+        child.set_project_id_meta("beta");
+        child.set_subagent_type("explorer");
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        // The assignment may have changed since the initial title was derived.
+        child
+            .metadata
+            .insert("assignment_prompt".into(), "New task".into());
+        child.add_message(Message::assistant("Progress", None));
+        for session in [&requester, &owner, &child] {
+            store.save_session(session).await?;
+        }
+        let caller = SessionCallerReference::from(&requester);
+        let page = store
+            .list_current_user_peers(&caller, None, None, 1)
+            .await?;
+        assert!(page.next_cursor.is_some());
+        assert!(!serde_json::to_string(&page)?.contains("opener"));
+        let entry = &page.targets[0];
+        assert_eq!(entry.title, "explorer · 1234abcd");
+        assert_eq!(entry.session_id, child.id);
+        assert_eq!(entry.parent_session_id.as_ref(), Some(&owner.id));
+        assert_eq!(entry.project_id.as_deref(), Some("beta"));
+        assert_eq!(entry.peer_ref, SessionPeerEntry::reference(&child)?);
+        for query in [child.id.as_str(), "EXPLORER"] {
+            let found = store
+                .list_current_user_peers(&caller, Some(query), None, 10)
+                .await?;
+            assert_eq!(found.targets, page.targets);
+        }
+        let hidden = store
+            .list_current_user_peers(&caller, Some("opener"), None, 10)
+            .await?;
+        assert!(hidden.targets.is_empty());
+
+        let mut child = store.load_session(&child.id).await?.unwrap();
+        child.title = "Public alias".into();
+        child.title_version += 1;
+        child.metadata_version += 1;
+        child.updated_at = chrono::Utc::now();
+        store.save_manual_title_committed(&child).await?;
+        let renamed = store
+            .list_current_user_peers(&caller, Some("alias"), None, 10)
+            .await?;
+        assert_eq!(renamed.targets[0].title, child.title);
+        assert_eq!(renamed.targets[0].peer_ref, entry.peer_ref);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn child_can_page_across_projects_and_address_supervisor_without_reading_history(
     ) -> io::Result<()> {
         let home = tempfile::tempdir()?;

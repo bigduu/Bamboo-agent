@@ -23,10 +23,18 @@ keeps the parent's existing wait, cancellation and budget responsibilities.
    ```
 
    A complete indexed Session ID takes priority. Otherwise search matches
-   ID, title or Project ID. Use `next_cursor` as `cursor`
+   ID, displayed title or Project ID. Use `next_cursor` as `cursor`
    until null, even on empty pages. Each page scans in batches of 64
    and returns up to 20 entries. It excludes the caller. The host provides
    logical addresses and references without returning histories.
+
+   A new SubAgent's title can contain the first line of its assignment.
+   This directory displays and searches a role and Session ID suffix such
+   as `explorer · 1234abcd` instead. Custom roles appear as `child`.
+   This applies to older SubAgents and initial explicit titles that share
+   the same creation metadata. A later rename or title regeneration makes
+   the replacement visible and searchable. Check `parent_session_id` and the full
+   `session_id` to distinguish members with the same role.
 
 2. Copy `session_id` and `peer_ref` from the same entry. Request a turn
    only when a response is needed. For information or a recipient with
