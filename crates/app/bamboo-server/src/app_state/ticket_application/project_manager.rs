@@ -248,6 +248,12 @@ pub(crate) enum SupervisorProjectRequest {
         ticket_ids: Vec<String>,
         operation_id: uuid::Uuid,
     },
+    AllocateWorktree {
+        project_id: ProjectId,
+        work_id: String,
+        repo: String,
+        expected_record_revision: u64,
+    },
     PrepareWorktree {
         project_id: ProjectId,
         work_id: String,
@@ -377,6 +383,22 @@ impl TicketApplication {
                 )
                 .await
             }
+            SupervisorProjectRequest::AllocateWorktree {
+                project_id,
+                work_id,
+                repo,
+                expected_record_revision,
+            } => {
+                work_scope().await?;
+                self.prepare_worktree(
+                    caller,
+                    project_id,
+                    work_id,
+                    repo,
+                    prepare::Checkout::Allocate(expected_record_revision),
+                )
+                .await
+            }
             SupervisorProjectRequest::PrepareWorktree {
                 project_id,
                 work_id,
@@ -384,8 +406,14 @@ impl TicketApplication {
                 worktree,
             } => {
                 work_scope().await?;
-                self.prepare_worktree(caller, project_id, work_id, repo, worktree)
-                    .await
+                self.prepare_worktree(
+                    caller,
+                    project_id,
+                    work_id,
+                    repo,
+                    prepare::Checkout::Existing(worktree),
+                )
+                .await
             }
             SupervisorProjectRequest::Projects { query, offset } => {
                 if self.service.get().is_some() {
