@@ -95,6 +95,9 @@ pub struct AgentRunner {
     /// Launch-time limits shared by the Child watchdog and parent wait recovery.
     pub(crate) child_watchdog_policy: Option<super::spawn::ChildWatchdogPolicy>,
     child_completion_publication: Option<(DateTime<Utc>, Weak<()>)>,
+    /// Only the native Inbox reservation can carry a prior committed result.
+    /// This scheduling observation never enters Session history or a new run.
+    pub(crate) inbox_predecessor: Option<Arc<super::ChildCompletionSource>>,
     // A Host may retain an observation only after exact Router ownership or
     // the retained FreshSync owner has been checked. It is not an authority.
     supervisor_run_target: Option<bamboo_domain::SupervisorCurrentUserTarget>,
@@ -305,6 +308,7 @@ impl AgentRunner {
             terminal_usage: Arc::default(),
             child_watchdog_policy: None,
             child_completion_publication: None,
+            inbox_predecessor: None,
             supervisor_run_target: None,
             supervisor_run_workspace: None,
             published_execution_started: None,

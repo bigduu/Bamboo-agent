@@ -95,6 +95,7 @@ mod child_budget_evidence;
 mod child_completion_recovery;
 #[path = "child_notice_projection.rs"]
 mod child_notice_projection;
+mod peer_completion;
 pub(crate) use child_notice_projection::compact_read_notice;
 #[cfg(test)]
 pub(crate) use tests::read_adoption::read_notice_parent;
@@ -1150,11 +1151,13 @@ fn sealed_child_report(
 }
 
 fn child_completion_source_sha256(completion: &ChildCompletion) -> Option<String> {
-    completion.source.as_ref().map(|source| {
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(source).expect("sealed Child source serializes"),
-        ))
-    })
+    completion.source.as_ref().map(sealed_source_sha256)
+}
+
+fn sealed_source_sha256(source: &ChildCompletionSource) -> String {
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(source).expect("sealed Child source serializes"),
+    ))
 }
 
 fn typed_child_resume_message(
@@ -2143,23 +2146,22 @@ impl ChildCompletionCoordinator {
         Ok(())
     }
 
-    async fn legacy_child_delivery(
+    async fn find_child_delivery(
         &self,
         parent: &Session,
-        completion: &ChildCompletion,
+        sealed: Option<&ChildCompletionSource>,
     ) -> Result<Option<(SessionMessageEnvelope, bool)>, bamboo_domain::SessionInboxError> {
-        let (Some(source), Some(inbox)) = (completion.source.as_ref(), self.agent.session_inbox())
-        else {
+        let (Some(sealed), Some(inbox)) = (sealed, self.agent.session_inbox()) else {
             return Ok(None);
         };
-        let source_sha256 = child_completion_source_sha256(completion);
-        let source = serde_json::to_value(source).expect("sealed Child source serializes");
+        let source_sha256 = sealed_source_sha256(sealed);
+        let source = serde_json::to_value(sealed).expect("sealed Child source serializes");
         let matches_source = |message: &Message, envelope: &SessionMessageEnvelope| {
             if !matches!(&envelope.source, SessionMessageSource::Runtime { subsystem }
                 if subsystem == "child_completion_coordinator")
                 || envelope.target_session_id != parent.id
                 || !matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome)
-                    if outcome.child_session_id == completion.child_session_id && outcome.status == completion.status)
+                    if outcome.child_session_id == sealed.child_session_id && outcome.status == sealed.status)
                 || !bamboo_domain::is_matching_session_message(message, envelope)
             {
                 return false;
@@ -2183,12 +2185,10 @@ impl ChildCompletionCoordinator {
                         .cloned()
                 });
             metadata.get("child_completion_source") == Some(&source)
-                || source_sha256.as_ref().is_some_and(|digest| {
-                    metadata
-                        .get("child_completion_source_sha256")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(digest.as_str())
-                })
+                || metadata
+                    .get("child_completion_source_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(source_sha256.as_str())
                 || typed_source.as_ref() == Some(&source)
         };
         for message in &parent.messages {
@@ -2209,7 +2209,7 @@ impl ChildCompletionCoordinator {
         // source, before a reasoning turn committed and ACKed its presentation.
         // Reuse that pending envelope rather than inventing a second event ID.
         for envelope in inbox
-            .pending_child_outcomes(&parent.id, &completion.child_session_id)
+            .pending_child_outcomes(&parent.id, &sealed.child_session_id)
             .await?
         {
             if envelope
@@ -2719,7 +2719,10 @@ impl ChildCompletionCoordinator {
             {
                 return;
             }
-            let previous_delivery = match self.legacy_child_delivery(&parent, &completion).await {
+            let previous_delivery = match self
+                .find_child_delivery(&parent, completion.source.as_ref())
+                .await
+            {
                 Ok(envelope) => envelope,
                 Err(error) => {
                     tracing::warn!(parent_session_id = %parent.id, %error,
@@ -3044,7 +3047,7 @@ impl ChildCompletionCoordinator {
                             typed_result.as_ref(),
                         );
                         let previous_delivery = match self
-                            .legacy_child_delivery(&parent, &sibling_completion)
+                            .find_child_delivery(&parent, sibling_completion.source.as_ref())
                             .await
                         {
                             Ok(delivery) => delivery,
@@ -3310,6 +3313,30 @@ impl ChildCompletionCoordinator {
                     refreshed_batch = true;
                     continue 'check_wait;
                 }
+                // Only an unfenced background success can be deferred. The
+                // existing control, replay, targeted wait and successor paths
+                // all retain their original activation contracts.
+                let background = !tracked_wait
+                    && !should_resume
+                    && !guardian_control_changed
+                    && !recovering_released_wait
+                    && replay.is_none()
+                    && cancelled_child.is_none()
+                    && completion.status == "completed"
+                    && completion.error.is_none()
+                    && envelope
+                        .correlation_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("child_completion:"));
+                let peer_exchange = match loaded_child.as_ref() {
+                    Some(child)
+                        if background && active_wait.is_none() && previous_delivery.is_none() =>
+                    {
+                        self.independent_peer_completion(&parent, child, &completion)
+                            .await
+                    }
+                    _ => false,
+                };
                 // Only the final, already verified publication may join the
                 // next observation. Do not include projection, control-plane
                 // changes, parent activation, or any still-running Child.
@@ -3362,6 +3389,32 @@ impl ChildCompletionCoordinator {
                                     tracing::warn!(parent_session_id = %parent.id, %error,
                                         "partial Child delivery lost its parent authority; leaving staged outcome inert");
                                     return;
+                                }
+                            }
+                            // Preserve a pending deferral across duplicate
+                            // callbacks even once the publishing runner is gone.
+                            // A wait for this Child can promote its exact result.
+                            // Waiting for a sibling must not promote a replay.
+                            let existing =
+                                background && matches!(previous_delivery, Some((_, false)));
+                            let allow_new =
+                                peer_exchange && self.peer_owner_still_idle(&observed).await;
+                            if existing || allow_new {
+                                match messenger
+                                    .inbox()
+                                    .defer_child_outcome(
+                                        &observed.id,
+                                        &admission.delivery,
+                                        allow_new,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => return,
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        tracing::warn!(parent_session_id = %parent.id, %error,
+                                        "could not defer peer result, preparing normal notification")
+                                    }
                                 }
                             }
                         }
@@ -4217,6 +4270,7 @@ impl ChildCompletionCoordinator {
         } else {
             None
         };
+        let mut predecessor = None;
         let prepared = if let Some(parent) = settled {
             // No outstanding wait, so this cannot be a prior-generation
             // interrupt of a reused Child. Reservation and admission still run.
@@ -4237,7 +4291,15 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .map(|startup| startup.target_created_at),
                 child_scheduler.is_some(),
-                |session| self.project_activity_hold(session).is_none(),
+                |session| {
+                    if self.project_activity_hold(session).is_some() {
+                        return false;
+                    }
+                    // Observe the last completed run before Inbox activation
+                    // advances the launch generation and marks it pending.
+                    predecessor = peer_completion::predecessor(session);
+                    true
+                },
             )
             .await
             .map_err(|error| {
@@ -4523,6 +4585,17 @@ impl ChildCompletionCoordinator {
                             .clone(),
                         self.agent_runners.clone(),
                     );
+                if let Some(source) = predecessor {
+                    if let Some(runner) = self
+                        .agent_runners
+                        .write()
+                        .await
+                        .get_mut(target_session_id)
+                        .filter(|runner| runner.run_id == run_id)
+                    {
+                        runner.inbox_predecessor = Some(Arc::new(source));
+                    }
+                }
                 let reservation_cell = Arc::new(StdMutex::new(Some(execution_reservation)));
                 let launch_reservation = reservation_cell.clone();
                 let rollback_reservation = reservation_cell;

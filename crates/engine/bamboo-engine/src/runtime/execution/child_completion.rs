@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+mod peer_exchange;
+
 const TERMINAL_SOURCE_KEY: &str = "runtime.child_completion_source_v1";
 const MAX_PENDING_TERMINAL_SOURCE_BYTES: usize = 8192;
 pub(crate) const CHILD_WAIT_WATCHDOG_SUBSYSTEM: &str = "child_wait_watchdog";

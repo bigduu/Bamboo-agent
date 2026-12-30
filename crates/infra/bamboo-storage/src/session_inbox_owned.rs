@@ -16,6 +16,12 @@ const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
 const ACTOR_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
 
+#[derive(Clone, Copy)]
+pub(super) enum CoordinatorGrant {
+    Activate(SessionActivationPolicy),
+    DeferChildOutcome { allow_new: bool },
+}
+
 #[derive(Clone)]
 pub(super) enum InputFilter {
     Ordinary,
@@ -1343,12 +1349,29 @@ impl FileSessionInbox {
         Ok(())
     }
 
-    pub(super) async fn mark_message_activation_eligible_impl(
+    pub(super) async fn set_coordinator_grant(
         &self,
         target: &str,
         receipt: &SessionInboxReceipt,
-        policy: SessionActivationPolicy,
-    ) -> Result<(), SessionInboxError> {
+        grant: CoordinatorGrant,
+    ) -> Result<bool, SessionInboxError> {
+        let inbox = self.clone();
+        let target = target.to_owned();
+        let receipt = receipt.clone();
+        complete_owned(async move {
+            inbox
+                .set_coordinator_grant_impl(&target, &receipt, grant)
+                .await
+        })
+        .await
+    }
+
+    async fn set_coordinator_grant_impl(
+        &self,
+        target: &str,
+        receipt: &SessionInboxReceipt,
+        grant: CoordinatorGrant,
+    ) -> Result<bool, SessionInboxError> {
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
         let (dir, filesystem) = self.owned_filesystem(target).await?;
@@ -1368,18 +1391,22 @@ impl FileSessionInbox {
                 {
                     return Err(invalid("message activation receipt identity mismatch"));
                 }
+                let CoordinatorGrant::Activate(policy) = grant else {
+                    return Ok(false);
+                };
                 Self::validate_explicit_message_promotion(
                     Self::activation_intent(&terminal)?,
                     policy,
                 )?;
-                return Ok(());
+                return Ok(true);
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
         }
         for queue in ["new", "cur"] {
-            for (generation, _, path) in Self::owned_queue_entries(&dir, queue, &filesystem).await?
-            {
+            let entries = Self::owned_queue_entries(&dir, queue, &filesystem).await?;
+            let count = entries.len();
+            for (generation, _, path) in entries {
                 if generation != receipt.generation {
                     continue;
                 }
@@ -1402,28 +1429,66 @@ impl FileSessionInbox {
                 if current.is_some() && !versioned {
                     return Err(invalid("activation intent requires its v2 watermark"));
                 }
-                if let Some(intent) = current
-                    .as_ref()
-                    .filter(|intent| intent.delivery().is_some())
-                {
-                    Self::validate_explicit_message_promotion(Some(intent.clone()), policy)?;
-                    return Ok(());
-                }
-                if current.is_some_and(|intent| {
-                    intent.policy().ok().is_some_and(|current| {
-                        current == policy
-                            || current == SessionActivationPolicy::InterruptSpecificWait
-                    })
-                }) {
-                    return Ok(());
-                }
+                // Only the coordinator's own staged success can use a mutable
+                // queue-only grant. An original delivery intent is immutable.
+                let staged_child = wrapper.body.get(ACTIVATION_INTENT_KEY).is_none()
+                    && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem }
+                        if subsystem == "child_completion_coordinator")
+                    && matches!(&envelope.body, bamboo_domain::SessionMessageBody::ChildOutcome(outcome)
+                        if outcome.status == "completed" && outcome.error.is_none());
+                let deferred = SessionInboxActivationIntent::with_delivery(
+                    SessionMessageDeliveryIntent::QueueOnly,
+                );
+                let next = match grant {
+                    CoordinatorGrant::DeferChildOutcome { allow_new } => {
+                        if !staged_child {
+                            return Ok(false);
+                        }
+                        if let Some(current) = current {
+                            return Ok(current == deferred);
+                        }
+                        // A later prefix cannot promote an existing queue-only
+                        // grant. Conversely a new grant must not hide a wake
+                        // already authorized by the prefix.
+                        if !allow_new || generation <= prefix || queue != "new" {
+                            return Ok(false);
+                        }
+                        // A run should be able to drain the deferred backlog in
+                        // one claim. Preserve older grants but wake normally at
+                        // the next batch or storage boundary, whichever is first.
+                        let limit = self.limits.max_claim_batch.min(self.limits.max_backlog);
+                        if count >= limit
+                            || Self::owned_queue_entries(&dir, "cur", &filesystem)
+                                .await?
+                                .len()
+                                >= limit - count
+                        {
+                            return Ok(false);
+                        }
+                        deferred
+                    }
+                    CoordinatorGrant::Activate(policy) => {
+                        if let Some(current) =
+                            current.filter(|intent| !staged_child || *intent != deferred)
+                        {
+                            let existing = current.policy()?;
+                            Self::validate_explicit_message_promotion(Some(current), policy)?;
+                            if existing == policy
+                                || existing == SessionActivationPolicy::InterruptSpecificWait
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        SessionInboxActivationIntent::new(policy)
+                    }
+                };
                 wrapper
                     .body
                     .as_object_mut()
                     .ok_or_else(|| invalid("invalid Inbox activation envelope"))?
                     .insert(
                         COORDINATOR_INTENT_KEY.into(),
-                        serde_json::to_value(SessionInboxActivationIntent::new(policy))
+                        serde_json::to_value(next)
                             .map_err(|_| invalid("encode Inbox activation intent"))?,
                     );
                 if !versioned {
@@ -1433,7 +1498,7 @@ impl FileSessionInbox {
                 }
                 // Keep an existing lease's policy and identity pinned. A live
                 // consumer's original claim/ACK remains valid after promotion.
-                return match lease {
+                match lease {
                     Some(lease) => {
                         self.write_owned_transport(&path, &wrapper, &lease, &filesystem)
                             .await
@@ -1449,7 +1514,8 @@ impl FileSessionInbox {
                             .await
                             .map_err(|error| SessionInboxError::Storage(error.to_string()))
                     }
-                };
+                }?;
+                return Ok(true);
             }
         }
         Err(invalid(

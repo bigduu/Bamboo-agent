@@ -1265,6 +1265,241 @@ async fn immediate_pretty_transport_bound_rejects_before_message_publication() {
     assert!(!backlog.activation_pending());
 }
 
+fn coordinator_result() -> SessionMessageEnvelope {
+    let mut child = staged_child();
+    child.source = SessionMessageSource::Runtime {
+        subsystem: "child_completion_coordinator".into(),
+    };
+    child
+}
+
+#[tokio::test]
+async fn deferred_child_outcome_wakes_normally_at_batch_or_storage_capacity() {
+    for (max_backlog, max_claim_batch) in [(2, 4), (4, 2)] {
+        let (_temp, store, _) = fixture().await;
+        let inbox = FileSessionInbox::new(
+            store,
+            SessionInboxLimits {
+                max_backlog,
+                max_claim_batch,
+                ..Default::default()
+            },
+        );
+        let first = inbox.deliver(&coordinator_result()).await.unwrap();
+        assert!(inbox
+            .defer_child_outcome("parent", &first, true)
+            .await
+            .unwrap());
+        let last = inbox.deliver(&coordinator_result()).await.unwrap();
+        assert!(!inbox
+            .defer_child_outcome("parent", &last, true)
+            .await
+            .unwrap());
+        assert!(inbox
+            .defer_child_outcome("parent", &first, false)
+            .await
+            .unwrap());
+        inbox
+            .mark_message_activation_eligible(
+                "parent",
+                &last,
+                SessionActivationPolicy::InterruptSpecificWait,
+            )
+            .await
+            .unwrap();
+        assert!(inbox.inspect("parent").await.unwrap().activation_pending());
+        assert_eq!(inbox.claim("parent", 4).await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn deferred_child_outcome_survives_restart_and_owned_ack_without_waking_siblings() {
+    let (temp, _store, inbox) = fixture().await;
+    inbox.deliver(&staged_bash()).await.unwrap();
+    let child = coordinator_result();
+    let receipt = inbox.deliver(&child).await.unwrap();
+    let sibling = inbox.deliver(&coordinator_result()).await.unwrap();
+    assert!(!inbox
+        .defer_child_outcome("parent", &receipt, false)
+        .await
+        .unwrap());
+    assert!(inbox.claim("parent", 8).await.unwrap().is_empty());
+    assert!(inbox
+        .defer_child_outcome("parent", &receipt, true)
+        .await
+        .unwrap());
+    let inbox = reopen(&temp).await;
+    assert!(inbox
+        .defer_child_outcome("parent", &receipt, false)
+        .await
+        .unwrap());
+    assert!(!inbox
+        .defer_child_outcome("parent", &sibling, false)
+        .await
+        .unwrap());
+    assert_eq!(inbox.deliver(&child).await.unwrap(), receipt);
+    let backlog = inbox.inspect("parent").await.unwrap();
+    assert_eq!(backlog.pending, 3);
+    assert_eq!(backlog.coordinator_generation, 0);
+    assert!(!backlog.activation_pending());
+    let request = bamboo_domain::SessionInboxLeaseRequest {
+        consumer: bamboo_domain::SessionInboxConsumerId::new(),
+        now: Utc::now(),
+        duration: chrono::Duration::minutes(5),
+    };
+    let claims = inbox
+        .claim_owned("parent", 8, Some("independent"), &request)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].claim.envelope, child);
+    assert_eq!(
+        claims[0].claim.activation_policy,
+        SessionActivationPolicy::RespectSpecificWait
+    );
+    let inbox = reopen(&temp).await;
+    let readiness = inbox
+        .inspect_wake_readiness("parent", request.now + chrono::Duration::minutes(6))
+        .await
+        .unwrap();
+    assert!(readiness.ready.is_none() && readiness.next_due_at.is_none());
+    inbox
+        .ack_owned("parent", &claims[0], request.now)
+        .await
+        .unwrap();
+    let inbox = reopen(&temp).await;
+    assert!(inbox.was_admitted("parent", &child.id).await.unwrap());
+    assert_eq!(
+        inbox.existing_staged_delivery(&child).await.unwrap(),
+        Some(receipt.clone())
+    );
+    assert!(!inbox
+        .defer_child_outcome("parent", &receipt, false)
+        .await
+        .unwrap());
+    inbox
+        .mark_message_activation_eligible(
+            "parent",
+            &receipt,
+            SessionActivationPolicy::InterruptSpecificWait,
+        )
+        .await
+        .unwrap();
+    let backlog = inbox.inspect("parent").await.unwrap();
+    assert_eq!(backlog.pending, 2);
+    assert!(!backlog.activation_pending());
+}
+
+#[tokio::test]
+async fn deferred_child_outcome_allows_only_exact_monotonic_promotion() {
+    use SessionActivationPolicy::{InterruptSpecificWait, RespectSpecificWait};
+    for policy in [RespectSpecificWait, InterruptSpecificWait] {
+        let (temp, _store, inbox) = fixture().await;
+        inbox.deliver(&staged_bash()).await.unwrap();
+        let child = coordinator_result();
+        let receipt = inbox.deliver(&child).await.unwrap();
+        let wrong = SessionInboxReceipt {
+            generation: 1,
+            ..receipt.clone()
+        };
+        assert!(inbox
+            .defer_child_outcome("parent", &wrong, true)
+            .await
+            .is_err());
+        assert!(inbox
+            .defer_child_outcome("parent", &receipt, true)
+            .await
+            .unwrap());
+        let inbox = reopen(&temp).await;
+        assert!(inbox
+            .inspect_wake_readiness("parent", Utc::now())
+            .await
+            .unwrap()
+            .ready
+            .is_none());
+        inbox
+            .mark_message_activation_eligible("parent", &receipt, policy)
+            .await
+            .unwrap();
+        let inbox = reopen(&temp).await;
+        for allow_new in [false, true] {
+            assert!(!inbox
+                .defer_child_outcome("parent", &receipt, allow_new)
+                .await
+                .unwrap());
+        }
+        let ready = inbox
+            .inspect_wake_readiness("parent", Utc::now())
+            .await
+            .unwrap()
+            .ready
+            .unwrap();
+        assert_eq!(ready.id, receipt.id);
+        assert_eq!(ready.coordinator_message_policy, Some(policy));
+        assert_eq!(ready.coordinator_generation, 0);
+        let claims = inbox.claim("parent", 8).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].activation_policy, policy);
+        inbox.ack("parent", &claims[0]).await.unwrap();
+        assert_eq!(inbox.deliver(&child).await.unwrap(), receipt);
+    }
+}
+
+#[tokio::test]
+async fn deferred_child_outcome_requires_a_staged_success_from_the_coordinator() {
+    let (_temp, _store, inbox) = fixture().await;
+    let mut failed = coordinator_result();
+    if let SessionMessageBody::ChildOutcome(outcome) = &mut failed.body {
+        outcome.status = "error".into();
+    }
+    let mut foreign = coordinator_result();
+    foreign.source = staged_bash().source;
+    for envelope in [
+        staged_child(),
+        staged_bash(),
+        failed,
+        foreign,
+        SessionMessageEnvelope::user_input("parent", "hello"),
+    ] {
+        let receipt = inbox.deliver(&envelope).await.unwrap();
+        assert!(!inbox
+            .defer_child_outcome("parent", &receipt, true)
+            .await
+            .unwrap());
+    }
+    assert!(inbox.claim("parent", 8).await.unwrap().is_empty());
+    let policy = SessionActivationPolicy::InterruptSpecificWait;
+    let immediate = inbox
+        .deliver_with_activation_intent(&coordinator_result(), policy, None)
+        .await
+        .unwrap();
+    assert!(!inbox
+        .defer_child_outcome("parent", &immediate, true)
+        .await
+        .unwrap());
+    let covered = inbox.deliver(&coordinator_result()).await.unwrap();
+    let deferred = inbox.deliver(&coordinator_result()).await.unwrap();
+    assert!(inbox
+        .defer_child_outcome("parent", &deferred, true)
+        .await
+        .unwrap());
+    inbox
+        .mark_activation_eligible("parent", deferred.generation, policy)
+        .await
+        .unwrap();
+    assert!(inbox
+        .defer_child_outcome("parent", &deferred, true)
+        .await
+        .unwrap());
+    assert!(!inbox
+        .defer_child_outcome("parent", &covered, true)
+        .await
+        .unwrap());
+    let backlog = inbox.inspect("parent").await.unwrap();
+    assert!(backlog.interrupt_pending());
+    assert_eq!(backlog.interrupt_generation, covered.generation);
+}
+
 #[tokio::test]
 async fn exact_promotion_survives_restart_without_releasing_staged_siblings_or_changing_retries() {
     for original in [None, Some(SessionActivationPolicy::RespectSpecificWait)] {
@@ -1684,6 +1919,14 @@ async fn explicit_intents_do_not_promote_staged_siblings_or_inherit_interrupt_gr
         )
         .await
         .unwrap();
+    for receipt in [&queue_receipt.delivery, &trigger_receipt.delivery] {
+        for allow_new in [false, true] {
+            assert!(!inbox
+                .defer_child_outcome("parent", receipt, allow_new)
+                .await
+                .unwrap());
+        }
+    }
     let ready = inbox
         .inspect_wake_readiness("parent", Utc::now())
         .await
